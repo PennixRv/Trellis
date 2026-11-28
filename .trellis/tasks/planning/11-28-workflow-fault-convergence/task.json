@@ -1,0 +1,28 @@
+{
+  "id": "workflow-fault-convergence",
+  "name": "workflow-fault-convergence",
+  "title": "原生回合退出依据与连续执行保护",
+  "description": "执行根协调合同744b7a5626ff的WP2：阶段合同、原生回合记录、调用票据、同步问答观察与有界Stop及模板分发、迁移与兼容回归；根合同统一授权和集成，不创建独立工作树。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "creator": "penn",
+  "assignee": "penn",
+  "createdAt": "2026-11-28",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "coordination_contract": "/home/penn/devel/codex-workflow-optimization/.trellis/tasks/in_progress/11-28-three-wsl-workflow-fault-convergence/design.md"
+  }
+}
