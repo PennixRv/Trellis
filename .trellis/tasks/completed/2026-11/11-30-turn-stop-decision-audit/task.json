@@ -1,0 +1,153 @@
+{
+  "id": "turn-stop-decision-audit",
+  "name": "turn-stop-decision-audit",
+  "title": "Align Trellis turn stopping and phase convergence",
+  "description": "Trellis source work under root contract 64311507d38c: native turn exits, evidence-based phase convergence, compatibility and release.",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "creator": "penn",
+  "assignee": "penn",
+  "createdAt": "2026-11-30",
+  "completedAt": "2026-11-30",
+  "branch": "v0.7.1",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "task_workflow": {
+      "schema_version": 1,
+      "coverage_contract_version": 1,
+      "task_route_revision": "1",
+      "task_kind": "implementation",
+      "complexity": "standard",
+      "project_context": "existing",
+      "phase_ids": [
+        "goal_exploration_and_requirements",
+        "task_implementation",
+        "delivery_review_and_closeout"
+      ],
+      "current_phase_id": null,
+      "input_revision": "8",
+      "phases": {
+        "goal_exploration_and_requirements": {
+          "status": "accepted",
+          "input_revision": "2",
+          "artifact_revision": "ddffd5f0fa2293b2f64468c4e4d24d65239d07bc2fdae677c2840d9c10aea491",
+          "artifact_refs": [
+            "prd.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "prd.md",
+          "outcome_kind": "accepted",
+          "reason": null,
+          "evidence_refs": [
+            "root-contract:64311507d38c",
+            "user-message:2026-11-30-implement-full-candidate"
+          ],
+          "acceptance": {
+            "artifact_revision": "ddffd5f0fa2293b2f64468c4e4d24d65239d07bc2fdae677c2840d9c10aea491",
+            "result_revision": "1",
+            "input_revision": "2",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "root-contract:64311507d38c",
+              "user-message:2026-11-30-implement-full-candidate"
+            ]
+          }
+        },
+        "task_implementation": {
+          "status": "accepted",
+          "input_revision": "5",
+          "artifact_revision": "019913f9036efc77b99712d77c3e11d031e2c5b13d59ed46ecad7c75dd260fd1",
+          "artifact_refs": [
+            "execution.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "execution.md",
+          "outcome_kind": "verified",
+          "reason": null,
+          "evidence_refs": [
+            "execution.md",
+            "gh-run:46351651337:attempt-3"
+          ],
+          "acceptance": {
+            "artifact_revision": "019913f9036efc77b99712d77c3e11d031e2c5b13d59ed46ecad7c75dd260fd1",
+            "result_revision": "1",
+            "input_revision": "5",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "execution.md",
+              "gh-run:46351651337:attempt-3"
+            ]
+          }
+        },
+        "delivery_review_and_closeout": {
+          "status": "accepted",
+          "input_revision": "7",
+          "artifact_revision": "67137bc8ba9d5bf38ea20c30c3e8bf63b630c0c0bdc173ace32288f67d1f7d10",
+          "artifact_refs": [
+            "closeout.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "closeout.md",
+          "outcome_kind": "delivery_ready",
+          "reason": null,
+          "evidence_refs": [
+            "closeout.md",
+            "execution.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "67137bc8ba9d5bf38ea20c30c3e8bf63b630c0c0bdc173ace32288f67d1f7d10",
+            "result_revision": "1",
+            "input_revision": "7",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "closeout.md",
+              "execution.md"
+            ]
+          }
+        }
+      },
+      "route_dependency_admission": null,
+      "implementation_authorization": {
+        "contract_ref": "prd.md",
+        "contract_revision": "ddffd5f0fa2293b2f64468c4e4d24d65239d07bc2fdae677c2840d9c10aea491",
+        "approval_ref": "user-message:2026-11-30-implement-full-candidate",
+        "task_route_revision": "1"
+      },
+      "closeout_disposition": "delivery_ready",
+      "skip_records": {
+        "decision_space_construction_and_merging": {
+          "reason": "Exact Trellis work package of accepted root contract 64311507d38c; no duplicate design or approval",
+          "evidence_refs": [
+            "prd.md",
+            "root-contract:64311507d38c"
+          ],
+          "task_route_revision": "1",
+          "input_revision": "1",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "solution_design_and_convergence": {
+          "reason": "Exact Trellis work package of accepted root contract 64311507d38c; no duplicate design or approval",
+          "evidence_refs": [
+            "prd.md",
+            "root-contract:64311507d38c"
+          ],
+          "task_route_revision": "1",
+          "input_revision": "1",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "return_record": null
+    }
+  }
+}
