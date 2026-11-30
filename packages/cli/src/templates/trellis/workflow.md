@@ -50,7 +50,9 @@ python3 ./.trellis/scripts/task.py cancel <task> --reason "<reason>" --evidence-
 python3 ./.trellis/scripts/task.py reopen <task> --reason "<reason>" --evidence-ref <reference>
 ```
 
-使用 `phase artifact`、`accept`、`skip`、`wait`、`block`、`resume`、`return`、`route` 和 `authorize` 执行对应的阶段操作。准确参数以 `task.py --help` 为准。跳过阶段必须提供理由和证据；目标探索与需求核对阶段不可省略。
+使用 `phase artifact`、`preflight`、`accept`、`skip`、`wait`、`block`、`resume`、`return`、`route` 和 `authorize` 核验或执行阶段操作。准确参数以 `task.py --help` 为准。只有决策空间构造与归并阶段、解决方案设计与收敛阶段可以有据省略；实施路线仍须通过任务实施与测试验证阶段，所有路线都须通过交付审查与现场收尾阶段。明确撤回仍使用原生取消路线，不假装已经实施。
+
+任务阶段、当前请求及依赖动作的停点不同。可查事实和独立且已授权的动作继续；必要未决事项在就绪时直接用宿主允许的同步入口提问，只有依赖该答案的动作暂停。必须用普通文本时直接说明问题；有独立工作先完成。请求已核验、用户明确要求停止，或具体外部依赖阻断全部剩余已授权动作时才结束回合。宿主权限和业务决定分别取得，进度、空答、Hook 纠偏或交付审查接受都不是任务终态。Codex 原生回合证据用 `task.py turn record`，有界维护用 `bounded_reply --scope maintenance`，无可继续工作的外部阻断用 `external_block --no-independent-work --blocker <具体阻断>`；两者都须核对实际动作及证据，不授予额外权限。
 
 只有阶段路线已到达获准的实施入口时，`task.py start` 才会将任务从 `planning` 改为 `in_progress`。分析任务可在交付审查与现场收尾阶段后仍处于 `planning` 时完成。`complete` 将任务移入 `completed/YYYY-MM/<task>`，`cancel` 将任务移入 `cancelled/<task>`，并在同一事务中清除任务的运行时会话指针。
 
@@ -102,7 +104,11 @@ flowchart LR
   task_implementation -->|"交付候选"| delivery_review_and_closeout
 ```
 
-图示表达常见阶段转换，不是固定路线矩阵。目标探索与需求核对阶段保留当前目标和需求基线的用户确认；后续业务阶段可按任务需要和现有证据省略。进入决策空间构造与归并阶段或解决方案设计与收敛阶段的路线均须保留该确认。`no_go` 仍须经过交付审查与现场收尾阶段。正式会话交接是独立附加操作，只有用户明确要求时才执行，也不是任务推进或收尾的前置条件。
+图示表达常见阶段转换，不是固定路线矩阵。决策空间构造与归并阶段关注尚待查清的实质取舍，解决方案设计与收敛阶段关注所选方案尚未处置的交付风险；两者不必同时展开。已经证实可复用与尚未查明不同。待接受的 `analysis_conclusion` 或 `no_go` 不得进入实施路线；发现不应实施时，按原生 `phase route` 更正至交付路线，再接受结果。正式会话交接是独立附加操作，只有用户明确要求时才执行，也不是任务推进或收尾的前置条件。
+
+新初始化的复杂路线在需求的 `## Acceptance Criteria`、`## 验收条件` 或 `## 验收标准` 中给每条清单项唯一编号，如 `A1`。决策空间构造与归并阶段和解决方案设计与收敛阶段的覆盖表据此核对缺项；现有未启用合同和有据短路线不额外补表。`## 省略依据` 表列为 `适用对象 | 省略理由 | 依据 | 重入条件`，适用对象写阶段标识，依据指向任务内文件。省略解决方案设计与收敛阶段但仍须实施时，证据须含当前实施合同；运行中 `phase skip` 用 `--contract-ref` 指明合同。
+
+实际排除原复杂因素时，填写 `## 降级依据` 表，列为 `适用对象 | 不再适用的理由 | 依据 | 重入条件`，对象为 `complexity_reduction`，在理由中指出受影响阶段。当前证据及其前提失效时先由原生路线入口重核，不靠改标签绕过。未启用的既有任务仅在明确选择时用 `phase route --enable-coverage` 回到目标探索与需求核对阶段启用，不批量改变历史接受。
 
 <!-- 宿主 Hook 从以下区块读取每轮工作流提示。 -->
 
@@ -113,6 +119,10 @@ flowchart LR
 [workflow-state:task_error]
 活动任务记录无法读取。停止修改任务状态，依据现有任务资产修复该记录后再继续。
 [/workflow-state:task_error]
+
+[workflow-state:closeout_pending]
+交付审查与现场收尾阶段已接受，任务尚未终结。用 `task.py phase show <task>` 核对收尾处置；继续可执行的归档前置，不把阶段接受当成任务完成。
+[/workflow-state:closeout_pending]
 
 [workflow-state:planning]
 任务尚未初始化阶段路线。核对需求后，按适用性选择有序阶段，并为省略阶段记录理由和证据，再使用 `task.py phase init`。解决方案设计与收敛阶段的实施合同获接受且另行取得实施授权前，不得开始实施。

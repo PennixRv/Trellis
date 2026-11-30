@@ -35,7 +35,8 @@ def main() -> int:
                       "Before ending this request, record native exit evidence via a single direct "
                       "Python .trellis/scripts/task.py turn record command from the project root. "
                       "Use --kind and --evidence-ref; bounded_reply also needs --scope; waits need "
-                      "--no-independent-work and --question. Use turn record --help for current arguments. "
+                      "--no-independent-work and --question; external_block uses --no-independent-work and --blocker. "
+                      "Use turn record --help for current arguments. "
                       "A tool answer or passing local test is not completion. Continue independent "
                       "authorized work. This guard grants no permission or task-phase acceptance."}}
         elif name == "PostToolUse":

@@ -51,12 +51,28 @@ export interface TaskPhaseRecord {
   acceptance: TaskPhaseAcceptance | null;
 }
 
+interface WorkflowEvidenceBinding {
+  refs: string[];
+  digest: string;
+  requirements: string;
+}
+
+function isWorkflowEvidenceBinding(value: unknown): value is WorkflowEvidenceBinding {
+  return isRecord(value) && isStringArray(value.refs) && value.refs.length > 0 &&
+    value.refs.every((ref) => Boolean(ref.trim())) &&
+    [value.digest, value.requirements].every((entry) =>
+      typeof entry === "string" && /^[a-f0-9]{64}$/.test(entry));
+}
+
 export interface TaskPhaseSkipRecord {
   reason: string;
   evidence_refs: string[];
   task_route_revision: string;
   input_revision: string;
   artifact_revision: string;
+  basis?: WorkflowEvidenceBinding;
+  contract_ref?: string;
+  contract_revision?: string;
 }
 
 export interface TaskPhaseReturnRecord {
@@ -72,6 +88,8 @@ export interface TaskPhaseReturnRecord {
 /** Current workflow facts stored under task.json.meta.task_workflow. */
 export interface TaskWorkflowState {
   schema_version: 1;
+  coverage_contract_version?: 1;
+  complexity_reduction?: WorkflowEvidenceBinding;
   task_route_revision: string;
   task_kind: TaskKind;
   complexity: TaskComplexity;
@@ -105,6 +123,10 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
   const state = value;
   if (state.schema_version !== 1)
     throw new Error("task_workflow.schema_version must be 1");
+  if ("coverage_contract_version" in state && state.coverage_contract_version !== 1)
+    throw new Error("task_workflow.coverage_contract_version is unsupported");
+  if ("complexity_reduction" in state && !isWorkflowEvidenceBinding(state.complexity_reduction))
+    throw new Error("task_workflow.complexity_reduction is invalid");
   if (
     !["analysis", "implementation", "combined"].includes(
       String(state.task_kind),
@@ -230,6 +252,12 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
       !isRevision(skip.input_revision) ||
       typeof skip.artifact_revision !== "string" ||
       !/^[a-f0-9]{64}$/.test(skip.artifact_revision) ||
+      ("basis" in skip && !isWorkflowEvidenceBinding(skip.basis)) ||
+      (("contract_ref" in skip || "contract_revision" in skip) && (
+        phaseId !== TASK_PHASE_IDS[2] ||
+        typeof skip.contract_ref !== "string" || !skip.evidence_refs.includes(skip.contract_ref) ||
+        typeof skip.contract_revision !== "string" || !/^[a-f0-9]{64}$/.test(skip.contract_revision)
+      )) ||
       (phase !== undefined &&
         skip.artifact_revision !==
           (isRecord(phase) ? phase.artifact_revision : undefined))

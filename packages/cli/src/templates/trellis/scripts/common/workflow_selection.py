@@ -17,8 +17,8 @@ falls through when unset, invalid, or pointing at a missing file:
     3. Team default  - config.yaml `default_workflow` (git-tracked, shared).
        Silent on miss.
     4. Global        - `.trellis/workflow.md`.
-With neither a per-task pin nor the personal/team keys set, this is identical
-to reading the global `.trellis/workflow.md`. Never raises.
+With neither a per-task pin nor the personal/team keys set, this reads
+the global `.trellis/workflow.md`. A present rejected source is not a miss.
 
 Provides:
     workflow_md_for_task - Full precedence for an already-resolved task dir
@@ -57,12 +57,12 @@ def _current_workflow(candidate: Path) -> Path:
     return candidate
 
 
-def _library_variant(repo_root: Path, workflow_id: str | None) -> Path | None:
+def workflow_variant(repo_root: Path, workflow_id: str | None) -> Path | None:
     """Map a workflow id to its library file if valid and present, else None.
 
     Shared by every layer (per-task pin, personal, team). An id with path
     separators/dots/blanks, or one whose `.trellis/workflows/<id>.md` file does
-    not exist, returns None so the caller falls through. Never raises.
+    not exist, returns None so the caller falls through. A present source is checked.
     """
     if not isinstance(workflow_id, str) or not workflow_id:
         return None
@@ -102,7 +102,7 @@ def _default_workflow_md(repo_root: Path) -> Path:
     choice — a per-turn warning would be noise).
     """
     for get_id in (_developer_workflow_id, _config_default_id):
-        variant = _library_variant(repo_root, get_id(repo_root))
+        variant = workflow_variant(repo_root, get_id(repo_root))
         if variant is not None:
             return variant
     return _global_workflow_md(repo_root)
@@ -111,43 +111,29 @@ def _default_workflow_md(repo_root: Path) -> Path:
 def _task_pin_variant(repo_root: Path, task_dir: Path | None) -> Path | None:
     """Return the per-task pinned variant path, or None to fall through.
 
-    Emits a stderr warning on an invalid id or a missing variant file (an
-    explicit per-task choice that cannot be honored), then returns None so
-    resolution continues with the personal/team defaults. Never raises.
+    Warns on an invalid id or missing file and falls through. A present
+    but retired or unreadable variant must be diagnosed, not replaced.
     """
     if task_dir is None:
         return None
 
     try:
         raw = json.loads((task_dir / FILE_TASK_JSON).read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return None
-
-        workflow_id = raw.get("workflow")
-        if not isinstance(workflow_id, str) or not workflow_id:
-            return None
-
-        if not WORKFLOW_ID_RE.match(workflow_id):
-            print(
-                f"Warning: task '{task_dir.name}' has invalid workflow id "
-                f"{workflow_id!r}; using default workflow resolution",
-                file=sys.stderr,
-            )
-            return None
-
-        variant = _library_variant(repo_root, workflow_id)
-        if variant is not None:
-            return variant
-
-        print(
-            f"Warning: task '{task_dir.name}' selects workflow '{workflow_id}' but "
-            f"{DIR_WORKFLOW}/{DIR_WORKFLOWS}/{workflow_id}.md is missing; "
-            f"using default workflow resolution",
-            file=sys.stderr,
-        )
+    except (OSError, ValueError):
         return None
-    except Exception:
+    if not isinstance(raw, dict):
         return None
+    workflow_id = raw.get("workflow")
+    if not isinstance(workflow_id, str) or not workflow_id:
+        return None
+    if not WORKFLOW_ID_RE.match(workflow_id):
+        print(f"Warning: task '{task_dir.name}' has invalid workflow id {workflow_id!r}; using default workflow resolution", file=sys.stderr)
+        return None
+    variant = workflow_variant(repo_root, workflow_id)
+    if variant is None:
+        print(f"Warning: task '{task_dir.name}' selects workflow '{workflow_id}' but "
+              f"{DIR_WORKFLOW}/{DIR_WORKFLOWS}/{workflow_id}.md is missing; using default workflow resolution", file=sys.stderr)
+    return variant
 
 
 def workflow_md_for_task(repo_root: Path, task_dir: Path | None) -> Path:
@@ -155,7 +141,7 @@ def workflow_md_for_task(repo_root: Path, task_dir: Path | None) -> Path:
 
     Applies the full precedence documented in the module docstring:
     per-task pin -> personal (.developer) -> team (config.yaml) -> global.
-    Never raises; any failure falls through toward the global workflow path.
+    A present rejected source raises instead of loading a different policy.
     """
     pin = _task_pin_variant(repo_root, task_dir)
     if pin is not None:
@@ -172,8 +158,7 @@ def resolve_workflow_md(
 
     ``input_data`` is the raw hook payload (session/conversation identity);
     CLI callers may omit it — the active-task resolver then falls back to
-    environment context. Never raises; any failure resolves to the global
-    `.trellis/workflow.md`.
+    environment context. Workflow source rejections propagate to the caller.
     """
     try:
         from .active_task import resolve_active_task, resolve_task_ref
@@ -182,6 +167,6 @@ def resolve_workflow_md(
         task_dir: Path | None = None
         if active.task_path:
             task_dir = resolve_task_ref(active.task_path, repo_root)
-        return workflow_md_for_task(repo_root, task_dir)
     except Exception:
         return _global_workflow_md(repo_root)
+    return workflow_md_for_task(repo_root, task_dir)

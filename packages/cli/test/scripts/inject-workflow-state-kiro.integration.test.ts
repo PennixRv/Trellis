@@ -105,6 +105,15 @@ describeFn("Kiro hook output branch", () => {
     expect(stdout).not.toContain("additionalContext");
   });
 
+  it("does not re-read a workflow rejected by the native selector", () => {
+    fs.writeFileSync(path.join(tmp, ".trellis", "workflow.md"),
+      "[workflow-state:no_task]\nRetired planning-inline sample.\n[/workflow-state:no_task]\n");
+    const { stdout, status } = runHook(tmp, "inject-workflow-state.py", "KIRO_PROJECT_DIR");
+    expect(status).toBe(0);
+    expect(stdout).not.toContain("Retired planning-inline sample.");
+    expect(stdout).toContain("verifying the native workflow source");
+  });
+
   it("reports malformed native workflow records instead of falling back to lifecycle", () => {
     const directory = path.join(tmp, ".trellis/tasks/in_progress/task");
     fs.mkdirSync(directory, { recursive: true });

@@ -265,7 +265,10 @@ def main() -> int:
 
     command, response = _pending_shell_command(hook_input)
     platform_name = _host_platform_name()
-    if platform_name == "codex" and re.search(r"task\.py\s+turn\b", command):
+    if platform_name == "codex" and re.match(
+        r"""^\s*(?:["']?[^ \t"']*/)?python(?:3)?["']?\s+(?:-X\s+utf8\s+)?(?:"[^"]*task\.py"|'[^']*task\.py'|[^ \t]+task\.py)\s+turn\b""",
+        command,
+    ):
         if hook_input.get("agent_id") is not None:
             return 0
         root = _resolve_trellis_root(hook_input)

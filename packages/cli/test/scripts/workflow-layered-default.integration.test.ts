@@ -120,6 +120,14 @@ describe.skipIf(!hasPython())("layered workflow default resolution", () => {
     expect(result.stderr).toContain("Retired native workflow cannot be activated");
   });
 
+  it("does not silently substitute another policy for a rejected per-task pin", () => {
+    const task = setupRepo(tmp, { config: "default_workflow: native\n", taskWorkflow: "channel" });
+    fs.writeFileSync(path.join(tmp, ".trellis/workflows/channel.md"), "<!-- planning-inline -->");
+    const result = spawnSync("python3", ["-c", DRIVER, tmp, task], { cwd: tmp, encoding: "utf8" });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("Retired native workflow cannot be activated");
+  });
+
   it("team default only -> team variant", () => {
     setupRepo(tmp, { config: 'default_workflow: "tdd"  # team default\n' });
     expect(resolve(tmp, null)).toBe(".trellis/workflows/tdd.md");

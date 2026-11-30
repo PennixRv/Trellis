@@ -16,7 +16,7 @@ flowchart TD
   evidence --> baseline["整理目标、范围、成功条件与约束"]
   baseline --> enough{"关键事实是否足以形成基线？"}
   enough -->|"否，需用户补充"| ask["Trellis CLI 记录 needs_user_input；同步询问"]
-  ask --> wait["等待答复并留在目标探索与需求核对阶段"]
+  ask --> wait["只暂停依赖答复的动作；继续独立取证"]
   wait --> evidence
   enough -->|"否，依赖阻断"| blocked["记录 blocked 与恢复条件"]
   blocked -->|"依赖恢复后"| evidence

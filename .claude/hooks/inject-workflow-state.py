@@ -163,7 +163,7 @@ def _resolve_active_task(root: Path, input_data: dict):
 
 def get_active_task(
     root: Path, input_data: dict
-) -> tuple[str, str, str, str | None] | None:
+) -> tuple[str, str, str, str | None, str | None] | None:
     """Return active task data, a task-record error, or no task pointer.
 
     ``(task_id, "task_error", source)`` is distinct from ``None``: a session
@@ -179,39 +179,42 @@ def get_active_task(
     if not task_dir.is_absolute():
         task_dir = root / task_dir
     if active.stale:
-        return task_dir.name, f"stale_{active.source_type}", active.source, None
+        return task_dir.name, f"stale_{active.source_type}", active.source, None, None
 
     task_json = task_dir / "task.json"
     if not task_json.is_file():
-        return task_dir.name, "task_error", active.source, None
+        return task_dir.name, "task_error", active.source, None, None
     try:
         data = json.loads(task_json.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
-        return task_dir.name, "task_error", active.source, None
+        return task_dir.name, "task_error", active.source, None, None
     if not isinstance(data, dict):
-        return task_dir.name, "task_error", active.source, None
+        return task_dir.name, "task_error", active.source, None, None
 
     task_id = data.get("id") or task_dir.name
     status = data.get("status", "")
     if not isinstance(status, str) or not status:
-        return task_dir.name, "task_error", active.source, None
+        return task_dir.name, "task_error", active.source, None, None
+    if status in {"completed", "cancelled"}:
+        return task_id, status, active.source, None, None
     meta = data.get("meta")
     if isinstance(meta, dict) and "task_workflow" in meta:
         phase_workflow = meta["task_workflow"]
         if not isinstance(phase_workflow, dict):
-            return task_id, "task_error", active.source, None
+            return task_id, "task_error", active.source, None, status
         phase_id = phase_workflow.get("current_phase_id")
         phases = phase_workflow.get("phases")
         if phase_id is None:
-            routed = phase_workflow.get("phase_ids")
-            phase_id = routed[-1] if isinstance(routed, list) and routed else None
+            closeout = phases.get("delivery_review_and_closeout") if isinstance(phases, dict) else None
+            if isinstance(closeout, dict) and closeout.get("status") == "accepted" and phase_workflow.get("closeout_disposition") in {"delivery_ready", "no_go", "cancelled"}:
+                return task_id, "closeout_pending", active.source, None, status
         phase = phases.get(phase_id) if isinstance(phases, dict) and isinstance(phase_id, str) else None
         if isinstance(phase_id, str) and isinstance(phase, dict):
             phase_status = phase.get("status")
             if isinstance(phase_status, str) and phase_status:
-                return task_id, phase_id, active.source, phase_status
-        return task_id, "task_error", active.source, None
-    return task_id, status, active.source, None
+                return task_id, phase_id, active.source, phase_status, status
+        return task_id, "task_error", active.source, None, status
+    return task_id, status, active.source, None, None
 
 
 # ---------------------------------------------------------------------------
@@ -225,25 +228,33 @@ _TAG_RE = re.compile(
     re.DOTALL,
 )
 
-def _resolve_workflow_md(root: Path, input_data: dict) -> Path:
-    """Resolve the active task's workflow file, falling back to the global one.
-
-    The per-task resolution rule lives in common.workflow_selection inside
-    .trellis/scripts. Older installed projects may not ship that module, and
-    hooks must never crash the session — ANY failure (import error, old
-    scripts tree, resolver bug) falls back to the global workflow.md.
-    """
+def _resolve_workflow_md(root: Path, input_data: dict) -> Path | None:
+    """Use the native selector; only projects predating it use legacy lookup."""
     try:
         scripts_dir = root / ".trellis" / "scripts"
         if str(scripts_dir) not in sys.path:
             sys.path.insert(0, str(scripts_dir))
         from common.workflow_selection import resolve_workflow_md  # type: ignore[import-not-found]
 
+    except ModuleNotFoundError as error:
+        if error.name not in {"common", "common.workflow_selection"}:
+            return None
+        candidate = root / ".trellis" / "workflow.md"
+        try:
+            if re.search(r"planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径",
+                         candidate.read_text(encoding="utf-8")):
+                return None
+        except (OSError, UnicodeError):
+            return None
+        return candidate
+    except ImportError:
+        return None
+    try:
         return resolve_workflow_md(
             root, input_data, platform=_detect_platform(input_data)
         )
-    except Exception:
-        return root / ".trellis" / "workflow.md"
+    except (OSError, ValueError):
+        return None
 
 
 def load_breadcrumbs(root: Path, input_data: dict) -> dict[str, str]:
@@ -259,11 +270,11 @@ def load_breadcrumbs(root: Path, input_data: dict) -> dict[str, str]:
     reads the global .trellis/workflow.md exactly as before.
     """
     workflow = _resolve_workflow_md(root, input_data)
-    if not workflow.is_file():
+    if workflow is None or not workflow.is_file():
         return {}
     try:
         content = workflow.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
         return {}
 
     result: dict[str, str] = {}
@@ -338,6 +349,7 @@ def build_breadcrumb(
     templates: dict[str, str],
     source: str | None = None,
     phase_status: str | None = None,
+    lifecycle: str | None = None,
 ) -> str:
     """Build the <workflow-state>...</workflow-state> block.
 
@@ -347,14 +359,18 @@ def build_breadcrumb(
     - `no_task` pseudo-status (task_id is None) → header omits task info
     """
     body = templates.get(status)
-    if body is None:
-        body = "Refer to workflow.md for current step."
+    if templates == {}:
+        body = "Refer to workflow.md only after verifying the native workflow source. With a task, inspect `task.py phase show <task>` first."
+    elif body is None:
+        body = "Refer to workflow.md for current step. If the current phase has no matching prompt, verify it with `task.py phase show <task>`."
     if task_id is None:
         header = f"Status: {status}"
     elif phase_status:
         header = f"Task: {task_id}\nPhase: {status} ({phase_status})"
     else:
         header = f"Task: {task_id} ({status})"
+    if lifecycle is not None:
+        header += f"\nLifecycle: {lifecycle}"
     return f"<workflow-state>\n{header}\n{body}\n</workflow-state>"
 
 
@@ -435,11 +451,12 @@ def main() -> int:
             None, "no_task", templates
         )
     else:
-        task_id, status, source, phase_status = task
+        task_id, status, source, phase_status, lifecycle = task
         source_for_breadcrumb = None if platform == "codex" else source
         breadcrumb = build_breadcrumb(
             task_id, status, templates, source_for_breadcrumb,
             phase_status=phase_status,
+            lifecycle=lifecycle,
         )
     if platform == "codex":
         parts: list[str] = []

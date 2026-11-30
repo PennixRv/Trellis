@@ -438,6 +438,160 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  it("does not bypass required implementation or delivery with skip", () => {
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    const skip = () => runTask(root, "phase", "skip", TASK,
+      "--expected-route-revision", "1", "--reason", "fixture", "--evidence-ref", "prd.md");
+    expect(skip().stderr).toContain("TASK_PHASE_INVALID_TRANSITION");
+    expect(readState(root).current_phase_id).toBe(TASK_IMPLEMENTATION);
+    accept(root, TASK_IMPLEMENTATION, "verified");
+    expect(skip().stderr).toContain("TASK_PHASE_INVALID_TRANSITION");
+    expect(readState(root).current_phase_id).toBe(DELIVERY_REVIEW_AND_CLOSEOUT);
+  });
+
+  it("reopens only the legacy nonterminal closeout that was skipped", () => {
+    runOk(root, "phase", "init", TASK, "--task-kind", "analysis",
+      "--complexity", "simple", "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--route-reason", "analysis needs only closeout", "--route-evidence-ref", "prd.md");
+    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+    const file = path.join(taskDirectory(root), "task.json");
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    const state = data.meta.task_workflow;
+    state.current_phase_id = null;
+    const phase = state.phases[DELIVERY_REVIEW_AND_CLOSEOUT];
+    phase.status = "skipped";
+    state.skip_records[DELIVERY_REVIEW_AND_CLOSEOUT] = {
+      reason: "legacy skip", evidence_refs: ["prd.md"], task_route_revision: "1",
+      input_revision: phase.input_revision, artifact_revision: phase.artifact_revision,
+    };
+    fs.writeFileSync(file, JSON.stringify(data));
+    expect(runTask(root, "complete", TASK).stderr).toContain("TASK_PHASE_CLOSEOUT_REQUIRED");
+    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1",
+      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--reason", "repair legacy skip", "--evidence-ref", "prd.md");
+    expect(readState(root).current_phase_id).toBe(DELIVERY_REVIEW_AND_CLOSEOUT);
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"]);
+    expect(JSON.parse(runOk(root, "complete", TASK)).status).toBe("completed");
+  });
+
+  it("does not accept implementation before the lifecycle starts", () => {
+    const file = planFixture(root);
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), status: "planning" }));
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    const revision = setArtifact(root, TASK_IMPLEMENTATION);
+    const args = ["phase", "accept", TASK, "--expected-route-revision", "1",
+      "--artifact-revision", revision, "--result-ref", "prd.md", "--outcome-kind",
+      "verified", "--evidence-ref", "prd.md"];
+    expect(runTask(root, ...args).stderr).toContain("TASK_PHASE_IMPLEMENTATION_NOT_STARTED");
+    expect(readState(root).current_phase_id).toBe(TASK_IMPLEMENTATION);
+    runOk(root, "start", TASK);
+    runOk(root, ...args);
+    expect(readState(root).current_phase_id).toBe(DELIVERY_REVIEW_AND_CLOSEOUT);
+  });
+
+  it("validates coverage against the accepted requirement IDs before approval or mutation", () => {
+    const file = (name: string) => path.join(taskDirectory(root), name);
+    fs.writeFileSync(file("prd.md"), "# Requirements\n\n## Acceptance Criteria\n\n- [ ] **A1: first**\n- [ ] **A2: second**\n");
+    runOk(root, "phase", "init", TASK, "--task-kind", "implementation",
+      "--complexity", "complex", "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        SOLUTION_DESIGN_AND_CONVERGENCE, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
+    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+    fs.writeFileSync(file("decision.md"), "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | reuse | prd.md |\n| A2 | compare | prd.md |\n");
+    accept(root, DECISION_SPACE_CONSTRUCTION_AND_MERGING, "decision_space", [], "decision.md");
+    const inspect = () => runTask(root, "phase", "preflight", TASK,
+      "--expected-route-revision", "1", "--result-ref", "design.md");
+    const design = COVERAGE.replace("scoped behavior", "A1: first");
+    for (const row of ["", "| A1 | work | owner | test | receipt | stop |\n", "| A3 | work | owner | test | receipt | stop |\n"]) {
+      fs.writeFileSync(file("design.md"), design + row);
+      setArtifact(root, SOLUTION_DESIGN_AND_CONVERGENCE, "design.md");
+      const before = fs.readFileSync(file("task.json"), "utf8");
+      expect(inspect().stderr).toContain("TASK_PHASE_COVERAGE_MISMATCH");
+      expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
+    }
+    fs.writeFileSync(file("design.md"), design + "| A2 | work | owner | test | receipt | stop |\n");
+    const revision = setArtifact(root, SOLUTION_DESIGN_AND_CONVERGENCE, "design.md");
+    const before = fs.readFileSync(file("task.json"), "utf8");
+    expect(JSON.parse(inspect().stdout)).toMatchObject({ status: "ready", artifact_revision: revision });
+    expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
+    accept(root, SOLUTION_DESIGN_AND_CONVERGENCE, "implementation_contract", [], "design.md");
+    fs.appendFileSync(file("decision.md"), "\nStale upstream content.\n");
+    expect(runTask(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
+      "--contract-ref", "design.md", "--approval-ref", "fixture:acceptance").stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
+    expect(readState(root).implementation_authorization).toBeNull();
+  });
+
+  it("preserves a live wait when only a later part of the route changes", () => {
+    runOk(root, "phase", "init", TASK, "--task-kind", "implementation",
+      "--complexity", "simple", "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        SOLUTION_DESIGN_AND_CONVERGENCE, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
+    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+    runOk(root, "phase", "wait", TASK, "--expected-route-revision", "1", "--reason", "await the actual decision");
+    runOk(root, "phase", "route", TASK, "--expected-route-revision", "1",
+      "--target-phase", SOLUTION_DESIGN_AND_CONVERGENCE, "--reason", "reuse later work",
+      "--evidence-ref", "prd.md", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
+    expect(readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING]).toMatchObject({
+      status: "waiting_user", reason: "await the actual decision",
+    });
+  });
+
+  it("authorizes an explicitly bound contract when design is skipped in place", () => {
+    const file = path.join(taskDirectory(root), "design.md");
+    runOk(root, "phase", "init", TASK, "--task-kind", "implementation",
+      "--complexity", "simple", "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, SOLUTION_DESIGN_AND_CONVERGENCE,
+        TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--route-reason", "no divergent choices", "--route-evidence-ref", "prd.md");
+    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+    fs.writeFileSync(file, COVERAGE);
+    runOk(root, "phase", "skip", TASK, "--expected-route-revision", "1",
+      "--reason", "reuse bounded contract", "--contract-ref", "design.md", "--evidence-ref", "design.md");
+    fs.appendFileSync(file, "\nChanged after omission.\n");
+    const authorize = () => runTask(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
+      "--contract-ref", "design.md", "--approval-ref", "fixture:approval");
+    expect(authorize().stderr).toContain("TASK_PHASE_STALE_OMISSION");
+    fs.writeFileSync(file, COVERAGE);
+    authorizeImplementation(root, "design.md");
+    expect(readState(root).implementation_authorization?.contract_ref).toBe("design.md");
+  });
+
+  it("binds complex omission to confirmed requirements but does not require reopening full design", () => {
+    const file = (name: string) => path.join(taskDirectory(root), name);
+    const p1 = GOAL_EXPLORATION_AND_REQUIREMENTS;
+    const p3 = SOLUTION_DESIGN_AND_CONVERGENCE;
+    const route = [p1, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(",");
+    const requirement = "## Acceptance Criteria\n\n- [ ] A1: first\n";
+    fs.writeFileSync(file("prd.md"), requirement);
+    fs.writeFileSync(file("design.md"), COVERAGE.replace("scoped behavior", "A1"));
+    fs.writeFileSync(file("reasons.md"), `## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n| ${p3} | reuse | design.md | scope changes |\n`);
+    runOk(root, "phase", "init", TASK, "--task-kind", "implementation", "--complexity", "complex",
+      "--project-context", "existing", "--phase-ids", route, "--route-reason", "reuse local contract",
+      "--route-evidence-ref", "design.md", "--route-evidence-ref", "reasons.md");
+    const first = setArtifact(root, p1);
+    const apply = ["phase", "accept", TASK, "--expected-route-revision", "1",
+      "--artifact-revision", first, "--result-ref", "prd.md", "--outcome-kind", "accepted", "--evidence-ref", "fixture:approved"];
+    expect(runTask(root, ...apply).stderr).toContain(DECISION_SPACE_CONSTRUCTION_AND_MERGING);
+    fs.appendFileSync(file("reasons.md"), `| ${DECISION_SPACE_CONSTRUCTION_AND_MERGING} | no divergent choice | design.md | new alternative |\n`);
+    runOk(root, ...apply);
+    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1", "--target-phase", p1,
+      "--reason", "goal changed", "--evidence-ref", "fixture:change");
+    fs.writeFileSync(file("prd.md"), requirement.replace("first", "different"));
+    accept(root, p1, "accepted");
+    const attempt = runTask(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
+      "--contract-ref", "design.md", "--approval-ref", "fixture:approval");
+    expect(attempt.stderr).toContain("TASK_PHASE_STALE_OMISSION");
+    runOk(root, "phase", "route", TASK, "--expected-route-revision", "1",
+      "--target-phase", DECISION_SPACE_CONSTRUCTION_AND_MERGING, "--phase-ids", route,
+      "--reason", "revalidated both actual reasons", "--evidence-ref", "design.md", "--evidence-ref", "reasons.md");
+    authorizeImplementation(root, "design.md");
+    expect(readState(root).current_phase_id).toBe(TASK_IMPLEMENTATION);
+  });
+
   it("retains authorization for execution rework and invalidates it for contract change", () => {
     prepareImplementationContract(root);
     authorizeImplementation(root, "design.md");

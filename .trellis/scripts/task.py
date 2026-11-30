@@ -60,7 +60,7 @@ from common.io import (
 )
 from common.task_utils import resolve_task_dir, run_task_hooks
 from common.tasks import iter_active_tasks, children_progress
-from common.workflow_selection import WORKFLOW_ID_RE, workflow_md_for_task
+from common.workflow_selection import WORKFLOW_ID_RE, workflow_md_for_task, workflow_variant
 
 # Import command handlers from split modules (also re-exports for plan.py compatibility)
 from common.task_store import (
@@ -285,7 +285,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         print(colored(f"✓ Current task set to: {task_json_path.parent.relative_to(repo_root).as_posix()}", Colors.GREEN))
         print(f"Source: {active.source}")
         print()
-        print(colored("The hook will now inject context from this task's jsonl files.", Colors.BLUE))
+        print(colored("Read the current lifecycle and phase to distinguish binding from implementation start.", Colors.BLUE))
 
         run_task_hooks("after_start", task_json_path, repo_root)
         return 0
@@ -446,6 +446,11 @@ def cmd_workflow(args: argparse.Namespace) -> int:
                 Colors.RED,
             ))
             return 1
+        try:
+            workflow_variant(repo_root, workflow_id)
+        except (OSError, ValueError) as error:
+            print(f"TASK_WORKFLOW_SOURCE_REJECTED: {error}", file=sys.stderr)
+            return 1
         data["workflow"] = workflow_id
         if not write_json(task_json_path, data):
             print(colored("Error: failed to update task.json", Colors.RED))
@@ -454,7 +459,11 @@ def cmd_workflow(args: argparse.Namespace) -> int:
 
     # workflow_md_for_task warns on stderr itself when the selected variant
     # file is missing (it can be saved later via `trellis workflow --save`).
-    effective = workflow_md_for_task(repo_root, task_dir)
+    try:
+        effective = workflow_md_for_task(repo_root, task_dir)
+    except (OSError, ValueError) as error:
+        print(f"Warning: workflow selection saved, but the effective source is unavailable: {error}", file=sys.stderr)
+        return 0
     try:
         effective_display = effective.relative_to(repo_root).as_posix()
     except ValueError:
@@ -779,7 +788,7 @@ def main() -> int:
     p_phase = subparsers.add_parser("phase", help="Read or update task phase state")
     p_phase.add_argument(
         "phase_action",
-        choices=("init", "show", "artifact", "accept", "skip", "wait", "block", "resume", "return", "route", "authorize", "admission"),
+        choices=("init", "show", "preflight", "artifact", "accept", "skip", "wait", "block", "resume", "return", "route", "authorize", "admission"),
     )
     p_phase.add_argument("task_dir", help="Task directory or task name")
     p_phase.add_argument("--expected-route-revision", help="Current task_route_revision required for mutation")
@@ -790,6 +799,7 @@ def main() -> int:
     p_phase.add_argument("--route-reason", help="Reason when initialization omits one or more phases")
     p_phase.add_argument("--route-evidence-ref", action="append", help="Evidence supporting an abbreviated initial route")
     p_phase.add_argument("--target-phase", help="Earlier phase to revisit, or first affected phase for route change")
+    p_phase.add_argument("--enable-coverage", action="store_true", help="Opt an existing task in by returning to requirements during phase route")
     p_phase.add_argument("--return-kind", choices=("contract_change", "execution_rework", "withdrawal"), default="contract_change", help="Classify a return or explicitly record user withdrawal")
     p_phase.add_argument("--artifact-ref", action="append", help="Task-relative file in the current phase output")
     p_phase.add_argument("--artifact-revision", help="Current artifact_revision required for acceptance")

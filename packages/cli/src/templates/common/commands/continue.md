@@ -14,11 +14,11 @@ Follow the active phase breadcrumb to the matching bundled phase Skill and its w
 
 Without hook context, use `{{PYTHON_CMD}} ./.trellis/scripts/task.py phase show <task>`
 and explicitly read the applicable spec indexes and guidelines. If the route is
-missing, inspect recorded requirements and authorization, choose the ordered
+missing, inspect the Goal Exploration and Requirements Confirmation Phase baseline and recorded authorization, choose the ordered
 phases with evidence for omissions, then initialize through the native CLI.
 Reuse existing confirmations; resume only the known unfinished action.
 
-Task lifecycle status and business phase are separate. A planning task may remain in Goal Exploration and Requirements Confirmation Phase, Decision Space Construction and Consolidation Phase, or Solution Design and Convergence Phase. `in_progress` marks authorized Task Implementation and Test Verification Phase; `completed` and `cancelled` are terminal lifecycle states. Delivery Review and On-Site Closeout Phase remains explicit.
+Task lifecycle status, business phase and current implementation admission are separate. `in_progress` does not prove the current phase is implementation or that authorization survived a return. `task.py start` can bind the session without starting implementation. Read `phase show` and the lifecycle when the breadcrumb is absent or conflicts with the known task; an accepted closeout with no active phase still needs native `complete` or `cancel`. Resume from verified references without reloading unaffected history. `completed` and `cancelled` are terminal lifecycle states.
 
 ## Phase operations
 

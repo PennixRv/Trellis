@@ -15,7 +15,7 @@
 ```mermaid
 flowchart TD
   contract["核验 implementation_contract、授权、revision 和依赖"] --> ready{"准入与实施授权有效？"}
-  ready -->|"否，待用户决定或依赖"| wait["等待或记录阻断；不启动副作用"]
+  ready -->|"否，待用户决定或依赖"| wait["直接问必要决定或记录具体阻断；只暂停依赖动作"]
   wait -->|"恢复后重新核验"| contract
   ready -->|"是"| work["按合同依赖和优先级选取当前工作包"]
   work --> implement["读取适用规范并实施最小变更"]

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sys
 import time
 import uuid
 
@@ -16,11 +17,11 @@ from .active_task import _context_path, _write_json, resolve_context_key
 from .io import JSON_READ_MISSING, read_json_checked, write_json
 from .task_move import layout_lock, require_settled_layout
 from .task_utils import resolve_task_dir
-from .task_workflow import _artifact_digest, _state
+from .task_workflow import PHASE_IDS, TaskWorkflowError, _artifact_digest, _state, design_preflight
 
 KINDS = ("bounded_reply", "task_complete", "waiting_authorization",
          "waiting_input", "external_block", "user_stop")
-SCOPES = ("explanation", "inspection", "handoff_admission")
+SCOPES = ("explanation", "inspection", "handoff_admission", "maintenance")
 TICKET_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_CORRECTIONS = 2
 TICKET_SECONDS = 30
@@ -139,7 +140,9 @@ def _snapshot(root: Path, context: dict, turn: dict) -> dict | None:
             "phase_status": state["phases"][phase_id]["status"] if state and phase_id else None,
             "route_revision": state["task_route_revision"] if state else None,
             "input_revision": state["input_revision"] if state else None,
-            "closeout": state.get("closeout_disposition") if state else None}
+            "closeout": state.get("closeout_disposition") if state else None,
+            "accepted_contract": (state["phases"][phase_id].get("outcome_kind") == "implementation_contract"
+                                  and state.get("implementation_authorization") is None) if state and phase_id == PHASE_IDS[2] else False}
 
 
 def begin(root: Path, event: dict) -> dict:
@@ -164,10 +167,13 @@ def begin(root: Path, event: dict) -> dict:
         return turn
 
 
-def _invocation(root: Path, command: str) -> tuple[list[str], str | None]:
+def _invocation(root: Path, command: str) -> tuple[list[str], str | None, list[str]]:
     if os.name != "posix":
         raise TurnError("TASK_TURN_UNSUPPORTED: invocation rewriting requires a verified POSIX shell")
-    if any(c in command for c in ("$", "`", "\n", "\r")):
+    # Only single-quoted literals can contain shell expansion characters.
+    outside_literals = re.sub(r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.)""",
+                              lambda match: "" if match[0].startswith("'") else match[0], command)
+    if any(c in command for c in ("\n", "\r", "\0")) or any(c in outside_literals for c in ("$", "`", "#")):
         raise TurnError("TASK_TURN_WITHHELD: expansions and multiline shell commands are unsupported")
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()")
     lexer.whitespace_split = True
@@ -175,7 +181,8 @@ def _invocation(root: Path, command: str) -> tuple[list[str], str | None]:
     tokens = list(lexer)
     if any(token and all(c in ";&|<>()" for c in token) for token in tokens):
         raise TurnError("TASK_TURN_WITHHELD: use one direct Python task.py turn command")
-    if len(tokens) < 4 or Path(tokens[0]).name not in {"python", "python3"}:
+    if len(tokens) < 4 or (tokens[0] not in {"python", "python3"} and
+            (not Path(tokens[0]).is_absolute() or Path(tokens[0]).resolve() != Path(sys.executable).resolve())):
         raise TurnError("TASK_TURN_WITHHELD: use Python directly")
     index = 3 if tokens[1:3] == ["-X", "utf8"] else 1
     if (len(tokens) <= index + 2 or (root / tokens[index]).resolve() != (root / ".trellis/scripts/task.py").resolve()
@@ -188,7 +195,7 @@ def _invocation(root: Path, command: str) -> tuple[list[str], str | None]:
             raise TurnError("TASK_TURN_WITHHELD: invalid invocation ticket argument")
         ticket = argv[-1]
         argv = argv[:-2]
-    return argv, ticket
+    return argv, ticket, tokens[:index + 2]
 
 
 def _ticket_path(root: Path, ticket_id: str) -> Path:
@@ -222,7 +229,7 @@ def ticket_input(root: Path, event: dict) -> dict:
     if not isinstance(tool_input, dict):
         raise TurnError("TASK_TURN_WITHHELD: invalid Bash input")
     command = _text(tool_input.get("command"), "Bash command", 16384)
-    argv, existing = _invocation(root, command)
+    argv, existing, prefix = _invocation(root, command)
     call_id = _text(event.get("tool_use_id"), "tool_use_id")
     cwd = Path(_text(event.get("cwd"), "cwd", 4096)).resolve()
     if cwd != root.resolve():
@@ -239,7 +246,7 @@ def ticket_input(root: Path, event: dict) -> dict:
             _check_ticket(ticket, root, argv, turn)
             if ticket.get("tool_use_id") != call_id:
                 raise TurnError("TASK_TURN_WITHHELD: rewritten call identity changed")
-            return tool_input
+            return {**tool_input, "command": shlex.join([*prefix, *argv, "--invocation-ticket", existing])}
         _expire_tickets(root)
         ticket_id = uuid.uuid4().hex
         ticket = {"schema_version": 1, "context_key": key, "session_id": session,
@@ -252,7 +259,7 @@ def ticket_input(root: Path, event: dict) -> dict:
             raise TurnError("TASK_TURN_WITHHELD: invocation ticket collision")
         if not write_json(ticket_path, ticket):
             raise TurnError("TASK_TURN_WRITE_FAILED: could not issue invocation ticket")
-    return {**tool_input, "command": command + " --invocation-ticket " + ticket_id}
+    return {**tool_input, "command": shlex.join([*prefix, *argv, "--invocation-ticket", ticket_id])}
 
 
 def _check_ticket(ticket: dict, root: Path, argv: list[str], turn: dict) -> None:
@@ -265,7 +272,7 @@ def _check_ticket(ticket: dict, root: Path, argv: list[str], turn: dict) -> None
         raise TurnError("TASK_TURN_WITHHELD: expired, replayed or mismatched invocation")
 
 
-def _evidence(args: argparse.Namespace, turn: dict, snapshot: dict | None) -> dict:
+def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict | None) -> dict:
     refs = args.evidence_ref or []
     if not refs or any(not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,512}", ref) for ref in refs):
         raise TurnError("TASK_TURN_INVALID: nonempty evidence references are required")
@@ -277,9 +284,23 @@ def _evidence(args: argparse.Namespace, turn: dict, snapshot: dict | None) -> di
         result["scope"] = args.scope
     elif kind in {"waiting_authorization", "waiting_input", "external_block"}:
         result["no_independent_work"] = args.no_independent_work
-        if kind != "external_block":
-            question = _text(args.question, "explicit final question")
-            result.update(question_digest=_digest(question), question_length=len(question))
+        result["scope"] = args.scope
+        text = _text(args.blocker if kind == "external_block" else args.question,
+                     "explicit final blocker" if kind == "external_block" else "explicit final question")
+        result.update(final_text_digest=_digest(text), final_text_length=len(text))
+        if any(value is not None for value in (args.approval_result_ref, args.approval_artifact_revision, args.approval_outcome)):
+            if kind != "waiting_authorization" or snapshot is None or args.scope is not None:
+                raise TurnError("TASK_TURN_WITHHELD: candidate markers require a task-bound authorization question")
+            ref = _text(args.approval_result_ref, "approval result reference")
+            revision = _text(args.approval_artifact_revision, "approval artifact revision")
+            task_dir = root / snapshot["path"]
+            try:
+                state = _state(_read(task_dir / "task.json")["meta"])
+                candidate = design_preflight(task_dir, state, args.approval_outcome, ref, revision)
+            except TaskWorkflowError as error:
+                raise TurnError(f"{error.code}: {error}") from error
+            result["approval_candidate"] = {"digest": _digest(candidate), "result_ref": ref,
+                                            "artifact_revision": revision, "outcome": args.approval_outcome}
     elif kind == "user_stop":
         result["user_prompt_digest"] = _digest(_text(args.user_instruction, "user instruction", 1024 * 1024))
     if not _valid_exit(result, snapshot, turn):
@@ -297,15 +318,23 @@ def _valid_exit(evidence: object, snapshot: dict | None, turn: dict) -> bool:
     if kind == "bounded_reply":
         return evidence.get("scope") in SCOPES
     if kind == "task_complete":
-        return snapshot is not None and (snapshot["status"] in {"completed", "cancelled"}
-                                        or snapshot["phase_id"] is None and snapshot["closeout"] in {"delivery_ready", "no_go"})
+        return snapshot is not None and snapshot["status"] in {"completed", "cancelled"}
     if kind == "user_stop":
         return evidence.get("user_prompt_digest") == turn["prompt_digest"]
-    expected = "blocked" if kind == "external_block" else "waiting_user"
-    return evidence.get("no_independent_work") is True and (
-        snapshot is not None and snapshot["phase_status"] == expected
-        or snapshot is None and kind != "external_block"
-    )
+    if evidence.get("no_independent_work") is not True:
+        return False
+    scope = evidence.get("scope")
+    if scope is not None:
+        return kind in {"waiting_input", "external_block"} and scope in SCOPES
+    if snapshot is None:
+        return kind in {"waiting_input", "waiting_authorization", "external_block"}
+    if snapshot["status"] in {"completed", "cancelled"}:
+        return False
+    if kind == "external_block":
+        return (snapshot["phase_status"] == "blocked" or
+                snapshot["phase_id"] is None and snapshot["closeout"] in {"delivery_ready", "no_go", "cancelled"})
+    return (snapshot["phase_status"] == "waiting_user"
+            or kind == "waiting_authorization" and snapshot["phase_status"] == "accepted" and snapshot["accepted_contract"])
 
 
 def cli(root: Path, args: argparse.Namespace, argv: list[str]) -> dict:
@@ -337,7 +366,7 @@ def cli(root: Path, args: argparse.Namespace, argv: list[str]) -> dict:
         snapshot = _snapshot(root, context, turn)
         if ticket.get("snapshot_digest") != _digest(snapshot):
             raise TurnError("TASK_TURN_WITHHELD: task or artifact revision changed")
-        evidence = _evidence(args, turn, snapshot) if args.turn_action == "record" else None
+        evidence = _evidence(root, args, turn, snapshot) if args.turn_action == "record" else None
         # Burn first: a crash can withhold evidence, never reuse a successful call.
         ticket["used"] = True
         if not write_json(ticket_path, ticket):
@@ -428,12 +457,22 @@ def stop(root: Path, event: dict) -> dict:
         if turn["interrupted"]:
             return {"continue": False, "systemMessage": "Trellis: user interruption preserved; no automatic continuation."}
         evidence = turn.get("evidence")
-        valid = _valid_exit(evidence, _snapshot(root, context, turn), turn)
-        if valid and isinstance(evidence, dict) and evidence.get("kind") in {"waiting_authorization", "waiting_input"}:
+        snapshot = _snapshot(root, context, turn)
+        valid = _valid_exit(evidence, snapshot, turn)
+        if valid and snapshot is not None and isinstance(evidence, dict) and "approval_candidate" in evidence:
+            expected = evidence["approval_candidate"]
+            try:
+                task_dir = root / snapshot["path"]
+                state = _state(_read(task_dir / "task.json")["meta"])
+                candidate = design_preflight(task_dir, state, expected["outcome"], expected["result_ref"], expected["artifact_revision"])
+                valid = expected["digest"] == _digest(candidate)
+            except (TaskWorkflowError, KeyError, TypeError):
+                valid = False
+        if valid and isinstance(evidence, dict) and evidence.get("kind") in {"waiting_authorization", "waiting_input", "external_block"}:
             message = event.get("last_assistant_message")
-            length = evidence.get("question_length")
+            length = evidence.get("final_text_length")
             valid = (isinstance(message, str) and len(message) <= 65536 and type(length) is int
-                     and 0 < length <= 512 and any(_digest(message[i:i + length]) == evidence["question_digest"]
+                     and 0 < length <= 512 and any(_digest(message[i:i + length]) == evidence["final_text_digest"]
                                                   for i in range(len(message) - length + 1)))
         if valid:
             return {}
@@ -468,4 +507,8 @@ def add_turn_commands(subparsers: argparse._SubParsersAction) -> None:
     record.add_argument("--evidence-ref", action="append", required=True)
     record.add_argument("--no-independent-work", action="store_true")
     record.add_argument("--question")
+    record.add_argument("--blocker")
+    record.add_argument("--approval-result-ref")
+    record.add_argument("--approval-artifact-revision")
+    record.add_argument("--approval-outcome", choices=("implementation_contract", "analysis_conclusion", "no_go"))
     record.add_argument("--user-instruction")

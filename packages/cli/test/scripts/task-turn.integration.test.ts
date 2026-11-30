@@ -359,11 +359,30 @@ describe("native Codex turn evidence", () => {
         "--outcome-kind", outcome, "--evidence-ref", "fixture:actual-acceptance",
         ...(outcome === "delivery_ready" ? ["--closeout-disposition", "delivery_ready"] : []));
     }
-    expect(record("--kind task_complete --evidence-ref prd.md").status).toBe(0);
+    expect(record("--kind task_complete --evidence-ref prd.md").status).toBe(1);
+    const pending = "--kind external_block --no-independent-work --blocker 'Archive storage is offline.' --evidence-ref prd.md";
+    expect(record(pending).status).toBe(0);
+    expect(hook("Stop", { last_assistant_message: "Archive storage is offline." })).toEqual({});
     taskOk("complete", taskRef);
     expect(JSON.parse(fs.readFileSync(session(), "utf-8")).turn.turn_id).toBe("turn-1");
     expect(hook("Stop").decision).toBe("block");
     expect(record("--kind task_complete --evidence-ref prd.md").status).toBe(0);
     expect(hook("Stop")).toEqual({});
+  });
+
+  it("allows verified bounded maintenance and a specific taskless blocker without manufacturing a task", () => {
+    start();
+    expect(record("--kind bounded_reply --scope maintenance --evidence-ref fixture:verified").status).toBe(0);
+    expect(hook("Stop")).toEqual({});
+    const pending = "--kind external_block --scope inspection --no-independent-work --blocker 'Cannot read `$HOME`.' --evidence-ref fixture:failed";
+    expect(record(pending).status).toBe(0);
+    expect(hook("Stop", { last_assistant_message: "Cannot read `$HOME`." })).toEqual({});
+  });
+
+  it("does not mistake a search for a native turn invocation", () => {
+    start();
+    const result = rewrite("rg 'task.py turn record' .trellis");
+    expect(result.hookSpecificOutput?.permissionDecision).toBeUndefined();
+    expect(result.hookSpecificOutput?.updatedInput).toBeUndefined();
   });
 });

@@ -330,7 +330,7 @@ Subscribers must understand the difference:
 | Event | Emitted at | Status when fired |
 |-------|------------|-------------------|
 | `after_create` | end of `cmd_create` | `"planning"` (just written) |
-| `after_start` | end of `cmd_start` | `"in_progress"` if status was `"planning"`; otherwise unchanged. Re-running `start` does NOT re-fire status flip. |
+| `after_start` | end of `cmd_start` | Command event, including successful session binding without implementation start. Only a `planning` task with current implementation admission changes to `in_progress`. Check lifecycle and phase rather than the hook or exit code alone. |
 | `after_finish` | end of `cmd_finish` | **unchanged** — `cmd_finish` only clears the per-session active-task pointer. Status stays whatever it was (typically `"in_progress"`). |
 | `after_complete` | end of `cmd_complete_task` | completed，事务已提交，任务已位于 completed/YYYY-MM；`TASK_JSON_PATH` 为新路径。 |
 

@@ -1,0 +1,8 @@
+{
+  "version": "0.7.2-beta.27",
+  "description": "回合停止判断与方案收敛校验",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "区分有界维护、必要等待、外部阻断和任务终态；依据验收编号和当前证据检查复杂路线，保留有据短路线及既有接受。现有任务不需要批量迁移。",
+  "migrations": []
+}

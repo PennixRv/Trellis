@@ -239,9 +239,9 @@ describe("trellis template constants", () => {
     expect(deliveryDiagram).toContain(
       "Trellis CLI 接受 delivery_ready 或 no_go",
     );
-    expect(deliveryDiagram).toContain(
-      "交付合同、用户明确要求或不可由主代理替代的价值/风险取舍要求用户接受",
-    );
+    expect(deliveryDiagram).toContain('user_gate -->|"是"| ask_accept');
+    expect(deliveryDiagram).toContain('answer -->|"接受"| accept');
+    expect(deliveryDiagram).not.toContain("accept --> user_gate");
     expect(deliveryDiagram).toContain(
       'child_disposition -->|"无关联子任务"| cancelReview',
     );

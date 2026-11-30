@@ -68,6 +68,10 @@ describe("task phase identifiers", () => {
     };
 
     expect(parseTaskWorkflowState(state)).toEqual(state);
+    expect(parseTaskWorkflowState({ ...state, coverage_contract_version: 1 }))
+      .toMatchObject({ coverage_contract_version: 1 });
+    expect(() => parseTaskWorkflowState({ ...state, coverage_contract_version: 2 }))
+      .toThrow(/coverage_contract_version/);
     expect(() => parseTaskWorkflowState({ ...state, skip_records: {
       [TASK_PHASE_IDS[1]]: { ...state.skip_records[TASK_PHASE_IDS[1]], input_revision: "" },
     } })).toThrow(/skip_records/);

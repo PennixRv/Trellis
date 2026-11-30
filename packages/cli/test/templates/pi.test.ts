@@ -426,7 +426,7 @@ describe("pi templates", () => {
     );
     writeFileSync(
       join(root, ".trellis", "workflow.md"),
-      "[workflow-state:task_implementation]\nNATIVE IMPLEMENTATION\n[/workflow-state:task_implementation]\n[workflow-state:task_error]\nREPAIR TASK\n[/workflow-state:task_error]\n",
+      "[workflow-state:task_implementation]\nNATIVE IMPLEMENTATION\n[/workflow-state:task_implementation]\n[workflow-state:task_error]\nREPAIR TASK\n[/workflow-state:task_error]\n[workflow-state:closeout_pending]\nARCHIVE STILL PENDING\n[/workflow-state:closeout_pending]\n",
     );
     const task = {
       id: "phase-test",
@@ -449,14 +449,15 @@ describe("pi templates", () => {
         meta: {
           task_workflow: {
             current_phase_id: null,
-            phase_ids: ["task_implementation"],
-            phases: { task_implementation: { status: "accepted" } },
+            phase_ids: ["task_implementation", "delivery_review_and_closeout"],
+            phases: { delivery_review_and_closeout: { status: "accepted" } },
+            closeout_disposition: "delivery_ready",
           },
         },
       }),
     );
     expect(workflowBreadcrumbForTest(root, "pi-phase")).toContain(
-      "state=accepted",
+      "ARCHIVE STILL PENDING",
     );
     writeFileSync(
       join(taskDir, "task.json"),

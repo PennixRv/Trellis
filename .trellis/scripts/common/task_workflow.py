@@ -80,6 +80,12 @@ def _state(meta: dict) -> dict:
     state = meta.get("task_workflow")
     if not isinstance(state, dict) or state.get("schema_version") != 1:
         raise TaskWorkflowError("TASK_PHASE_NOT_INITIALIZED", "task phase workflow is not initialized")
+    if "coverage_contract_version" in state and (
+        type(state["coverage_contract_version"]) is not int or state["coverage_contract_version"] != 1
+    ):
+        raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", "unsupported coverage contract version")
+    if "complexity_reduction" in state and not _evidence_binding_shape(state["complexity_reduction"]):
+        raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", "invalid complexity reduction evidence")
     if not isinstance(state.get("phases"), dict) or not isinstance(state.get("phase_ids"), list):
         raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", "task phase workflow has an invalid shape")
     try:
@@ -126,6 +132,12 @@ def _state(meta: dict) -> dict:
             or not ROUTE_REVISION.fullmatch(str(skip.get("input_revision", "")))
             or not isinstance(skip.get("artifact_revision"), str)
             or not re.fullmatch(r"[a-f0-9]{64}", skip["artifact_revision"])
+            or ("basis" in skip and not _evidence_binding_shape(skip["basis"]))
+            or (("contract_ref" in skip or "contract_revision" in skip) and (
+                phase_id != PHASE_IDS[2] or skip.get("contract_ref") not in skip["evidence_refs"]
+                or not isinstance(skip.get("contract_revision"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", skip["contract_revision"])
+            ))
             or (
                 phase_id in state["phases"]
                 and skip["artifact_revision"] != state["phases"][phase_id].get("artifact_revision")
@@ -176,25 +188,18 @@ def implementation_start_ready(data: dict, task_dir: Path) -> bool:
         return False
     _require_current_requirements_confirmation(task_dir, state)
     _require_current_accepted_artifacts(task_dir, state)
-    if PHASE_IDS[2] not in phase_ids:
-        skip_records = state.get("skip_records")
-        skipped_design = skip_records.get(PHASE_IDS[2]) if isinstance(skip_records, dict) else None
-        evidence = skipped_design.get("evidence_refs") if isinstance(skipped_design, dict) else None
-        return isinstance(evidence, list) and contract_ref in evidence
-    design = state.get("phases", {}).get(PHASE_IDS[2])
-    if not (
-        isinstance(design, dict)
-        and design.get("status") == "accepted"
-        and design.get("outcome_kind") == "implementation_contract"
-        and design.get("result_ref") == contract_ref
-    ):
-        return False
-    artifact_refs = design.get("artifact_refs")
-    if not isinstance(artifact_refs, list) or any(not isinstance(ref, str) for ref in artifact_refs):
-        return False
-    if _artifact_digest(task_dir, artifact_refs) != design.get("artifact_revision"):
-        raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "Solution Design and Convergence Phase implementation contract changed after acceptance; refresh and accept the current artifact before implementation")
-    return True
+    _require_current_omissions(task_dir, state)
+    return _matches_contract(state, contract_ref)
+
+
+def _matches_contract(state: dict, contract_ref: str) -> bool:
+    design = state["phases"].get(PHASE_IDS[2])
+    if isinstance(design, dict) and design["status"] == "accepted":
+        return design.get("outcome_kind") == "implementation_contract" and design.get("result_ref") == contract_ref
+    if design is None or design.get("status") == "skipped":
+        record = state["skip_records"].get(PHASE_IDS[2], {})
+        return record.get("contract_ref", contract_ref) == contract_ref and contract_ref in record.get("evidence_refs", [])
+    return False
 
 
 def _save(task_file: Path, data: dict) -> None:
@@ -433,6 +438,7 @@ def _init(args: argparse.Namespace, task_dir: Path, data: dict, meta: dict) -> i
     input_revision = "1"
     meta["task_workflow"] = {
         "schema_version": 1,
+        "coverage_contract_version": 1,
         "task_route_revision": "1",
         "task_kind": args.task_kind,
         "complexity": args.complexity,
@@ -466,29 +472,135 @@ def _show(state: dict) -> int:
     return 0
 
 
-def _require_acceptance_coverage(task_dir: Path, contract_ref: str) -> None:
-    _artifact_digest(task_dir, [contract_ref])
-    lines = (task_dir / contract_ref).read_text(encoding="utf-8").splitlines()
-    heading = next((index for index, line in enumerate(lines) if line.strip() == "## 验收覆盖"), None)
-    headers = ["接受条件", "工作包", "Owner", "验证入口", "交付证据", "停止条件"]
-    if heading is not None:
-        section = []
-        for line in lines[heading + 1:]:
-            if line.startswith("#"):
-                break
-            if line.strip():
-                section.append(line.strip())
-        rows = [line.strip("|").split("|") for line in section if line.startswith("|") and line.endswith("|")]
-        rows = [[cell.strip() for cell in row] for row in rows]
-        if (
-            len(rows) >= 3
-            and rows[0] == headers
+def _read_phase_text(task_dir: Path, ref: str) -> str:
+    _artifact_digest(task_dir, [ref])
+    try:
+        return (task_dir / ref).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise TaskWorkflowError("TASK_PHASE_ARTIFACT_INVALID", f"cannot read {ref}: {error}") from error
+
+
+def _table(text: str, heading: str, headers: list[str]) -> list[list[str]]:
+    headings = re.split(r"(?m)^#{1,2}[ \t]+", text)
+    sections = [section.splitlines()[1:] for section in headings[1:] if section.splitlines()[0].strip() == heading]
+    rows = [[cell.strip() for cell in line.strip()[1:-1].split("|")]
+            for section in sections for line in section if line.strip().startswith("|") and line.strip().endswith("|")]
+    if (len(sections) == 1 and len(rows) >= 3 and rows[0] == headers
             and len(rows[1]) == len(headers)
             and all(re.fullmatch(r":?-{3,}:?", cell) for cell in rows[1])
-            and all(len(row) == len(headers) and all(row) for row in rows[2:])
-        ):
-            return
-    raise TaskWorkflowError("TASK_PHASE_COVERAGE_REQUIRED", "implementation contract requires ## 验收覆盖 with nonempty rows: " + " | ".join(headers))
+            and all(len(row) == len(headers) and all(row) for row in rows[2:])):
+        return rows[2:]
+    raise TaskWorkflowError("TASK_PHASE_COVERAGE_REQUIRED", f"## {heading} requires nonempty rows: " + " | ".join(headers))
+
+
+def _require_acceptance_coverage(task_dir: Path, contract_ref: str) -> list[list[str]]:
+    return _table(_read_phase_text(task_dir, contract_ref), "验收覆盖",
+                  ["接受条件", "工作包", "Owner", "验证入口", "交付证据", "停止条件"])
+
+
+_ACCEPTANCE_ID = re.compile(r"^\**([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*[0-9])(?:\**(?=[：:\s]|$)|(?=[：:]))")
+_CHECKLIST_ITEM = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s+(.+)$")
+_OPTIONAL_PHASES = PHASE_IDS[1:3]
+
+
+def _evidence_binding_shape(value: object) -> bool:
+    return (isinstance(value, dict) and isinstance(value.get("refs"), list)
+            and bool(value["refs"]) and all(isinstance(ref, str) and ref for ref in value["refs"])
+            and all(isinstance(value.get(key), str) and re.fullmatch(r"[a-f0-9]{64}", value[key])
+                    for key in ("digest", "requirements")))
+
+
+def _coverage_enabled(state: dict) -> bool:
+    return state.get("coverage_contract_version") == 1 and state["complexity"] == "complex"
+
+
+def _requirements_ids(task_dir: Path, ref: str) -> set[str]:
+    text = _read_phase_text(task_dir, ref)
+    match = re.search(r"(?m)^##\s+(?:Acceptance Criteria|验收条件|验收标准)\s*$", text)
+    lines = re.split(r"(?m)^##\s+", text[match.end():], maxsplit=1)[0].splitlines() if match else []
+    items = [item[1] for ln in lines if (item := _CHECKLIST_ITEM.match(ln))]
+    ids = [found[1] for item in items if (found := _ACCEPTANCE_ID.match(item))]
+    if not ids or len(ids) != len(items) or len(set(ids)) != len(ids):
+        raise TaskWorkflowError("TASK_PHASE_COVERAGE_IDS_REQUIRED", "number every acceptance criterion once (for example A1, A2) in the confirmed requirements")
+    return set(ids)
+
+
+def _check_coverage(task_dir: Path, state: dict, phase: str, outcome: str, ref: str) -> None:
+    if phase == PHASE_IDS[2] and outcome == "implementation_contract":
+        rows = _require_acceptance_coverage(task_dir, ref)
+    elif not _coverage_enabled(state):
+        return
+    elif phase == PHASE_IDS[1]:
+        rows = _table(_read_phase_text(task_dir, ref), "决策覆盖", ["接受条件", "处置", "证据"])
+    else:
+        rows = _table(_read_phase_text(task_dir, ref), "验收覆盖", ["接受条件", "结论", "证据"])
+    if not _coverage_enabled(state):
+        return
+    requirement_ref = _required_text(state["phases"][PHASE_IDS[0]].get("result_ref"), "accepted requirements result")
+    expected = _requirements_ids(task_dir, requirement_ref)
+    actual = [found[1] if (found := _ACCEPTANCE_ID.match(row[0])) else "" for row in rows]
+    if len(actual) != len(set(actual)) or set(actual) != expected:
+        raise TaskWorkflowError("TASK_PHASE_COVERAGE_MISMATCH", f"coverage IDs: missing {sorted(expected - set(actual))}; unknown {sorted(set(actual) - expected)}; IDs must be unique")
+    if phase == PHASE_IDS[1] or outcome != "implementation_contract":
+        refs = {row[2] for row in rows}
+        _artifact_digest(task_dir, sorted(refs))
+        bound = {value for key, record in state["phases"].items() if key == phase or record["status"] == "accepted"
+                 for value in record["artifact_refs"]}
+        if not refs <= bound:
+            raise TaskWorkflowError("TASK_PHASE_COVERAGE_EVIDENCE_REQUIRED", f"bind coverage evidence with phase artifact first: {sorted(refs - bound)}")
+
+
+def _omission_basis(task_dir: Path, phase: str, refs: list[str], requirement: dict) -> dict:
+    paths = [ref for ref in refs if Path(ref).suffix.lower() == ".md"]
+    if not paths:
+        raise TaskWorkflowError("TASK_PHASE_OMISSION_EVIDENCE_REQUIRED", f"{phase} needs task-local Markdown evidence")
+    heading = "降级依据" if phase == "complexity_reduction" else "省略依据"
+    headers = ["适用对象", "不再适用的理由" if phase == "complexity_reduction" else "省略理由", "依据", "重入条件"]
+    supporting = set(paths)
+    found = False
+    for ref in paths:
+        text = _read_phase_text(task_dir, ref)
+        if not re.search(rf"(?m)^##[ \t]+{heading}[ \t]*$", text):
+            continue
+        for row in _table(text, heading, headers):
+            if row[0] == phase:
+                found = True
+                supporting.add(row[2])
+    if not found:
+        raise TaskWorkflowError("TASK_PHASE_OMISSION_EVIDENCE_REQUIRED", f"## {heading} needs a row for {phase}")
+    return {"refs": sorted(supporting), "digest": _artifact_digest(task_dir, sorted(supporting)),
+            "requirements": requirement["artifact_revision"]}
+
+
+def _bind_omissions(task_dir: Path, state: dict) -> None:
+    if not _coverage_enabled(state):
+        return
+    requirement = state["phases"][PHASE_IDS[0]]
+    for phase in _OPTIONAL_PHASES:
+        skip = state["skip_records"].get(phase)
+        if skip is not None and "basis" not in skip:
+            skip["basis"] = _omission_basis(task_dir, phase, skip["evidence_refs"], requirement)
+
+
+def _require_current_omissions(task_dir: Path, state: dict) -> None:
+    skipped = state.get("skip_records", {}).get(PHASE_IDS[2], {})
+    if "contract_ref" in skipped and _artifact_digest(task_dir, [skipped["contract_ref"]]) != skipped.get("contract_revision"):
+        raise TaskWorkflowError("TASK_PHASE_STALE_OMISSION", "the contract bound to design omission changed")
+    if not _coverage_enabled(state) and state.get("complexity_reduction") is None:
+        return
+    requirement = state["phases"][PHASE_IDS[0]]
+    current = state.get("current_phase_id")
+    check = {}
+    if _coverage_enabled(state):
+        check.update({phase: state["skip_records"][phase].get("basis") for phase in _OPTIONAL_PHASES
+                      if phase in state["skip_records"] and (current is None or PHASE_IDS.index(phase) <= PHASE_IDS.index(current))})
+    if state.get("complexity_reduction") is not None:
+        check["complexity reduction"] = state["complexity_reduction"]
+    for phase, basis in check.items():
+        if (not isinstance(basis, dict) or not _evidence_binding_shape(basis)
+                or basis["requirements"] != requirement["artifact_revision"]
+                or basis.get("digest") != _artifact_digest(task_dir, basis["refs"])):
+            raise TaskWorkflowError("TASK_PHASE_STALE_OMISSION", f"review and rebind {phase} evidence via phase route before proceeding")
 
 
 def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -> int:
@@ -500,13 +612,23 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
     if data.get("status") in {"completed", "cancelled"}:
         raise TaskWorkflowError("TASK_PHASE_TASK_TERMINAL", f"task is already {data['status']}")
 
+    if action == "preflight":
+        return _preflight(args, task_dir, state)
+
     _expected_route(state, args.expected_route_revision)
     reviewed_delivery = (
         state.get("current_phase_id") is None
         and action in {"return", "route"}
         and state["phases"].get(PHASE_IDS[4], {}).get("status") == "accepted"
     )
-    if reviewed_delivery:
+    skipped_delivery = (
+        state.get("current_phase_id") is None
+        and action == "return" and args.target_phase == PHASE_IDS[4]
+        and args.return_kind == "contract_change"
+        and state["phases"][PHASE_IDS[4]]["status"] == "skipped"
+        and state.get("closeout_disposition") is None
+    )
+    if reviewed_delivery or skipped_delivery:
         current, record = PHASE_IDS[4], state["phases"][PHASE_IDS[4]]
     else:
         current, record = _phase(state)
@@ -515,7 +637,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
     rerouting_to_requirements = action == "route" and args.target_phase == PHASE_IDS[0]
     if current != PHASE_IDS[0] and not returning_to_requirements and not rerouting_to_requirements:
         _require_current_requirements_confirmation(task_dir, state)
-    if action not in {"show", "resume", "route", "authorize", "admission"} and record.get("status") != "active" and not reviewed_delivery and not accepted_design_return:
+    if action not in {"show", "resume", "route", "authorize", "admission"} and record.get("status") != "active" and not (reviewed_delivery or skipped_delivery or accepted_design_return):
         raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "only the active phase can be changed")
 
     if action == "artifact":
@@ -556,8 +678,15 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
     elif action == "skip":
         reason = _required_text(args.reason, "--reason")
         evidence = _refs(args.evidence_ref, "--evidence-ref", required=True)
-        if current == PHASE_IDS[0]:
-            raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "The Goal Exploration and Requirements Confirmation Phase must reach minimum alignment and acceptance and cannot be skipped")
+        if current not in PHASE_IDS[1:3]:
+            raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", f"Required phase cannot be skipped: {current}")
+        contract_fields = {}
+        if current == PHASE_IDS[2] and PHASE_IDS[3] in state["phase_ids"]:
+            contract_ref = _required_text(args.contract_ref, "--contract-ref")
+            if contract_ref not in evidence:
+                raise TaskWorkflowError("TASK_PHASE_CONTRACT_NOT_ACCEPTED", "include the implementation contract among the skip evidence")
+            _check_coverage(task_dir, state, PHASE_IDS[2], "implementation_contract", contract_ref)
+            contract_fields = {"contract_ref": contract_ref, "contract_revision": _artifact_digest(task_dir, [contract_ref])}
         record.update({"status": "skipped", "reason": reason, "evidence_refs": evidence})
         state["skip_records"][current] = {
             "reason": reason,
@@ -565,10 +694,15 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             "task_route_revision": state["task_route_revision"],
             "input_revision": state["input_revision"],
             "artifact_revision": record["artifact_revision"],
+            **contract_fields,
         }
+        _bind_omissions(task_dir, state)
+        _require_current_omissions(task_dir, state)
         _advance(state, current)
     elif action == "accept":
         _require_current_accepted_artifacts(task_dir, state)
+        if current != PHASE_IDS[0]:
+            _require_current_omissions(task_dir, state)
         artifact_revision = _required_text(args.artifact_revision, "--artifact-revision")
         current_revision = _artifact_digest(task_dir, record["artifact_refs"])
         if artifact_revision != record["artifact_revision"] or current_revision != record["artifact_revision"]:
@@ -581,15 +715,25 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
                 raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "Goal Exploration and Requirements Confirmation Phase can advance only with phase_result=accepted")
         if current == PHASE_IDS[2] and outcome not in {"implementation_contract", "analysis_conclusion", "no_go"}:
             raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "Solution Design and Convergence Phase must remain active for pending_user_decision or deferred; accept implementation_contract, analysis_conclusion, or no_go")
+        if current == PHASE_IDS[2] and (outcome == "implementation_contract") != (PHASE_IDS[3] in state["phase_ids"]):
+            raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "design result conflicts with the route; align the route before accepting")
         if result_ref not in record["artifact_refs"]:
             raise TaskWorkflowError("TASK_PHASE_RESULT_NOT_BOUND", "--result-ref must be included in the current phase artifact refs")
-        if current == PHASE_IDS[2] and outcome == "implementation_contract":
-            _require_acceptance_coverage(task_dir, result_ref)
+        if current == PHASE_IDS[0] and _coverage_enabled(state):
+            _requirements_ids(task_dir, result_ref)
+            _bind_omissions(task_dir, state)
+        elif current in _OPTIONAL_PHASES:
+            _check_coverage(task_dir, state, current, outcome, result_ref)
         if current == PHASE_IDS[3]:
-            authorization = state.get("implementation_authorization")
-            if not isinstance(authorization, dict) or authorization.get("task_route_revision") != state["task_route_revision"]:
+            if not implementation_start_ready(data, task_dir):
                 raise TaskWorkflowError("TASK_PHASE_IMPLEMENTATION_NOT_AUTHORIZED", "Task Implementation and Test Verification Phase requires a current implementation authorization")
+            if data.get("status") != "in_progress":
+                raise TaskWorkflowError("TASK_PHASE_IMPLEMENTATION_NOT_STARTED", "enter in_progress with task.py start before accepting implementation")
         if current == PHASE_IDS[4]:
+            _require_current_omissions(task_dir, state)
+            readiness = _required_implementation_error(data, state)
+            if readiness:
+                raise TaskWorkflowError("TASK_PHASE_CLOSEOUT_REQUIRED", readiness)
             if args.closeout_disposition not in {"delivery_ready", "no_go", "cancelled"}:
                 raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "Delivery Review and On-Site Closeout Phase requires --closeout-disposition delivery_ready, no_go, or cancelled")
             if outcome != args.closeout_disposition:
@@ -625,7 +769,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         execution_rework = return_kind == "execution_rework"
         if target not in state["phase_ids"] or (
             state["phase_ids"].index(target) >= state["phase_ids"].index(current)
-            and not ((reviewed_delivery or accepted_design_return or execution_rework) and target == current)
+            and not ((reviewed_delivery or skipped_delivery or accepted_design_return or execution_rework) and target == current)
         ):
             raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "return target must be an earlier phase in the current route")
         reason = _required_text(args.reason, "--reason")
@@ -662,7 +806,15 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         reason = _required_text(args.reason, "--reason")
         target = _required_text(args.target_phase, "--target-phase")
         evidence = _refs(args.evidence_ref, "--evidence-ref", required=True)
+        if target not in PHASE_ID_SET:
+            raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "--target-phase must be a declared phase")
         old_ids = state["phase_ids"]
+        old_skips = state["skip_records"]
+        was_guarded = _coverage_enabled(state)
+        if args.enable_coverage and target != PHASE_IDS[0]:
+            raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "enabling coverage for an existing task requires returning to requirements")
+        if args.enable_coverage:
+            state["coverage_contract_version"] = 1
         changed = [phase for phase in PHASE_IDS if (phase in old_ids) != (phase in phases)]
         classification_changed = any(
             new != state[field]
@@ -678,10 +830,13 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             and bool(evidence)
             and args.return_kind == "withdrawal"
         )
-        if not changed and not classification_changed and target == current and not reviewed_delivery:
+        if not changed and not classification_changed and target == current and not (reviewed_delivery or args.enable_coverage):
             raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "the updated route and target are unchanged")
         earliest_change = min((PHASE_IDS.index(phase) for phase in changed), default=PHASE_IDS.index(target))
-        if target not in PHASE_ID_SET or (PHASE_IDS.index(target) > earliest_change and not withdrawal_route):
+        if (PHASE_IDS[3] in changed and PHASE_IDS[2] in phases
+                and state["phases"].get(PHASE_IDS[2], {}).get("status") == "accepted"):
+            earliest_change = min(earliest_change, 2)
+        if PHASE_IDS.index(target) > earliest_change and not withdrawal_route:
             raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "--target-phase must cover the earliest affected route change")
         omitted = [phase for phase in PHASE_IDS if phase not in phases]
         old_phases = state["phases"]
@@ -693,6 +848,14 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         state["project_context"] = project_context
         state["phase_ids"] = phases
         state["phases"] = {phase: old_phases.get(phase, _phase_record(state["input_revision"])) for phase in phases}
+        if not withdrawal_route and _coverage_enabled(state) and not was_guarded and target != PHASE_IDS[0]:
+            _requirements_ids(task_dir, _required_text(old_phases[PHASE_IDS[0]].get("result_ref"), "accepted requirements result"))
+        if withdrawal_route or _coverage_enabled(state):
+            state.pop("complexity_reduction", None)
+        elif was_guarded or state.get("complexity_reduction") is not None:
+            state["complexity_reduction"] = _omission_basis(
+                task_dir, "complexity_reduction", evidence, old_phases[PHASE_IDS[0]]
+            )
         affected = [phase for phase in phases if PHASE_IDS.index(phase) >= PHASE_IDS.index(target)]
         for phase_id in affected:
             state["phases"][phase_id].update({
@@ -708,7 +871,6 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             and PHASE_IDS.index(previous_current) < PHASE_IDS.index(target)
         ):
             state["current_phase_id"] = previous_current
-            state["phases"][previous_current]["status"] = "active"
         else:
             next_current = next((phase for phase in phases if PHASE_IDS.index(phase) >= PHASE_IDS.index(target)), None)
             state["current_phase_id"] = next_current
@@ -730,9 +892,9 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         }
         for phase_id in omitted:
             phase_record = state["phases"].get(phase_id, old_phases.get(phase_id, _phase_record(state["input_revision"])))
+            preserved = old_skips.get(phase_id) if PHASE_IDS.index(phase_id) < PHASE_IDS.index(target) else None
             state["skip_records"][phase_id] = {
-                "reason": reason,
-                "evidence_refs": evidence,
+                **(preserved or {"reason": reason, "evidence_refs": evidence}),
                 "task_route_revision": state["task_route_revision"],
                 "input_revision": state["input_revision"],
                 "artifact_revision": phase_record["artifact_revision"],
@@ -764,24 +926,27 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             "evidence_refs": evidence,
             "task_route_revision": state["task_route_revision"],
         }
+        if not withdrawal_route and state["phases"][PHASE_IDS[0]]["status"] == "accepted":
+            _bind_omissions(task_dir, state)
+            _require_current_omissions(task_dir, state)
     elif action == "authorize":
-        if current not in {PHASE_IDS[2], PHASE_IDS[3]}:
+        if current not in {PHASE_IDS[2], PHASE_IDS[3]} or PHASE_IDS[3] not in state["phase_ids"]:
             raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "implementation authorization is recorded at the Task Implementation and Test Verification Phase entry")
+        if current == PHASE_IDS[3] and record["status"] != "active":
+            raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "resume the implementation phase before authorizing")
         contract_ref = _required_text(args.contract_ref, "--contract-ref")
         approval_ref = _required_text(args.approval_ref, "--approval-ref")
-        design = state["phases"].get(PHASE_IDS[2])
-        if PHASE_IDS[2] in state["phase_ids"]:
-            if not isinstance(design, dict) or design.get("status") != "accepted" or design.get("outcome_kind") != "implementation_contract" or design.get("result_ref") != contract_ref:
-                raise TaskWorkflowError("TASK_PHASE_CONTRACT_NOT_ACCEPTED", "authorize the accepted implementation contract from Solution Design and Convergence Phase")
-            artifact_refs = design.get("artifact_refs")
-            if not isinstance(artifact_refs, list) or any(not isinstance(ref, str) for ref in artifact_refs):
-                raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", "accepted Solution Design and Convergence Phase artifact references are invalid")
-            if _artifact_digest(task_dir, artifact_refs) != design.get("artifact_revision"):
-                raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "Solution Design and Convergence Phase implementation contract changed after acceptance; refresh and accept the current artifact before authorization")
-        elif contract_ref not in state.get("skip_records", {}).get(PHASE_IDS[2], {}).get("evidence_refs", []):
-            raise TaskWorkflowError("TASK_PHASE_CONTRACT_NOT_ACCEPTED", "when Solution Design and Convergence Phase is omitted, the implementation contract must be among its route evidence")
-        _require_acceptance_coverage(task_dir, contract_ref)
-        state["implementation_authorization"] = {"contract_ref": contract_ref, "contract_revision": _artifact_digest(task_dir, [contract_ref]), "approval_ref": approval_ref, "task_route_revision": state["task_route_revision"]}
+        if not _matches_contract(state, contract_ref):
+            raise TaskWorkflowError("TASK_PHASE_CONTRACT_NOT_ACCEPTED", "authorize the accepted implementation contract or the contract bound to design omission evidence")
+        _require_current_accepted_artifacts(task_dir, state)
+        _require_current_omissions(task_dir, state)
+        _check_coverage(task_dir, state, PHASE_IDS[2], "implementation_contract", contract_ref)
+        contract_revision = _artifact_digest(task_dir, [contract_ref])
+        if args.artifact_revision is not None:
+            approved_revision = design_preflight(task_dir, state, "implementation_contract", contract_ref, None)["artifact_revision"]
+            if args.artifact_revision != approved_revision:
+                raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "authorization refers to a different candidate")
+        state["implementation_authorization"] = {"contract_ref": contract_ref, "contract_revision": contract_revision, "approval_ref": approval_ref, "task_route_revision": state["task_route_revision"]}
         if current == PHASE_IDS[2]:
             _advance(state, current)
     else:
@@ -803,6 +968,48 @@ def cmd_phase(args: argparse.Namespace) -> int:
     except TaskWorkflowError as error:
         print(f"{error.code}: {error}", file=sys.stderr)
         return 1
+
+
+def _preflight(args: argparse.Namespace, task_dir: Path, state: dict) -> int:
+    if args.expected_route_revision is not None:
+        _expected_route(state, args.expected_route_revision)
+    print(json.dumps(design_preflight(task_dir, state, args.outcome_kind,
+                                      args.result_ref or args.contract_ref, args.artifact_revision), ensure_ascii=False))
+    return 0
+
+
+def design_preflight(task_dir: Path, state: dict, outcome: str | None, ref: str | None, revision: str | None) -> dict:
+    current = state.get("current_phase_id")
+    if current not in {PHASE_IDS[2], PHASE_IDS[3]}:
+        raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "preflight requires design or the implementation entry after design omission")
+    _require_current_requirements_confirmation(task_dir, state)
+    _require_current_accepted_artifacts(task_dir, state)
+    _require_current_omissions(task_dir, state)
+    design = state["phases"].get(PHASE_IDS[2], {})
+    outcome = outcome or design.get("outcome_kind") or "implementation_contract"
+    if (outcome not in {"implementation_contract", "analysis_conclusion", "no_go"}
+            or (outcome == "implementation_contract") != (PHASE_IDS[3] in state["phase_ids"])):
+        raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "preflight result conflicts with the route")
+    ref = _required_text(ref or design.get("result_ref"), "--result-ref or --contract-ref")
+    if current == PHASE_IDS[2]:
+        candidate = _artifact_digest(task_dir, design["artifact_refs"])
+        if ref not in design["artifact_refs"] or candidate != design["artifact_revision"]:
+            raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "bind the current design candidate with phase artifact before preflight")
+    else:
+        if not _matches_contract(state, ref):
+            raise TaskWorkflowError("TASK_PHASE_CONTRACT_NOT_ACCEPTED", "preflight requires the contract in the design omission record")
+        candidate = _artifact_digest(task_dir, [ref])
+    if revision is not None and revision != candidate:
+        raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "candidate changed since review")
+    _check_coverage(task_dir, state, PHASE_IDS[2], outcome, ref)
+    return {
+        "status": "ready", "task": task_dir.name, "route_revision": state["task_route_revision"],
+        "input_revision": state["input_revision"], "outcome_kind": outcome, "result_ref": ref,
+        "artifact_revision": candidate, "requirements_revision": state["phases"][PHASE_IDS[0]]["artifact_revision"],
+        "decision_revision": state["phases"].get(PHASE_IDS[1], {}).get("artifact_revision"),
+        "omissions": {phase: skip.get("basis") for phase, skip in state["skip_records"].items() if phase in _OPTIONAL_PHASES},
+        "complexity_reduction": state.get("complexity_reduction"),
+    }
 
 
 DELEGATION_DEPENDENCIES = {"pennix-lifecycle", "paseo", "git"}
@@ -1219,6 +1426,16 @@ def cmd_reopen_task(args: argparse.Namespace) -> int:
         return 1
 
 
+def _required_implementation_error(data: dict, state: dict) -> str | None:
+    if PHASE_IDS[3] in state["phase_ids"]:
+        implementation = state["phases"].get(PHASE_IDS[3])
+        if not isinstance(implementation, dict) or implementation.get("status") != "accepted":
+            return "the required implementation phase must be accepted before closeout"
+        if data.get("status") not in {"in_progress", "completed"}:
+            return "the required implementation phase did not enter in_progress"
+    return None
+
+
 def task_closeout_readiness(data: dict, disposition: str) -> str | None:
     if "meta" in data and not isinstance(data["meta"], dict):
         return "task metadata is malformed"
@@ -1230,6 +1447,9 @@ def task_closeout_readiness(data: dict, disposition: str) -> str | None:
         return "task phase workflow data is malformed"
     if state.get("current_phase_id") is not None:
         return "the current task phase route is not complete"
+    implementation_error = _required_implementation_error(data, state)
+    if implementation_error:
+        return implementation_error
     for phase_id in state["phase_ids"]:
         phase = state["phases"].get(phase_id)
         if not isinstance(phase, dict) or phase.get("status") not in {"accepted", "skipped"}:
@@ -1399,6 +1619,7 @@ def cmd_complete_task(args: argparse.Namespace) -> int:
             if disposition not in {"delivery_ready", "no_go"}:
                 raise TaskWorkflowError("TASK_PHASE_CLOSEOUT_REQUIRED", "Delivery Review and On-Site Closeout Phase must accept delivery_ready or no_go before complete")
             _require_current_accepted_artifacts(task_dir, state)
+            _require_current_omissions(task_dir, state)
             readiness_error = task_closeout_readiness(data, disposition)
             if readiness_error:
                 raise TaskWorkflowError("TASK_PHASE_CLOSEOUT_REQUIRED", readiness_error)

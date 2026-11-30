@@ -8,7 +8,9 @@
 
 实施、集成或必需验证缺陷回到任务实施与测试验证阶段；方案、合同、风险、依赖、回退或停止条件失效回到解决方案设计与收敛阶段；候选、标准或条件变化回到决策空间构造与归并阶段；目标、范围或接受目标变化回到目标探索与需求核对阶段。必要证据缺失时，暂停并停留在交付审查与现场收尾阶段；必要用户决定缺失时，通过 `pennix-decision-grill` 同步请求决定，答复前保持暂停，收到答复后重新核对当前输入和受影响阶段。当前合同内未完成工作不能改记为遗留后关闭。合同外、已明确延期或撤回后不继续的事项，可在现有收尾产物中记录范围、责任方、触发条件、影响和后续任务引用；没有遗留时不另造清单。
 
-满足当前合同且没有待处理缺口时，由 Trellis CLI 接受交付审查并形成 `delivery_ready`；`no_go` 也须经交付审查与现场收尾阶段后才能完成任务。只有合同、用户明确要求或不可由主代理替代的重要价值与风险取舍需要用户接受时，才等待用户确认。用户要求修改或拒绝时，使当前交付候选失效并按影响回流。调用 `complete` 前核验任务生命周期；只有路线实际创建、委派或依赖外部执行资源时，才核验其处置状态。相关资源仍可能写入、泄露、造成数据风险或状态无法确认时，保留现场并阻止完成。若用户明确撤回，Trellis CLI 将路线收敛为仅包含交付审查与现场收尾阶段并记录原因；存在关联子任务时，逐项记录继续、转为独立任务或取消的决定及依据，继续时保留父子关系，转为独立任务时记录子任务和依据后再解除关系，取消时另行执行子任务自身的取消流程。完成子任务处置后，再核验当前路线实际涉及的外部执行资源；资源仍可能写入、泄露、造成数据风险或状态无法确认时保留现场并阻止取消，风险解除后才调用 `cancel --reason`。
+合同、用户明确要求或重大且不能代替用户承担的风险需要用户接受时，先直接询问，收到适用于当前交付的接受后再调用 `phase accept`。没有该要求不另加人工门。用户要求修改或拒绝时，使候选失效并按影响回流。`delivery_ready` 或 `no_go` 的阶段接受不等于 `complete`；先做仍可执行的归档前置，只在外部依赖确实阻断所有剩余操作时记录阻断。回执不明先读同一任务和原生布局，不盲目重放。
+
+若用户明确撤回，走原生取消路线并记录原因。关联子任务逐项确定继续、独立或取消；继续保留关系，独立记录依据后解除，取消用子任务自己的流程。只核对实际涉及的外部执行资源；可能继续写入、泄露、造成数据风险或状态未知时保留现场，阻止 `complete` 或 `cancel`。
 
 ```mermaid
 flowchart TD
@@ -18,20 +20,20 @@ flowchart TD
   gaps -->|"方案或合同"| solution_design_and_convergence["回到解决方案设计与收敛阶段"]
   gaps -->|"候选、标准或条件"| decision_space_construction_and_merging["回到决策空间构造与归并阶段"]
   gaps -->|"目标、范围或接受目标"| goal_exploration_and_requirements["回到目标探索与需求核对阶段"]
-  gaps -->|"必要证据缺失"| wait["暂停并留在交付审查与现场收尾阶段"]
-  gaps -->|"必要用户决定缺失"| decision_grill["pennix-decision-grill 同步请求必要决定；答复前暂停"]
+  gaps -->|"必要证据缺失"| wait["补可查证据；只暂停依赖缺项的动作"]
+  gaps -->|"必要用户决定缺失"| decision_grill["同步问必要决定；继续不依赖答复的核验"]
   decision_grill --> candidate
   wait --> candidate
   gaps -->|"无"| residual{"是否有可保留的合同外或已延期遗留？"}
   residual -->|"是"| record["记录责任方、触发条件、影响和后续引用"]
-  residual -->|"否"| accept["Trellis CLI 接受 delivery_ready 或 no_go"]
-  record --> accept
-  accept --> user_gate{"交付合同、用户明确要求或不可由主代理替代的价值/风险取舍要求用户接受？"}
-  user_gate -->|"否"| ready["核验任务生命周期及适用资源后按条件 complete"]
+  residual -->|"否"| user_gate{"交付需要用户接受？"}
+  record --> user_gate
+  user_gate -->|"否"| accept["Trellis CLI 接受 delivery_ready 或 no_go"]
   user_gate -->|"是"| ask_accept["pennix-decision-grill 同步请求用户接受"]
   ask_accept --> answer{"用户答复是否明确？"}
-  answer -->|"接受"| ready
-  answer -->|"未答复或答复不清"| user_wait["保持暂停并等待明确答复"]
+  answer -->|"接受"| accept
+  accept --> ready["继续归档前置；按原生生命周期 complete"]
+  answer -->|"未答复或答复不清"| user_wait["不当作接受；继续独立核验"]
   user_wait --> candidate
   answer -->|"要求修订或拒绝"| invalidate["使当前交付候选失效并判断最早受影响阶段"]
   invalidate -->|"实施、集成或验证"| task_implementation
