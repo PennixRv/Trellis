@@ -3,7 +3,7 @@
   "name": "continuation-routing-preflight",
   "title": "持续推进与首次确认前预检",
   "description": "根协调任务 D17 已授权的 W1；保留原生接受合同，修正普通补充、同步提问、最小路线及共享只读预检，并验证正式发行。",
-  "status": "in_progress",
+  "status": "completed",
   "dev_type": null,
   "scope": null,
   "package": "cli",
@@ -11,7 +11,7 @@
   "creator": "penn",
   "assignee": "penn",
   "createdAt": "2026-12-01",
-  "completedAt": null,
+  "completedAt": "2026-12-02",
   "branch": "v0.7.1",
   "base_branch": "main",
   "worktree_path": null,
@@ -35,8 +35,8 @@
         "task_implementation",
         "delivery_review_and_closeout"
       ],
-      "current_phase_id": "task_implementation",
-      "input_revision": "3",
+      "current_phase_id": null,
+      "input_revision": "7",
       "phases": {
         "goal_exploration_and_requirements": {
           "status": "accepted",
@@ -63,28 +63,52 @@
           }
         },
         "task_implementation": {
-          "status": "active",
-          "input_revision": "3",
-          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-          "artifact_refs": [],
-          "result_revision": "0",
-          "result_ref": null,
-          "outcome_kind": null,
+          "status": "accepted",
+          "input_revision": "4",
+          "artifact_revision": "a3e4b575706257524553970aa5f611d6badfb5ab236c5310c930bb3d7483798f",
+          "artifact_refs": [
+            "execution.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "execution.md",
+          "outcome_kind": "implementation_result",
           "reason": null,
-          "evidence_refs": [],
-          "acceptance": null
+          "evidence_refs": [
+            "execution.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "a3e4b575706257524553970aa5f611d6badfb5ab236c5310c930bb3d7483798f",
+            "result_revision": "1",
+            "input_revision": "4",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "execution.md"
+            ]
+          }
         },
         "delivery_review_and_closeout": {
-          "status": "not_started",
-          "input_revision": "1",
-          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-          "artifact_refs": [],
-          "result_revision": "0",
-          "result_ref": null,
-          "outcome_kind": null,
+          "status": "accepted",
+          "input_revision": "6",
+          "artifact_revision": "f3fe3d9180d2fd703ecd9c6e10359cdae5f0ed00569159d00beaff60aa572313",
+          "artifact_refs": [
+            "delivery-review.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "delivery-review.md",
+          "outcome_kind": "delivery_ready",
           "reason": null,
-          "evidence_refs": [],
-          "acceptance": null
+          "evidence_refs": [
+            "execution.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "f3fe3d9180d2fd703ecd9c6e10359cdae5f0ed00569159d00beaff60aa572313",
+            "result_revision": "1",
+            "input_revision": "6",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "execution.md"
+            ]
+          }
         }
       },
       "route_dependency_admission": null,
@@ -94,7 +118,7 @@
         "approval_ref": "prd.md",
         "task_route_revision": "1"
       },
-      "closeout_disposition": null,
+      "closeout_disposition": "delivery_ready",
       "skip_records": {
         "decision_space_construction_and_merging": {
           "reason": "Root D16 accepted W1 and D17 authorized this bounded owner package; reuse their explicit scope and approval",
