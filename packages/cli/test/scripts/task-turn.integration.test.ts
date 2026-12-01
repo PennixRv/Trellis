@@ -198,7 +198,7 @@ describe("native Codex turn evidence", () => {
     expect(staleArtifact.stderr).toContain("revision changed");
   });
 
-  it("waits only with native phase evidence and an explicit question in the final message", () => {
+  it("supports a text-only host fallback with native wait evidence and an explicit final question", () => {
     start();
     bindTask();
     const args = "--kind waiting_authorization --evidence-ref prd.md --no-independent-work --question 'Approve this fixture baseline?'";
@@ -211,6 +211,31 @@ describe("native Codex turn evidence", () => {
     const runtime = fs.readFileSync(session(), "utf-8");
     expect(runtime).not.toContain("Approve this fixture baseline?");
     expect(runtime).not.toContain("Inspect this synthetic fixture.");
+  });
+
+  it("consumes a synchronous tool answer without phase wait or implicit acceptance and continues work", () => {
+    start();
+    bindTask();
+    const file = path.join(root, taskRef, "task.json");
+    const before = fs.readFileSync(file, "utf8");
+    const event = { tool_name: "request_user_input", tool_use_id: "supplement",
+      tool_input: { questions: [{ id: "choice", question: "Accept this proposal?" }] },
+      tool_response: JSON.stringify({ answers: { choice: { answers: ["Do not accept yet; analyze the missing recovery case."] } } }) };
+    hook("PreToolUse", event);
+    hook("PostToolUse", event);
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    const workflow = JSON.parse(before).meta.task_workflow;
+    expect(workflow.phases.goal_exploration_and_requirements.status).toBe("active");
+    expect(workflow.implementation_authorization).toBeNull();
+    expect(JSON.parse(fs.readFileSync(session(), "utf8")).turn.answers.supplement.status).toBe("complete");
+    expect(hook("Stop").decision).toBe("block");
+    // The native shell path remains usable; an answered question is not an exit.
+    expect(rewrite("printf 'continue independent verification'").hookSpecificOutput?.permissionDecision).toBeUndefined();
+    const continued = spawnSync("python3", ["-c", "from pathlib import Path; Path('continued.txt').write_text('verified')"],
+      { cwd: root, env, encoding: "utf8" });
+    expect(continued.status, continued.stderr).toBe(0);
+    expect(fs.readFileSync(path.join(root, "continued.txt"), "utf8")).toBe("verified");
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
   });
 
   it("deduplicates real answers, invalidates waits and never treats empty answers as complete", () => {

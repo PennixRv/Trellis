@@ -491,6 +491,56 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(readState(root).current_phase_id).toBe(DELIVERY_REVIEW_AND_CLOSEOUT);
   });
 
+  it.each(["simple", "standard"])("keeps %s requirements preflight compatible with unnumbered legacy criteria", (complexity) => {
+    runOk(root, "phase", "init", TASK, "--task-kind", "analysis",
+      "--complexity", complexity, "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--route-reason", "bounded existing analysis", "--route-evidence-ref", "prd.md");
+    const revision = setArtifact(root, GOAL_EXPLORATION_AND_REQUIREMENTS);
+    const file = path.join(taskDirectory(root), "task.json");
+    const before = fs.readFileSync(file, "utf8");
+    expect(JSON.parse(runOk(root, "phase", "preflight", TASK, "--result-ref", "prd.md")))
+      .toMatchObject({ status: "ready", artifact_revision: revision });
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    expect(readState(root).implementation_authorization).toBeNull();
+  });
+
+  it("checks requirements and decision candidates before the first confirmation without mutation", () => {
+    const file = (name: string) => path.join(taskDirectory(root), name);
+    runOk(root, "phase", "init", TASK, "--task-kind", "implementation",
+      "--complexity", "complex", "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        SOLUTION_DESIGN_AND_CONVERGENCE, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
+    const inspect = (ref: string) => runTask(root, "phase", "preflight", TASK, "--result-ref", ref);
+    for (const criteria of ["- [ ] first\n", "- [ ] A1: first\n- [ ] A1: repeated\n"]) {
+      fs.writeFileSync(file("prd.md"), "## Acceptance Criteria\n\n" + criteria);
+      setArtifact(root, GOAL_EXPLORATION_AND_REQUIREMENTS);
+      const before = fs.readFileSync(file("task.json"), "utf8");
+      expect(inspect("prd.md").stderr).toContain("TASK_PHASE_COVERAGE_IDS_REQUIRED");
+      expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
+    }
+    fs.writeFileSync(file("prd.md"), "## Acceptance Criteria\n\n- [ ] A1: first\n");
+    setArtifact(root, GOAL_EXPLORATION_AND_REQUIREMENTS);
+    const before = fs.readFileSync(file("task.json"), "utf8");
+    expect(JSON.parse(inspect("prd.md").stdout)).toMatchObject({ status: "ready" });
+    expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
+    fs.appendFileSync(file("prd.md"), "\nSupplement before confirmation.\n");
+    expect(inspect("prd.md").stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
+    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+    fs.writeFileSync(file("decision.md"), "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | reuse | evidence.md |\n");
+    fs.writeFileSync(file("evidence.md"), "Supporting source.\n");
+    setArtifact(root, DECISION_SPACE_CONSTRUCTION_AND_MERGING, "decision.md");
+    expect(inspect("decision.md").stderr).toContain("TASK_PHASE_COVERAGE_EVIDENCE_REQUIRED");
+    runOk(root, "phase", "artifact", TASK, "--expected-route-revision", "1",
+      "--artifact-ref", "decision.md", "--artifact-ref", "evidence.md");
+    const decisionBefore = fs.readFileSync(file("task.json"), "utf8");
+    expect(JSON.parse(inspect("decision.md").stdout)).toMatchObject({ status: "ready" });
+    expect(fs.readFileSync(file("task.json"), "utf8")).toBe(decisionBefore);
+    fs.rmSync(file("evidence.md"));
+    expect(inspect("decision.md").status).not.toBe(0);
+    expect(fs.readFileSync(file("task.json"), "utf8")).toBe(decisionBefore);
+  });
+
   it("validates coverage against the accepted requirement IDs before approval or mutation", () => {
     const file = (name: string) => path.join(taskDirectory(root), name);
     fs.writeFileSync(file("prd.md"), "# Requirements\n\n## Acceptance Criteria\n\n- [ ] **A1: first**\n- [ ] **A2: second**\n");

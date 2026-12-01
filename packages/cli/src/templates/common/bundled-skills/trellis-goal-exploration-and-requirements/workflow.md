@@ -15,7 +15,7 @@ flowchart TD
   request["核对请求、项目背景和目标对象"] --> evidence["选择必要证据并核验现状"]
   evidence --> baseline["整理目标、范围、成功条件与约束"]
   baseline --> enough{"关键事实是否足以形成基线？"}
-  enough -->|"否，需用户补充"| ask["Trellis CLI 记录 needs_user_input；同步询问"]
+  enough -->|"否，需用户补充"| ask["主控直接使用合法原生同步提问；阶段保持 active"]
   ask --> wait["只暂停依赖答复的动作；继续独立取证"]
   wait --> evidence
   enough -->|"否，依赖阻断"| blocked["记录 blocked 与恢复条件"]
@@ -29,9 +29,11 @@ flowchart TD
   gate --> route["按当前路线选择后续阶段；跳过决策空间构造与归并阶段也保留此确认"]
 ```
 
+首次确认前先用 `phase artifact` 绑定产物，再运行 `phase preflight --result-ref <需求产物>`；格式或编号错误自行修正后重新绑定，检查通过再展示和请求首次确认。明确补充未接受候选时直接落实，不制造第二次纳入确认。
+
 ### 离开阶段的条件
 
-- `accepted` 及明确用户确认必须绑定当前 `artifact_revision`；产物改变后重新核验并取得确认。
+- `accepted` 及明确用户确认必须绑定当前 `artifact_revision`；真正改变已接受核心时重新核验受影响接受。支持证据追加与同范围细化遵循公共路由，不因文件新增或摘要变化自动重问基线。
 - `needs_user_input` 或 `blocked` 时不推进阶段游标。
 - `terminated` 不代表用户撤回任务；如用户明确撤回，按交付审查与现场收尾阶段中的取消审查处理。
 - 可从目标探索与需求核对阶段直接进入解决方案设计与收敛阶段，但不能绕过需求基线确认。

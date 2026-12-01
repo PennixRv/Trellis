@@ -973,9 +973,39 @@ def cmd_phase(args: argparse.Namespace) -> int:
 def _preflight(args: argparse.Namespace, task_dir: Path, state: dict) -> int:
     if args.expected_route_revision is not None:
         _expected_route(state, args.expected_route_revision)
-    print(json.dumps(design_preflight(task_dir, state, args.outcome_kind,
+    print(json.dumps(phase_preflight(task_dir, state, args.outcome_kind,
                                       args.result_ref or args.contract_ref, args.artifact_revision), ensure_ascii=False))
     return 0
+
+
+def phase_preflight(task_dir: Path, state: dict, outcome: str | None, ref: str | None, revision: str | None) -> dict:
+    """Validate a candidate before asking; never accept or mutate phase state."""
+    current = state.get("current_phase_id")
+    if current not in PHASE_IDS[:2]:
+        return design_preflight(task_dir, state, outcome, ref, revision)
+    record = state["phases"][current]
+    if current == PHASE_IDS[1]:
+        _require_current_requirements_confirmation(task_dir, state)
+        _require_current_accepted_artifacts(task_dir, state)
+        _require_current_omissions(task_dir, state)
+    outcome = outcome or "accepted"
+    if current == PHASE_IDS[0] and outcome != "accepted":
+        raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "requirements preflight requires phase_result=accepted")
+    ref = _required_text(ref or record.get("result_ref"), "--result-ref")
+    candidate = _artifact_digest(task_dir, record["artifact_refs"])
+    if (ref not in record["artifact_refs"] or candidate != record["artifact_revision"]
+            or revision is not None and revision != candidate):
+        raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "bind the current phase candidate with phase artifact before preflight")
+    if current == PHASE_IDS[0]:
+        if _coverage_enabled(state):
+            _requirements_ids(task_dir, ref)
+    else:
+        _check_coverage(task_dir, state, current, outcome, ref)
+    return {
+        "status": "ready", "task": task_dir.name, "phase_id": current,
+        "route_revision": state["task_route_revision"], "input_revision": state["input_revision"],
+        "outcome_kind": outcome, "result_ref": ref, "artifact_revision": candidate,
+    }
 
 
 def design_preflight(task_dir: Path, state: dict, outcome: str | None, ref: str | None, revision: str | None) -> dict:

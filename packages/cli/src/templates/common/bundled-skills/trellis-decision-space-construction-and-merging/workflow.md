@@ -42,6 +42,8 @@ flowchart TD
   output --> solution_design_and_convergence
 ```
 
+接受前先用 `phase artifact` 绑定决策产物及表中引用的证据，再运行 `phase preflight --result-ref <决策产物>`；复用接受校验，自行修正格式、覆盖或未绑定文件，不把机械错误交给用户重新确认。
+
 ### 离开阶段的条件
 
 - 有实质决策空间时，候选、关键证据、关系、未知项和推荐均能支持下一阶段比较；不要求固定字段数量或同时使用多种图表。
