@@ -1,0 +1,8 @@
+{
+  "version": "0.7.2-beta.28",
+  "description": "普通补充持续收敛与首次接受预检",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "同范围补充直接进入当前方案与证据；同步原生提问不制造等待仪式。需求与决策首次确认前共用只读 preflight，保留真实接受、实施授权及有据短路线。现有任务不需要批量迁移。",
+  "migrations": []
+}
