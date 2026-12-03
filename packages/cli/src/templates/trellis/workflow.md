@@ -61,6 +61,7 @@ python3 ./.trellis/scripts/task.py reopen <task> --reason "<reason>" --evidence-
 - 主控在宿主允许且原生阻塞式提问工具可用时直接调用；同步提问期间阶段保持 active，不先制造 `phase wait`。收到答案后记录真实语义与影响并继续；工具返回 complete 不等于用户接受方案。正文提问仅用于实际宿主例外或必要人工操作，团队成员／委派执行者仍向主控报告。
 - taskless、短路线和复杂依赖采用现有相应能力，不因补充增加固定访谈轮次，也不把局部失败、后台等待或单项验证当成全局外阻。真实安全审批、明确停止和不可替代的人工作业保持。
 - 首次确认前先 `phase artifact` 绑定实际产物及覆盖证据，再 `phase preflight --result-ref <产物>`；需求与决策预检复用接受校验，设计保留原接口。预检只读，不接受、不授权；`artifact` 回执字段位于顶层，不按 `phase show` 的完整结构解析。
+- 新初始化项目默认启用 Markdown 格式门禁；已有项目可在 `.trellis/config.yaml` 添加 `markdown_format_gate: true`。启用后，`phase preflight` 和 `phase accept` 检查当前阶段绑定的 Markdown，不回查已接受文档。用 `python3 ./.trellis/scripts/markdown_format.py --preview <文件>` 查看位置和可确定的最小改法；网页引用标记须改成已核实的来源，不自动补链接。保存并读回文档，再重新绑定后接受。门禁和预览都不会写入文档。
 - 恢复沿已知任务和工具断点继续，只补缺失、冲突或接口必要事实，不重新全量启动。输出保留影响行动的结果和限制；用户明确要求的报告约定仍须遵守，不编造风险或重复内部自证。
 
 只有阶段路线已到达获准的实施入口时，`task.py start` 才会将任务从 `planning` 改为 `in_progress`。分析任务可在交付审查与现场收尾阶段后仍处于 `planning` 时完成。`complete` 将任务移入 `completed/YYYY-MM/<task>`，`cancel` 将任务移入 `cancelled/<task>`，并在同一事务中清除任务的运行时会话指针。

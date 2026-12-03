@@ -15,8 +15,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .config import markdown_format_gate_enabled
 from .git import run_git
 from .io import read_json_checked, write_json
+from .markdown_format import inspect_markdown
 from .paths import FILE_TASK_JSON, get_repo_root
 from .task_utils import is_within_tasks_dir, resolve_task_dir, run_task_hooks
 
@@ -331,7 +333,7 @@ def _invalidate_from(state: dict, first_phase: str, keep_first: bool = False) ->
     state["closeout_disposition"] = None
 
 
-def _artifact_digest(task_dir: Path, refs: list[str]) -> str:
+def _artifact_digest(task_dir: Path, refs: list[str], *, format_errors: list[str] | None = None) -> str:
     if not refs:
         return EMPTY_ARTIFACT_REVISION
     digest = hashlib.sha256()
@@ -348,11 +350,32 @@ def _artifact_digest(task_dir: Path, refs: list[str]) -> str:
             content = resolved.read_bytes()
         except (OSError, ValueError) as error:
             raise TaskWorkflowError("TASK_PHASE_ARTIFACT_INVALID", f"cannot read task artifact {value}: {error}") from error
+        if format_errors is not None and candidate.suffix.lower() in {".md", ".markdown"}:
+            try:
+                text = content.decode("utf-8")
+            except UnicodeError as error:
+                format_errors.append(f"{value}: cannot decode Markdown as UTF-8: {error}")
+            else:
+                format_errors.extend(issue.diagnostic(value, text) for issue in inspect_markdown(text))
         digest.update(value.encode("utf-8"))
         digest.update(b"\0")
         digest.update(content)
         digest.update(b"\0")
     return digest.hexdigest()
+
+
+def _check_candidate(task_dir: Path, refs: list[str], *expected_revisions: str | None) -> str:
+    try:
+        enabled = markdown_format_gate_enabled(get_repo_root(task_dir))
+    except (OSError, ValueError) as error:
+        raise TaskWorkflowError("TASK_PHASE_MARKDOWN_CONFIG", str(error)) from error
+    errors: list[str] = []
+    revision = _artifact_digest(task_dir, refs, format_errors=errors if enabled else None)
+    if any(expected is not None and expected != revision for expected in expected_revisions):
+        raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "artifact revision changed; rebind the current phase candidate with phase artifact")
+    if errors:
+        raise TaskWorkflowError("TASK_PHASE_MARKDOWN_FORMAT", "\n".join(errors))
+    return revision
 
 
 def _require_current_accepted_artifacts(task_dir: Path, state: dict) -> None:
@@ -704,9 +727,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         if current != PHASE_IDS[0]:
             _require_current_omissions(task_dir, state)
         artifact_revision = _required_text(args.artifact_revision, "--artifact-revision")
-        current_revision = _artifact_digest(task_dir, record["artifact_refs"])
-        if artifact_revision != record["artifact_revision"] or current_revision != record["artifact_revision"]:
-            raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "artifact revision changed; refresh the phase artifact before acceptance")
+        _check_candidate(task_dir, record["artifact_refs"], record["artifact_revision"], artifact_revision)
         evidence = _refs(args.evidence_ref, "--evidence-ref", required=True)
         result_ref = _required_text(args.result_ref, "--result-ref")
         outcome = _required_text(args.outcome_kind, "--outcome-kind")
@@ -981,10 +1002,11 @@ def _preflight(args: argparse.Namespace, task_dir: Path, state: dict) -> int:
 def phase_preflight(task_dir: Path, state: dict, outcome: str | None, ref: str | None, revision: str | None) -> dict:
     """Validate a candidate before asking; never accept or mutate phase state."""
     current = state.get("current_phase_id")
-    if current not in PHASE_IDS[:2]:
+    if current == PHASE_IDS[2] or (current == PHASE_IDS[3] and
+                                   (ref is None or _matches_contract(state, ref))):
         return design_preflight(task_dir, state, outcome, ref, revision)
-    record = state["phases"][current]
-    if current == PHASE_IDS[1]:
+    current, record = _phase(state)
+    if current != PHASE_IDS[0]:
         _require_current_requirements_confirmation(task_dir, state)
         _require_current_accepted_artifacts(task_dir, state)
         _require_current_omissions(task_dir, state)
@@ -992,14 +1014,13 @@ def phase_preflight(task_dir: Path, state: dict, outcome: str | None, ref: str |
     if current == PHASE_IDS[0] and outcome != "accepted":
         raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "requirements preflight requires phase_result=accepted")
     ref = _required_text(ref or record.get("result_ref"), "--result-ref")
-    candidate = _artifact_digest(task_dir, record["artifact_refs"])
-    if (ref not in record["artifact_refs"] or candidate != record["artifact_revision"]
-            or revision is not None and revision != candidate):
+    if ref not in record["artifact_refs"]:
         raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "bind the current phase candidate with phase artifact before preflight")
+    candidate = _check_candidate(task_dir, record["artifact_refs"], record["artifact_revision"], revision)
     if current == PHASE_IDS[0]:
         if _coverage_enabled(state):
             _requirements_ids(task_dir, ref)
-    else:
+    elif current == PHASE_IDS[1]:
         _check_coverage(task_dir, state, current, outcome, ref)
     return {
         "status": "ready", "task": task_dir.name, "phase_id": current,
@@ -1022,15 +1043,18 @@ def design_preflight(task_dir: Path, state: dict, outcome: str | None, ref: str 
         raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "preflight result conflicts with the route")
     ref = _required_text(ref or design.get("result_ref"), "--result-ref or --contract-ref")
     if current == PHASE_IDS[2]:
-        candidate = _artifact_digest(task_dir, design["artifact_refs"])
-        if ref not in design["artifact_refs"] or candidate != design["artifact_revision"]:
+        if ref not in design["artifact_refs"]:
             raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "bind the current design candidate with phase artifact before preflight")
+        candidate = _check_candidate(task_dir, design["artifact_refs"], design["artifact_revision"], revision)
     else:
         if not _matches_contract(state, ref):
             raise TaskWorkflowError("TASK_PHASE_CONTRACT_NOT_ACCEPTED", "preflight requires the contract in the design omission record")
-        candidate = _artifact_digest(task_dir, [ref])
-    if revision is not None and revision != candidate:
-        raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "candidate changed since review")
+        if design.get("status") == "accepted":
+            candidate = _artifact_digest(task_dir, [ref])
+            if revision is not None and revision != candidate:
+                raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "candidate changed since review")
+        else:
+            candidate = _check_candidate(task_dir, [ref], revision)
     _check_coverage(task_dir, state, PHASE_IDS[2], outcome, ref)
     return {
         "status": "ready", "task": task_dir.name, "route_revision": state["task_route_revision"],

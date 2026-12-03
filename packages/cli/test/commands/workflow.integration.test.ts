@@ -123,6 +123,26 @@ describe("trellis workflow integration", () => {
     expect(hashes[PATHS.WORKFLOW_GUIDE_FILE]).toBeTruthy();
   });
 
+  it.each(["true", "false", null])("update preserves the Markdown gate setting: %s", async (setting) => {
+    await init({ yes: true });
+    const configPath = path.join(tmpDir, ".trellis", "config.yaml");
+    const initial = fs.readFileSync(configPath, "utf8");
+    expect(initial).toMatch(/^markdown_format_gate: true$/m);
+    if (setting !== "true") {
+      fs.writeFileSync(configPath, initial.replace(
+        /^markdown_format_gate: true\n/m,
+        setting === null ? "" : `markdown_format_gate: ${setting}\n`,
+      ));
+    }
+    const scriptPath = path.join(tmpDir, ".trellis", "scripts", "markdown_format.py");
+    expect(fs.existsSync(scriptPath)).toBe(true);
+    fs.writeFileSync(scriptPath, "# old fixture\n");
+    await update({ force: true });
+    expect(fs.readFileSync(scriptPath, "utf8")).toContain("inspect_markdown");
+    const updated = fs.readFileSync(configPath, "utf8");
+    expect(updated.match(/^markdown_format_gate: (.*)$/m)?.[1] ?? null).toBe(setting);
+  });
+
   it("init --workflow tdd writes custom-source content and removes the hash entry", async () => {
     stubCustomWorkflowSourceFetch();
     await init({ yes: true, workflow: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE } as Record<string, unknown>);

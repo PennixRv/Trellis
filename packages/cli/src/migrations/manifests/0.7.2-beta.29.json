@@ -1,0 +1,8 @@
+{
+  "version": "0.7.2-beta.29",
+  "description": "Trellis 阶段产物的 Markdown 格式门禁",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "拒绝当前绑定的 Markdown 中已知的中文加粗定界错误和无出处的网页引用标记。新初始化项目默认启用，既有项目升级保留原设置，无需迁移。",
+  "migrations": []
+}

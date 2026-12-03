@@ -20,6 +20,9 @@ const DECISION_SPACE_CONSTRUCTION_AND_MERGING =
 const SOLUTION_DESIGN_AND_CONVERGENCE = "solution_design_and_convergence";
 const TASK_IMPLEMENTATION = "task_implementation";
 const DELIVERY_REVIEW_AND_CLOSEOUT = "delivery_review_and_closeout";
+const BAD_STRONG = "**停在接纳边界：**未执行";
+const FIXED_STRONG = "**停在接纳边界**：未执行";
+const WEB_MARKER = "\uE200cite\uE202turn9view1\uE201";
 
 function taskDirectory(root: string, name = TASK): string {
   const tasks = path.join(root, ".trellis", "tasks");
@@ -428,6 +431,83 @@ function runTaskWithEnv(
 
 describe.skipIf(!hasPython())("task.py phase workflow", () => {
   let root: string;
+
+  it("checks the exact bound bytes on preflight and accept; preview never writes", () => {
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    const config = path.join(root, ".trellis", "config.yaml");
+    const directory = taskDirectory(root);
+    const artifact = path.join(directory, "execution.md");
+    const protectedText = [
+      `> ${BAD_STRONG} ${WEB_MARKER}`,
+      `"${BAD_STRONG} ${WEB_MARKER}"`,
+      `“${BAD_STRONG} ${WEB_MARKER}”`,
+      `\\${BAD_STRONG} \\${WEB_MARKER}`,
+      `\`\` literal\n${BAD_STRONG} ${WEB_MARKER} \` \`\``,
+      `    ${BAD_STRONG} ${WEB_MARKER}`,
+      `- \`\`\`md\n  ${BAD_STRONG} ${WEB_MARKER}\n  \`\`\``,
+      `**甲**然后：**乙**`,
+      `**这是完整句子。**`,
+    ].join("\n\n");
+    const broken = `${BAD_STRONG}\n${WEB_MARKER}\n\n${protectedText}\n`;
+    const fixed = `${FIXED_STRONG}\n[Source](https://example.com/)\n\n${protectedText}\n`;
+    fs.writeFileSync(config, "markdown_format_gate: true\n");
+    fs.writeFileSync(artifact, broken);
+    const revision = setArtifact(root, TASK_IMPLEMENTATION, "execution.md");
+    const preflight = (value: string) => runTask(
+      root, "phase", "preflight", TASK, "--result-ref", "execution.md",
+      "--outcome-kind", "accepted", "--artifact-revision", value,
+    );
+    const acceptExecution = (value: string) => runTask(
+      root, "phase", "accept", TASK, "--expected-route-revision", "1",
+      "--artifact-revision", value, "--result-ref", "execution.md",
+      "--outcome-kind", "accepted", "--evidence-ref", "execution.md",
+    );
+    const check = () => spawnSync("python3", [
+      ".trellis/scripts/markdown_format.py", "--preview", artifact,
+    ], { cwd: root, encoding: "utf-8" });
+
+    expect(preflight(revision).stderr).toContain("TASK_PHASE_MARKDOWN_FORMAT: execution.md:1:");
+    const rejection = acceptExecution(revision);
+    expect(rejection.status).toBe(1);
+    expect(rejection.stderr).toContain("execution.md:2:1: unresolved web citation marker");
+    expect(readState(root).current_phase_id).toBe(TASK_IMPLEMENTATION);
+    const preview = check();
+    expect(preview.status).toBe(1);
+    expect(preview.stdout).toContain(`-${BAD_STRONG}\n+${FIXED_STRONG}`);
+    expect(preview.stderr.trim().split("\n")).toHaveLength(2);
+    expect(fs.readFileSync(artifact, "utf8")).toBe(broken);
+
+    fs.writeFileSync(artifact, fixed);
+    expect(acceptExecution(revision).stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
+    const fixedRevision = setArtifact(root, TASK_IMPLEMENTATION, "execution.md");
+    expect(preflight(fixedRevision).status).toBe(0);
+    expect(check().status).toBe(0);
+    expect(acceptExecution(fixedRevision).stderr).toBe("");
+    expect(readState(root).current_phase_id).toBe(DELIVERY_REVIEW_AND_CLOSEOUT);
+    expect(fs.readFileSync(artifact, "utf8")).toBe(fixed);
+  });
+
+  it("leaves a legacy phase result alone, rejects unreadable new artifacts, and keeps acceptance read-only", () => {
+    const directory = taskDirectory(root);
+    const prd = path.join(directory, "prd.md");
+    fs.appendFileSync(prd, `\n${BAD_STRONG}\n`);
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    fs.writeFileSync(path.join(root, ".trellis", "config.yaml"), "markdown_format_gate: true\n");
+    const artifact = path.join(directory, "execution.md");
+    fs.writeFileSync(artifact, Buffer.from([0xff]));
+    const revision = setArtifact(root, TASK_IMPLEMENTATION, "execution.md");
+    const preflight = () => runTask(root, "phase", "preflight", TASK, "--result-ref", "execution.md");
+    expect(preflight().stderr).toContain("cannot decode Markdown as UTF-8");
+    fs.unlinkSync(artifact);
+    expect(preflight().stderr).toContain("TASK_PHASE_ARTIFACT_INVALID");
+    fs.writeFileSync(artifact, FIXED_STRONG);
+    const readyRevision = setArtifact(root, TASK_IMPLEMENTATION, "execution.md");
+    expect(readyRevision).not.toBe(revision);
+    expect(preflight().status).toBe(0);
+    expect(fs.readFileSync(prd, "utf8")).toContain(BAD_STRONG);
+  });
 
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-task-phase-"));

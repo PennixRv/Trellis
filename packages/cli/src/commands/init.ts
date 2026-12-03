@@ -1970,6 +1970,7 @@ export async function init(options: InitOptions): Promise<void> {
         packages: monorepoPackages,
         remoteSpecPackages,
         workflowMdOverride,
+        isFirstInit,
       });
 
       // Write monorepo packages to config.yaml (non-destructive patch)

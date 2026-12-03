@@ -136,6 +136,11 @@ export function getAllScripts(): Map<string, string> {
   );
   scripts.set("common/task_store.py", commonTaskStore);
   scripts.set("common/task_workflow.py", commonTaskWorkflow);
+  scripts.set(
+    "common/markdown_format.py",
+    readTemplate("scripts/common/markdown_format.py"),
+  );
+  scripts.set("markdown_format.py", readTemplate("scripts/markdown_format.py"));
   scripts.set("common/task_continuity.py", commonTaskContinuity);
   scripts.set(
     "common/worktree_delegation.py",

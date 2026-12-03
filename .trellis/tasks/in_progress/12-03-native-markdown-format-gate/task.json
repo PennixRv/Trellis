@@ -1,0 +1,152 @@
+{
+  "id": "native-markdown-format-gate",
+  "name": "native-markdown-format-gate",
+  "title": "Block malformed Markdown at native task acceptance",
+  "description": "Implement the native read-only Markdown format gate and preview approved by the coordination task 12-03-codex-paseo-rendering-recurrence; verify compatibility before release.",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "creator": "penn",
+  "assignee": "penn",
+  "createdAt": "2026-12-03",
+  "completedAt": null,
+  "branch": "v0.7.1",
+  "base_branch": "v0.7.1",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "task_workflow": {
+      "schema_version": 1,
+      "coverage_contract_version": 1,
+      "task_route_revision": "1",
+      "task_kind": "implementation",
+      "complexity": "standard",
+      "project_context": "existing",
+      "phase_ids": [
+        "goal_exploration_and_requirements",
+        "decision_space_construction_and_merging",
+        "solution_design_and_convergence",
+        "task_implementation",
+        "delivery_review_and_closeout"
+      ],
+      "current_phase_id": "task_implementation",
+      "input_revision": "5",
+      "phases": {
+        "goal_exploration_and_requirements": {
+          "status": "accepted",
+          "input_revision": "2",
+          "artifact_revision": "525356b15b8753a5f0b788b8a51c36e39817b1185988ae2fa67eeafba671f141",
+          "artifact_refs": [
+            "prd.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "prd.md",
+          "outcome_kind": "accepted",
+          "reason": null,
+          "evidence_refs": [
+            "root-task:12-03-codex-paseo-rendering-recurrence/requirements-decision.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "525356b15b8753a5f0b788b8a51c36e39817b1185988ae2fa67eeafba671f141",
+            "result_revision": "1",
+            "input_revision": "2",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "root-task:12-03-codex-paseo-rendering-recurrence/requirements-decision.md"
+            ]
+          }
+        },
+        "decision_space_construction_and_merging": {
+          "status": "skipped",
+          "input_revision": "3",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "artifact_refs": [],
+          "result_revision": "0",
+          "result_ref": null,
+          "outcome_kind": null,
+          "reason": "Root task already recorded the user choices for this component route",
+          "evidence_refs": [
+            "prd.md"
+          ],
+          "acceptance": null
+        },
+        "solution_design_and_convergence": {
+          "status": "accepted",
+          "input_revision": "4",
+          "artifact_revision": "a28f30364c133e3fb2aa74bf34ec0263f381df4114e5914fdf13a3fb064292a0",
+          "artifact_refs": [
+            "implementation-contract.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "implementation-contract.md",
+          "outcome_kind": "implementation_contract",
+          "reason": null,
+          "evidence_refs": [
+            "root-task:12-03-codex-paseo-rendering-recurrence/contract-decision.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "a28f30364c133e3fb2aa74bf34ec0263f381df4114e5914fdf13a3fb064292a0",
+            "result_revision": "1",
+            "input_revision": "4",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "root-task:12-03-codex-paseo-rendering-recurrence/contract-decision.md"
+            ]
+          }
+        },
+        "task_implementation": {
+          "status": "active",
+          "input_revision": "5",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "artifact_refs": [],
+          "result_revision": "0",
+          "result_ref": null,
+          "outcome_kind": null,
+          "reason": null,
+          "evidence_refs": [],
+          "acceptance": null
+        },
+        "delivery_review_and_closeout": {
+          "status": "not_started",
+          "input_revision": "1",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "artifact_refs": [],
+          "result_revision": "0",
+          "result_ref": null,
+          "outcome_kind": null,
+          "reason": null,
+          "evidence_refs": [],
+          "acceptance": null
+        }
+      },
+      "route_dependency_admission": null,
+      "implementation_authorization": {
+        "contract_ref": "implementation-contract.md",
+        "contract_revision": "a28f30364c133e3fb2aa74bf34ec0263f381df4114e5914fdf13a3fb064292a0",
+        "approval_ref": "root-task:12-03-codex-paseo-rendering-recurrence/implementation-approval.md",
+        "task_route_revision": "1"
+      },
+      "closeout_disposition": null,
+      "skip_records": {
+        "decision_space_construction_and_merging": {
+          "reason": "Root task already recorded the user choices for this component route",
+          "evidence_refs": [
+            "prd.md"
+          ],
+          "task_route_revision": "1",
+          "input_revision": "3",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "return_record": null
+    }
+  }
+}

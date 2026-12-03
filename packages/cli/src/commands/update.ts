@@ -78,7 +78,10 @@ import {
 } from "../configurators/index.js";
 import { replacePythonCommandLiterals } from "../configurators/shared.js";
 import { printZcodeSetupHint } from "../configurators/zcode.js";
-import { ensureGitattributes } from "../configurators/workflow.js";
+import {
+  ensureGitattributes,
+  withMarkdownFormatGate,
+} from "../configurators/workflow.js";
 import { pruneOrphanManifestKeys } from "../utils/manifest-prune.js";
 import {
   planNativeRetirement,
@@ -1003,7 +1006,10 @@ async function collectTemplateFiles(
   files.set(`${DIR_NAMES.WORKFLOW}/teamwork.json`, teamworkConfigTemplate);
   files.set(
     `${DIR_NAMES.WORKFLOW}/config.yaml`,
-    preserveExistingRegistryConfig(cwd, configYamlTemplate),
+    withMarkdownFormatGate(
+      cwd,
+      preserveExistingRegistryConfig(cwd, configYamlTemplate),
+    ),
   );
   const ignorePath = `${DIR_NAMES.WORKFLOW}/.gitignore`;
   const existingIgnore = path.join(cwd, ignorePath);

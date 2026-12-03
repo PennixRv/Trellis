@@ -98,6 +98,21 @@ def _load_config(repo_root: Path | None = None) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def markdown_format_gate_enabled(repo_root: Path) -> bool:
+    """Keep existing projects off by default; report unreadable settings to the gate."""
+    config_file = _get_config_path(repo_root)
+    try:
+        content = config_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    value = parse_simple_yaml(content, source=str(config_file)).get("markdown_format_gate")
+    if value is None:
+        return False
+    if str(value).strip().lower() not in (*TRUE_CONFIG_VALUES, *FALSE_CONFIG_VALUES):
+        raise ValueError("markdown_format_gate must be a boolean")
+    return coerce_config_bool(value, False, "markdown_format_gate")
+
+
 def get_session_commit_message(repo_root: Path | None = None) -> str:
     """Get the commit message for auto-committing session records."""
     config = _load_config(repo_root)

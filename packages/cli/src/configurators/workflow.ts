@@ -55,6 +55,8 @@ export interface WorkflowOptions {
   packages?: DetectedPackage[];
   /** Package names that use remote templates (skip blank spec for these) */
   remoteSpecPackages?: Set<string>;
+  /** Fresh project, captured before init creates any project paths. */
+  isFirstInit?: boolean;
   /**
    * Optional override for `.trellis/workflow.md` content. When omitted the
    * bundled native template is written. Set by `init --workflow` (or
@@ -63,6 +65,22 @@ export interface WorkflowOptions {
    * entry for non-native workflows so update.ts treats them as user-managed.
    */
   workflowMdOverride?: string;
+}
+
+export function withMarkdownFormatGate(
+  cwd: string,
+  template: string,
+  isFirstInit = false,
+): string {
+  const configPath = path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml");
+  const setting = isFirstInit
+    ? "markdown_format_gate: true"
+    : fs.existsSync(configPath)
+      ? fs
+          .readFileSync(configPath, "utf8")
+          .match(/^markdown_format_gate:[^\r\n]*/m)?.[0]
+      : undefined;
+  return setting ? `${template.trimEnd()}\n\n${setting}\n` : template;
 }
 
 /**
@@ -124,6 +142,11 @@ export async function createWorkflowStructure(
   const packages = options?.packages;
   const remoteSpecPackages = options?.remoteSpecPackages;
   const workflowMd = options?.workflowMdOverride ?? workflowMdTemplate;
+  const config = withMarkdownFormatGate(
+    cwd,
+    configYamlTemplate,
+    options?.isFirstInit,
+  );
 
   // Create base .trellis directory
   ensureDir(path.join(cwd, DIR_NAMES.WORKFLOW));
@@ -146,10 +169,7 @@ export async function createWorkflowStructure(
   );
 
   // Copy config.yaml from templates
-  await writeFile(
-    path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml"),
-    configYamlTemplate,
-  );
+  await writeFile(path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml"), config);
   await writeFile(
     path.join(cwd, DIR_NAMES.WORKFLOW, "teamwork.json"),
     teamworkConfigTemplate,
