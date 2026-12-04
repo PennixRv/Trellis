@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { validate, perform, verifyDaemonInfo } from '../src/adapter.js';
+import { validate, perform, verifyDaemonInfo, verifyLifecyclePolicy, backgroundInventory } from '../src/adapter.js';
 
-const request = (operation, payload) => ({ version: 1, operation, attempt_id: 'a'.repeat(32), binding_revision: 'b'.repeat(64), daemon_selector: {}, payload });
+const ATTEMPT = 'a'.repeat(32);
+const nativeLabels = { 'trellis.attempt': ATTEMPT };
+const request = (operation, payload) => ({ version: 1, operation, attempt_id: ATTEMPT, binding_revision: 'b'.repeat(64), daemon_selector: {}, payload });
 test('admission uses the connected daemon identity and operation capabilities', async () => {
   for (const version of ['0.15.3', '0.15.4', '0.16.0', '1.0.0']) {
     const info = { serverId: 'same-host', version };
@@ -13,7 +15,7 @@ test('admission uses the connected daemon identity and operation capabilities', 
     const api = { providers: { listModels: async () => ['model'], listModes: async () => ['mode'] } };
     const result = await perform(request('capability', { cwd: '/fixture' }), api, { getLastServerInfoMessage: () => info }, { server_id: 'same-host' });
     assert.equal(result.daemon_version, version);
-    assert.equal(result.sdk_version, '0.15.3');
+    assert.equal(result.sdk_version, '0.19.1');
   }
   for (const version of [undefined, null, ''])
     assert.throws(() => verifyDaemonInfo({ serverId: 'same-host', version }, 'same-host'), { category: 'unsupported' });
@@ -27,11 +29,12 @@ test('SDK create uses stable role, explicit settings, per-tree MCP and attempt i
   const cwd = mkdtempSync(join(tmpdir(), 'adapter-'));
   try {
     let sent;
-    const snapshot = { id: 'native-full-id', workspaceId: 'workspace', cwd, status: 'initializing', activeTurn: { id: 'turn', prompt: 'private' }, runtimeInfo: { model: 'model', token: 'private' } };
+    const snapshot = { id: 'native-full-id', workspaceId: 'workspace', cwd, status: 'initializing', activeTurn: { turnId: 'turn', startedAt: '2026-12-04T00:00:00Z', prompt: 'private' }, runtimeInfo: { model: 'model', token: 'private' } };
     const ref = { refresh: async () => {}, current: () => snapshot };
     const api = { workspaces: { ref: () => ({ agents: { create: async (input) => { assert.equal(input.background, undefined, 'native existing-workspace creation rejects visibility intent'); sent = input; return ref; } } }) } };
     const input = request('prepare-agent', { workspace_id: 'workspace', cwd, model: 'model', effort: 'high', role: 'stable role', context: '/projection', prompt: 'prepare', codegraph: true, codegraph_command: process.execPath, labels: { 'trellis.attempt': 'attempt' } });
     const result = await perform(validate(input), api, {}, { server_id: 'same-host' });
+    assert.deepEqual(result.agent.activeTurn, { id: 'turn' });
     assert.equal(sent.config.systemPrompt, 'stable role');
     assert.equal(sent.config.provider, 'codex/model');
     assert.equal(sent.config.modeId, 'full-access');
@@ -101,12 +104,282 @@ test('unknown cwd never sends, native cancellation never claims writer stop', as
   const cwd = mkdtempSync(join(tmpdir(), 'adapter-'));
   try {
     let sent = false, cancelled = false;
-    const ref = { id: 'agent', status: 'idle', refresh: async () => {}, current: () => ({ id: 'agent', cwd, status: 'idle' }), send: async () => { sent = true; } };
+    const ref = { id: 'agent', status: 'idle', refresh: async () => {}, current: () => ({ id: 'agent', cwd, labels: nativeLabels, status: 'idle' }), send: async () => { sent = true; } };
     const api = { agents: { ref: () => ref } };
-    await assert.rejects(perform(request('execute', { agent_id: 'wrong-id', cwd, prompt: 'execute', client_message_id: 'message' }), api, {}, {}));
+    await assert.rejects(perform(request('execute', { agent_id: 'wrong-id', cwd, prompt: 'execute', client_message_id: 'message' }), api,
+      { sendAgentMessage: async () => { sent = true; } }, {}), { category: 'identity_mismatch' });
     assert.equal(sent, false);
     const result = await perform(request('interrupt', { agent_id: 'agent', cwd }), api, { cancelAgent: async () => { cancelled = true; } }, {});
     assert.equal(cancelled, true);
     assert.equal(result.writer_stop_proven, false);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('exact safety control remains usable after the source directory disappears', async () => {
+  const cwd = '/missing-exact-native-checkout';
+  const ref = { id: 'agent', refresh: async () => {}, current: () => ({ id: 'agent', cwd, labels: nativeLabels, status: 'closed' }) };
+  let cancelled = false;
+  const api = { agents: { ref: () => ref } };
+  const result = await perform(request('interrupt', { agent_id: 'agent', cwd }), api,
+    { cancelAgent: async () => { cancelled = true; } }, {});
+  assert.equal(cancelled, true);
+  assert.equal(result.writer_stop_proven, false);
+  await assert.rejects(perform(request('interrupt', { agent_id: 'agent', cwd: '/another-missing-checkout' }),
+    api, { cancelAgent: async () => { throw new Error('must not cancel a mismatched target'); } }, {}), { category: 'identity_mismatch' });
+});
+
+test('a historical attempt cannot stop an agent transferred to a new package', async () => {
+  const cwd = '/exact-checkout';
+  let cancelled = false;
+  const api = { agents: { ref: () => ({
+    id: 'agent', refresh: async () => {},
+    current: () => ({ id: 'agent', cwd, labels: { 'trellis.attempt': 'b'.repeat(32) } }),
+  }) } };
+  await assert.rejects(perform(request('interrupt', { agent_id: 'agent', cwd }), api,
+    { cancelAgent: async () => { cancelled = true; } }, {}), { category: 'identity_mismatch' });
+  assert.equal(cancelled, false);
+});
+
+test('single-instance policy rejects missing, disabled and different homes', () => {
+  const home = mkdtempSync(join(tmpdir(), 'adapter-policy-'));
+  try {
+    const policy = { schema_version: 1, instance_policy: 'single', home, enabled: true };
+    assert.doesNotThrow(() => verifyLifecyclePolicy(home, policy));
+    assert.throws(() => verifyLifecyclePolicy(home, null), { category: 'unsupported' });
+    assert.throws(() => verifyLifecyclePolicy(home, { ...policy, enabled: false }), { category: 'identity_mismatch' });
+    assert.throws(() => verifyLifecyclePolicy(home, { ...policy, home: `${home}/missing` }), { category: 'identity_mismatch' });
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('runtime-only close uses the exact native tool and never archives history', async () => {
+  let closed;
+  const current = { id: 'agent', cwd: '/exact', labels: nativeLabels, status: 'idle' };
+  const api = { agents: { ref: () => ({ id: 'agent', refresh: async () => {}, current: () => current }) } };
+  const tools = { close: async id => { closed = id; current.status = 'closed'; } };
+  const result = await perform(validate(request('close-agent', { agent_id: 'agent', cwd: '/exact' })), api, {}, {}, tools);
+  assert.equal(closed, 'agent');
+  assert.equal(result.agent.status, 'closed');
+  assert.equal(result.writer_stop_proven, false);
+  current.labels = { 'trellis.attempt': 'another-owner' };
+  closed = undefined;
+  await assert.rejects(perform(request('close-agent', { agent_id: 'agent', cwd: '/exact' }), api, {}, {}, tools),
+    { category: 'identity_mismatch' });
+  assert.equal(closed, undefined);
+});
+
+test('verified closed nonarchived snapshots distinguish empty state from hidden or unknown inventory', async () => {
+  let current = { status: 'closed', archivedAt: null };
+  let version = '0.19.1', features = { agentBackgroundWork: true }, calls = 0;
+  const ref = { id: 'agent', current: () => current };
+  const client = { getLastServerInfoMessage: () => ({ version, features }),
+    listAgentBackgroundWork: async () => { calls++; throw new Error('native inventory unavailable'); } };
+  assert.deepEqual(await backgroundInventory(ref, client),
+    { items: [], evidence: 'closed_nonarchived_snapshot_v0.19.1' });
+  assert.equal(calls, 0);
+  for (const change of [
+    { status: 'idle' }, { activeTurn: { turnId: 'active' } },
+    { archivedAt: 'archived' }, { archivedAt: undefined },
+    { backgroundWork: { count: 1, runningCount: 0 } },
+  ]) {
+    current = { status: 'closed', archivedAt: null, ...change };
+    await assert.rejects(backgroundInventory(ref, client), /native inventory unavailable/);
+  }
+  current = { status: 'closed', archivedAt: null };
+  version = '0.19.2';
+  await assert.rejects(backgroundInventory(ref, client), /native inventory unavailable/);
+  version = '0.19.1'; features = {};
+  await assert.rejects(backgroundInventory(ref, client), /native inventory unavailable/);
+});
+
+test('directory source reuses the checkout and agent identity precedes any prompt', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'adapter-directory-'));
+  try {
+    const agentId = '11111111-1111-4111-8111-111111111111';
+    let workspaceInput, agentInput;
+    const workspace = { refresh: async () => {}, current: () => ({ id: 'workspace', workspaceDirectory: cwd }) };
+    const ref = { refresh: async () => {}, current: () => ({ id: agentId, cwd, workspaceId: 'workspace' }) };
+    const api = { workspaces: {
+      create: async input => { workspaceInput = input; return workspace; },
+      ref: () => ({ agents: { create: async input => { agentInput = input; return ref; } } }),
+    } };
+    await perform(validate(request('prepare-workspace', { target: cwd, target_mode: 'directory', title: 'bound' })), api, {}, {});
+    assert.deepEqual(workspaceInput.source, { kind: 'directory', path: cwd });
+    assert.equal(workspaceInput.idempotencyKey.length, 64);
+    await perform(validate(request('prepare-agent', { workspace_id: 'workspace', agent_id: agentId,
+      cwd, model: 'model', effort: 'high', role: 'role', context: '/bound-context' })), api, {}, {});
+    assert.equal(agentInput.agentId, agentId);
+    assert.equal(Object.hasOwn(agentInput, 'prompt'), false);
+    assert.equal(agentInput.env.TRELLIS_DELEGATION_CONTEXT, '/bound-context');
+    assert.throws(() => validate(request('prepare-agent', { agent_id: 'not-a-uuid' })), { category: 'invalid_input' });
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('busy sends use the public messageId and queue receipt without interrupt or false delivery', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'adapter-queue-'));
+  try {
+    let delivered;
+    const ref = { id: 'agent', refresh: async () => {},
+      current: () => ({ id: 'agent', cwd, labels: nativeLabels, status: 'running', activeTurn: { id: 'previous' } }) };
+    const api = { agents: { ref: () => ref } };
+    const client = {
+      getLastServerInfoMessage: () => ({ features: { nonAgentMessageQueue: true } }),
+      sendAgentMessage: async (...args) => { delivered = args; return { deliveryStatus: 'queued', messageId: 'input-2', activeTurnBehavior: 'queue' }; },
+    };
+    const input = request('followup', { agent_id: 'agent', cwd, prompt: 'new authorized input', client_message_id: 'input-2' });
+    const result = await perform(validate(input), api, client, {});
+    assert.deepEqual(delivered, ['agent', 'new authorized input', { messageId: 'input-2', activeTurnBehavior: 'queue' }]);
+    assert.equal(result.delivery_proven, false);
+    assert.equal(result.receipt.deliveryStatus, 'queued');
+    delivered = null;
+    client.getLastServerInfoMessage = () => ({ features: {} });
+    await assert.rejects(perform(input, api, client, {}), { category: 'unsupported' });
+    assert.equal(delivered, null);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('queue inventory and withdrawal retain exact outcomes without leaking message bodies', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'adapter-withdraw-'));
+  try {
+    const ref = { id: 'agent', refresh: async () => {}, current: () => ({ id: 'agent', cwd, labels: nativeLabels }) };
+    const api = { agents: { ref: () => ref } };
+    let outcome = { withdrawn: true, item: { id: 'input' } };
+    const client = {
+      getLastServerInfoMessage: () => ({ features: { agentMessageQueue: true } }),
+      listAgentQueue: async () => ({ held: true, items: [{ id: 'input', seq: 1, state: 'queued', held: true, text: 'private body' }] }),
+      withdrawAgentQueueItem: async (agentId, messageId) => {
+        assert.equal(agentId, 'agent'); assert.equal(messageId, 'input'); return outcome;
+      },
+    };
+    const payload = { agent_id: 'agent', cwd };
+    const inventory = await perform(request('queue', payload), api, client, {});
+    assert.deepEqual(inventory.items, [{ id: 'input', seq: 1, state: 'queued', held: true }]);
+    assert.equal(JSON.stringify(inventory).includes('private body'), false);
+    const input = request('withdraw', { ...payload, client_message_id: 'input' });
+    assert.equal((await perform(input, api, client, {})).withdrawn, true);
+    for (const reason of ['already_dispatching', 'not_found']) {
+      outcome = { withdrawn: false, reason };
+      assert.deepEqual(await perform(input, api, client, {}), { identity: {}, message_id: 'input', withdrawn: false, reason });
+    }
+    outcome = { withdrawn: true, item: { id: 'other' } };
+    await assert.rejects(perform(input, api, client, {}), { category: 'invalid_response' });
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('timeline projects native batch message IDs, turn IDs and gap signals, never text', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'adapter-timeline-'));
+  try {
+    const ref = { id: 'agent', refresh: async () => {}, current: () => ({ id: 'agent', cwd, labels: nativeLabels }) };
+    let options;
+    const api = { agents: { ref: () => ref } };
+    const client = { fetchAgentTimeline: async (_id, input) => {
+      options = input;
+      return { error: null, epoch: 'epoch', reset: false, staleCursor: false, gap: false,
+        hasOlder: true, hasNewer: false, startCursor: { epoch: 'epoch', seq: 4 }, endCursor: { epoch: 'epoch', seq: 5 },
+        entries: ['first', 'second'].map((id, i) => ({ seqStart: i + 4, seqEnd: i + 4, turnId: 'one-turn',
+          item: { type: 'user_message', clientMessageId: id, messageId: id, text: 'private prompt' } })) };
+    } };
+    const input = validate(request('timeline', { agent_id: 'agent', cwd, cursor: { epoch: 'epoch', seq: 3 } }));
+    const result = await perform(input, api, client, {});
+    assert.equal(options.direction, 'after');
+    assert.deepEqual(result.entries.map(row => [row.message_ids, row.turn_id]), [[['first'], 'one-turn'], [['second'], 'one-turn']]);
+    assert.equal(result.has_older, true);
+    assert.equal(JSON.stringify(result).includes('private prompt'), false);
+    assert.throws(() => validate(request('timeline', { cursor: { epoch: 'epoch', seq: -1 } })), { category: 'invalid_input' });
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('background work stops by exact native item/token without exposing commands', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'adapter-background-'));
+  try {
+    const ref = { id: 'agent', refresh: async () => {}, current: () => ({ id: 'agent', cwd, labels: nativeLabels }) };
+    const api = { agents: { ref: () => ref } };
+    const item = { id: 'job', kind: 'shell', startedAt: '2026-12-04T00:00:00Z',
+      canStop: true, stopToken: 'exact-stop', command: 'private command', description: 'private description' };
+    let stopped;
+    const client = { listAgentBackgroundWork: async () => [item],
+      stopAgentBackgroundWork: async (agentId, target) => { stopped = [agentId, target]; } };
+    const payload = { agent_id: 'agent', cwd };
+    const result = await perform(request('background', payload), api, client, {});
+    assert.equal(result.items[0].id, 'job');
+    assert.equal(JSON.stringify(result).includes('private'), false);
+    await assert.rejects(perform(request('stop-background', { ...payload, item_id: 'job', stop_token: 'stale' }), api, client, {}),
+      { category: 'identity_mismatch' });
+    assert.equal(stopped, undefined);
+    const stoppedResult = await perform(request('stop-background', { ...payload, item_id: 'job', stop_token: 'exact-stop' }), api, client, {});
+    assert.deepEqual(stopped, ['agent', item]);
+    assert.equal(stoppedResult.writer_stop_proven, false);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('reuse requires a closed matching agent with no queue or background work', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'adapter-reuse-'));
+  try {
+    const current = { id: 'agent', cwd, status: 'closed', workspaceId: 'workspace', provider: 'codex',
+      model: 'model', currentModeId: 'full-access', effectiveThinkingOptionId: 'high',
+      labels: { 'trellis.attempt': 'previous' }, activeTurn: null };
+    const ref = { id: 'agent', refresh: async () => {}, current: () => current };
+    const api = { agents: { ref: () => ref } };
+    let queued = [], background = [], updated, reopened = false;
+    const client = {
+      getLastServerInfoMessage: () => ({ features: { agentMessageQueue: true } }),
+      listAgentQueue: async () => ({ held: false, items: queued }),
+      listAgentBackgroundWork: async () => background,
+      updateAgent: async (id, patch) => { updated = [id, patch]; current.labels = patch.labels; },
+      refreshAgent: async () => { reopened = true; },
+    };
+    const input = request('reuse-agent', { agent_id: 'agent', cwd, workspace_id: 'workspace',
+      previous_attempt_id: 'previous', model: 'model', effort: 'high', labels: { 'trellis.attempt': ATTEMPT } });
+    for (const condition of ['queue', 'background', 'running', 'wrong-attempt', 'wrong-model', 'wrong-mode', 'wrong-effort']) {
+      queued = condition === 'queue' ? [{ id: 'input', seq: 1, state: 'queued', held: true }] : [];
+      background = condition === 'background' ? [{ id: 'job' }] : [];
+      current.status = condition === 'running' ? 'running' : 'closed';
+      current.labels['trellis.attempt'] = condition === 'wrong-attempt' ? 'unrelated' : 'previous';
+      current.model = condition === 'wrong-model' ? 'another-model' : 'model';
+      current.currentModeId = condition === 'wrong-mode' ? 'read-only' : 'full-access';
+      current.effectiveThinkingOptionId = condition === 'wrong-effort' ? 'low' : 'high';
+      await assert.rejects(perform(input, api, client, {}), { category: 'identity_mismatch' });
+      assert.equal(reopened, false);
+      assert.equal(updated, undefined);
+    }
+    queued = []; background = []; current.status = 'closed'; current.labels['trellis.attempt'] = 'previous';
+    current.effectiveThinkingOptionId = 'high';
+    await perform(validate(input), api, client, {});
+    assert.deepEqual(updated, ['agent', { labels: { 'trellis.attempt': ATTEMPT } }]);
+    assert.equal(reopened, true);
+    let archived = false;
+    client.archiveAgent = async () => { archived = true; };
+    const result = await perform(request('archive-agent', { agent_id: 'agent', cwd }), api, client, {});
+    assert.equal(archived, true);
+    assert.equal(result.writer_stop_proven, false);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('resource-preview remains a public alias of the same complete inspection', async () => {
+  const api = { agents: { list: async () => ({ entries: [], pageInfo: { nextCursor: null } }) },
+    config: { get: async () => ({ config: { autoArchiveAfterMerge: false } }) },
+    projects: { list: async () => ({ projects: [] }) } };
+  assert.deepEqual(await perform(validate(request('resource-preview', {})), api, {}, {}),
+    await perform(validate(request('inspect', {})), api, {}, {}));
+});
+
+test('pinned public SDK exports provide queue, timeline, identity and background operations', async () => {
+  const { createHostClient } = await import('@getpaseo/client/node');
+  const { createPaseoApi } = await import('@getpaseo/client');
+  const native = await import('@getpaseo/server/daemon-control');
+  for (const name of ['resolvePaseoHome', 'readDaemonInstance', 'waitForDaemonReady', 'isSameDaemonInstance', 'readLocalCredentialForTarget'])
+    assert.equal(typeof native[name], 'function', name);
+  const client = createHostClient('127.0.0.1:1', { clientId: 'sdk-contract-probe', clientType: 'cli',
+    appVersion: 'adapter-test', reconnect: { enabled: false } });
+  let api;
+  try {
+    for (const name of ['listAgentQueue', 'withdrawAgentQueueItem', 'sendAgentMessage', 'fetchAgentTimeline',
+      'listAgentBackgroundWork', 'stopAgentBackgroundWork', 'archiveAgent', 'refreshAgent', 'updateAgent'])
+      assert.equal(typeof client[name], 'function', name);
+    api = createPaseoApi(client);
+    assert.equal(typeof api.workspaces.create, 'function');
+    assert.equal(typeof api.workspaces.ref('workspace').agents.create, 'function');
+  } finally {
+    if (api) await api.dispose();
+    await client.close();
+  }
 });

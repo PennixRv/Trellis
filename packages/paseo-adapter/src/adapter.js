@@ -2,10 +2,28 @@ import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { hostname } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import metadata from '../package.json' with { type: 'json' };
 
 export const MAX_BYTES = 256 * 1024;
-const operations = new Set(['capability', 'inspect', 'prepare-workspace', 'prepare-agent', 'execute', 'followup', 'observe', 'wait', 'interrupt', 'resource-preview']);
+const operations = new Set(['capability', 'inspect', 'prepare-workspace', 'prepare-agent', 'execute', 'followup', 'observe', 'wait', 'interrupt', 'resource-preview', 'queue', 'withdraw', 'timeline', 'background', 'stop-background', 'archive-agent', 'close-agent', 'reuse-agent']);
+const admissionOperations = new Set(['capability', 'prepare-workspace', 'prepare-agent', 'execute', 'followup', 'reuse-agent']);
 export function refuse(category) { throw Object.assign(new Error(category), { category }); }
+export function verifyLifecyclePolicy(home, policy) {
+  if (policy?.schema_version !== 1 || policy.instance_policy !== 'single' || typeof policy.enabled !== 'boolean' || !isAbsolute(policy.home ?? '')) refuse('unsupported');
+  let configured;
+  try { configured = realpathSync(policy.home); } catch { refuse('identity_mismatch'); }
+  if (!policy.enabled || configured !== home) refuse('identity_mismatch');
+}
+function lifecyclePolicy(home) {
+  const result = spawnSync('pennix', ['config', 'paseo', '--json'], { encoding: 'utf8', timeout: 15000, maxBuffer: 16384 });
+  if (result.error?.code === 'ENOENT') return null;
+  if (result.error || result.status !== 0) refuse('unsupported');
+  let policy;
+  try { policy = JSON.parse(result.stdout); } catch { refuse('invalid_response'); }
+  verifyLifecyclePolicy(home, policy);
+  return policy;
+}
 export function verifyDaemonInfo(info, serverId) {
   if (info?.serverId !== serverId) refuse('identity_mismatch');
   if (typeof info.version !== 'string' || !info.version) refuse('unsupported');
@@ -24,26 +42,55 @@ export function validate(request) {
   if (request.binding_revision != null && !/^[a-f0-9]{64}$/.test(request.binding_revision)) refuse('invalid_input');
   const fields = {
     capability: ['cwd'], inspect: ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size'], 'resource-preview': ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size'],
-    'prepare-workspace': ['target', 'branch', 'base_commit', 'title'],
-    'prepare-agent': ['workspace_id', 'cwd', 'model', 'effort', 'role', 'context', 'prompt', 'codegraph', 'codegraph_command', 'labels'],
+    'prepare-workspace': ['target', 'branch', 'base_commit', 'title', 'target_mode'],
+    'prepare-agent': ['workspace_id', 'cwd', 'agent_id', 'model', 'effort', 'role', 'context', 'prompt', 'codegraph', 'codegraph_command', 'labels'],
     execute: ['agent_id', 'cwd', 'prompt', 'client_message_id'], followup: ['agent_id', 'cwd', 'prompt', 'client_message_id'],
     observe: ['agent_id', 'cwd'], wait: ['agent_id', 'cwd', 'timeout_ms'], interrupt: ['agent_id', 'cwd'],
+    queue: ['agent_id', 'cwd'], withdraw: ['agent_id', 'cwd', 'client_message_id'],
+    timeline: ['agent_id', 'cwd', 'cursor', 'direction', 'limit'],
+    background: ['agent_id', 'cwd'], 'stop-background': ['agent_id', 'cwd', 'item_id', 'stop_token'],
+    'archive-agent': ['agent_id', 'cwd'], 'close-agent': ['agent_id', 'cwd'],
+    'reuse-agent': ['agent_id', 'cwd', 'workspace_id', 'previous_attempt_id', 'model', 'effort', 'labels'],
   };
   keys(request.payload ?? {}, fields[request.operation]);
   for (const [key, value] of Object.entries(request.payload ?? {})) {
     if (key === 'codegraph') { if (typeof value !== 'boolean') refuse('invalid_input'); }
     else if (key === 'timeout_ms') { if (!Number.isInteger(value) || value < 1 || value > 3600000) refuse('invalid_input'); }
     else if (key === 'page_size') { if (!Number.isInteger(value) || value < 1 || value > 100) refuse('invalid_input'); }
+    else if (key === 'limit') { if (!Number.isInteger(value) || value < 1 || value > 100) refuse('invalid_input'); }
+    else if (key === 'cursor' && request.operation === 'timeline') {
+      keys(value, ['epoch', 'seq']);
+      text(value.epoch);
+      if (!Number.isInteger(value.seq) || value.seq < 0) refuse('invalid_input');
+    }
+    else if (key === 'target_mode') { if (!['directory', 'worktree'].includes(value)) refuse('invalid_input'); }
+    else if (key === 'direction') { if (!['tail', 'before', 'after'].includes(value)) refuse('invalid_input'); }
+    else if (key === 'agent_id' && request.operation === 'prepare-agent') {
+      if (typeof value !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value)) refuse('invalid_input');
+    }
     else if (key === 'labels') { keys(value, ['trellis.control', 'trellis.child', 'trellis.attempt']); Object.values(value).forEach(text); }
     else text(value);
   }
   for (const value of Object.values(request.daemon_selector ?? {})) text(value);
   return request;
 }
+export async function backgroundInventory(ref, client) {
+  const snapshot = ref.current(), info = client.getLastServerInfoMessage?.();
+  // Verified 0.19.1 removes provider inventory on runtime close. A nonarchived
+  // stored snapshot still includes every daemon-owned item's summary.
+  if (info?.version === '0.19.1' && info.features?.agentBackgroundWork === true
+      && snapshot?.status === 'closed' && !snapshot.activeTurn && snapshot.archivedAt === null
+      && snapshot.backgroundWork === undefined) {
+    return { items: [], evidence: 'closed_nonarchived_snapshot_v0.19.1' };
+  }
+  const items = await client.listAgentBackgroundWork(ref.id);
+  if (!Array.isArray(items)) refuse('invalid_response');
+  return { items, evidence: 'native_inventory' };
+}
 function projectAgent(agent) {
   if (!agent) return null;
-  const result = Object.fromEntries(['id', 'workspaceId', 'cwd', 'provider', 'model', 'status', 'thinkingOptionId', 'effectiveThinkingOptionId', 'labels'].map(k => [k, agent[k] ?? null]));
-  result.activeTurn = agent.activeTurn ? { id: agent.activeTurn.id ?? null } : null;
+  const result = Object.fromEntries(['id', 'workspaceId', 'cwd', 'provider', 'model', 'status', 'archivedAt', 'backgroundWork', 'currentModeId', 'thinkingOptionId', 'effectiveThinkingOptionId', 'labels'].map(k => [k, agent[k] ?? null]));
+  result.activeTurn = agent.activeTurn ? { id: agent.activeTurn.turnId ?? null } : null;
   result.runtimeInfo = agent.runtimeInfo ? Object.fromEntries(['provider', 'model', 'modeId', 'thinkingOptionId'].map(k => [k, agent.runtimeInfo[k] ?? null])) : null;
   return result;
 }
@@ -51,31 +98,52 @@ function workspace(w) {
   if (!w) return null;
   return Object.fromEntries(['id', 'projectId', 'projectRootPath', 'workspaceDirectory', 'workspaceKind', 'setupStatus', 'status', 'branch'].map(k => [k, w[k] ?? null]));
 }
-export async function perform(request, api, client, identity) {
-  const p = request.payload ?? {}, op = request.operation;
+export async function perform(request, api, client, identity, tools = {}) {
+  const p = request.payload ?? {}, op = request.operation === 'resource-preview' ? 'inspect' : request.operation;
   const methods = {
     capability: [[api.providers, 'listModels'], [api.providers, 'listModes']],
     'prepare-workspace': [[api.workspaces, 'create']],
     'prepare-agent': [[api.workspaces, 'ref']],
-    execute: [[api.agents, 'ref']], followup: [[api.agents, 'ref']],
+    execute: [[api.agents, 'ref'], [client, 'sendAgentMessage']], followup: [[api.agents, 'ref'], [client, 'sendAgentMessage']],
     observe: [[api.agents, 'ref']], wait: [[api.agents, 'ref']], interrupt: [[api.agents, 'ref'], [client, 'cancelAgent']],
     inspect: [[api.agents, p.agent_id ? 'ref' : 'list'], [api.config, 'get'], [api.projects, 'list']],
-    'resource-preview': [[api.agents, p.agent_id ? 'ref' : 'list'], [api.config, 'get'], [api.projects, 'list']],
+    queue: [[api.agents, 'ref'], [client, 'listAgentQueue']],
+    withdraw: [[api.agents, 'ref'], [client, 'withdrawAgentQueueItem']],
+    timeline: [[api.agents, 'ref'], [client, 'fetchAgentTimeline']],
+    background: [[api.agents, 'ref'], [client, 'listAgentBackgroundWork']],
+    'stop-background': [[api.agents, 'ref'], [client, 'stopAgentBackgroundWork'], [client, 'listAgentBackgroundWork']],
+    'archive-agent': [[api.agents, 'ref'], [client, 'archiveAgent']],
+    'close-agent': [[api.agents, 'ref'], [tools, 'close']],
+    'reuse-agent': [[api.agents, 'ref'], [client, 'listAgentQueue'], [client, 'listAgentBackgroundWork'], [client, 'updateAgent'], [client, 'refreshAgent']],
   };
   if (methods[op]?.some(([object, key]) => typeof object?.[key] !== 'function')) refuse('unsupported');
   async function agent() {
     const ref = api.agents.ref(text(p.agent_id));
     await ref.refresh();
     const current = ref.current();
-    if (!current || current.id !== p.agent_id || realpathSync(current.cwd) !== realpathSync(text(p.cwd))) refuse('identity_mismatch');
+    const expectedCwd = text(p.cwd);
+    if (!current || current.id !== p.agent_id) refuse('identity_mismatch');
+    const attempt = op === 'reuse-agent' ? text(p.previous_attempt_id) : request.attempt_id;
+    if (current.labels?.['trellis.attempt'] !== attempt) refuse('identity_mismatch');
+    if (admissionOperations.has(op)) {
+      if (realpathSync(current.cwd) !== realpathSync(expectedCwd)) refuse('identity_mismatch');
+    } else if (current.cwd !== expectedCwd || !isAbsolute(expectedCwd)) refuse('identity_mismatch');
     return ref;
   }
   if (op === 'capability') {
     const cwd = text(p.cwd);
-    return { identity, sdk_version: '0.15.3', daemon_version: client.getLastServerInfoMessage().version, protocol: 1, models: await api.providers.listModels('codex', { cwd }), modes: await api.providers.listModes('codex', { cwd }) };
+    const info = client.getLastServerInfoMessage();
+    return { identity, sdk_version: metadata.dependencies['@getpaseo/client'], daemon_version: info.version, protocol: 1,
+      features: { queue: info.features?.nonAgentMessageQueue === true, queue_management: info.features?.agentMessageQueue === true, background_work: info.features?.agentBackgroundWork === true,
+        runtime_close: typeof tools.canClose === 'function' && await tools.canClose() },
+      models: await api.providers.listModels('codex', { cwd }), modes: await api.providers.listModes('codex', { cwd }) };
   }
   if (op === 'prepare-workspace') {
-    const ref = await api.workspaces.create({ source: { kind: 'worktree', cwd: realpathSync(text(p.target)), action: 'branch-off', baseBranch: text(p.base_commit), branchName: text(p.branch) }, title: text(p.title), background: true });
+    const target = realpathSync(text(p.target));
+    const source = p.target_mode === 'directory' ? { kind: 'directory', path: target }
+      : { kind: 'worktree', cwd: target, action: 'branch-off', baseBranch: text(p.base_commit), branchName: text(p.branch) };
+    const ref = await api.workspaces.create({ source, title: text(p.title), background: true,
+      idempotencyKey: createHash('sha256').update(JSON.stringify([request.attempt_id, request.binding_revision, source])).digest('hex') });
     await ref.refresh();
     return { identity, workspace: workspace(ref.current()) };
   }
@@ -89,16 +157,89 @@ export async function perform(request, api, client, identity) {
       // The daemon may have a narrower PATH than the controller that admitted the tool.
       config.mcpServers = { codegraph: { type: 'stdio', command, args: ['serve', '--mcp', '--bound-worktree', cwd] } };
     }
-    const fingerprint = JSON.stringify({ config, cwd, context: p.context, prompt: p.prompt, labels: p.labels });
-    const ref = await api.workspaces.ref(text(p.workspace_id)).agents.create({ config, env: { TRELLIS_DELEGATION_CONTEXT: text(p.context) }, prompt: text(p.prompt), labels: p.labels, idempotencyKey: createHash('sha256').update(request.attempt_id + request.binding_revision + fingerprint).digest('hex') });
+    const fingerprint = JSON.stringify({ config, cwd, workspace: p.workspace_id, agent: p.agent_id, context: p.context, prompt: p.prompt, labels: p.labels });
+    const ref = await api.workspaces.ref(text(p.workspace_id)).agents.create({ config, env: { TRELLIS_DELEGATION_CONTEXT: text(p.context) },
+      ...(p.agent_id ? { agentId: text(p.agent_id) } : {}), ...(p.prompt ? { prompt: text(p.prompt) } : {}),
+      labels: p.labels, idempotencyKey: createHash('sha256').update(request.attempt_id + request.binding_revision + fingerprint).digest('hex') });
     await ref.refresh();
     return { identity, agent: projectAgent(ref.current()) };
   }
   if (['execute', 'followup'].includes(op)) {
     const ref = await agent();
-    if (ref.activeTurn || ref.status !== 'idle') refuse('identity_mismatch');
-    await ref.send(text(p.prompt), { clientMessageId: text(p.client_message_id) });
-    return { identity, send_returned: true, delivery_proven: false, agent_id: ref.id };
+    if (client.getLastServerInfoMessage()?.features?.nonAgentMessageQueue !== true) refuse('unsupported');
+    const messageId = text(p.client_message_id);
+    const receipt = await client.sendAgentMessage(ref.id, text(p.prompt), { messageId, activeTurnBehavior: 'queue' });
+    if (receipt?.messageId && receipt.messageId !== messageId) refuse('invalid_response');
+    return { identity, send_returned: true, delivery_proven: false, agent_id: ref.id, message_id: messageId, receipt };
+  }
+  if (['queue', 'withdraw', 'reuse-agent'].includes(op)) {
+    const ref = await agent();
+    if (client.getLastServerInfoMessage()?.features?.agentMessageQueue !== true) refuse('unsupported');
+    if (op === 'withdraw') {
+      const messageId = text(p.client_message_id);
+      const result = await client.withdrawAgentQueueItem(ref.id, messageId);
+      if (result?.withdrawn === true && result.item?.id === messageId) return { identity, message_id: messageId, withdrawn: true };
+      if (result?.withdrawn === false && ['not_found', 'already_dispatching'].includes(result.reason)) return { identity, message_id: messageId, withdrawn: false, reason: result.reason };
+      refuse('invalid_response');
+    }
+    const queue = await client.listAgentQueue(ref.id);
+    if (typeof queue?.held !== 'boolean' || !Array.isArray(queue.items)) refuse('invalid_response');
+    const items = queue.items.map(item => {
+      if (!item || typeof item.id !== 'string' || !Number.isInteger(item.seq) || !['queued', 'dispatching'].includes(item.state) || typeof item.held !== 'boolean') refuse('invalid_response');
+      return { id: item.id, seq: item.seq, state: item.state, held: item.held };
+    });
+    if (new Set(items.map(item => item.id)).size !== items.length) refuse('invalid_response');
+    if (op === 'queue') return { identity, held: queue.held, items };
+    const current = ref.current();
+    if (current.status !== 'closed' || current.activeTurn || current.workspaceId !== p.workspace_id
+        || current.labels?.['trellis.attempt'] !== p.previous_attempt_id || items.length
+        || current.provider !== 'codex' || current.model !== text(p.model) || current.currentModeId !== 'full-access'
+        || (current.effectiveThinkingOptionId ?? current.thinkingOptionId) !== text(p.effort)
+        || (await backgroundInventory(ref, client)).items.length) refuse('identity_mismatch');
+    await client.updateAgent(ref.id, { labels: p.labels });
+    await client.refreshAgent(ref.id);
+    await ref.refresh();
+    return { identity, agent: projectAgent(ref.current()) };
+  }
+  if (op === 'timeline') {
+    const ref = await agent();
+    const page = await client.fetchAgentTimeline(ref.id, { direction: p.direction ?? (p.cursor ? 'after' : 'tail'), cursor: p.cursor, limit: p.limit ?? 100 });
+    if (page?.error || !Array.isArray(page?.entries) || typeof page.epoch !== 'string'
+        || ['reset', 'staleCursor', 'gap', 'hasOlder', 'hasNewer'].some(key => typeof page[key] !== 'boolean')) refuse('invalid_response');
+    return { identity, epoch: page.epoch, reset: page.reset, stale_cursor: page.staleCursor, gap: page.gap,
+      has_older: page.hasOlder, has_newer: page.hasNewer, start_cursor: page.startCursor, end_cursor: page.endCursor,
+      entries: page.entries.map(row => {
+        if (!row?.item || !Number.isInteger(row.seqStart) || !Number.isInteger(row.seqEnd)) refuse('invalid_response');
+        return { kind: row.item.type, turn_id: row.turnId ?? null, seq_start: row.seqStart, seq_end: row.seqEnd,
+          message_ids: row.item.type === 'user_message' ? [...new Set([row.item.clientMessageId, row.item.messageId].filter(id => typeof id === 'string'))] : [] };
+      }) };
+  }
+  if (['background', 'stop-background'].includes(op)) {
+    const ref = await agent();
+    const { items, evidence } = await backgroundInventory(ref, client);
+    if (op === 'stop-background') {
+      const item = items.find(item => item.id === text(p.item_id) && item.stopToken === text(p.stop_token));
+      if (!item || item.canStop !== true) refuse('identity_mismatch');
+      await client.stopAgentBackgroundWork(ref.id, item);
+      return { identity, item_id: item.id, stop_returned: true, writer_stop_proven: false };
+    }
+    return { identity, evidence, items: items.map(item => {
+      if (typeof item.id !== 'string' || typeof item.kind !== 'string' || typeof item.startedAt !== 'string') refuse('invalid_response');
+      return { id: item.id, kind: item.kind, started_at: item.startedAt,
+        can_stop: item.canStop === true, stop_token: item.stopToken ?? null };
+    }) };
+  }
+  if (op === 'archive-agent') {
+    const ref = await agent();
+    await client.archiveAgent(ref.id);
+    await ref.refresh();
+    return { identity, agent: projectAgent(ref.current()), writer_stop_proven: false };
+  }
+  if (op === 'close-agent') {
+    const ref = await agent();
+    await tools.close(ref.id);
+    await ref.refresh();
+    return { identity, agent: projectAgent(ref.current()), writer_stop_proven: false };
   }
   if (['observe', 'wait', 'interrupt'].includes(op)) {
     const ref = await agent();
@@ -154,10 +295,12 @@ export async function perform(request, api, client, identity) {
 }
 export async function dispatch(input) {
   const request = validate(input);
-  const { createHostClient } = await import('@getpaseo/client/node');
+  const { createHostClient, parseHostTarget } = await import('@getpaseo/client/node');
+  const { nativeTools } = await import('./native-tools.js');
   const { createPaseoApi } = await import('@getpaseo/client');
   const { resolvePaseoHome, readDaemonInstance, waitForDaemonReady, isSameDaemonInstance, readLocalCredentialForTarget } = await import('@getpaseo/server/daemon-control');
   const home = realpathSync(request.daemon_selector?.home ?? resolvePaseoHome(process.env));
+  const policy = admissionOperations.has(request.operation) ? lifecyclePolicy(home) : null;
   const original = await readDaemonInstance(home);
   if (!original) refuse('unavailable');
   const instance = await waitForDaemonReady(home, { timeoutMs: 15000, instance: original });
@@ -170,6 +313,8 @@ export async function dispatch(input) {
     verifyDaemonInfo(client.getLastServerInfoMessage(), instance.serverId);
     if (!isSameDaemonInstance(instance, await readDaemonInstance(home))) refuse('identity_mismatch');
     api = createPaseoApi(client);
-    return await perform(request, api, client, { server_id: instance.serverId, home, pid: instance.pid, started_at: instance.startedAt });
+    const observations = await perform(request, api, client, { server_id: instance.serverId, home, pid: instance.pid, started_at: instance.startedAt },
+      nativeTools(parseHostTarget(instance.listen), readLocalCredentialForTarget(home, instance.listen)));
+    return policy ? { ...observations, lifecycle_policy: policy } : observations;
   } finally { if (api) await api.dispose(); await client.close(); }
 }

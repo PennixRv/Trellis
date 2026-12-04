@@ -682,6 +682,30 @@ def assert_task_mutation_allowed(repo_root: Path, task_dir: Path, data: dict) ->
             raise TaskWorkflowError("TASK_TRANSFER_ACTIVE", "task changes are fenced until the target session consumes ownership or the source releases the transfer")
 
 
+def assert_task_safety_allowed(repo_root: Path, task_dir: Path, data: dict) -> None:
+    """Allow only the recorded source/target to stop and preserve bound resources."""
+    from .task_move import layout_lock, require_settled_layout
+
+    if os.environ.get("TRELLIS_DELEGATION_CONTEXT"):
+        raise TaskWorkflowError("TASK_TRANSFER_ACTIVE", "delegated nodes cannot control task resources")
+    with layout_lock(repo_root):
+        require_settled_layout(repo_root)
+        task_path = task_dir.relative_to(repo_root).as_posix()
+        try:
+            record = _load_owner(_ownership_path(repo_root, task_path))
+        except ContinuityError as error:
+            raise TaskWorkflowError(error.code, str(error)) from error
+        if record is None:
+            return
+        active = resolve_active_task(repo_root)
+        identity_matches = record["task_id"] == (data.get("id") or data.get("name")) and record["task_path"] == task_path
+        source_allowed = (record["status"] in {"quiescing", "sealed", "retiring", "ready", "recovery_required"}
+                          and record["target_session_id"] is None and active.context_key == record["source_session_id"])
+        target_allowed = record["status"] in {"claiming", "claimed", "consumed"} and active.context_key == record["target_session_id"]
+        if not identity_matches or active.source_type == "session-fallback" or not (source_allowed or target_allowed):
+            raise TaskWorkflowError("TASK_TRANSFER_ACTIVE", "only the current recorded resource owner may perform bound safety controls")
+
+
 def assert_task_identity_change_allowed(repo_root: Path, task_dir: Path, data: dict) -> None:
     """Keep an active ownership record addressable while the task ID is fixed."""
     from .task_move import layout_lock

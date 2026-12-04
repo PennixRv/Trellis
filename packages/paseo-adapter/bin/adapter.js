@@ -7,7 +7,8 @@ if (process.argv[2] === '--version') {
 } else {
   let request;
   try {
-    if (Number(process.versions.node.split('.')[0]) < 22) throw new Error('Node >=22 required');
+    const [major, minor] = process.versions.node.split('.').map(Number);
+    if (major < 22 || major === 22 && minor < 16) throw new Error('Node >=22.16.0 required');
     const chunks = [];
     let bytes = 0;
     for await (const chunk of process.stdin) {
@@ -22,7 +23,7 @@ if (process.argv[2] === '--version') {
     process.stdout.write(result + '\n');
   } catch (error) {
     // Native messages can contain provider configuration or credentials; expose stable categories only.
-    const category = error.category ?? (request && !['capability', 'inspect', 'observe', 'wait', 'resource-preview'].includes(request.operation) ? 'outcome_unknown' : request ? 'native_error' : 'invalid_input');
+    const category = error.category ?? (request && !['capability', 'inspect', 'observe', 'wait', 'resource-preview', 'queue', 'timeline', 'background'].includes(request.operation) ? 'outcome_unknown' : request ? 'native_error' : 'invalid_input');
     process.stdout.write(JSON.stringify({ version: 1, operation: request?.operation, attempt_id: request?.attempt_id, binding_revision: request?.binding_revision, ok: false, observations: null, error: { category, message: `Paseo adapter: ${category}; inspect native state before retrying a write.` } }) + '\n');
     process.exitCode = 1;
   }

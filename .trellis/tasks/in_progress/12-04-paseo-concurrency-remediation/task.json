@@ -1,0 +1,145 @@
+{
+  "id": "paseo-concurrency-remediation",
+  "name": "paseo-concurrency-remediation",
+  "title": "Paseo concurrency: directory targets, message delivery and safe recovery",
+  "description": "Implement approved root package T1: existing-checkout delegation, native queued message/result identity, preparation and recovery, contract admission, Git acceptance, locking, compatibility, tests and release. Root authorization: ../.trellis/tasks/in_progress/12-04-paseo-concurrency-remediation/decisions.md D11.",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "creator": "penn",
+  "assignee": "penn",
+  "createdAt": "2026-12-04",
+  "completedAt": null,
+  "branch": "v0.7.1",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "task_workflow": {
+      "schema_version": 1,
+      "coverage_contract_version": 1,
+      "task_route_revision": "1",
+      "task_kind": "implementation",
+      "complexity": "complex",
+      "project_context": "existing",
+      "phase_ids": [
+        "goal_exploration_and_requirements",
+        "solution_design_and_convergence",
+        "task_implementation",
+        "delivery_review_and_closeout"
+      ],
+      "current_phase_id": "task_implementation",
+      "input_revision": "5",
+      "phases": {
+        "goal_exploration_and_requirements": {
+          "status": "accepted",
+          "input_revision": "2",
+          "artifact_revision": "283083085c0cbc155e1a3ff9c5d4831ab1d680bf1be2abf4b71aa08bfa6fcb2f",
+          "artifact_refs": [
+            "prd.md",
+            "authorization.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "prd.md",
+          "outcome_kind": "accepted",
+          "reason": null,
+          "evidence_refs": [
+            "authorization.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "283083085c0cbc155e1a3ff9c5d4831ab1d680bf1be2abf4b71aa08bfa6fcb2f",
+            "result_revision": "1",
+            "input_revision": "2",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "authorization.md"
+            ]
+          }
+        },
+        "solution_design_and_convergence": {
+          "status": "accepted",
+          "input_revision": "4",
+          "artifact_revision": "756181161af213ffa3795b7f9f0c060ecc1f22a1d3e711ad130c09cf6d95e568",
+          "artifact_refs": [
+            "design.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "design.md",
+          "outcome_kind": "implementation_contract",
+          "reason": null,
+          "evidence_refs": [
+            "authorization.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "756181161af213ffa3795b7f9f0c060ecc1f22a1d3e711ad130c09cf6d95e568",
+            "result_revision": "1",
+            "input_revision": "4",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "authorization.md"
+            ]
+          }
+        },
+        "task_implementation": {
+          "status": "active",
+          "input_revision": "5",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "artifact_refs": [],
+          "result_revision": "0",
+          "result_ref": null,
+          "outcome_kind": null,
+          "reason": null,
+          "evidence_refs": [],
+          "acceptance": null
+        },
+        "delivery_review_and_closeout": {
+          "status": "not_started",
+          "input_revision": "1",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "artifact_refs": [],
+          "result_revision": "0",
+          "result_ref": null,
+          "outcome_kind": null,
+          "reason": null,
+          "evidence_refs": [],
+          "acceptance": null
+        }
+      },
+      "route_dependency_admission": null,
+      "implementation_authorization": {
+        "contract_ref": "design.md",
+        "contract_revision": "756181161af213ffa3795b7f9f0c060ecc1f22a1d3e711ad130c09cf6d95e568",
+        "approval_ref": "authorization.md",
+        "task_route_revision": "1"
+      },
+      "closeout_disposition": null,
+      "skip_records": {
+        "decision_space_construction_and_merging": {
+          "reason": "Reuse the user-approved root T1 contract and decisions without duplicating decision-space work",
+          "evidence_refs": [
+            "authorization.md"
+          ],
+          "task_route_revision": "1",
+          "input_revision": "1",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "basis": {
+            "refs": [
+              "authorization.md"
+            ],
+            "digest": "ec75732849032bc763f54125a8e6d4427f6a940509c9891f8919f794ff3b789c",
+            "requirements": "283083085c0cbc155e1a3ff9c5d4831ab1d680bf1be2abf4b71aa08bfa6fcb2f"
+          }
+        }
+      },
+      "return_record": null
+    }
+  }
+}

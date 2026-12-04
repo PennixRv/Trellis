@@ -8,9 +8,7 @@ import copy
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -750,6 +748,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
                 raise TaskWorkflowError("TASK_PHASE_IMPLEMENTATION_NOT_AUTHORIZED", "Task Implementation and Test Verification Phase requires a current implementation authorization")
             if data.get("status") != "in_progress":
                 raise TaskWorkflowError("TASK_PHASE_IMPLEMENTATION_NOT_STARTED", "enter in_progress with task.py start before accepting implementation")
+            _assert_delegated_resources_closed(task_dir, data)
         if current == PHASE_IDS[4]:
             _require_current_omissions(task_dir, state)
             readiness = _required_implementation_error(data, state)
@@ -1066,9 +1065,6 @@ def design_preflight(task_dir: Path, state: dict, outcome: str | None, ref: str 
     }
 
 
-DELEGATION_DEPENDENCIES = {"pennix-lifecycle", "paseo", "git"}
-
-
 def _git_output(args: list[str], cwd: Path) -> str:
     code, output, error = run_git(args, cwd=cwd)
     if code != 0:
@@ -1101,300 +1097,6 @@ def _paseo_list(args: list[str], cwd: Path, code: str) -> list[dict]:
         raise TaskWorkflowError(code, "Paseo returned an invalid list response")
     return value
 
-
-def _delegation_binding(repo_root: Path, child_dir: Path, child_data: dict, result_path: str) -> dict:
-    if not isinstance(result_path, str) or Path(result_path).is_absolute() or ".." in Path(result_path).parts or not result_path.startswith(".trellis/delegated-results/"):
-        raise TaskWorkflowError("TASK_DELEGATE_CONTRACT_INVALID", "result path must stay under .trellis/delegated-results/")
-    try:
-        contract_path = (child_dir / "prd.md").resolve(strict=True)
-        contract_path.relative_to(child_dir.resolve())
-        role_path = (repo_root / ".trellis/agents/delegated-worktree-primary-agent.md").resolve(strict=True)
-        role_path.relative_to((repo_root / ".trellis/agents").resolve())
-        if not contract_path.is_file() or not role_path.is_file() or contract_path.stat().st_size + role_path.stat().st_size > 1048576:
-            raise ValueError("delegated contract and role must be regular files within the size budget")
-        contract = contract_path.read_bytes()
-        role = role_path.read_bytes()
-    except (OSError, ValueError) as error:
-        raise TaskWorkflowError("TASK_DELEGATE_CONTRACT_INVALID", str(error)) from error
-    if not contract.strip() or not role.strip():
-        raise TaskWorkflowError("TASK_DELEGATE_CONTRACT_INVALID", "child PRD and delegated role must be nonempty")
-    return {
-        "contract_sha256": hashlib.sha256(contract).hexdigest(),
-        "role_sha256": hashlib.sha256(role).hexdigest(),
-        "branch": _required_text(child_data.get("branch"), "child branch"),
-        "base_commit": _git_output(["rev-parse", "--verify", "--end-of-options", f"{_required_text(child_data.get('base_branch'), 'child base_branch')}^{{commit}}"], repo_root),
-        "result_path": result_path,
-    }
-
-
-def cmd_delegate_bind(args: argparse.Namespace) -> int:
-    try:
-        repo_root = get_repo_root().resolve()
-        child_dir = _task_dir(args.child_task)
-        child, _ = _load(child_dir)
-        if not isinstance(child.get("parent"), str) or not child["parent"].strip():
-            raise TaskWorkflowError("TASK_DELEGATE_PARENT_LINK_INVALID", "child task has no parent link")
-        parent_dir = _task_dir(child["parent"])
-        parent, meta = _load(parent_dir)
-        if child_dir.name not in parent.get("children", []) or not implementation_start_ready(parent, parent_dir):
-            raise TaskWorkflowError("TASK_DELEGATE_IMPLEMENTATION_NOT_AUTHORIZED", "bind only a linked child within current parent implementation authorization")
-        state = _state(meta)
-        authorization = state["implementation_authorization"]
-        result_path = args.result_path or f".trellis/delegated-results/{child_dir.name}.md"
-        binding = _delegation_binding(repo_root, child_dir, child, result_path)
-        binding.update({"authorization_ref": authorization["approval_ref"], "parent_contract_revision": authorization["contract_revision"], "task_route_revision": state["task_route_revision"]})
-        meta.setdefault("delegation_authorizations", {})[child_dir.name] = binding
-        _save(parent_dir / FILE_TASK_JSON, parent)
-        print(json.dumps(binding, ensure_ascii=False))
-        return 0
-    except TaskWorkflowError as error:
-        print(f"{error.code}: {error}", file=sys.stderr)
-        return 1
-
-
-def cmd_delegate_start(args: argparse.Namespace) -> int:
-    try:
-        repo_root = get_repo_root().resolve()
-        child_dir = _task_dir(args.child_task)
-        child_data, _ = _load(child_dir)
-        parent_ref = child_data.get("parent")
-        if not isinstance(parent_ref, str) or not parent_ref.strip():
-            raise TaskWorkflowError("TASK_DELEGATE_PARENT_LINK_INVALID", "child task has no parent link")
-        parent_dir = _task_dir(parent_ref)
-        lock_dirs = sorted((parent_dir, child_dir), key=str)
-        with _task_lock(lock_dirs[0]), _task_lock(lock_dirs[1]):
-            parent_data, parent_meta = _load(parent_dir)
-            child_data, child_meta = _load(child_dir)
-            if child_data.get("parent") != parent_dir.name or child_dir.name not in parent_data.get("children", []):
-                raise TaskWorkflowError("TASK_DELEGATE_PARENT_LINK_INVALID", "parent and child task links do not match")
-            from .task_continuity import assert_task_mutation_allowed
-
-            assert_task_mutation_allowed(repo_root, parent_dir, parent_data)
-            if child_data.get("status") not in {"planning", "in_progress"}:
-                raise TaskWorkflowError("TASK_DELEGATE_CHILD_TERMINAL", "only a planning or in-progress child task can be delegated")
-            if parent_data.get("status") != "in_progress" or not implementation_start_ready(parent_data, parent_dir):
-                raise TaskWorkflowError("TASK_DELEGATE_IMPLEMENTATION_NOT_AUTHORIZED", "parent task is not at an authorized Task Implementation and Test Verification Phase entry")
-
-            state = _state(parent_meta)
-            admission = state.get("route_dependency_admission")
-            if not isinstance(admission, dict):
-                raise TaskWorkflowError("TASK_DELEGATE_ADMISSION_REQUIRED", "parent task has no current route dependency admission")
-            dependencies = admission.get("dependencies", [])
-            if (
-                admission.get("admission_state") != "ready"
-                or admission.get("task_route_revision") != state.get("task_route_revision")
-                or not DELEGATION_DEPENDENCIES.issubset(set(dependencies))
-                or not admission.get("evidence_refs")
-            ):
-                raise TaskWorkflowError("TASK_DELEGATE_ADMISSION_REQUIRED", "route dependency admission must be current, ready, evidenced, and include Pennix Lifecycle, Paseo, and Git")
-
-            contract_path = child_dir / "prd.md"
-            try:
-                resolved_contract = contract_path.resolve(strict=True)
-                resolved_contract.relative_to(child_dir.resolve())
-                contract_bytes = resolved_contract.read_bytes()
-                contract = contract_bytes.decode("utf-8")
-            except (OSError, UnicodeError, ValueError) as error:
-                raise TaskWorkflowError("TASK_DELEGATE_CONTRACT_INVALID", f"child task prd.md is unavailable: {error}") from error
-            if not contract.strip():
-                raise TaskWorkflowError("TASK_DELEGATE_CONTRACT_INVALID", "child task prd.md is empty")
-
-            branch_value = child_data.get("branch")
-            base_value = child_data.get("base_branch")
-            if not isinstance(branch_value, str) or not isinstance(base_value, str):
-                raise TaskWorkflowError("TASK_DELEGATE_GIT_INVALID", "child task branch and base_branch must be set")
-            branch = _required_text(branch_value, "child task branch")
-            base_branch = _required_text(base_value, "child task base_branch")
-            if branch == base_branch:
-                raise TaskWorkflowError("TASK_DELEGATE_GIT_INVALID", "child task branch and base_branch must differ")
-            _git_output(["check-ref-format", "--branch", branch], repo_root)
-            _git_output(["check-ref-format", "--branch", base_branch], repo_root)
-            top_level = Path(_git_output(["rev-parse", "--show-toplevel"], repo_root)).resolve()
-            if top_level != repo_root:
-                raise TaskWorkflowError("TASK_DELEGATE_GIT_INVALID", "Trellis repository root does not match the Git checkout")
-            base_commit = _git_output(["rev-parse", "--verify", "--end-of-options", f"{base_branch}^{{commit}}"], repo_root)
-            branch_exists, _, _ = run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo_root)
-            if branch_exists not in {0, 1}:
-                raise TaskWorkflowError("TASK_DELEGATE_GIT_INVALID", "could not check whether the child task branch already exists")
-
-            if shutil.which("paseo") is None:
-                raise TaskWorkflowError("TASK_DELEGATE_PASEO_UNAVAILABLE", "Paseo CLI is not available on PATH")
-            try:
-                version = subprocess.run(["paseo", "--version"], cwd=repo_root, capture_output=True, text=True, encoding="utf-8")
-            except OSError as error:
-                raise TaskWorkflowError("TASK_DELEGATE_PASEO_UNAVAILABLE", f"could not run Paseo: {error}") from error
-            if version.returncode != 0:
-                raise TaskWorkflowError("TASK_DELEGATE_PASEO_UNAVAILABLE", (version.stderr or version.stdout).strip() or "Paseo CLI preflight failed")
-            _paseo_list(["agent", "ls", "--all", "--global", "--background", "--json"], repo_root, "TASK_DELEGATE_PASEO_UNAVAILABLE")
-            role_path = repo_root / ".trellis" / "agents" / "delegated-worktree-primary-agent.md"
-            try:
-                role = role_path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError) as error:
-                raise TaskWorkflowError("TASK_DELEGATE_ROLE_MISSING", f"delegated worktree role is unavailable: {error}") from error
-
-            authorization = state.get("implementation_authorization")
-            if not isinstance(authorization, dict) or not isinstance(authorization.get("approval_ref"), str):
-                raise TaskWorkflowError("TASK_DELEGATE_AUTHORIZATION_INVALID", "current implementation authorization is invalid")
-            contract_digest = hashlib.sha256(contract_bytes).hexdigest()
-            bindings = parent_meta.get("delegation_authorizations", {})
-            binding = bindings.get(child_dir.name) if isinstance(bindings, dict) else None
-            if not isinstance(binding, dict):
-                raise TaskWorkflowError("TASK_DELEGATE_CONTRACT_NOT_BOUND", "freeze this child through delegate-bind before dispatch")
-            actual = _delegation_binding(repo_root, child_dir, child_data, binding.get("result_path", ""))
-            if any(binding.get(key) != value for key, value in actual.items()) or actual["contract_sha256"] != contract_digest or actual["role_sha256"] != hashlib.sha256(role.encode("utf-8")).hexdigest() or binding.get("authorization_ref") != authorization["approval_ref"] or binding.get("parent_contract_revision") != authorization["contract_revision"] or binding.get("task_route_revision") != state["task_route_revision"]:
-                raise TaskWorkflowError("TASK_DELEGATE_STALE_CONTRACT", "child PRD, role, Git base, output path, or parent authorization changed; review and bind the child again")
-            prompt_bytes = len((role + contract).encode("utf-8"))
-            if prompt_bytes > (24000 if os.name == "nt" else 96000):
-                raise TaskWorkflowError("TASK_DELEGATE_PROMPT_TOO_LARGE", "delegated prompt exceeds the native Paseo argv budget; narrow the contract before creating resources")
-            previous = child_meta.get("delegated_worktree_execution_record")
-            reuse_workspace = False
-            workspace_id = None
-            worktree = None
-            if previous is not None:
-                if not isinstance(previous, dict):
-                    raise TaskWorkflowError("TASK_DELEGATE_RECONCILIATION_REQUIRED", "existing execution mapping is invalid; reconcile it before starting another run")
-                if previous.get("authorization_ref") == authorization["approval_ref"]:
-                    raise TaskWorkflowError("TASK_DELEGATE_REAUTHORIZATION_REQUIRED", "reconcile the prior execution and record fresh implementation authorization before retrying")
-                if (
-                    previous.get("parent_task_id") != parent_dir.name
-                    or previous.get("parent_task_route_revision") != state["task_route_revision"]
-                    or previous.get("implementation_contract_sha256") != contract_digest
-                    or previous.get("branch") != branch
-                ):
-                    raise TaskWorkflowError("TASK_DELEGATE_RECONCILIATION_REQUIRED", "the prior execution belongs to a different route, contract, or branch; create a newly authorized child task")
-                previous_workspace_id = previous.get("workspace_id")
-                previous_worktree_path = previous.get("worktree_path")
-                if not isinstance(previous_workspace_id, str) or not previous_workspace_id.strip() or not isinstance(previous_worktree_path, str) or not previous_worktree_path.strip():
-                    raise TaskWorkflowError("TASK_DELEGATE_RECONCILIATION_REQUIRED", "the prior execution mapping is incomplete; reconcile the Paseo workspace and worktree before retrying")
-                previous_worktree = Path(previous_worktree_path).expanduser().resolve()
-                agents = _paseo_list([
-                    "agent", "ls", "--all", "--global", "--background", "--json",
-                    "--label", f"trellis.task_id={previous.get('label_task_id', child_dir.name)}",
-                ], repo_root, "TASK_DELEGATE_RECONCILIATION_REQUIRED")
-                for agent in agents:
-                    agent_id = agent.get("id")
-                    if agent.get("status") != "closed":
-                        raise TaskWorkflowError("TASK_DELEGATE_RECONCILIATION_REQUIRED", "a Paseo agent for this child task is not confirmed closed")
-                    if agent_id == previous.get("agent_id"):
-                        agent_cwd = agent.get("cwd")
-                        if not isinstance(agent_cwd, str) or Path(agent_cwd).expanduser().resolve() != previous_worktree:
-                            raise TaskWorkflowError("TASK_DELEGATE_RECONCILIATION_REQUIRED", "the recorded Paseo agent does not match the mapped worktree")
-                if previous.get("agent_id") and not any(agent.get("id") == previous.get("agent_id") for agent in agents):
-                    raise TaskWorkflowError("TASK_DELEGATE_RECONCILIATION_REQUIRED", "the recorded Paseo agent is not present for reconciliation")
-                workspaces = _paseo_list(["workspace", "ls", "--background", "--json"], repo_root, "TASK_DELEGATE_RECONCILIATION_REQUIRED")
-                workspace_row = next((item for item in workspaces if item.get("workspaceId") == previous_workspace_id), None)
-                if workspace_row is not None:
-                    workspace_cwd = workspace_row.get("cwd")
-                    if not isinstance(workspace_cwd, str) or Path(workspace_cwd).expanduser().resolve() != previous_worktree or not previous_worktree.is_dir():
-                        raise TaskWorkflowError("TASK_DELEGATE_RECONCILIATION_REQUIRED", "the recorded Paseo workspace does not match its existing worktree")
-                    worktree = previous_worktree
-                    worktree_root = Path(_git_output(["rev-parse", "--show-toplevel"], worktree)).resolve()
-                    common_dir = Path(_git_output(["rev-parse", "--git-common-dir"], repo_root))
-                    worktree_common_dir = Path(_git_output(["rev-parse", "--git-common-dir"], worktree))
-                    common_dir = (common_dir if common_dir.is_absolute() else repo_root / common_dir).resolve()
-                    worktree_common_dir = (worktree_common_dir if worktree_common_dir.is_absolute() else worktree / worktree_common_dir).resolve()
-                    if (
-                        worktree_root != worktree
-                        or worktree_common_dir != common_dir
-                        or _git_output(["branch", "--show-current"], worktree) != branch
-                        or _git_output(["rev-parse", "HEAD"], worktree) != base_commit
-                        or _git_output(["status", "--porcelain", "--untracked-files=all"], worktree)
-                    ):
-                        raise TaskWorkflowError("TASK_DELEGATE_RECONCILIATION_REQUIRED", "the prior worktree is not clean at the authorized branch and Git base; preserve and reconcile it before retrying")
-                    workspace_id = previous_workspace_id
-                    reuse_workspace = True
-                else:
-                    if previous_worktree.exists() or branch_exists == 0:
-                        raise TaskWorkflowError("TASK_DELEGATE_RECONCILIATION_REQUIRED", "the prior workspace is unavailable but its worktree or branch remains; reconcile it before rebuilding")
-            elif branch_exists == 0:
-                raise TaskWorkflowError("TASK_DELEGATE_GIT_INVALID", f"child task branch already exists: {branch}")
-
-            record = {
-                "parent_task_id": parent_dir.name,
-                "parent_task_route_revision": state["task_route_revision"],
-                "authorization_ref": authorization["approval_ref"],
-                "implementation_contract_ref": "prd.md",
-                "implementation_contract_sha256": contract_digest,
-                "branch": branch,
-                "base_commit": base_commit,
-                "workspace_id": workspace_id,
-                "worktree_path": str(worktree) if worktree else None,
-                "agent_id": None,
-                "label_task_id": child_dir.name,
-                "role_sha256": actual["role_sha256"],
-                "result_path": actual["result_path"],
-                "status": "starting",
-                "started_at": datetime.now(timezone.utc).isoformat(),
-            }
-            if previous is not None:
-                child_meta.setdefault("delegated_worktree_execution_history", []).append(previous)
-            child_meta["delegated_worktree_execution_record"] = record
-            _save(child_dir / FILE_TASK_JSON, child_data)
-
-            try:
-                if not reuse_workspace:
-                    workspace = _paseo_json([
-                        "workspace", "create", "--isolation", "worktree", "--path", str(repo_root),
-                        "--mode", "branch-off", "--worktree-slug", child_dir.name,
-                        "--new-branch", branch, "--base", base_commit,
-                        "--title", child_data.get("title") or child_dir.name, "--json",
-                    ], repo_root, "TASK_DELEGATE_WORKSPACE_FAILED")
-                    if not isinstance(workspace, dict):
-                        raise TaskWorkflowError("TASK_DELEGATE_WORKSPACE_FAILED", "Paseo returned an invalid workspace response")
-                    workspace_id = workspace.get("workspaceId")
-                    worktree_path = workspace.get("cwd")
-                    if not isinstance(workspace_id, str) or not workspace_id.strip() or not isinstance(worktree_path, str) or not worktree_path.strip():
-                        raise TaskWorkflowError("TASK_DELEGATE_WORKSPACE_FAILED", "Paseo workspace response lacks workspaceId or cwd")
-                    worktree = Path(worktree_path).expanduser()
-                    if not worktree.is_absolute():
-                        worktree = repo_root / worktree
-                    worktree = worktree.resolve()
-                    record.update({"workspace_id": workspace_id, "worktree_path": str(worktree), "status": "workspace_created"})
-                    _save(child_dir / FILE_TASK_JSON, child_data)
-                if not isinstance(worktree, Path) or not isinstance(workspace_id, str):
-                    raise TaskWorkflowError("TASK_DELEGATE_WORKSPACE_FAILED", "Paseo workspace mapping is incomplete")
-                worktree_root = Path(_git_output(["rev-parse", "--show-toplevel"], worktree)).resolve()
-                common_dir = Path(_git_output(["rev-parse", "--git-common-dir"], repo_root))
-                worktree_common_dir = Path(_git_output(["rev-parse", "--git-common-dir"], worktree))
-                common_dir = (common_dir if common_dir.is_absolute() else repo_root / common_dir).resolve()
-                worktree_common_dir = (worktree_common_dir if worktree_common_dir.is_absolute() else worktree / worktree_common_dir).resolve()
-                if worktree_root != worktree or worktree_common_dir != common_dir:
-                    raise TaskWorkflowError("TASK_DELEGATE_WORKSPACE_FAILED", "Paseo workspace is not a worktree of the task repository")
-                if _git_output(["branch", "--show-current"], worktree) != branch or _git_output(["rev-parse", "HEAD"], worktree) != base_commit:
-                    raise TaskWorkflowError("TASK_DELEGATE_WORKSPACE_FAILED", "Paseo worktree branch or base does not match the child task")
-
-                prompt = (
-                    "Follow the delegated worktree role below. The child task's prd.md is the sole task-specific implementation contract; "
-                    "the parent authorization and Git baseline are execution metadata. Do not accept task phases or change task lifecycle state.\n\n"
-                    f"Parent task: {parent_dir.name}\nParent route revision: {state['task_route_revision']}\n"
-                    f"Authorized contract: prd.md\nBranch: {branch}\nBase commit: {base_commit}\n\n"
-                    f"Assigned result artifact: {actual['result_path']}\n"
-                    f"{role}\n\n## Child task prd.md\n{contract}"
-                )
-                agent = _paseo_json([
-                    "run", "--workspace", workspace_id, "--no-wait", "--json",
-                    "--title", child_data.get("title") or child_dir.name,
-                    "--label", f"trellis.task_id={child_dir.name}",
-                    "--label", f"trellis.parent_task_id={parent_dir.name}", prompt,
-                ], repo_root, "TASK_DELEGATE_AGENT_START_FAILED")
-                if not isinstance(agent, dict):
-                    raise TaskWorkflowError("TASK_DELEGATE_AGENT_START_FAILED", "Paseo returned an invalid agent response")
-                agent_id = agent.get("agentId")
-                if not isinstance(agent_id, str) or not agent_id.strip():
-                    raise TaskWorkflowError("TASK_DELEGATE_AGENT_START_FAILED", "Paseo run response lacks agentId")
-                record.update({"agent_id": agent_id, "status": "running"})
-                _save(child_dir / FILE_TASK_JSON, child_data)
-            except TaskWorkflowError as error:
-                record["status"] = "reconciliation_required"
-                record["last_error"] = {"code": error.code, "reason": str(error)}
-                _save(child_dir / FILE_TASK_JSON, child_data)
-                raise
-
-            print(json.dumps(record, ensure_ascii=False))
-            return 0
-    except TaskWorkflowError as error:
-        print(f"{error.code}: {error}", file=sys.stderr)
-        return 1
 
 def cmd_cancel_task(args: argparse.Namespace) -> int:
     try:
@@ -1559,6 +1261,14 @@ def _validate_child_dispositions(
             raise TaskWorkflowError("TASK_PHASE_CLOSEOUT_REQUIRED", f"child task link is inconsistent: {child_id}")
         if choice == "integrated" and child_data.get("status") != "completed":
             raise TaskWorkflowError("TASK_PHASE_CLOSEOUT_REQUIRED", f"child task is not completed and integrated: {child_id}")
+        if choice == "integrated":
+            from .worktree_delegation import resolve_record
+            delegated = resolve_record(get_repo_root(), child_dir, child_data)
+            if delegated and delegated.get("binding", {}).get("format_version") == 3 and (
+                    delegated.get("status") != "retired"
+                    or delegated.get("closure_evidence", {}).get("disposition") != "integrated"
+                    or not delegated.get("owner_acceptance")):
+                raise TaskWorkflowError("TASK_PHASE_CLOSEOUT_REQUIRED", f"child source is retained but not owner-accepted: {child_id}")
         if choice == "cancelled" and child_data.get("status") != "cancelled":
             raise TaskWorkflowError("TASK_PHASE_CLOSEOUT_REQUIRED", f"child task must be cancelled through its own flow: {child_id}")
     return choices
@@ -1640,6 +1350,23 @@ def _assert_delegated_record_closed(task_id: str, record) -> None:
     if record is None:
         return
     if isinstance(record, dict) and record.get("status") == "retired" and isinstance(record.get("closure_evidence"), dict):
+        if record.get("binding", {}).get("format_version") == 2 and record.get("agent_id") and (
+                record["closure_evidence"].get("observation", {}).get("agent", {}).get("status") != "closed"):
+            raise TaskWorkflowError("TASK_PHASE_RESOURCE_ACTIVE", f"legacy Agent for {task_id} must be closed natively, then refreshed with retained reconciliation")
+        if record.get("binding", {}).get("format_version") == 3:
+            evidence = record["closure_evidence"]
+            closure = evidence.get("native_closure", {})
+            absent = (evidence.get("native_agent_absent") is True and not record.get("agent_id")
+                      and evidence.get("agent_scan", {}).get("complete") is True
+                      and evidence.get("agent_scan", {}).get("pages", 0) > 0)
+            if record.get("intent") or record.get("safety_intent") or record.get("closure_recheck_pending") or (
+                    not evidence.get("resource_absent") and not absent and (
+                        closure.get("observation", {}).get("agent", {}).get("status") != "closed"
+                        or closure.get("observation", {}).get("agent", {}).get("activeTurn")
+                        or closure.get("queue", {}).get("items") != []
+                        or closure.get("background", {}).get("items") != []
+                        or closure.get("inputs_resolved") is not True)):
+                raise TaskWorkflowError("TASK_PHASE_RESOURCE_ACTIVE", f"delegated runtime/inputs for {task_id} are not confirmed closed")
         return
     if isinstance(record, dict) and "binding" in record:
         raise TaskWorkflowError("TASK_PHASE_RESOURCE_ACTIVE", f"protocol v1 delegation for {task_id} must be explicitly reconciled before closing or moving")

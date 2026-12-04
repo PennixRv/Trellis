@@ -83,8 +83,6 @@ from common.task_workflow import (
     cmd_cancel_task,
     cmd_reopen_task,
     cmd_complete_task,
-    cmd_delegate_start,
-    cmd_delegate_bind,
     cmd_delegate_reconcile,
     cmd_phase,
     implementation_start_ready,
@@ -823,6 +821,11 @@ def main() -> int:
     p_delegate_bind.add_argument("--integration-branch")
     p_delegate_bind.add_argument("--settings-ref")
     p_delegate_bind.add_argument("--requirements-ref")
+    p_delegate_bind.add_argument("--target-mode", choices=("worktree", "directory"), default="worktree")
+    p_delegate_bind.add_argument("--package-ref", default="delegation-packages.json",
+                                 help="Parent-relative package attachment included in its accepted contract artifact")
+    p_delegate_bind.add_argument("--package-id", help="Exact package ID when more than one package selects this child")
+    p_delegate_bind.add_argument("--reuse-task", help="Explicitly reuse a normally accepted and closed same-checkout agent")
     p_delegate_reconcile = subparsers.add_parser("delegate-reconcile", help="Inspect or explicitly retire a verified delegated execution")
     p_delegate_reconcile.add_argument("child_task")
     p_delegate_reconcile.add_argument("--execute", action="store_true")
@@ -830,6 +833,8 @@ def main() -> int:
     p_delegate_reconcile.add_argument("--approval-ref")
     p_delegate_reconcile.add_argument("--disposition", choices=("integrated", "retained"), default="integrated")
     p_delegate_reconcile.add_argument("--writer-evidence-ref")
+    p_delegate_reconcile.add_argument("--acceptance-ref", help="Child-relative owner acceptance of the exact current result candidate")
+    p_delegate_reconcile.add_argument("--owner-result-ref", help="Exact owner-produced source result after retained takeover")
     p_delegate_reconcile.add_argument("--recover", action="store_true", help="Adopt verified existing resources; never replay an unknown create/send")
     p_delegate_reconcile.add_argument("--workspace-id")
     p_delegate_reconcile.add_argument("--agent-id")
@@ -939,8 +944,6 @@ def main() -> int:
         "finish": cmd_finish,
         "workflow": cmd_workflow,
         "phase": cmd_phase,
-        "delegate-start": cmd_delegate_start,
-        "delegate-bind": cmd_delegate_bind,
         "delegate-reconcile": cmd_delegate_reconcile,
         "complete": cmd_complete_task,
         "cancel": cmd_cancel_task,
@@ -961,6 +964,11 @@ def main() -> int:
         if args.command == "delegate-wait":
             from common.worktree_delegation import wait_for_node
             return wait_for_node(args)
+        if args.command.startswith("delegate-"):
+            from common.worktree_delegation import run, runtime_path
+            child = resolve_task_dir(args.child_task, get_repo_root())
+            if args.command != "delegate-reconcile" or (child and runtime_path(get_repo_root(), child.name).exists()):
+                return run(args)
         with layout_lock(get_repo_root()):
             if args.command != "migrate-layout":
                 require_settled_layout(get_repo_root())
@@ -975,11 +983,6 @@ def main() -> int:
                 print(json.dumps(turn_cli(get_repo_root(), args, turn_argv), ensure_ascii=False))
                 return 0
             if args.command in commands:
-                if args.command.startswith("delegate-"):
-                    from common.worktree_delegation import run, runtime_path
-                    child = resolve_task_dir(args.child_task, get_repo_root())
-                    if args.command != "delegate-reconcile" or (child and runtime_path(get_repo_root(), child.name).exists()):
-                        return run(args)
                 return commands[args.command](args)
             if args.command.startswith("delegate-"):
                 from common.worktree_delegation import run

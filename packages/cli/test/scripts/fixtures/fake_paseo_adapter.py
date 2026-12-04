@@ -12,12 +12,18 @@ root = Path(os.environ["PASEO_TEST_REPO"])
 tree = root / ".paseo-worktrees" / "execution"
 with open(os.environ["PASEO_TEST_CALLS"], "a") as output:
     output.write(json.dumps(request) + "\n")
+calls = [json.loads(line) for line in Path(os.environ["PASEO_TEST_CALLS"]).read_text().splitlines()]
+creations = [call for call in calls if call["operation"] == "prepare-agent"]
+agent_id = creations[-1]["payload"]["agent_id"] if creations else "agent-test-id"
+runtime_events = [call["operation"] for call in calls if call["operation"] in {"archive-agent", "close-agent", "prepare-agent", "reuse-agent"}]
+closed = bool(runtime_events and runtime_events[-1] in {"archive-agent", "close-agent"})
 identity = {"server_id": "fixture-local", "home": "/fixture", "pid": 1, "started_at": "fixture"}
-agent = {"id": "agent-test-id", "workspaceId": "workspace-test-id", "cwd": str(tree), "status": "idle", "activeTurn": None, "runtimeInfo": {"model": "fixture-model", "modeId": "full-access", "thinkingOptionId": "high"}, "labels": {"trellis.attempt": request.get("attempt_id"), "trellis.control": __import__("hashlib").sha256(str(root).encode()).hexdigest()}}
+agent = {"id": agent_id, "workspaceId": "workspace-test-id", "cwd": str(tree), "provider": "codex", "status": "closed" if closed else "idle", "activeTurn": None, "runtimeInfo": {"model": "fixture-model", "modeId": "full-access", "thinkingOptionId": "high"}, "labels": {"trellis.attempt": request.get("attempt_id"), "trellis.control": __import__("hashlib").sha256(str(root).encode()).hexdigest()}}
 workspace = {"id": "workspace-test-id", "workspaceDirectory": str(tree)}
 observed = {"identity": identity}
 if op == "capability":
-    observed.update(models=[{"id": "fixture-model", "thinkingOptions": [{"id": "high"}]}], modes=[{"id": "full-access"}])
+    observed.update(models=[{"id": "fixture-model", "thinkingOptions": [{"id": "high"}]}], modes=[{"id": "full-access"}],
+                    features={"queue": True, "queue_management": True, "background_work": True, "runtime_close": True})
 elif op in {"inspect", "resource-preview"}:
     observed.update(agents=[agent] if tree.exists() else [], workspaces=[workspace] if p.get("workspace_id") else [], lifecycle={"autoArchiveAfterMerge": False})
     if p.get("page_size"):
@@ -28,7 +34,18 @@ elif op == "prepare-workspace":
 elif op == "prepare-agent":
     observed["agent"] = agent
 elif op in {"execute", "followup"}:
-    observed.update(send_returned=True, delivery_proven=False)
+    observed.update(send_returned=True, delivery_proven=False,
+                    receipt={"messageId": p["client_message_id"], "activeTurnBehavior": "queue"})
+elif op == "queue":
+    observed.update(held=False, items=[])
+elif op == "background":
+    observed["items"] = []
+elif op == "timeline":
+    observed.update(epoch="fixture-epoch", reset=False, stale_cursor=False, gap=False,
+                    has_older=False, has_newer=False, start_cursor=None, end_cursor=None,
+                    entries=[{"kind": "user_message", "turn_id": "turn-" + call["payload"]["client_message_id"],
+                              "message_ids": [call["payload"]["client_message_id"]]}
+                             for call in calls if call["operation"] in {"execute", "followup"}])
 else:
     observed["agent"] = agent
 if os.environ.get("PASEO_TEST_FAIL_OPERATION") == op:

@@ -100,6 +100,12 @@ so `blocked` and `waiting_user` retain the task pointer without starting work.
 external dispatch, and accepts only planning or in-progress children. Pending
 parent transfer and terminal children cannot launch or reuse delegated work.
 
+Bound delegation safety controls use `assert_task_safety_allowed`, not ordinary
+task mutation permission. Before target claim only the recorded source may
+observe, stop and preserve; after claim only the recorded target may do so.
+Foreign sessions and delegated nodes remain fenced. This exception cannot
+change task/phase facts, accept delivery or grant new implementation rights.
+
 `pennix-session-handoff` may call these commands as an optional adapter. Its package readiness, source lifecycle receipt, target admission, and retention archive remain separate from Trellis phase and task status. The adapter must not write task pointers or Trellis runtime records itself.
 
 ## 恢复路径的校验与验收

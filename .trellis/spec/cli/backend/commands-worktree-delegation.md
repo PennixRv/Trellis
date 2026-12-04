@@ -1,0 +1,99 @@
+# Delegated Checkout Execution
+
+`common/worktree_delegation.py` owns controller operations exposed by `task.py
+delegate-*`. Its `_contract` module owns approval, target claims and Git checks;
+`_messages` owns frozen inputs, consumption, candidates and native closure;
+`_transport` owns the bounded adapter wire and native inspection pagination.
+They share one protocol and control record, not separate directory/worktree
+state machines. Keep all templates registered in `trellis/index.ts` and their
+`.trellis/scripts/` copies byte-identical. The optional `packages/paseo-adapter`
+owns public SDK transport, not task authority. Runtime fixtures are not
+live-provider evidence.
+
+## Approval, target and input contracts
+
+New bindings use format 3. The parent must have a current accepted implementation
+contract and an accepted JSON package attachment. Each package identifies the
+exact child task, target mode/path, branches, child PRD and requirements revisions,
+and dependencies. Optional capacity and exclusive-resource keys apply only as
+declared; do not reinterpret existing free-form resource requirements.
+When design is omitted, the attachment may instead be part of the accepted
+requirements artifact; ordinary native implementation authorization is still
+required.
+
+`directory` reuses an existing exact checkout and branch, including submodules;
+`worktree` remains the default. Never switch branches, stash/reset source, or
+initialize a target merely because it lacks Trellis. Freeze actual Git identity
+and starting HEAD. A claim in the checkout's actual git-dir excludes other
+controllers without serializing every worktree sharing a common-dir.
+
+Create the native UUID without an initial prompt, save identity and a stable
+Agent locator, then send the preparation input. One input ID is the native
+messageId. Store the exact prompt and immutable input context before sending.
+Candidate version 2 uses per-input paths and an exact consumed input batch.
+Public timeline rows may map multiple messages to one turn. Queued/idle,
+same HEAD, a free-text delivery assertion, and an empty queue do not prove
+consumption. Preserve unresolved operations; never probe by resending them.
+
+## Authority and closure
+
+Recheck current admission at resumed preparation and each new input. Safety
+observation, exact mapping recovery, interruption, queue withdrawal, background
+stop and preservation use scoped ownership checks, not renewed implementation
+authority. Daemon reidentification preserves old/new identity evidence; it must
+not silently change the instance for new writes. Recheck auto-archive policy
+and native labels before business input and acceptance.
+
+Cancellation with unconsumed or unknown inputs quarantines the old Agent.
+Withdraw only owned message IDs and respect already_dispatching/not_found.
+Close provider background work by exact item/token, close the native runtime,
+and verify closed/no turn/empty queue/empty background work before releasing
+the checkout claim. Unknown external writers need actual controller evidence.
+
+Normal closed, owner-accepted agents may be explicitly reused for a separately
+approved same-checkout package with matching runtime/role configuration and a
+stable locator. Never change launchEnv to retrofit old agents, revive old
+authorization, or reuse a quarantined agent.
+
+Retained source is not accepted source. Normal acceptance pins the current
+result revision and verifies every input batch and source commit. Owner takeover
+uses an independent owner result after preservation, without inventing Agent
+delivery. Check per-commit scope, net diff and dirty files; approved dependencies
+in other repositories confer no Git-history exemption. Implementation phase
+acceptance must wait for delegated resource closure.
+
+## Locking and compatibility
+
+Modern dispatch is outside `task.py`'s outer layout lock. Under a short lock,
+validate and persist an intent; release it for SDK work; reacquire, relocate by
+stable task identity and reconcile the exact response. Different children's
+safety calls must progress while one RPC is blocked. Preserve stale receipts
+without resurrecting retired permission or overwriting a changed mapping.
+
+Keep legacy format-2 reports and task-meta reconciliation readable for original
+safe closeout. Do not upgrade them by guessing message identity. Public
+`resource-preview` remains an alias of `inspect`; only unreachable private
+bind/start implementations may be removed.
+
+## Persisted writers and regression entry points
+
+| Record | Writer | Readers |
+| --- | --- | --- |
+| Parent package attachment | Controller, before native phase acceptance | freeze/current admission |
+| Runtime record, input prompt/context and Agent locator | `worktree_delegation.py` | controller commands, delegated hook, closure/continuity/move gates |
+| Checkout claim | Controller under git-dir record lock | all controller roots targeting that checkout |
+| Per-input version-2 candidate | Bound delegated Agent | candidate/Git/owner acceptance |
+| Exact acceptance or owner takeover result | Controller | reconciliation and downstream package admission |
+
+Run the Python delegation fixture, task-workflow and delegation integration
+tests, template parity checks, and adapter tests. Regressions cover package/DAG/
+capacity, exact target ownership, identity ordering, per-input no-op/batching,
+unknown outcomes, queue withdrawal, scoped safety, per-commit scope, closure
+and cross-child lock responsiveness. Live acceptance separately uses official
+Paseo with actual providers in two initialized submodules.
+
+Runtime-only closure uses the public MCP `kill_agent` on the verified native
+endpoint, not UI archive. The latter hides inventories in official 0.19.1.
+Nonarchived closed snapshots retain daemon-work summaries; the verified empty
+summary semantics are version-specific and must never become a generic error
+fallback. Historical archived records without sufficient evidence stay blocked.

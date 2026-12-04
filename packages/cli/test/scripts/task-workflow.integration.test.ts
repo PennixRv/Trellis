@@ -294,6 +294,31 @@ function authorizeImplementation(
   );
 }
 
+function approveDelegationPackage(root: string, child: string): void {
+  const childDir = taskDirectory(root, child);
+  const childTask = JSON.parse(fs.readFileSync(path.join(childDir, "task.json"), "utf8"));
+  const revision = (name: string) => createHash("sha256").update(fs.readFileSync(path.join(childDir, name))).digest("hex");
+  fs.writeFileSync(path.join(taskDirectory(root), "delegation-packages.json"), JSON.stringify({
+    version: 1,
+    packages: [{
+      id: "fixture-package", child_task_id: childTask.id, target_mode: "worktree", target_repo: root,
+      execution_branch: childTask.branch, integration_branch: "main",
+      contract_sha256: revision("prd.md"), requirements_sha256: revision("requirements.json"), dependencies: [],
+    }],
+  }));
+  runOk(root, "phase", "return", TASK, "--expected-route-revision", readState(root).task_route_revision,
+    "--target-phase", SOLUTION_DESIGN_AND_CONVERGENCE, "--reason", "bind the approved child attachment",
+    "--evidence-ref", "design.md");
+  const artifact = JSON.parse(runOk(root, "phase", "artifact", TASK,
+    "--expected-route-revision", readState(root).task_route_revision,
+    "--artifact-ref", "design.md", "--artifact-ref", "delegation-packages.json"));
+  runOk(root, "phase", "accept", TASK, "--expected-route-revision", readState(root).task_route_revision,
+    "--artifact-revision", artifact.artifact_revision, "--result-ref", "design.md",
+    "--outcome-kind", "implementation_contract", "--evidence-ref", "design.md");
+  authorizeImplementation(root, "design.md");
+  linkChildTask(root);
+}
+
 function createGitBaseline(root: string): string {
   execFileSync("git", ["init", "--initial-branch=main"], {
     cwd: root,
@@ -1327,6 +1352,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       path.join(childDir, "requirements.json"),
       JSON.stringify({ version: 1, allowed_paths: ["source.txt"] }),
     );
+    approveDelegationPackage(root, childId);
     createGitBaseline(root);
     const branch = execFileSync("git", ["branch", "--show-current"], {
       cwd: root,
@@ -1386,7 +1412,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       "--workspace-id",
       "workspace-test-id",
       "--agent-id",
-      "agent-test-id",
+      pending.agent_id,
       "--execute",
       "--reason",
       "exact native resource mapping",
@@ -1394,15 +1420,17 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       "user:existing",
     );
     expect(recovered.status, recovered.stderr).toBe(0);
-    const record = JSON.parse(recovered.stdout);
+    expect(run("delegate-start", childId).status).toBe(0);
+    let record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    const preparationInput = record.inputs[0].id;
     const reportDir = path.join(
       record.worktree_path,
       ".trellis-delegation",
-      record.attempt_id,
+      record.attempt_id, preparationInput,
     );
     fs.mkdirSync(reportDir, { recursive: true });
     const base = {
-      version: 1,
+      version: 2,
       attempt_id: record.attempt_id,
       binding_revision: record.binding.binding_revision,
       base_commit: record.binding.base_commit,
@@ -1411,12 +1439,18 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       agent_id: record.agent_id,
       observations: {},
       limitations: [],
+      input_ids: [preparationInput],
     };
     fs.writeFileSync(
       path.join(reportDir, "ready.json"),
       JSON.stringify({ ...base, kind: "ready", missing: [] }),
     );
-    expect(run("delegate-execute", childId).status).toBe(0);
+    const prepared = run("delegate-wait", childId, "--timeout-ms", "1000");
+    expect(prepared.status, prepared.stderr).toBe(0);
+    record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    const businessInput = record.inputs.at(-1).id;
+    const resultDir = path.join(record.worktree_path, ".trellis-delegation", record.attempt_id, businessInput);
+    fs.mkdirSync(resultDir, { recursive: true });
     fs.writeFileSync(
       path.join(record.worktree_path, "source.txt"),
       "real source result\n",
@@ -1432,10 +1466,11 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       encoding: "utf8",
     }).trim();
     fs.writeFileSync(
-      path.join(reportDir, "result.json"),
+      path.join(resultDir, "result.json"),
       JSON.stringify({
         ...base,
         kind: "result",
+        input_ids: [businessInput],
         head_commit: head,
         changed_paths: ["source.txt"],
         source_commits: [head],
@@ -1445,12 +1480,15 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     );
     expect(run("delegate-reconcile", childId).status).toBe(1);
     execFileSync("git", ["merge", "--ff-only", head], { cwd: root });
-    expect(run("delegate-reconcile", childId).status).toBe(0);
+    const preview = run("delegate-reconcile", childId);
+    expect(preview.status, preview.stderr).toBe(0);
     fs.writeFileSync(
       path.join(childDir, "writers.md"),
       "Controller checked native process and resources; no background writer.",
     );
-    const closed = run(
+    fs.writeFileSync(path.join(childDir, "accepted-result.json"),
+      JSON.stringify(JSON.parse(preview.stdout).evidence.acceptance_candidate));
+    const close = () => run(
       "delegate-reconcile",
       childId,
       "--execute",
@@ -1460,7 +1498,19 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       "user:existing",
       "--writer-evidence-ref",
       "writers.md",
+      "--acceptance-ref",
+      "accepted-result.json",
     );
+    const resultPath = path.join(resultDir, "result.json");
+    const originalResult = fs.readFileSync(resultPath, "utf8");
+    const changed = JSON.parse(originalResult);
+    changed.checks.push("candidate changed after owner review");
+    fs.writeFileSync(resultPath, JSON.stringify(changed));
+    const staleAcceptance = close();
+    expect(staleAcceptance.status).toBe(1);
+    expect(staleAcceptance.stderr).toContain("exact current result candidate");
+    fs.writeFileSync(resultPath, originalResult);
+    const closed = close();
     expect(closed.status, closed.stderr).toBe(0);
     expect(JSON.parse(closed.stdout).status).toBe("retired");
     const calls = fs
@@ -1475,7 +1525,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       calls.filter((call) => call.operation === "prepare-agent"),
     ).toHaveLength(1);
     expect(calls.filter((call) => call.operation === "execute")).toHaveLength(
-      1,
+      2,
     );
     expect(fs.existsSync(record.worktree_path)).toBe(true);
     expect(
@@ -1515,6 +1565,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
         path.join(dir, "requirements.json"),
         JSON.stringify({ version: 1, allowed_paths: ["source.txt"] }),
       );
+      approveDelegationPackage(root, child);
       createGitBaseline(root);
       const branch = execFileSync("git", ["branch", "--show-current"], {
         cwd: root,
@@ -1539,7 +1590,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       );
       const result = runTask(root, "delegate-start", child);
       expect(result.status).toBe(1);
-      expect(result.stderr).toContain("frozen input");
+      expect(result.stderr).toContain(kind === "prd" ? "child revisions do not match" : "frozen input");
       expect(fs.existsSync(path.join(root, ".paseo-worktrees"))).toBe(false);
     },
   );

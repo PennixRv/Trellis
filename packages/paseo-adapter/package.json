@@ -1,6 +1,6 @@
 {
   "name": "@pennixrv/trellis-paseo-adapter",
-  "version": "0.7.2-beta.29",
+  "version": "0.7.2-beta.30",
   "description": "Optional local Paseo public SDK adapter for Trellis worktree delegation",
   "type": "module",
   "bin": {
@@ -12,17 +12,17 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.16.0"
   },
   "scripts": {
-    "build": "node --check bin/adapter.js && node --check src/adapter.js",
+    "build": "node --check bin/adapter.js && node --check src/adapter.js && node --check src/native-tools.js",
     "test": "node --test test/*.test.js",
-    "lint": "node --check bin/adapter.js && node --check src/adapter.js",
-    "typecheck": "node --check src/adapter.js"
+    "lint": "node --check bin/adapter.js && node --check src/adapter.js && node --check src/native-tools.js",
+    "typecheck": "node --check src/adapter.js && node --check src/native-tools.js"
   },
   "dependencies": {
-    "@getpaseo/client": "0.15.3",
-    "@getpaseo/server": "0.15.3"
+    "@getpaseo/client": "0.19.1",
+    "@getpaseo/server": "0.19.1"
   },
   "publishConfig": {
     "access": "public",
@@ -32,5 +32,8 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/PennixRv/Trellis.git"
+  },
+  "devDependencies": {
+    "@getpaseo/cli": "0.19.1"
   }
 }

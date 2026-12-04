@@ -36,6 +36,7 @@ This directory contains guidelines for backend development. Fill in each file wi
 | [Uninstall Scrubbers](./uninstall-scrubbers.md) | Pure scrubber contract for structured config files (`settings.json`, `hooks.json`, `package.json`, `config.toml`) | Done |
 | [`trellis teamwork` Command](./commands-teamwork.md)           | Teamwork Session CLI over Core Teamwork APIs: events.jsonl, teammate process supervision, batch receipts, provider capability contracts, project buckets, forum lifecycle, ShutdownController | Done   |
 | [Task Continuity and Ownership Transfer](./commands-task-continuity.md) | Read-only current-task continuity projection, freshness capture, and explicit task ownership transfer between direct sessions | Done |
+| [Delegated Checkout Execution](./commands-worktree-delegation.md) | Approved packages, existing directory/worktree targets, native input identity, safe closure and owner acceptance | Done |
 | [Spec Injection](./spec-injection.md) | Path-scoped on-demand spec injection: frontmatter `paths:` contract, glob matching, PostToolUse hook flow, ticket-refresh state machine, identity ladder, character budgets, platform matrix | Done |
 
 ---
@@ -65,6 +66,7 @@ Before writing backend code, read the relevant guidelines based on your task:
 - Editing `commands/ablate.ts` or `utils/ablation-store.ts` → [commands-ablate.md](./commands-ablate.md) + [filesystem-safety.md](./filesystem-safety.md)
 - Editing `commands/teamwork/**` (events.jsonl protocol, supervisors, adapters, project buckets, Teamwork Session commands) → [commands-teamwork.md](./commands-teamwork.md)
 - Editing `common/task_continuity.py`, active-task pointer writes, or task ownership fences → [commands-task-continuity.md](./commands-task-continuity.md) + [filesystem-safety.md](./filesystem-safety.md)
+- Editing `common/worktree_delegation.py`, `task.py delegate-*`, delegated roles or adapter consumers → [commands-worktree-delegation.md](./commands-worktree-delegation.md) + [filesystem-safety.md](./filesystem-safety.md)
 - Editing `shared-hooks/inject-spec-context.py`, `common/spec_match.py`, or `common/spec_inject.py` (or any spec file's `paths:` frontmatter) → [spec-injection.md](./spec-injection.md)
 
 Also read [unit-test/conventions.md](../unit-test/conventions.md) — specifically the "When to Write Tests" section.

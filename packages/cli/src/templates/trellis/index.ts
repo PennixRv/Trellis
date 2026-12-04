@@ -146,6 +146,18 @@ export function getAllScripts(): Map<string, string> {
     "common/worktree_delegation.py",
     readTemplate("scripts/common/worktree_delegation.py"),
   );
+  scripts.set(
+    "common/worktree_delegation_contract.py",
+    readTemplate("scripts/common/worktree_delegation_contract.py"),
+  );
+  scripts.set(
+    "common/worktree_delegation_messages.py",
+    readTemplate("scripts/common/worktree_delegation_messages.py"),
+  );
+  scripts.set(
+    "common/worktree_delegation_transport.py",
+    readTemplate("scripts/common/worktree_delegation_transport.py"),
+  );
   scripts.set("common/session_context.py", commonSessionContext);
   scripts.set("common/packages_context.py", commonPackagesContext);
   scripts.set("common/workflow_phase.py", commonWorkflowPhase);
