@@ -81,3 +81,20 @@ The final source candidate passed the full monorepo test entry point: core 26
 files, 429 passed/1 skipped; CLI 117 files, 2238 passed/2 skipped; adapter 22/22.
 Release version consistency, packed exact core dependency, docs navigation and
 publish-plan pass. No new unverified source change followed those checks.
+
+## 1.5: published and installed T1 delivery
+
+All three public beta.30 packages passed native public verification. The tagged
+source is a0174ed8e8921df79a58e231b602048feab961ee; public SLSA payloads identify
+that exact commit, workflow and tag. CI 47342995460 first failed only at public
+availability after npm accepted publication for asynchronous processing; attempt 2
+succeeded and skipped all already-existing packages. The original evidence remains.
+
+Lifecycle's native exact-version updates installed CLI/core and adapter beta.30.
+Installed adapter owns public client/server 0.19.1; its source modules match the
+released source. Native project update refreshed the root scripts and roles;
+no modified asset conflict was overwritten. Actual installed adapter/CLI then
+completed an isolated one-shot no-op package, exact unknown-create recovery without
+replay, owner acceptance and runtime-only close. Root verification.md records its
+receipt. Production Paseo's independent-terminal 0.18.2 -> 0.19.1 switch and final
+WSL integration remain R1 responsibilities, not unfinished T1 source or release.

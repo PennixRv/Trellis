@@ -3,7 +3,7 @@
   "name": "paseo-concurrency-remediation",
   "title": "Paseo concurrency: directory targets, message delivery and safe recovery",
   "description": "Implement approved root package T1: existing-checkout delegation, native queued message/result identity, preparation and recovery, contract admission, Git acceptance, locking, compatibility, tests and release. Root authorization: ../.trellis/tasks/in_progress/12-04-paseo-concurrency-remediation/decisions.md D11.",
-  "status": "in_progress",
+  "status": "completed",
   "dev_type": null,
   "scope": null,
   "package": "cli",
@@ -11,7 +11,7 @@
   "creator": "penn",
   "assignee": "penn",
   "createdAt": "2026-12-04",
-  "completedAt": null,
+  "completedAt": "2026-12-04",
   "branch": "v0.7.1",
   "base_branch": "main",
   "worktree_path": null,
@@ -36,8 +36,8 @@
         "task_implementation",
         "delivery_review_and_closeout"
       ],
-      "current_phase_id": "task_implementation",
-      "input_revision": "5",
+      "current_phase_id": null,
+      "input_revision": "9",
       "phases": {
         "goal_exploration_and_requirements": {
           "status": "accepted",
@@ -89,28 +89,52 @@
           }
         },
         "task_implementation": {
-          "status": "active",
-          "input_revision": "5",
-          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-          "artifact_refs": [],
-          "result_revision": "0",
-          "result_ref": null,
-          "outcome_kind": null,
+          "status": "accepted",
+          "input_revision": "6",
+          "artifact_revision": "f1217375ab983eb004e972d498571de4f12f54480ebbf9e27d1bdaec45499694",
+          "artifact_refs": [
+            "execution.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "execution.md",
+          "outcome_kind": "verified",
           "reason": null,
-          "evidence_refs": [],
-          "acceptance": null
+          "evidence_refs": [
+            "execution.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "f1217375ab983eb004e972d498571de4f12f54480ebbf9e27d1bdaec45499694",
+            "result_revision": "1",
+            "input_revision": "6",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "execution.md"
+            ]
+          }
         },
         "delivery_review_and_closeout": {
-          "status": "not_started",
-          "input_revision": "1",
-          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-          "artifact_refs": [],
-          "result_revision": "0",
-          "result_ref": null,
-          "outcome_kind": null,
+          "status": "accepted",
+          "input_revision": "8",
+          "artifact_revision": "ac7435d2b76acabf9750a8e6389707f52ff9cc4403147c60905910b61145c0da",
+          "artifact_refs": [
+            "closeout.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "closeout.md",
+          "outcome_kind": "delivery_ready",
           "reason": null,
-          "evidence_refs": [],
-          "acceptance": null
+          "evidence_refs": [
+            "execution.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "ac7435d2b76acabf9750a8e6389707f52ff9cc4403147c60905910b61145c0da",
+            "result_revision": "1",
+            "input_revision": "8",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "execution.md"
+            ]
+          }
         }
       },
       "route_dependency_admission": null,
@@ -120,7 +144,7 @@
         "approval_ref": "authorization.md",
         "task_route_revision": "1"
       },
-      "closeout_disposition": null,
+      "closeout_disposition": "delivery_ready",
       "skip_records": {
         "decision_space_construction_and_merging": {
           "reason": "Reuse the user-approved root T1 contract and decisions without duplicating decision-space work",
