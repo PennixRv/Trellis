@@ -10,7 +10,7 @@
 
 合同、用户明确要求或重大且不能代替用户承担的风险需要用户接受时，先直接询问，收到适用于当前交付的接受后再调用 `phase accept`。没有该要求不另加人工门。用户要求修改或拒绝时，使候选失效并按影响回流。`delivery_ready` 或 `no_go` 的阶段接受不等于 `complete`；先做仍可执行的归档前置，只在外部依赖确实阻断所有剩余操作时记录阻断。回执不明先读同一任务和原生布局，不盲目重放。
 
-若用户明确撤回，走原生取消路线并记录原因。关联子任务逐项确定继续、独立或取消；继续保留关系，独立记录依据后解除，取消用子任务自己的流程。只核对实际涉及的外部执行资源；可能继续写入、泄露、造成数据风险或状态未知时保留现场，阻止 `complete` 或 `cancel`。
+若用户明确撤回，走原生取消路线并记录原因。路线仍以目标探索与需求核对阶段为首，当前阶段转至交付审查与现场收尾阶段；保留已有接受，不补造尚未发生的需求接受。不能把路线缩为只有交付阶段，准确参数以原生 `task.py phase` 帮助为准。关联子任务逐项确定继续、独立或取消；继续保留关系，独立记录依据后解除，取消用子任务自己的流程。只核对实际涉及的外部执行资源；可能继续写入、泄露、造成数据风险或状态未知时保留现场，阻止 `complete` 或 `cancel`。
 
 ```mermaid
 flowchart TD
@@ -40,7 +40,7 @@ flowchart TD
   invalidate -->|"候选、标准或条件"| decision_space_construction_and_merging
   invalidate -->|"方案或合同"| solution_design_and_convergence
   invalidate -->|"目标、范围或接受目标"| goal_exploration_and_requirements
-  withdraw["用户明确撤回"] --> cancel_route["Trellis CLI 将路线收敛为仅‘交付审查与现场收尾阶段’并记录原因"]
+  withdraw["用户明确撤回"] --> cancel_route["Trellis CLI 保留需求首阶段，将当前阶段转至交付审查与现场收尾，并记录撤回原因"]
   cancel_route --> child_disposition{"关联子任务如何处置？"}
   child_disposition -->|"继续"| child_continue["保留父子关系"]
   child_disposition -->|"转为独立任务"| child_independent["记录子任务标识与依据后解除父子关系"]
