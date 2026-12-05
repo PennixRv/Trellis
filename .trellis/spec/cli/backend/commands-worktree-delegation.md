@@ -86,6 +86,15 @@ delivery. Check per-commit scope, net diff and dirty files; approved dependencie
 in other repositories confer no Git-history exemption. Implementation phase
 acceptance must wait for delegated resource closure.
 
+Recovered preparation or business batches retain their original validated
+blocked candidates. Do not require rewriting their history as ready or result.
+The newest preparation must still be ready with no missing prerequisites, and
+the current business input must supply a complete result with no remaining work.
+Validate historical blocked identity, exact consumption and business ancestry;
+it is evidence of that prior turn, not acceptance of an unresolved current block.
+Exercise public reconciliation through normal native closure in regressions,
+not just preparation continuation or execute dispatch.
+
 `validate_report_files(tree, records, names)` is the shared read-only check for
 exact mapped report paths and identities. `source_clean` supplies its current
 record and closed history; root consumers may supply their precisely filtered

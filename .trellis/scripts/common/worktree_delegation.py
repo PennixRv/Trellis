@@ -575,15 +575,22 @@ def run(args):
                         native_lifecycle(record, rpc=rpc)
                         if record.get("quarantined") or not record.get("inputs"):
                             fail("quarantined or inputless attempt cannot be accepted as integrated")
+                        if any(item["stage"] == "prepare" for item in record["inputs"]):
+                            ready = candidate(record, "ready", current_head=False)
+                            if not ready or ready.get("missing") != []:
+                                fail("latest preparation must be ready before acceptance")
                         for item in record["inputs"]:
                             report = candidate(record, "ready" if item["stage"] == "prepare" else "result",
                                                current_head=False, input_id=item["id"])
+                            if not report:
+                                report = candidate(record, "blocked", current_head=False, input_id=item["id"])
                             if not report:
                                 fail("every consumed input batch needs its own candidate before acceptance")
                             if item["stage"] != "prepare":
                                 git(Path(record["worktree_path"]), "merge-base", "--is-ancestor",
                                     report["head_commit"], "HEAD")
-                                clean_result(record, report, path)
+                                if report["kind"] == "result":
+                                    clean_result(record, report, path)
                 result = candidate(record, "result") if args.disposition == "integrated" else None
                 if not result and args.disposition != "retained":
                     fail("bounded result and preserved source evidence required before retirement")

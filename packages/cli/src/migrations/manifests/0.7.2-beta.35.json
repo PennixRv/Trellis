@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.35",
+  "description": "Complete normal reconciliation after recovered delegated blockers",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Preserve validated blocked reports from recovered preparation and business turns during normal integration. Require the latest preparation to be ready and the current business input to have a complete result; validate every historical input batch without rewriting its report.",
+  "migrations": [],
+  "notes": "No task-data, binding or candidate-format migration. Upgrade the synchronized CLI/core/adapter cohort through its owner, then use native trellis update. Historical blocked evidence is not source acceptance; unresolved current blockers, missing reports, mismatched input identities and remaining work still prevent integration."
+}

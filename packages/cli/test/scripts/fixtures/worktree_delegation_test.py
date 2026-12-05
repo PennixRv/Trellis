@@ -448,6 +448,97 @@ class Delegation(unittest.TestCase):
         self.assertEqual(accepted["closure_evidence"]["disposition"], "integrated")
         self.assertEqual(accepted["owner_acceptance"]["result_revision"], d.digest(result))
 
+    def test_recovered_blocked_batches_survive_normal_integration_and_closure(self):
+        record = self.modern_record()
+        stages = [("prepare-blocked", "prepare", "blocked"), ("prepare-ready", "prepare", "ready"),
+                  ("execute-blocked", "execute", "blocked"), ("followup-result", "followup", "result")]
+        record["inputs"] = [{"id": key, "stage": stage, "delivery": "consumed", "turn_id": key}
+                            for key, stage, _ in stages]
+        reports = {}
+        for item, (_, _, kind) in zip(record["inputs"], stages):
+            report = self.modern_report(record, item, kind)
+            reports[kind if kind != "blocked" else item["id"]] = report
+        directory = self.target / ".trellis-delegation" / record["attempt_id"]
+        path = d.runtime_path(self.root, self.child.name)
+        d.checkout_claim(record, path)
+        d.save(path, record)
+        (self.child / "writer.md").write_text("All inputs consumed; no external writer.")
+        result = reports["result"]
+        d.save(self.child / "accept.json", {
+            "version": 1, "attempt_id": record["attempt_id"],
+            "binding_revision": record["binding"]["binding_revision"],
+            "head_commit": result["head_commit"], "result_revision": d.digest(result)})
+        args = argparse.Namespace(command="delegate-reconcile", child_task=str(self.child),
+                                  recover=False, disposition="integrated", execute=False,
+                                  acceptance_ref="accept.json", reason="reviewed recovery",
+                                  approval_ref="approved", writer_evidence_ref="writer.md")
+        closed = False
+
+        def native(_record, operation, payload):
+            nonlocal closed
+            if operation == "queue":
+                return {"held": False, "items": []}
+            if operation == "timeline":
+                return {"epoch": "epoch", "entries": [
+                    {"kind": "user_message", "message_ids": [item["id"]], "turn_id": item["id"]}
+                    for item in record["inputs"]], "reset": False, "stale_cursor": False,
+                    "gap": False, "has_older": False, "has_newer": False}
+            if operation == "inspect":
+                return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [{
+                    "id": record["agent_id"], "labels": {"trellis.attempt": record["attempt_id"],
+                                                       "trellis.control": record["control_project_id"]}}]}
+            if operation == "observe":
+                return {"agent": {"id": record["agent_id"], "activeTurn": None,
+                                  "status": "closed" if closed else "idle"}}
+            if operation == "background":
+                return {"items": []}
+            self.assertEqual(operation, "close-agent")
+            closed = True
+            return {}
+
+        with patch.object(d, "get_repo_root", return_value=self.root), \
+             patch("common.task_workflow._task_dir", return_value=self.child), \
+             patch.object(d, "adapter", side_effect=native), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(d.run(args), 0)
+            self.assertFalse(closed)
+            ready_path = directory / "prepare-ready/ready.json"
+            blocked_path = directory / "prepare-blocked/blocked.json"
+            result_path = directory / "followup-result/result.json"
+            for target, invalid, error in (
+                (ready_path, {**reports["ready"], "missing": ["owner reference"]}, "latest preparation"),
+                (blocked_path, None, "every consumed input batch"),
+                (blocked_path, {**reports["prepare-blocked"], "input_ids": ["wrong"]}, "input batch"),
+                (blocked_path, {**reports["prepare-blocked"], "agent_id": "wrong"}, "identity"),
+                (result_path, None, "every consumed input batch"),
+            ):
+                original = d.read(target)
+                if invalid is None:
+                    target.unlink()
+                else:
+                    d.save(target, invalid)
+                try:
+                    with self.subTest(error=error), self.assertRaisesRegex(TaskWorkflowError, error):
+                        d.run(args)
+                finally:
+                    d.save(target, original)
+                self.assertFalse(closed)
+            result_path.unlink()
+            self.modern_report(record, record["inputs"][-1], "blocked")
+            with self.assertRaisesRegex(TaskWorkflowError, "bounded result"):
+                d.run(args)
+            (directory / "followup-result/blocked.json").unlink()
+            d.save(result_path, result)
+            args.execute = True
+            self.assertEqual(d.run(args), 0)
+        accepted = d.read(path)
+        self.assertTrue(closed)
+        self.assertEqual(accepted["closure_evidence"]["disposition"], "integrated")
+        self.assertEqual(accepted["owner_acceptance"]["result_revision"], d.digest(result))
+        self.assertTrue(accepted["native_closure"]["inputs_resolved"])
+        for key, _, kind in stages:
+            self.assertEqual(d.read(directory / key / f"{kind}.json"),
+                             reports[kind if kind != "blocked" else key])
+
     def test_new_input_is_durable_before_send_and_reuses_one_native_message_identity(self):
         record = self.modern_record()
         path = d.runtime_path(self.root, self.child.name)

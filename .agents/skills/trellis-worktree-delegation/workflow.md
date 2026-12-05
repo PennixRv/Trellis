@@ -83,6 +83,8 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 
 `delegate-reconcile --disposition integrated` 先预览，再用 `--execute --reason ... --approval-ref ... --writer-evidence-ref <当前外部 writer 证据> --acceptance-ref <准确接受文件>` 核销。所有应完成输入都须消费并有对应候选；队列、原生运行和后台 writer 必须关闭。执行核销通过原生 `kill_agent` 关闭运行态，保留未归档的历史和 checkout，不 delete。实施阶段接受前必须完成资源核销，idle 不足。
 
+已恢复的历史输入可以保留其真实 blocked，不能为了核销补写 ready 或 result。每个历史批次仍核准确身份和消费，最新准备必须 ready／missing=[]，当前业务输入必须交合格 result／remaining=[]；未恢复的当前阻断不能作为接受结果。
+
 dirty 或半成品使用 `--disposition retained` 保全实际 HEAD/status，不要求合格 result；retained 不是成果接受。owner 后续接手完成源码时，可在有效授权内以 owner-result-ref 登记 version 1、kind=owner_result 的独立结果，包含准确 attempt、binding、base、head、changed_paths、source_commits、checks 和空 remaining，再显式请求 integrated；它不冒充旧 Agent 的消费／自检证据。
 
 记录位于 ignored `.trellis/.runtime/delegation/<child>/`，冻结输入和稳定 Agent locator 也在 runtime；PRD、设计和 owner 接受证据仍在原生任务中。旧 binding/candidate 与 meta 记录保留原合同读取、核验和安全收尾，不用于新创建或猜造投递证明。完成、取消、转移、解绑、移动及重命名前收口资源；未知状态保留现场。第五阶段需要实施返工时，主控先返回有效授权的第四阶段。
