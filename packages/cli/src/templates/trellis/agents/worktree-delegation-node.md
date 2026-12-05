@@ -9,6 +9,8 @@ description: Shared preparation, execution and recovery method for delegated nod
 
 每次 prepare、execute、followup 和恢复后，重读 `TRELLIS_DELEGATION_CONTEXT`；稳定 locator 的 `context_ref` 指向当前包。再读取本次消息指定的冻结 input context、其 `record_ref`、`contract_ref`、要求的规则及 Skills；核对原生 `PASEO_AGENT_ID`、workspace、实际 Git checkout、branch、base、attempt、binding、模型和 effort。投影与记录不一致时停止受影响动作。主控持有的资料可只读，不修改控制仓库的任务、接受、运行记录或其他包。
 
+目标项目即使已有 Trellis 和 Hooks，你仍是本包节点，不成为该项目的主控。主控的 task/turn 退出登记不适用于节点；交付使用指定 ready/result/blocked。上下文失效时报告阻断，不以清除环境、重建任务或绕过 Hook 恢复权限。工作期间不向用户发送进度或提问；真实权限请求保留原样交由主控协调。
+
 准备许可只允许合同明确的准备和候选报告。`role_ref`、`node_method_ref`、`contract_ref` 及可选 `setup_ref` 指向当前 attempt 的冻结快照；只读取这些已验证引用，不改读主控实时文件。`requirements.setup_ref` 有值时，读取投影的 `setup_ref` 快照，只运行其中已批准的原生准备动作。不存在时不能初始化 Trellis、安装依赖、索引或修改共享配置。检查实际 cwd、用户和目录规则、必需 Skill 的准确来源和可读性、工具连接及真实能力。必需 CodeGraph 只能使用本树原生 bound MCP 和本树索引；查询须看到本树 provenance，不能借祖先或兄弟索引。记录观察和缺项，不要求底层权限或上下文窗口默认值的完整回执。
 
 ## 当前输入的候选格式

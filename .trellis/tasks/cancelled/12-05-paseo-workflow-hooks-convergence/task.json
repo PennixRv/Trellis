@@ -1,0 +1,146 @@
+{
+  "id": "paseo-workflow-hooks-convergence",
+  "name": "paseo-workflow-hooks-convergence",
+  "title": "Workflow and Hook role convergence",
+  "description": "Execute T1/D1 of the accepted root workflow/hooks contract; preserve controller exit protection, correct delegated actor routing and readonly help, synchronize workflow and docs, publish verified beta artifacts.",
+  "status": "cancelled",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "creator": "penn",
+  "assignee": "penn",
+  "createdAt": "2026-12-05",
+  "completedAt": null,
+  "branch": "v0.7.1",
+  "base_branch": "v0.7.1",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "task_workflow": {
+      "schema_version": 1,
+      "coverage_contract_version": 1,
+      "task_route_revision": "2",
+      "task_kind": "analysis",
+      "complexity": "complex",
+      "project_context": "existing",
+      "phase_ids": [
+        "goal_exploration_and_requirements",
+        "delivery_review_and_closeout"
+      ],
+      "current_phase_id": null,
+      "input_revision": "8",
+      "phases": {
+        "goal_exploration_and_requirements": {
+          "status": "accepted",
+          "input_revision": "2",
+          "artifact_revision": "71bff217bdfa040bae02852a7fd9838f4a8c0dd3b58e0c0e449ff7a445705fa3",
+          "artifact_refs": [
+            "prd.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "prd.md",
+          "outcome_kind": "accepted",
+          "reason": null,
+          "evidence_refs": [
+            "authorization.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "71bff217bdfa040bae02852a7fd9838f4a8c0dd3b58e0c0e449ff7a445705fa3",
+            "result_revision": "1",
+            "input_revision": "2",
+            "task_route_revision": "1",
+            "evidence_refs": [
+              "authorization.md"
+            ]
+          }
+        },
+        "delivery_review_and_closeout": {
+          "status": "accepted",
+          "input_revision": "7",
+          "artifact_revision": "a4c8314bb78820d99136939db978e17c218d5d5dbac07c576a3babf9a956ca62",
+          "artifact_refs": [
+            "closeout.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "closeout.md",
+          "outcome_kind": "cancelled",
+          "reason": null,
+          "evidence_refs": [
+            "closeout.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "a4c8314bb78820d99136939db978e17c218d5d5dbac07c576a3babf9a956ca62",
+            "result_revision": "1",
+            "input_revision": "7",
+            "task_route_revision": "2",
+            "evidence_refs": [
+              "closeout.md"
+            ]
+          }
+        }
+      },
+      "route_dependency_admission": null,
+      "implementation_authorization": null,
+      "closeout_disposition": "cancelled",
+      "skip_records": {
+        "decision_space_construction_and_merging": {
+          "reason": "Reuse accepted root decisions for this narrower component scope",
+          "evidence_refs": [
+            "authorization.md"
+          ],
+          "task_route_revision": "2",
+          "input_revision": "6",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "basis": {
+            "refs": [
+              "authorization.md"
+            ],
+            "digest": "5822d41748fcde3e4af8d901e7d6d88887b6f8cf4d364857689e3d1affec3bb4",
+            "requirements": "71bff217bdfa040bae02852a7fd9838f4a8c0dd3b58e0c0e449ff7a445705fa3"
+          }
+        },
+        "solution_design_and_convergence": {
+          "reason": "User D05/D06/D07 withdraw duplicate component-local authority; root T1 continues",
+          "evidence_refs": [
+            "closeout.md"
+          ],
+          "task_route_revision": "2",
+          "input_revision": "6",
+          "artifact_revision": "5d02c8177282447f1a5f5fd1fb919760eba629749816fb1e7955efc6981ff826"
+        },
+        "task_implementation": {
+          "reason": "User D05/D06/D07 withdraw duplicate component-local authority; root T1 continues",
+          "evidence_refs": [
+            "closeout.md"
+          ],
+          "task_route_revision": "2",
+          "input_revision": "6",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "return_record": {
+        "from": "task_implementation",
+        "to": "delivery_review_and_closeout",
+        "return_kind": "withdrawal",
+        "reason": "User D05/D06/D07 withdraw duplicate component-local authority; root T1 continues",
+        "evidence_refs": [
+          "closeout.md"
+        ],
+        "task_route_revision": "2"
+      }
+    },
+    "task_cancellation": {
+      "reason": "Duplicate local task retired; root T1 is the only current authority",
+      "evidence_refs": [
+        "closeout.md"
+      ]
+    }
+  }
+}

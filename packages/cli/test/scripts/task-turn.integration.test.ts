@@ -6,6 +6,7 @@ import path from "node:path";
 
 const templates = path.resolve(__dirname, "../../src/templates");
 const taskRef = ".trellis/tasks/planning/11-28-turn-fixture";
+const recordCommand = "python3 .trellis/scripts/task.py turn record --kind bounded_reply --scope inspection --evidence-ref fixture:inspection";
 
 describe("native Codex turn evidence", () => {
   let root: string;
@@ -131,7 +132,7 @@ describe("native Codex turn evidence", () => {
   it("keeps input rewriting idempotent for one actual call and preserves other hook input fields", () => {
     start();
     const event = { tool_use_id: "one-call", tool_input: {
-      command: "python3 -X utf8 .trellis/scripts/task.py turn show",
+      command: recordCommand.replace("python3 ", "python3 -X utf8 "),
       description: "Preserve this selector metadata",
     } };
     const first = rewrite(event.tool_input.command, event);
@@ -141,6 +142,25 @@ describe("native Codex turn evidence", () => {
     expect(rewrite(input.command, { ...event, tool_input: input, tool_use_id: "other-call" })
       .hookSpecificOutput.permissionDecision).toBe("deny");
     expect(first.hookSpecificOutput.permissionDecision).toBe("allow");
+  });
+
+  it.each(["show", "--help", "-h", "record --help", "show --help"])(
+    "keeps readonly turn %s available without native turn identity or a write ticket", (action) => {
+      const command = `python3 .trellis/scripts/task.py turn ${action}`;
+      const result = rewrite(command, { session_id: null, turn_id: null });
+      expect(result).toEqual({});
+      const executed = spawnSync("bash", ["-c", command], { cwd: root, env, encoding: "utf8" });
+      expect(executed.status, executed.stderr).toBe(0);
+      expect(fs.existsSync(path.join(root, ".trellis/.runtime/shell-tickets"))).toBe(false);
+      expect(fs.existsSync(session())).toBe(false);
+    },
+  );
+
+  it("does not turn help followed by a write into an authorized invocation", () => {
+    start();
+    const mixed = rewrite(`python3 .trellis/scripts/task.py turn record --help; ${recordCommand}`);
+    expect(mixed.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(hook("Stop").decision).toBe("block");
   });
 
   it.each(["; true", " | cat", " &", " $(true)", "\ntrue"])(
@@ -154,7 +174,7 @@ describe("native Codex turn evidence", () => {
 
   it("rejects expired tickets, conflicting identities and a delayed old turn", () => {
     start();
-    const output = rewrite("python3 .trellis/scripts/task.py turn show");
+    const output = rewrite(recordCommand);
     const command = output.hookSpecificOutput.updatedInput.command as string;
     const id = command.split(" ").at(-1);
     const ticketPath = path.join(root, `.trellis/.runtime/shell-tickets/turn-${id}.json`);
@@ -164,7 +184,7 @@ describe("native Codex turn evidence", () => {
     let result = spawnSync("bash", ["-c", command], { cwd: root, env, encoding: "utf-8" });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("expired");
-    const next = rewrite("python3 .trellis/scripts/task.py turn show").hookSpecificOutput.updatedInput.command;
+    const next = rewrite(recordCommand).hookSpecificOutput.updatedInput.command;
     result = spawnSync("bash", ["-c", next], {
       cwd: root, env: { ...env, CODEX_THREAD_ID: "other" }, encoding: "utf-8",
     });
@@ -191,7 +211,7 @@ describe("native Codex turn evidence", () => {
     expect(result.stderr).toContain("revision changed");
     expect(record("--kind task_complete --evidence-ref fixture:local-pass").status).toBe(1);
     taskOk("phase", "artifact", taskRef, "--expected-route-revision", "1", "--artifact-ref", "prd.md");
-    const bound = rewrite("python3 .trellis/scripts/task.py turn show").hookSpecificOutput.updatedInput.command;
+    const bound = rewrite(recordCommand).hookSpecificOutput.updatedInput.command;
     fs.appendFileSync(path.join(root, taskRef, "prd.md"), "Changed actual artifact\n");
     const staleArtifact = spawnSync("bash", ["-c", bound], { cwd: root, env, encoding: "utf-8" });
     expect(staleArtifact.status).toBe(1);
@@ -329,7 +349,7 @@ describe("native Codex turn evidence", () => {
     start();
     hook("Interrupt");
     expect(hook("Stop").continue).toBe(false);
-    expect(rewrite("python3 .trellis/scripts/task.py turn show").hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(rewrite(recordCommand).hookSpecificOutput.permissionDecision).toBe("deny");
     fs.writeFileSync(session(), "broken");
     const failed = hook("Stop");
     expect(failed.continue).toBe(false);

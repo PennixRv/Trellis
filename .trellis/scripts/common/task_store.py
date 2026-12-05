@@ -238,8 +238,8 @@ def _default_prd_content(title: str, description: str | None = None) -> str:
 ## Notes
 
 - Keep `prd.md` focused on requirements, constraints, and acceptance criteria.
-- Lightweight tasks can remain PRD-only.
-- For complex tasks, add `design.md` for technical design and `implement.md` for execution planning before `task.py start`.
+- Select the applicable native phase route; keep artifacts proportional to the task.
+- Follow the current phase and its actual artifact references; files alone do not establish acceptance or implementation authority.
 """
 
 
@@ -627,8 +627,8 @@ def cmd_create(args: argparse.Namespace) -> int:
     print("", file=sys.stderr)
     print(colored("Next steps:", Colors.BLUE), file=sys.stderr)
     print("  - Fill prd.md with requirements and acceptance criteria", file=sys.stderr)
-    print("  - Lightweight task: PRD-only is valid", file=sys.stderr)
-    print("  - Complex task: add design.md and implement.md before task.py start", file=sys.stderr)
+    print("  - Select the applicable native phase route; keep artifacts proportional to the task", file=sys.stderr)
+    print("  - Follow actual phase artifacts and obtain implementation authorization before starting work", file=sys.stderr)
     print("  - Add optional spec/research context with task.py add-context when needed", file=sys.stderr)
     print("  - Use /trellis:continue or phase context to decide the next step", file=sys.stderr)
     print("", file=sys.stderr)

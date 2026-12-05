@@ -604,6 +604,9 @@ def _bind_omissions(task_dir: Path, state: dict) -> None:
 
 
 def _require_current_omissions(task_dir: Path, state: dict) -> None:
+    # Withdrawal retires implementation authority; its safe closeout is not an implementation omission.
+    if _is_withdrawal_route(state):
+        return
     skipped = state.get("skip_records", {}).get(PHASE_IDS[2], {})
     if "contract_ref" in skipped and _artifact_digest(task_dir, [skipped["contract_ref"]]) != skipped.get("contract_revision"):
         raise TaskWorkflowError("TASK_PHASE_STALE_OMISSION", "the contract bound to design omission changed")

@@ -10,6 +10,14 @@ state machines. Keep all templates registered in `trellis/index.ts` and their
 owns public SDK transport, not task authority. Runtime fixtures are not
 live-provider evidence.
 
+The node actor is independent of whether its target owns Trellis assets.
+Workflow injection, controller turn guarding and shell identity tickets must
+reuse `node_context` validation, including stable locator resolution and current
+parent authority. Do not infer authority from environment presence or reinterpret
+invalid delegated context as a target-project controller. Nodes return package
+candidates, never controller turn-exit records. See the native turn contract in
+`commands-task-continuity.md` and the delegated-hooks integration regression.
+
 ## Approval, target and input contracts
 
 New bindings use format 3. The parent must have a current accepted implementation

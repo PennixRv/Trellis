@@ -2983,6 +2983,41 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     ).toBe(TASK);
   });
 
+  it.each([false, true])("closes a complex withdrawal without implementation omission approval (implementation=%s)", (implementation) => {
+    const contract = "# Fixture\n\n## Acceptance Criteria\n\n- [ ] A1: Authorized source.\n\n"
+      + "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | Existing path | prd.md |\n\n"
+      + "## 验收覆盖\n\n| 接受条件 | 工作包 | Owner | 验证入口 | 交付证据 | 停止条件 |\n"
+      + "| --- | --- | --- | --- | --- | --- |\n| A1 | Source | Owner | Fixture | result | Missing authority |\n";
+    fs.writeFileSync(path.join(taskDirectory(root), "prd.md"), contract);
+    runOk(root, "phase", "init", TASK, "--task-kind", "combined",
+      "--complexity", "complex", "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        SOLUTION_DESIGN_AND_CONVERGENCE, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
+    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+    if (implementation) {
+      accept(root, DECISION_SPACE_CONSTRUCTION_AND_MERGING, "decision_space");
+      accept(root, SOLUTION_DESIGN_AND_CONVERGENCE, "implementation_contract");
+      runOk(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
+        "--contract-ref", "prd.md", "--approval-ref", "user:fixture-approved");
+    }
+    fs.writeFileSync(path.join(taskDirectory(root), "withdrawal.md"),
+      "# User withdrew duplicate control\n\n## 验收覆盖\n\n"
+      + "| 接受条件 | 结论 | 证据 |\n| --- | --- | --- |\n| A1 | Withdrawn; source retained, no agent resources | withdrawal.md |\n");
+    runOk(root, "phase", "route", TASK, "--expected-route-revision", "1",
+      "--task-kind", "analysis", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--return-kind", "withdrawal",
+      "--reason", "User withdrew this control task", "--evidence-ref", "withdrawal.md");
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "cancelled",
+      ["--closeout-disposition", "cancelled"], "withdrawal.md");
+    runOk(root, "cancel", TASK, "--reason", "User withdrew this control task",
+      "--evidence-ref", "withdrawal.md");
+    const data = JSON.parse(fs.readFileSync(path.join(taskDirectory(root), "task.json"), "utf8"));
+    expect(data.status).toBe("cancelled");
+    expect(data.meta.task_workflow.implementation_authorization).toBeNull();
+    expect(data.meta.task_workflow.phases.goal_exploration_and_requirements.status).toBe("accepted");
+  });
+
   it("routes withdrawal from Goal Exploration and Requirements Confirmation Phase through cancellation review", () => {
     runOk(
       root,

@@ -153,7 +153,13 @@ python3 .trellis/scripts/task.py turn record --kind bounded_reply \
   --scope inspection --evidence-ref research.md
 ```
 
-Run one direct Python command from the project root. Python's `-X utf8` is
+Readonly `show`, `turn --help` and `turn record --help` need no write ticket
+or live turn identity. They never establish exit evidence or emit an allow
+decision; native tool permissions stay on their ordinary path. The shell bridge
+still refuses compound/expanding invocations rather than interpreting shell
+syntax; do not broaden a readonly match into a ticket for a later write.
+
+For a write, run one direct Python command from the project root. Python's `-X utf8` is
 supported; shell expansion, pipelines, backgrounding and nested scripts are
 not. PreToolUse on the existing shell bridge injects an exact
 `--invocation-ticket` through native `updatedInput.command`. The CLI consumes
@@ -165,6 +171,16 @@ only for the validated ticket rewrite, preserving every other tool argument.
 Native approval and sandbox restrictions must remain independently effective,
 as verified by real-host denial tests before release. Unticketed
 `show` can report absent identity; it cannot grant exit evidence.
+
+Controller-only turn hooks must route Paseo nodes through the existing
+`worktree_delegation.node_context` validator before any turn/session write.
+Native subagent events remain excluded by their host identity. Stable locators
+resolve `context_ref`; they do not carry all execution fields themselves.
+Initialized targets do not become control roots. Invalid/stale delegated
+context produces a blocker without falling back to ordinary controller work.
+The shell bridge issues no controller identity/turn ticket to delegated nodes.
+Verify the actual shipped Hooks in an initialized target as well as synthetic
+hook inputs; a trusted inventory alone is not execution evidence.
 
 Exit kinds are `bounded_reply`, `task_complete`, `waiting_authorization`,
 `waiting_input`, `external_block` and `user_stop`. Bounded replies require an

@@ -188,8 +188,10 @@ describe("trellis template constants", () => {
     );
     expect(stepSection("3.1")).toContain("解决必要的用户决定");
     expect(stepSection("4.1")).toContain(
-      "只有明确授权委派 Git worktree 写入时才使用 Paseo",
+      "只有明确授权委派实施包时才使用 Paseo",
     );
+    expect(stepSection("4.1")).toContain("checkout／submodule（directory）");
+    expect(stepSection("4.1")).toContain("独立 worktree");
     expect(stepSection("5.2")).toContain("正式会话交接仍是独立操作");
   });
 

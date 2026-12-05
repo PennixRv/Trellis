@@ -264,6 +264,23 @@ def main() -> int:
         hook_input = {}
 
     command, response = _pending_shell_command(hook_input)
+    if os.environ.get("TRELLIS_DELEGATION_CONTEXT"):
+        # Nodes never receive controller session/turn tickets, even in an initialized target.
+        if not _extract_task_subcommands(command) and not re.search(r"\btask\.py[\"']?\s+turn\b", command):
+            return 0
+        try:
+            root = Path(__file__).resolve().parents[2]
+            _load_active_task_resolver(root)
+            from common.worktree_delegation import node_context  # type: ignore[import-not-found]
+
+            os.chdir(str(hook_input.get("cwd") or os.getcwd()))
+            node_context()
+        except Exception:
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": "Delegated node blocked: invalid/stale context; report to controller.",
+            }}, ensure_ascii=False))
+        return 0
     platform_name = _host_platform_name()
     if platform_name == "codex" and re.match(
         r"""^\s*(?:["']?[^ \t"']*/)?python(?:3)?["']?\s+(?:-X\s+utf8\s+)?(?:"[^"]*task\.py"|'[^']*task\.py'|[^ \t]+task\.py)\s+turn\b""",
@@ -278,6 +295,8 @@ def main() -> int:
         try:
             from common.task_turn import ticket_input  # type: ignore[import-not-found]
             updated = ticket_input(root, hook_input)
+            if updated is None:
+                return 0
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "allow",
                 "updatedInput": updated,

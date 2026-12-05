@@ -20,12 +20,19 @@ def main() -> int:
             raise ValueError("invalid hook envelope")
         if event.get("agent_id") is not None:
             return 0
-        root = Path(str(event.get("cwd", os.getcwd()))).resolve()
+        cwd = Path(str(event.get("cwd", os.getcwd()))).resolve()
+        root = Path(__file__).resolve().parents[2] if os.environ.get("TRELLIS_DELEGATION_CONTEXT") else cwd
         while not (root / ".trellis").is_dir():
             if root == root.parent:
                 return 0
             root = root.parent
         sys.path.insert(0, str(root / ".trellis/scripts"))
+        if os.environ.get("TRELLIS_DELEGATION_CONTEXT"):
+            from common.worktree_delegation import node_context  # type: ignore[import-not-found]
+
+            os.chdir(cwd)
+            node_context()
+            return 0
         from common.task_turn import begin, interrupt, observe, question_started, stop  # type: ignore[import-not-found]
 
         name = event.get("hook_event_name")

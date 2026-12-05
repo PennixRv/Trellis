@@ -186,7 +186,7 @@ def _invocation(root: Path, command: str) -> tuple[list[str], str | None, list[s
         raise TurnError("TASK_TURN_WITHHELD: use Python directly")
     index = 3 if tokens[1:3] == ["-X", "utf8"] else 1
     if (len(tokens) <= index + 2 or (root / tokens[index]).resolve() != (root / ".trellis/scripts/task.py").resolve()
-            or tokens[index + 1] != "turn" or tokens[index + 2] not in {"show", "record"}):
+            or tokens[index + 1] != "turn" or tokens[index + 2] not in {"show", "record", "--help", "-h"}):
         raise TurnError("TASK_TURN_WITHHELD: not a native turn invocation")
     argv = tokens[index + 2:]
     ticket = None
@@ -223,13 +223,17 @@ def _expire_tickets(root: Path) -> None:
             path.unlink()
 
 
-def ticket_input(root: Path, event: dict) -> dict:
-    key, session, turn_id = _identity(event)
+def ticket_input(root: Path, event: dict) -> dict | None:
     tool_input = event.get("tool_input")
     if not isinstance(tool_input, dict):
         raise TurnError("TASK_TURN_WITHHELD: invalid Bash input")
     command = _text(tool_input.get("command"), "Bash command", 16384)
     argv, existing, prefix = _invocation(root, command)
+    if not existing and (argv == ["show"] or argv in [
+            ["--help"], ["-h"], ["record", "--help"], ["record", "-h"],
+            ["show", "--help"], ["show", "-h"]]):
+        return None
+    key, session, turn_id = _identity(event)
     call_id = _text(event.get("tool_use_id"), "tool_use_id")
     cwd = Path(_text(event.get("cwd"), "cwd", 4096)).resolve()
     if cwd != root.resolve():

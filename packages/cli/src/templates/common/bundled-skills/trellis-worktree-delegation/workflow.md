@@ -2,6 +2,10 @@
 
 在父任务已授权的实施阶段委派完整工作包。使用项目原生 `task.py delegate-* --help` 核对参数；不手改 record、映射、输入或许可。Paseo 拥有原生 Agent、workspace、队列和 turn；Trellis 拥有批准包、目标、Git 校验和成果接受。一个 controller task 是控制权威，节点不创建第二套阶段状态。
 
+父任务、子任务及其 PRD／设置／接受记录都位于控制主项目的 `.trellis/tasks/`，由该控制根的 Task CLI 管理；target_repo 只绑定源码位置。组件 owner 负责目标源码和测试，不因此另建组件本地任务。目标可以没有 Trellis，不以初始化 submodule 或写入目标项目治理资产作为委派前置。
+
+目标项目已有 Trellis 时仍按节点职责执行，不重跑目标主控阶段或登记其回合退出。主控的 Hook 退出保护与节点候选报告分别治理不同对象；有效委派上下文负责分流，失效时保全并报告，不回退成普通主控。节点不向用户逐步汇报；准备、队列、结果及真实权限阻断仍通过原生回执和指定候选交回，主控负责对外沟通。
+
 ## 先批准工作包，再绑定目标
 
 读取 adapter 的 capability，固定实际支持的 Codex model、effort 和 `full-access` mode。sandbox、approval、reviewer、context 保留 `native_default`。固定角色为 `.trellis/agents/delegated-worktree-primary-agent.md`，节点方法为 `.trellis/agents/worktree-delegation-node.md`。可选 adapter 需要 Node >=22.16.0 和原生 SQLite 能力，基础 Trellis 不因此增加依赖。已安装 Lifecycle 时，写入准入使用 `pennix config paseo --json` 的唯一配置 home；不匹配或配置不可读时走 owner 原生修复，不绕过政策。

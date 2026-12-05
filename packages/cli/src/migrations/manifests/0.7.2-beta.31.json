@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.31",
+  "description": "Delegated Hook actor routing and coherent controller workflow",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Validate delegated node context before controller turn/session handling and resolve stable locators through the native validator. Keep readonly turn help/show on ordinary tool permissions without write tickets. Correct target-mode acceptance and proportional task guidance; close complex withdrawal routes without implementation omission approval. Add bilingual beta delegation guidance with centralized parent/child control.",
+  "migrations": [],
+  "notes": "No persisted delegation-format or task-data migration. Update project assets through the native preview/conflict-review route; do not initialize source submodules for delegation."
+}
