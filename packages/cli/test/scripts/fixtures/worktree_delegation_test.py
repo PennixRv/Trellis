@@ -324,6 +324,7 @@ class Delegation(unittest.TestCase):
 
     def test_owner_takeover_accepts_preserved_source_without_inventing_agent_delivery(self):
         record = self.modern_record()
+        self.git("tag", "main")
         record.update(status="retired", quarantined=True, closure_evidence={"disposition": "retained",
             "native_closure": {"observation": {"agent": {"status": "closed", "activeTurn": None}},
                                "queue": {"items": []}, "background": {"items": []}, "inputs_resolved": True}})
@@ -355,6 +356,97 @@ class Delegation(unittest.TestCase):
         self.assertEqual(accepted["owner_acceptance"]["head_commit"], head)
         self.assertNotIn("turn_id", accepted["owner_acceptance"])
         self.assertEqual(accepted["closure_evidence"]["disposition"], "integrated")
+
+    def test_legacy_integration_uses_branch_not_a_same_named_tag(self):
+        record = self.record()
+        tree = Path(record["worktree_path"])
+        (tree / "source.py").write_text("value = 2\n")
+        self.git("add", "source.py", cwd=tree)
+        self.git("-c", "commit.gpgsign=false", "commit", "-m", "candidate", cwd=tree)
+        report = self.report(record)
+        report.update(changed_paths=["source.py"], source_commits=[report["head_commit"]])
+        d.save(tree / ".trellis-delegation" / record["attempt_id"] / "result.json", report)
+        self.git("tag", "main", report["head_commit"])
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+        args = argparse.Namespace(command="delegate-reconcile", child_task=str(self.child),
+                                  recover=False, disposition="integrated", execute=False)
+        observation = {"agent": {"id": "agent", "activeTurn": None, "status": "idle"}}
+        with patch.object(d, "get_repo_root", return_value=self.root), \
+             patch("common.task_workflow._task_dir", return_value=self.child), \
+             patch.object(d, "adapter", return_value=observation), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(TaskWorkflowError, "merge-base"):
+                d.run(args)
+            self.git("update-ref", "refs/heads/main", report["head_commit"])
+            self.git("tag", "-f", "main", record["binding"]["base_commit"])
+            self.assertEqual(d.run(args), 0)
+            self.git("update-ref", "-d", "refs/heads/main")
+            with self.assertRaises(TaskWorkflowError):
+                d.run(args)
+
+    def test_integration_ref_preserves_qualified_legacy_branches(self):
+        legacy = d.freeze(self.root, self.child, self.target, "node-branch", "refs/heads/main",
+                          "settings.json", "requirements.json")
+        self.assertNotIn("integration_ref", legacy["binding"])
+        self.assertEqual(contract.integration_branch_ref(legacy["binding"]), "refs/heads/main")
+        modern = self.modern_record()["binding"]
+        self.assertEqual(contract.integration_branch_ref(modern), "refs/heads/main")
+
+    def test_modern_integration_qualifies_both_preclose_and_postclose_ancestry(self):
+        record = self.modern_record()
+        self.git("tag", "main")
+        (self.target / "source.py").write_text("value = 2\n")
+        self.git("add", "source.py")
+        self.git("-c", "commit.gpgsign=false", "commit", "-m", "candidate")
+        item = {"id": "execute", "stage": "execute", "delivery": "consumed", "turn_id": "turn"}
+        record["inputs"] = [item]
+        result = self.modern_report(record, item, "result")
+        result.update(changed_paths=["source.py"], source_commits=[result["head_commit"]])
+        d.save(self.target / ".trellis-delegation" / record["attempt_id"] / "execute/result.json", result)
+        path = d.runtime_path(self.root, self.child.name)
+        d.checkout_claim(record, path)
+        d.save(path, record)
+        acceptance = {"version": 1, "attempt_id": record["attempt_id"],
+                      "binding_revision": record["binding"]["binding_revision"],
+                      "head_commit": result["head_commit"], "result_revision": d.digest(result)}
+        d.save(self.child / "accept.json", acceptance)
+        (self.child / "writer.md").write_text("No external writer.")
+        args = argparse.Namespace(command="delegate-reconcile", child_task=str(self.child),
+                                  recover=False, disposition="integrated", execute=True,
+                                  acceptance_ref="accept.json", reason="reviewed",
+                                  approval_ref="approved", writer_evidence_ref="writer.md")
+        closed = False
+        delivery = self.native_delivery(record)
+
+        def native(_record, operation, payload):
+            nonlocal closed
+            if operation in {"queue", "timeline"}:
+                return delivery(_record, operation, payload)
+            if operation == "inspect":
+                return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [{
+                    "id": record["agent_id"], "labels": {"trellis.attempt": record["attempt_id"],
+                                                       "trellis.control": record["control_project_id"]}}]}
+            if operation == "observe":
+                return {"agent": {"id": record["agent_id"], "activeTurn": None,
+                                  "status": "closed" if closed else "idle"}}
+            if operation == "close-agent":
+                closed = True
+                return {}
+            if operation == "background":
+                return {"items": []}
+            raise AssertionError(operation)
+
+        with patch.object(d, "get_repo_root", return_value=self.root), \
+             patch("common.task_workflow._task_dir", return_value=self.child), \
+             patch.object(d, "adapter", side_effect=native), \
+             patch.object(d, "git", wraps=d.git) as checked, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(d.run(args), 0)
+        ancestry = [call.args[-1] for call in checked.call_args_list if "merge-base" in call.args]
+        self.assertEqual(ancestry, ["HEAD", "refs/heads/main", "refs/heads/main"])
+        accepted = d.read(path)
+        self.assertTrue(closed)
+        self.assertEqual(accepted["closure_evidence"]["disposition"], "integrated")
+        self.assertEqual(accepted["owner_acceptance"]["result_revision"], d.digest(result))
 
     def test_new_input_is_durable_before_send_and_reuses_one_native_message_identity(self):
         record = self.modern_record()

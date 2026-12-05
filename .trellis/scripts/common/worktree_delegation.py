@@ -589,7 +589,8 @@ def run(args):
                 if args.disposition == "integrated":
                     if result is None:
                         fail("integrated closure requires a result")
-                    git(Path(b["target_locator"]), "merge-base", "--is-ancestor", result["head_commit"], b["integration_branch"])
+                    git(Path(b["target_locator"]), "merge-base", "--is-ancestor", result["head_commit"],
+                        contract.integration_branch_ref(b))
                 tree = assert_worktree(record) if args.disposition == "integrated" else Path(record["worktree_path"])
                 if args.disposition == "retained" and tree.exists() and identity(tree)["common_dir"] != record["target_identity"]["common_dir"]:
                     fail("retained checkout belongs to a different Git repository; preserve the native mapping")
@@ -626,7 +627,7 @@ def run(args):
                             fail("source candidate changed during native closure; preserve its claim for owner review")
                         clean_result(record, result, path)
                         git(Path(b["target_locator"]), "merge-base", "--is-ancestor",
-                            result["head_commit"], b["integration_branch"])
+                            result["head_commit"], contract.integration_branch_ref(b))
                     if owner_acceptance is not None:
                         record["owner_acceptance"] = owner_acceptance
                     checkout_claim(record, path, release=True)

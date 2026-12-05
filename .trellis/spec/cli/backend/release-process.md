@@ -170,11 +170,17 @@ Any `FAIL` line means the referenced commit is not reachable from a fetched remo
 ### Contract: the pre-release sweep MUST exclude `.trellis/`
 
 The pre-release `git add` in `release.js` (the `chore: pre-release updates`
-commit) **must** exclude `.trellis/` from its pathspec, alongside `docs-site`:
+commit) **must** exclude `.trellis/` and `.trellis-delegation/` from its
+pathspec, alongside `docs-site`:
 
 ```js
-run("git add -A -- ':!docs-site' ':!.trellis'");
+run("git add -A -- . ':!docs-site' ':(exclude,glob).trellis/**' ':(exclude,glob).trellis-delegation/**'");
 ```
+
+Delegation reports remain local evidence even after runtime closure; do not
+delete them to make a release clean. The pre-staged exclusion guard runs from
+the repository root, not `packages/cli`, and rejects all three excluded trees.
+Commit approved source/template changes separately before running the release.
 
 `.trellis/tasks/` is not gitignored, so a blanket `git add -A` sweeps in any
 dirty in-progress task dirs, workspace journal drafts, and runtime artifacts

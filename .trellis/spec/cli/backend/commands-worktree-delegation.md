@@ -63,12 +63,26 @@ approved same-checkout package with matching runtime/role configuration and a
 stable locator. Never change launchEnv to retrofit old agents, revive old
 authorization, or reuse a quarantined agent.
 
+Integration ancestry checks use the frozen `integration_ref`, including the
+post-closure check and owner takeover. Legacy bindings qualify their explicit
+branch as `refs/heads/<branch>`; a same-named tag is never an integration target.
+Missing branches and unmerged candidates remain failures.
+
 Retained source is not accepted source. Normal acceptance pins the current
 result revision and verifies every input batch and source commit. Owner takeover
 uses an independent owner result after preservation, without inventing Agent
 delivery. Check per-commit scope, net diff and dirty files; approved dependencies
 in other repositories confer no Git-history exemption. Implementation phase
 acceptance must wait for delegated resource closure.
+
+`validate_report_files(tree, records, names)` is the shared read-only check for
+exact mapped report paths and identities. `source_clean` supplies its current
+record and closed history; root consumers may supply their precisely filtered
+file set without changing existing task-evidence exclusions. Mapping is not
+input consumption or source acceptance: consumers still verify native closure,
+the accepted result revision, and applicable delivery evidence. Closed retained
+reports can remain beside later accepted work, but retention alone never
+satisfies a package dependency.
 
 ## Locking and compatibility
 

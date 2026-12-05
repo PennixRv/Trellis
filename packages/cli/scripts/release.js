@@ -64,14 +64,17 @@ function hasGitDiff() {
 
 function assertNoExcludedStagedChanges() {
   try {
-    execSync("git diff --cached --quiet HEAD -- .trellis docs-site", {
-      cwd: CLI_DIR,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    execSync(
+      "git diff --cached --quiet HEAD -- .trellis .trellis-delegation docs-site",
+      {
+        cwd: path.resolve(CLI_DIR, "../.."),
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
   } catch (error) {
     if (error.status === 1) {
       fail(
-        "Refusing to release with staged .trellis/ or docs-site/ changes; unstage them first.",
+        "Refusing to release with staged .trellis/, .trellis-delegation/ or docs-site/ changes; commit approved source separately and keep runtime reports unstaged.",
       );
     }
     throw error;
@@ -181,20 +184,25 @@ function main() {
   run("pnpm build");
   run("pnpm test");
 
-  // Exclude .trellis/ from the pre-release sweep: dirty task/workspace files
+  // Exclude task/workspace and delegation records from the pre-release sweep:
   // (parallel in-progress work, runtime artifacts) must never be swept into
   // "chore: pre-release updates" (#303). Staging .trellis/ only ever goes
   // through safe_commit.py's precise allowlist, never a blanket `git add -A`.
-  run("git add -A -- . ':!docs-site' ':(exclude,glob).trellis/**'", {
-    cwd: path.resolve(CLI_DIR, "../.."),
-  });
+  run(
+    "git add -A -- . ':!docs-site' ':(exclude,glob).trellis/**' ':(exclude,glob).trellis-delegation/**'",
+    {
+      cwd: path.resolve(CLI_DIR, "../.."),
+    },
+  );
   if (hasGitDiff()) {
     run("git commit -m 'chore: pre-release updates'");
   }
 
   const version = output(`node scripts/bump-versions.js ${type}`);
   run("node scripts/release-preflight.js check-versions");
-  run("git add package.json ../core/package.json ../paseo-adapter/package.json");
+  run(
+    "git add package.json ../core/package.json ../paseo-adapter/package.json",
+  );
   run(`git commit -m "${version}"`);
   run(`git tag "v${version}"`);
   // Fully qualify the target: release branches can share a name with a stable tag.

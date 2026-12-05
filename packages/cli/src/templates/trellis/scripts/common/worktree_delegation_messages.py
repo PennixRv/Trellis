@@ -358,8 +358,9 @@ def owner_takeover(record: dict, path: Path, child_dir: Path, args, *, rpc=None)
         if git(Path(record["worktree_path"]), "rev-parse", "HEAD") != source.get("head_commit"):
             fail("owner source result does not identify the current checkout HEAD")
         clean_result(record, source, path)
-        git(Path(record["binding"]["target_locator"]), "merge-base", "--is-ancestor",
-            source["head_commit"], record["binding"]["integration_branch"])
+        binding = record["binding"]
+        git(Path(binding["target_locator"]), "merge-base", "--is-ancestor",
+            source["head_commit"], contract.integration_branch_ref(binding))
         if not args.execute:
             return {"status": "ready", "owner_result": source}
         if not args.reason or not args.approval_ref or not args.writer_evidence_ref:

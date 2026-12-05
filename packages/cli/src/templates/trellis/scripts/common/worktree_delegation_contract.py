@@ -71,6 +71,11 @@ def git_paths(root: Path, command: str, *args: str) -> list[str]:
     return [name for name in git(root, command, "-z", *args, raw=True).split("\0") if name]
 
 
+def integration_branch_ref(binding: dict) -> str:
+    ref = binding.get("integration_ref") or binding["integration_branch"]
+    return ref if ref.startswith("refs/heads/") else f"refs/heads/{ref}"
+
+
 def identity(root: Path) -> dict:
     root = root.resolve(strict=True)
     if Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root:
@@ -376,8 +381,13 @@ def source_clean(record: dict, path: Path | None = None):
                     and historical.get("worktree_path") == str(tree)
                     and historical.get("closure_evidence")):
                 known.append(historical)
+    validate_report_files(tree, known, git_paths(tree, "ls-files", "--others", "--exclude-standard"))
+
+
+def validate_report_files(tree: Path, records: list[dict], names: list[str]) -> None:
+    """Validate exact report mappings without asserting delivery or source acceptance."""
     reports = {}
-    for owner in known:
+    for owner in records:
         attempt = owner.get("attempt_id")
         if not attempt:
             continue
@@ -388,7 +398,7 @@ def source_clean(record: dict, path: Path | None = None):
                 directory /= item["id"]
             for kind in ("ready", "result", "blocked"):
                 reports[(directory / f"{kind}.json").as_posix()] = (owner, item, kind)
-    for name in git_paths(tree, "ls-files", "--others", "--exclude-standard"):
+    for name in names:
         if name not in reports:
             fail("source worktree has unpreserved untracked files")
         owner, item, kind = reports[name]

@@ -9,6 +9,7 @@ const PRE_RELEASE_ADD_PATHS = [
   ".",
   ":!docs-site",
   ":(exclude,glob).trellis/**",
+  ":(exclude,glob).trellis-delegation/**",
 ];
 
 function git(cwd: string, ...args: string[]): string {
@@ -31,14 +32,20 @@ describe("release pre-commit staging", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  it("does not stage Trellis task artifacts", () => {
+  it("does not stage Trellis task or delegation artifacts", () => {
     fs.writeFileSync(path.join(tmp, "README.md"), "release change\n");
     const taskDir = path.join(tmp, ".trellis", "tasks", "active-task");
     fs.mkdirSync(taskDir, { recursive: true });
     fs.writeFileSync(path.join(taskDir, "prd.md"), "active task\n");
+    const reportDir = path.join(tmp, ".trellis-delegation", "attempt");
+    fs.mkdirSync(reportDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(reportDir, "result.json"),
+      '{"private":"report"}\n',
+    );
 
     expect(fs.readFileSync(RELEASE_SCRIPT, "utf-8")).toContain(
-      "git add -A -- . ':!docs-site' ':(exclude,glob).trellis/**'",
+      "git add -A -- . ':!docs-site' ':(exclude,glob).trellis/**' ':(exclude,glob).trellis-delegation/**'",
     );
     git(tmp, "add", "-A", "--", ...PRE_RELEASE_ADD_PATHS);
 
@@ -68,33 +75,45 @@ describe("release pre-commit staging", () => {
     );
   });
 
-  it("refuses pre-staged excluded changes instead of committing them with the release", () => {
-    git(tmp, "config", "user.email", "test@example.com");
-    git(tmp, "config", "user.name", "test");
-    fs.mkdirSync(path.join(tmp, ".trellis"), { recursive: true });
-    fs.writeFileSync(path.join(tmp, "README.md"), "base\n");
-    fs.writeFileSync(path.join(tmp, ".trellis", "task.md"), "base\n");
-    git(tmp, "add", ".");
-    git(tmp, "commit", "-qm", "base");
-    fs.writeFileSync(path.join(tmp, ".trellis", "task.md"), "staged task\n");
-    git(tmp, "add", ".trellis/task.md");
+  it.each([
+    ".trellis/task.md",
+    ".trellis-delegation/attempt/result.json",
+    "docs-site/page.md",
+  ])(
+    "refuses pre-staged %s instead of committing it with the release",
+    (excluded) => {
+      git(tmp, "config", "user.email", "test@example.com");
+      git(tmp, "config", "user.name", "test");
+      fs.mkdirSync(path.dirname(path.join(tmp, excluded)), { recursive: true });
+      fs.writeFileSync(path.join(tmp, "README.md"), "base\n");
+      fs.writeFileSync(path.join(tmp, excluded), "base\n");
+      git(tmp, "add", ".");
+      git(tmp, "commit", "-qm", "base");
+      fs.writeFileSync(path.join(tmp, excluded), "staged record\n");
+      git(tmp, "add", excluded);
 
-    const result = spawnSync(
-      "git",
-      ["diff", "--cached", "--quiet", "HEAD", "--", ".trellis", "docs-site"],
-      { cwd: tmp, encoding: "utf-8" },
-    );
-    const release = fs.readFileSync(RELEASE_SCRIPT, "utf-8");
+      const release = fs.readFileSync(RELEASE_SCRIPT, "utf-8");
+      const guard = release.match(
+        /function assertNoExcludedStagedChanges\(\) \{([\s\S]*?)\n\}/,
+      )?.[1];
+      if (!guard) throw new Error("release staging guard is missing");
+      const command = guard.match(/execSync\(\s*"([^"]+)"/)?.[1];
+      if (!command) throw new Error("release staging command is missing");
+      const result = spawnSync("git", command.split(" ").slice(1), {
+        cwd: tmp,
+        encoding: "utf-8",
+      });
 
-    expect(result.status).toBe(1);
-    expect(release).toContain("function assertNoExcludedStagedChanges()");
-    expect(release).toContain(
-      "Refusing to release with staged .trellis/ or docs-site/ changes; unstage them first.",
-    );
-    expect(release.indexOf("assertNoExcludedStagedChanges();")).toBeLessThan(
-      release.indexOf("git add -A -- . ':!docs-site'"),
-    );
-  });
+      expect(result.status).toBe(1);
+      expect(guard).toContain('cwd: path.resolve(CLI_DIR, "../..")');
+      expect(release).toContain(
+        "Refusing to release with staged .trellis/, .trellis-delegation/ or docs-site/ changes; commit approved source separately and keep runtime reports unstaged.",
+      );
+      expect(release.indexOf("assertNoExcludedStagedChanges();")).toBeLessThan(
+        release.indexOf("git add -A -- . ':!docs-site'"),
+      );
+    },
+  );
 
   it("requires a manifest for the computed target version before releasing", () => {
     const release = fs.readFileSync(RELEASE_SCRIPT, "utf-8");
@@ -124,7 +143,14 @@ describe("release pre-commit staging", () => {
     git(tmp, "branch", "-m", "v0.7.1");
     git(tmp, "tag", "v0.7.1");
     git(tmp, "remote", "add", "origin", remote);
-    git(tmp, "push", "-q", "origin", "HEAD:refs/heads/v0.7.1", "refs/tags/v0.7.1");
+    git(
+      tmp,
+      "push",
+      "-q",
+      "origin",
+      "HEAD:refs/heads/v0.7.1",
+      "refs/tags/v0.7.1",
+    );
     fs.writeFileSync(path.join(tmp, "README.md"), "release\n");
     git(tmp, "commit", "-qam", "release");
     git(tmp, "tag", "v0.7.1-beta.6");
@@ -148,7 +174,11 @@ describe("release pre-commit staging", () => {
     const result = spawnSync(executable, args, { cwd: tmp, encoding: "utf-8" });
     expect(result.status, result.stderr).toBe(0);
     const head = git(tmp, "rev-parse", "HEAD");
-    expect(git(tmp, "--git-dir", remote, "rev-parse", "refs/heads/v0.7.1")).toBe(head);
-    expect(git(tmp, "--git-dir", remote, "rev-parse", "refs/tags/v0.7.1-beta.6")).toBe(head);
+    expect(
+      git(tmp, "--git-dir", remote, "rev-parse", "refs/heads/v0.7.1"),
+    ).toBe(head);
+    expect(
+      git(tmp, "--git-dir", remote, "rev-parse", "refs/tags/v0.7.1-beta.6"),
+    ).toBe(head);
   });
 });
