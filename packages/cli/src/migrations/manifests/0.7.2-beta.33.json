@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.33",
+  "description": "Verify reviewed report content and exact delegated source integration",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Bind Teamwork review and historical reads to exact report content, resolve frozen batch project identity, preserve streamed UTF-8 and report semantic failures. Qualify delegation integration branches, share exact report mapping validation and protect local delegation reports during release staging.",
+  "migrations": [],
+  "notes": "No task-data or delegation-format migration. Upgrade the synchronized CLI/core/adapter cohort through its owner, then use native trellis update for corrected project scripts. Retained attempts remain unaccepted; use current approved bindings for resumed implementation."
+}
