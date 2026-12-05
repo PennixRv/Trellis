@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.34",
+  "description": "Recover delegated preparation through controlled clarification inputs",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Expose preparation blocked reports in wait and inspect. Reuse delegate-followup for new frozen preparation clarifications without granting implementation permission, replaying old inputs or allowing an older ready to bypass the latest prerequisite.",
+  "migrations": [],
+  "notes": "No task-data, binding or candidate-format migration. Upgrade the synchronized CLI/core/adapter cohort through its owner, then use native trellis update for corrected scripts and controller guidance. Retained attempts remain unaccepted; preparation clarification requires a current approved attempt, exact base and source identity, and known uncontaminated delivery."
+}

@@ -699,6 +699,191 @@ print('second safety finished before first RPC returned')
             self.assertEqual([item["id"] for item in record["inputs"]], ["prep", "initial"])
             native.assert_not_called()
 
+    def test_preparation_blocked_is_visible_without_becoming_a_business_result(self):
+        record = self.modern_record()
+        prep = {"id": "prep", "stage": "prepare", "delivery": "consumed", "turn_id": "prepare-turn"}
+        record["inputs"] = [prep]
+        blocked = self.modern_report(record, prep, "blocked")
+        self.assertEqual(d.candidate(record, "blocked"), blocked)
+        self.assertIsNone(d.candidate(record, "ready"))
+        self.assertIsNone(d.candidate(record, "result"))
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+
+        def native(current, operation, payload):
+            if operation in {"queue", "timeline"}:
+                return self.native_delivery(current, turn="prepare-turn")(current, operation, payload)
+            self.assertIn(operation, {"wait", "observe"})
+            return {"agent": {"id": record["agent_id"], "status": "idle"}}
+
+        with patch.object(d, "get_repo_root", return_value=self.root), \
+             patch("common.task_workflow._task_dir", return_value=self.child), \
+             patch("common.task_workflow._load", return_value=({"status": "in_progress"}, {})), \
+             patch.object(d, "adapter", side_effect=native):
+            for operation in ("wait", "inspect"):
+                output = io.StringIO()
+                args = argparse.Namespace(command="delegate-inspect", child_task=str(self.child), timeout_ms=1000)
+                with contextlib.redirect_stdout(output):
+                    result = d.wait_for_node(args) if operation == "wait" else d.run(args)
+                self.assertEqual(result, 0)
+                self.assertEqual(json.loads(output.getvalue())["candidates"]["blocked"], blocked)
+        record["inputs"].append({"id": "execute", "stage": "execute", "delivery": "queued"})
+        self.assertIsNone(d.candidate(record, "blocked"))
+        self.assertEqual(d.candidate(record, "blocked", input_id="prep"), blocked)
+
+    def test_public_followup_freezes_a_new_preparation_input_without_granting_writes(self):
+        record = self.modern_record()
+        prep = {"id": "prep", "stage": "prepare", "delivery": "consumed", "turn_id": "prepare-turn"}
+        record["inputs"] = [prep]
+        blocked = self.modern_report(record, prep, "blocked")
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+        (self.child / "clarification.md").write_text("Read the approved parent package through its read-only file reference.")
+        sent = []
+
+        def native(current, operation, payload):
+            if operation in {"queue", "timeline"}:
+                return self.native_delivery(current)(current, operation, payload)
+            if operation == "inspect":
+                return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [{
+                    "id": current["agent_id"], "provider": "codex", "status": "running",
+                    "runtimeInfo": {"model": current["settings"]["model"], "modeId": "full-access",
+                                    "thinkingOptionId": "high"},
+                    "labels": {"trellis.attempt": current["attempt_id"],
+                               "trellis.control": current["control_project_id"]}}]}
+            self.assertEqual(operation, "execute")
+            saved = d.read(path)
+            item = saved["inputs"][-1]
+            context = d.read(Path(item["context_ref"]))
+            self.assertEqual(context["stage"], "prepare")
+            self.assertEqual(context["execution_permission"], "preparation")
+            self.assertEqual(item["stage"], "prepare")
+            self.assertEqual(saved["intent"], "send_pending")
+            self.assertIn("read-only file reference", payload["prompt"])
+            sent.append(payload["client_message_id"])
+            return {"receipt": {"messageId": payload["client_message_id"], "activeTurnBehavior": "queue"}}
+
+        args = argparse.Namespace(command="delegate-followup", child_task=str(self.child),
+                                  instructions_ref="clarification.md")
+        with patch.object(d, "get_repo_root", return_value=self.root), \
+             patch("common.task_workflow._task_dir", return_value=self.child), \
+             patch.object(messages, "package_admission"), patch.object(d, "adapter", side_effect=native), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(d.run(args), 0)
+        current = d.read(path)
+        self.assertEqual(len(sent), 1)
+        self.assertNotEqual(sent[0], prep["id"])
+        self.assertEqual(current["execution_permission"], "preparation")
+        self.assertEqual(len(current["inputs"]), 2)
+        self.assertEqual(d.candidate(current, "blocked", input_id="prep"), blocked)
+        self.assertIsNone(d.candidate(current, "ready"))
+
+    def test_preparation_continuation_keeps_latest_readiness_and_business_followup_separate(self):
+        record = self.modern_record()
+        first = {"id": "first", "stage": "prepare", "delivery": "consumed", "turn_id": "first-turn"}
+        latest = {"id": "latest", "stage": "prepare", "delivery": "queued"}
+        record["inputs"] = [first, latest]
+        self.modern_report(record, first, "ready")
+        path = d.runtime_path(self.root, self.child.name)
+        agent = {"provider": "codex", "status": "running",
+                 "runtimeInfo": {"model": record["settings"]["model"], "modeId": "full-access",
+                                 "thinkingOptionId": "high"}}
+        sent = []
+
+        def native(_record, _operation, payload):
+            sent.append(payload["client_message_id"])
+            return {"receipt": {"messageId": payload["client_message_id"], "activeTurnBehavior": "queue"}}
+
+        with patch.object(messages, "package_admission"), \
+             patch.object(messages, "native_lifecycle", return_value={"agents": [agent]}):
+            with self.assertRaisesRegex(TaskWorkflowError, "preparation candidate"):
+                d.send_input(self.root, self.child, record, path, "execute", rpc=native)
+            latest.update(delivery="consumed", turn_id="latest-turn")
+            ready = self.modern_report(record, latest, "ready")
+            ready["missing"] = ["approved reference"]
+            latest_path = self.target / ".trellis-delegation" / record["attempt_id"] / latest["id"] / "ready.json"
+            d.save(latest_path, ready)
+            with self.assertRaisesRegex(TaskWorkflowError, "preparation candidate"):
+                d.send_input(self.root, self.child, record, path, "execute", rpc=native)
+            ready["missing"] = []
+            d.save(latest_path, ready)
+            d.send_input(self.root, self.child, record, path, "execute", rpc=native)
+            with self.assertRaisesRegex(TaskWorkflowError, "already allocated"):
+                d.send_input(self.root, self.child, record, path, "execute", rpc=native)
+            d.send_input(self.root, self.child, record, path, "followup", "Continue the approved implementation.", rpc=native)
+        self.assertEqual(record["execution_permission"], "implementation")
+        self.assertEqual([item["stage"] for item in record["inputs"]], ["prepare", "prepare", "execute", "followup"])
+        self.assertEqual(len(sent), 2)
+
+    def test_queued_preparation_clarification_uses_the_consumed_native_batch(self):
+        record = self.modern_record()
+        first = {"id": "first", "stage": "prepare", "delivery": "queued"}
+        record["inputs"] = [first]
+        path = d.runtime_path(self.root, self.child.name)
+        agent = {"provider": "codex", "status": "running",
+                 "runtimeInfo": {"model": record["settings"]["model"], "modeId": "full-access",
+                                 "thinkingOptionId": "high"}}
+
+        def native(_record, _operation, payload):
+            return {"receipt": {"messageId": payload["client_message_id"], "activeTurnBehavior": "queue"}}
+
+        with patch.object(messages, "package_admission"), \
+             patch.object(messages, "native_lifecycle", return_value={"agents": [agent]}):
+            d.send_input(self.root, self.child, record, path, "prepare", "Use the approved read-only reference.", rpc=native)
+        self.assertEqual(record["execution_permission"], "preparation")
+        self.assertEqual(record["inputs"][0], first)
+        self.assertIsNone(d.candidate(record, "ready"))
+        d.refresh_delivery(record, path, rpc=self.native_delivery(record, turn="shared-turn"))
+        batch = [item["id"] for item in record["inputs"]]
+        ready = self.modern_report(record, record["inputs"][-1], "ready", batch=batch)
+        self.assertEqual(d.candidate(record, "ready"), ready)
+        self.assertTrue(all(item["delivery"] == "consumed" for item in record["inputs"]))
+
+    def test_preparation_continuation_rejects_unresolved_polluted_or_changed_inputs(self):
+        record = self.modern_record()
+        prep = {"id": "prep", "stage": "prepare", "delivery": "consumed", "turn_id": "prepare-turn"}
+        record["inputs"] = [prep]
+        self.modern_report(record, prep, "blocked")
+        path = d.runtime_path(self.root, self.child.name)
+        agent = {"provider": "codex", "status": "running",
+                 "runtimeInfo": {"model": record["settings"]["model"], "modeId": "full-access",
+                                 "thinkingOptionId": "high"}}
+        for changed in ("unknown", "foreign", "implementation", "dirty", "base", "model", "execute_race", "authority_race"):
+            with self.subTest(changed=changed):
+                current = copy.deepcopy(record)
+                observed = copy.deepcopy(agent)
+                if changed == "unknown":
+                    current["inputs"][0]["delivery"] = "unknown"
+                elif changed == "foreign":
+                    current["inputs"][0]["foreign_input"] = True
+                elif changed == "implementation":
+                    current["execution_permission"] = "implementation"
+                elif changed == "dirty":
+                    (self.target / "source.py").write_text("unexpected = True\n")
+                elif changed == "base":
+                    current["binding"]["base_commit"] = "0" * 40
+                elif changed == "model":
+                    observed["runtimeInfo"]["model"] = "different-model"
+                def inspection(*_, **__):
+                    if changed == "execute_race":
+                        current["inputs"].append({"id": "execute", "stage": "execute", "delivery": "queued"})
+                        current["execution_permission"] = "implementation"
+                    return {"agents": [observed]}
+                try:
+                    expected = {"unknown": "unresolved", "foreign": "contaminated",
+                                "implementation": "permission", "dirty": "unpreserved",
+                                "base": "merge-base", "model": "model", "execute_race": "business input",
+                                "authority_race": "authorization revoked"}[changed]
+                    admission = [None, TaskWorkflowError("TASK_PHASE_NOT_AUTHORIZED", "authorization revoked")] if changed == "authority_race" else None
+                    with patch.object(messages, "package_admission", side_effect=admission), \
+                         patch.object(messages, "native_lifecycle", side_effect=inspection), \
+                         patch.object(messages, "adapter") as native, self.assertRaisesRegex(TaskWorkflowError, expected):
+                        d.send_input(self.root, self.child, current, path, "prepare", "Clarify approved references.")
+                    native.assert_not_called()
+                    self.assertEqual(len(current["inputs"]), 2 if changed == "execute_race" else 1)
+                finally:
+                    (self.target / "source.py").write_text("value = 1\n")
+
     def test_normal_closure_does_not_implicitly_cancel_an_active_native_turn(self):
         record = self.modern_record()
         path = d.runtime_path(self.root, self.child.name)

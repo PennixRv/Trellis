@@ -53,6 +53,8 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 
 `delegate-followup <child> --instructions-ref <子任务内文件>` 在同一未变包内续接。同 Agent 正在运行时使用原生 queue，不默认 steer/interrupt；每次输入持久保存准确 prompt、messageId、冻结 context 和候选路径。input ID 就是原生 messageId。节点结果 version 2 按输入／实际批次保留，主控从完整公开 timeline 关联多输入到一个 turn；外部输入污染、缺页、epoch 不可恢复、未知发送和旧结果都阻止接受。no-op 仍需本轮证据。
 
+尚无 execute、许可仍为 preparation 时，同一 followup 命令用于补充准备信息，保存新的 prepare 输入，不重发首轮，也不授业务源码写权。wait／inspect 会展示当前准备 blocked；主控可补已批准的只读资料引用，节点不能改用主控 Task CLI。最新准备输入仍排队、未消费或 missing 非空时，旧 ready 不触发 execute；准备续接仍核准确 base、干净源码、身份与父授权，未知或污染输入须先保全和核验。进入实施后，followup 保持原业务续接语义。
+
 超范围的新需求走独立批准任务或包。父合同整体冻结；修改父合同会撤销其旧绑定，不新增可变的包级权限。
 
 正常包关闭后，同一控制根可在新绑定显式使用 `--reuse-task <旧子任务>` 复用语境。旧包须正常 owner 接受、原生运行关闭、输入全部已消费、队列与后台工作为空，并具有准确稳定 locator；checkout、运行设置、角色和节点方法必须匹配。新包仍重新准备，历史输入不覆盖。旧格式、配置不符或 quarantined Agent 不复用，也不私改 launchEnv。

@@ -495,7 +495,12 @@ def run(args):
                             fail("initial execution input already exists; use a new authorized followup")
                         source_clean(record, path)
                     instructions = file_ref(child_dir, args.instructions_ref).read_text(encoding="utf8") if operation == "followup" else ""
-                    send_input(root, child_dir, record, path, operation, instructions, rpc=rpc)
+                    stage = operation
+                    if operation == "followup" and not any(item["stage"] != "prepare" for item in record.get("inputs", [])):
+                        if not record.get("inputs"):
+                            fail("preparation input must exist before a clarification")
+                        stage = "prepare"
+                    send_input(root, child_dir, record, path, stage, instructions, rpc=rpc)
                     print(json.dumps(record, ensure_ascii=False))
                     return 0
                 fail("legacy inputs have no message-scoped contract; retain before rebinding")

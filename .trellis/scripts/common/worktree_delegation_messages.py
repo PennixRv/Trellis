@@ -140,9 +140,11 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
     package_admission(root, child_dir, record, path)
     if record.get("intent") or record.get("cancel_requested") or record.get("quarantined"):
         fail("pending operation or quarantine prevents new input")
+    if stage == "prepare" and record.get("inputs") and not instructions.strip():
+        fail("preparation input already exists; use an explicit authorized clarification")
     tree = assert_worktree(record)
     observed = native_lifecycle(record, rpc=rpc)["agents"][0]
-    if stage != "prepare":
+    if stage != "prepare" or record.get("inputs"):
         runtime = observed.get("runtimeInfo") or {}
         model = runtime.get("model") or observed.get("model")
         mode = runtime.get("modeId") or observed.get("currentModeId")
@@ -154,7 +156,16 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
     if record.get("intent") or record.get("cancel_requested") or record.get("quarantined"):
         fail("input preflight became stale; preserve the pending operation without sending")
     if stage == "prepare" and record.get("inputs"):
-        fail("preparation input already exists; recover its delivery instead of resending")
+        if (not instructions.strip() or record.get("execution_permission") != "preparation"
+                or any(item["stage"] != "prepare" for item in record["inputs"])):
+            fail("preparation clarification cannot replace an existing business input or permission")
+        package_admission(root, child_dir, record, path)
+        if any(item.get("delivery") not in {"queued", "consumed"} or item.get("foreign_input")
+               for item in record["inputs"]):
+            fail("preparation delivery is unresolved or contaminated; reconcile before clarifying")
+        if git(tree, "rev-parse", "HEAD") != record["binding"]["base_commit"]:
+            fail("preparation clarification requires the exact approved HEAD")
+        contract.source_clean(record, path)
     if stage == "execute":
         if any(item["stage"] != "prepare" for item in record.get("inputs", [])):
             fail("initial business input was already allocated during preflight")
@@ -201,6 +212,8 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
 
 
 def candidate_input(record: dict, name: str):
+    if name == "blocked":
+        return next(reversed(record.get("inputs", [])), None)
     stage = "prepare" if name == "ready" else None
     return next((item for item in reversed(record.get("inputs", []))
                  if (item["stage"] == stage if stage else item["stage"] != "prepare")), None)

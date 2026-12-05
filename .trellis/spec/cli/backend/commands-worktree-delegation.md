@@ -43,6 +43,17 @@ Public timeline rows may map multiple messages to one turn. Queued/idle,
 same HEAD, a free-text delivery assertion, and an empty queue do not prove
 consumption. Preserve unresolved operations; never probe by resending them.
 
+Before the first execute, `delegate-followup --instructions-ref` may add a new
+preparation input without raising preparation permission. Current preparation
+blocked reports are visible through wait/inspect. Reuse the same frozen inputs,
+native queue and batch evidence; do not replay prepare or add a second protocol.
+The newest preparation input must be consumed and ready before execute, so an
+older ready cannot bypass queued or missing prerequisites. Clarifications still
+require the exact starting HEAD, clean source, current authority and matching
+runtime; unknown or contaminated delivery remains a failure. Recheck after RPC
+so a concurrent execute cannot be followed by a backward preparation input.
+Business followups retain their existing contract.
+
 ## Authority and closure
 
 Recheck current admission at resumed preparation and each new input. Safety

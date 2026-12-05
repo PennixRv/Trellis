@@ -31,6 +31,14 @@ can omit the initial prompt so the controller can publish identity first.
 `execute` and `followup` send `messageId` with native `queue` behavior, including
 when already busy; their receipt does not prove consumption or completion.
 
+The controller may use `task.py delegate-followup --instructions-ref` to clarify
+preparation before the first business input. It freezes a new preparation
+message through this same transport, retains preparation-only permission and
+requires the newest consumed ready candidate before execute. Preparation
+blocked reports remain visible; the adapter does not infer readiness or grant
+authority. Once execution has started, controller followup remains business
+input under the unchanged approved package.
+
 `queue`, `withdraw` and `timeline` expose bounded native message identities and
 cursor/turn evidence, without prompt or response bodies. Withdrawal distinguishes
 `withdrawn`, `not_found` and `already_dispatching`; an empty queue is not proof
