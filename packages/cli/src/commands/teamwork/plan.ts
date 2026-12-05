@@ -7,6 +7,7 @@ import { computeTeamworkPlanHash, validateTeamworkPlan } from "./artifact.js";
 import {
   readCoordinationState,
   readTeamworkEvents,
+  resolveTeamworkBatchSession,
 } from "@pennixrv/trellis-core/teamwork";
 import {
   resolveCoordination,
@@ -293,12 +294,20 @@ export async function constructTeamworkRetry(input: {
   const selected = input.assignments.split(",").map((entry) => entry.trim());
   if (!selected.length || new Set(selected).size !== selected.length)
     throw new Error("Select unique failed assignment ids");
+  const { project: projectKey } = await resolveTeamworkBatchSession({
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
+    cwd: input.cwd,
+  });
   const state = await readCoordinationState({
     sessionId: plan.sessionId,
+    projectKey,
     cwd: input.cwd,
   });
   const events = await readTeamworkEvents({
     sessionId: plan.sessionId,
+    projectKey,
     cwd: input.cwd,
   });
   const receipt = events

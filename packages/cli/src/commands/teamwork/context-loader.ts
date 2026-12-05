@@ -16,6 +16,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 
 interface ContextBlock {
   path: string; // display path (relative to cwd if possible)
@@ -205,15 +206,17 @@ function* iterFileLines(filePath: string): Generator<string, void, unknown> {
   const fd = fs.openSync(filePath, "r");
   try {
     const buf = Buffer.allocUnsafe(64 * 1024);
+    const decoder = new StringDecoder("utf8");
     let carry = "";
     while (true) {
       const n = fs.readSync(fd, buf, 0, buf.length, null);
       if (n <= 0) break;
-      const chunk = carry + buf.subarray(0, n).toString("utf-8");
+      const chunk = carry + decoder.write(buf.subarray(0, n));
       const lines = chunk.split("\n");
       carry = lines.pop() ?? "";
       for (const line of lines) yield line;
     }
+    carry += decoder.end();
     if (carry.length > 0) yield carry;
   } finally {
     try {

@@ -1515,7 +1515,8 @@ export function readTeammateReport(input: {
     | "inputRevision"
   >;
   sourceDigest: string;
-}): TeammateReport {
+  reportSha256?: string;
+}): TeammateReport & { artifact: { path: string; sha256: string } } {
   if (!ID.test(input.attemptId)) throw new Error("attempt id must be safe");
   let reportPath: string;
   try {
@@ -1553,9 +1554,9 @@ export function readTeammateReport(input: {
       "storage",
       "teammate report must be a regular file under 131072 bytes",
     );
-  let raw: string;
+  let raw: Buffer;
   try {
-    raw = fs.readFileSync(reportPath, "utf8");
+    raw = fs.readFileSync(reportPath);
   } catch (error) {
     if (isMissingFile(error))
       throw new TeammateReportReadError(
@@ -1567,9 +1568,12 @@ export function readTeammateReport(input: {
       "could not read teammate report",
     );
   }
+  const sha256 = crypto.createHash("sha256").update(raw).digest("hex");
+  if (input.reportSha256 !== undefined && sha256 !== input.reportSha256)
+    throw new Error("Report digest does not match the reviewed report");
   let report: unknown;
   try {
-    report = JSON.parse(raw) as unknown;
+    report = JSON.parse(raw.toString("utf8")) as unknown;
   } catch {
     throw new TeammateReportReadError(
       "incomplete",
@@ -1577,9 +1581,12 @@ export function readTeammateReport(input: {
     );
   }
   rejectSecrets(report, "teammate report");
-  return validateTeammateReport(
-    report,
-    { ...input.identity, attemptId: input.attemptId },
-    input.sourceDigest,
-  );
+  return {
+    ...validateTeammateReport(
+      report,
+      { ...input.identity, attemptId: input.attemptId },
+      input.sourceDigest,
+    ),
+    artifact: { path: reportPath, sha256 },
+  };
 }

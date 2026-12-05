@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 
 export interface TeamworkSessionTextBodyOptions {
   text?: string;
@@ -39,8 +40,9 @@ async function readTeamworkSessionTextBody(
 async function readStdin(): Promise<string> {
   return await new Promise<string>((resolve, reject) => {
     let buf = "";
-    const onData = (chunk: Buffer): void => {
-      buf += chunk.toString("utf-8");
+    const decoder = new StringDecoder("utf8");
+    const onData = (chunk: Buffer | string): void => {
+      buf += typeof chunk === "string" ? chunk : decoder.write(chunk);
     };
     const cleanup = (): void => {
       process.stdin.off("data", onData);
@@ -49,7 +51,7 @@ async function readStdin(): Promise<string> {
     };
     const onEnd = (): void => {
       cleanup();
-      resolve(buf);
+      resolve(buf + decoder.end());
     };
     const onError = (err: Error): void => {
       cleanup();

@@ -32,6 +32,7 @@ import {
   runTeamworkCoordinator,
   reconcileTeamworkBatch,
   reviewTeamworkReport,
+  readSettledTeamworkReceipt,
   type TeammateDispatchContext,
 } from "../../src/commands/teamwork/coordinator.js";
 import { constructTeamworkRetry } from "../../src/commands/teamwork/plan.js";
@@ -1599,6 +1600,227 @@ describe("TeamworkSession teammate coordinator", () => {
       plan_hash: review.plan.planHash,
       report_sha256: review.reportSha256,
     });
+  });
+
+  it.each(["changed", "missing"])(
+    "fails historical and observed content when an accepted report is %s",
+    async (damage) => {
+      const raw = createPlan(env.taskRoot, ["work-a", "work-b"]);
+      const plan = validateTeamworkPlan(raw, env.taskRoot);
+      const collected = await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(context) {
+            writeReport(env.taskRoot, context);
+          },
+          async wait() {
+            return { kind: "report", terminal: true };
+          },
+          async continue() {
+            throw new Error("no continuation expected");
+          },
+        },
+      });
+      const initial = await buildBatchResult(
+        plan,
+        collected,
+        env.taskRoot,
+        env.projectDir,
+      );
+      const artifacts = initial.reports.map((item) => {
+        if (!item.artifact) throw new Error("Missing report artifact");
+        return item.artifact;
+      });
+      for (const [index, artifact] of artifacts.entries()) {
+        await reviewTeamworkReport({
+          plan,
+          taskRoot: env.taskRoot,
+          cwd: env.projectDir,
+          assignmentId: plan.assignments[index].assignmentId,
+          decision: "accepted",
+          reason: "Checked the cited evidence",
+          reportSha256: artifact.sha256,
+        });
+      }
+      const receipt = await readSettledTeamworkReceipt(plan, env.projectDir);
+      if (!receipt) throw new Error("Missing settled receipt");
+      const file = artifacts[0].path;
+      const original = fs.readFileSync(file);
+      const ref = resolveTeamworkSession({
+        sessionId: plan.sessionId,
+        cwd: env.projectDir,
+      });
+      const eventsPath = path.join(ref.dir, "events.jsonl");
+      const eventsBefore = fs.readFileSync(eventsPath);
+      const dispositionPath = path.join(path.dirname(file), "disposition.json");
+      const dispositionBefore = fs.readFileSync(dispositionPath);
+      if (damage === "missing") fs.unlinkSync(file);
+      else {
+        const report = JSON.parse(original.toString("utf8"));
+        report.answer = "Different, unreviewed answer with the same identity";
+        fs.writeFileSync(file, JSON.stringify(report));
+        await expect(
+          reviewTeamworkReport({
+            plan,
+            taskRoot: env.taskRoot,
+            cwd: env.projectDir,
+            assignmentId: "work-a",
+            decision: "accepted",
+            reason: "Changed review",
+            reportSha256: crypto
+              .createHash("sha256")
+              .update(fs.readFileSync(file))
+              .digest("hex"),
+          }),
+        ).rejects.toThrow(/original disposition/);
+      }
+      await expect(
+        reviewTeamworkReport({
+          plan,
+          taskRoot: env.taskRoot,
+          cwd: env.projectDir,
+          assignmentId: "work-a",
+          decision: "accepted",
+          reason: "Checked the cited evidence",
+          reportSha256: artifacts[0].sha256,
+        }),
+      ).rejects.toThrow(damage === "missing" ? /missing/ : /digest/);
+      const result = await buildBatchResult(
+        plan,
+        receipt,
+        env.taskRoot,
+        env.projectDir,
+      );
+      expect(result).toMatchObject({
+        disposition: "ALL_ACCEPTED",
+        semanticValidation: "failed",
+      });
+      expect(result.reports[0]).toMatchObject({
+        disposition: "accepted",
+        validation: "failed",
+        report: null,
+      });
+      expect(result.reports[1]).toMatchObject({
+        disposition: "accepted",
+        validation: "passed",
+      });
+
+      const planPath = path.join(env.taskRoot, "plan.json");
+      fs.writeFileSync(planPath, JSON.stringify(raw));
+      const log = vi.spyOn(console, "log").mockImplementation(vi.fn());
+      const oldExitCode = process.exitCode;
+      try {
+        process.exitCode = 0;
+        await teamworkBatch(planPath, { task: env.taskRoot, json: true });
+        expect(process.exitCode).toBe(1);
+        expect(
+          JSON.parse(log.mock.calls.at(-1)?.[0] as string).semanticValidation,
+        ).toBe("failed");
+        process.exitCode = 0;
+        await teamworkReconcile(planPath, { task: env.taskRoot, wait: "1" });
+        expect(process.exitCode).toBe(1);
+        expect(JSON.parse(log.mock.calls.at(-1)?.[0] as string)).toMatchObject({
+          outcome: "settled",
+          result: { disposition: "ALL_ACCEPTED", semanticValidation: "failed" },
+        });
+      } finally {
+        process.exitCode = oldExitCode;
+        fs.writeFileSync(file, original);
+      }
+      expect(fs.readFileSync(eventsPath)).toEqual(eventsBefore);
+      expect(fs.readFileSync(dispositionPath)).toEqual(dispositionBefore);
+      expect(
+        (await buildBatchResult(plan, receipt, env.taskRoot, env.projectDir))
+          .semanticValidation,
+      ).toBe("passed");
+    },
+  );
+
+  it("reads and reviews the original settled batch from a same-named linked-checkout session", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a"]);
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    const receipt = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        async dispatch(context) {
+          writeReport(env.taskRoot, context);
+        },
+        async wait() {
+          return { kind: "report", terminal: true };
+        },
+        async continue() {
+          throw new Error("no continuation expected");
+        },
+      },
+    });
+    const initial = await buildBatchResult(
+      plan,
+      receipt,
+      env.taskRoot,
+      env.projectDir,
+    );
+    const artifact = initial.reports[0].artifact;
+    if (!artifact) throw new Error("Missing report artifact");
+    const linked = path.join(env.tmpDir, "linked-checkout");
+    fs.mkdirSync(linked);
+    vi.mocked(process.cwd).mockReturnValue(linked);
+    delete process.env.TRELLIS_TEAMWORK_PROJECT;
+    await createTeamworkSession("parallel", { by: "main", cwd: linked });
+    const other = resolveTeamworkSession({
+      sessionId: "parallel",
+      cwd: linked,
+      scope: "project",
+    });
+    const otherEvents = fs.readFileSync(path.join(other.dir, "events.jsonl"));
+    const review = {
+      plan,
+      taskRoot: env.taskRoot,
+      cwd: linked,
+      assignmentId: "work-a",
+      decision: "accepted" as const,
+      reason: "Reviewed from the linked checkout",
+      reportSha256: artifact.sha256,
+    };
+    expect((await reviewTeamworkReport(review)).status).toBe("ALL_ACCEPTED");
+    expect((await reviewTeamworkReport(review)).status).toBe("ALL_ACCEPTED");
+    const settled = await readSettledTeamworkReceipt(plan, linked);
+    if (!settled) throw new Error("Wrong session was read as pending");
+    expect(settled.status).toBe("ALL_ACCEPTED");
+    expect(
+      (await buildBatchResult(plan, settled, env.taskRoot, linked)).reports[0],
+    ).toMatchObject({
+      validation: "passed",
+      disposition: "accepted",
+      artifact,
+    });
+    expect((await reconcileTeamworkBatch({ plan, cwd: linked })).status).toBe(
+      "ALL_ACCEPTED",
+    );
+    const planPath = path.join(env.taskRoot, "plan.json");
+    fs.writeFileSync(planPath, JSON.stringify(raw));
+    const log = vi.spyOn(console, "log").mockImplementation(vi.fn());
+    await teamworkBatch(planPath, { task: env.taskRoot, json: true });
+    expect(
+      JSON.parse(log.mock.calls.at(-1)?.[0] as string).semanticValidation,
+    ).toBe("passed");
+    await teamworkReconcile(planPath, { task: env.taskRoot, wait: "1" });
+    expect(JSON.parse(log.mock.calls.at(-1)?.[0] as string)).toMatchObject({
+      outcome: "settled",
+      result: { semanticValidation: "passed" },
+    });
+    expect(fs.readFileSync(path.join(other.dir, "events.jsonl"))).toEqual(
+      otherEvents,
+    );
   });
 
   it("derives committee completion in the terminal batch receipt", async () => {

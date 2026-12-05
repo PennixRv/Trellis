@@ -187,6 +187,48 @@ describe("teammate adapter contract", () => {
     fs.rmSync(cwd, { recursive: true, force: true });
   });
 
+  it.each(
+    ["inline", "required", "on-demand"].flatMap((delivery) =>
+      ["file", "reason"].map((field) => ({ delivery, field })),
+    ),
+  )(
+    "preserves UTF-8 across the 64KiB manifest boundary: $delivery/$field",
+    ({ delivery, field }) => {
+      const cwd = project();
+      try {
+        fs.writeFileSync(path.join(cwd, "中.md"), "Original evidence.\n");
+        const manifest = JSON.stringify({
+          file: "中.md",
+          reason: "中文理由",
+          delivery,
+        });
+        const splitAt = manifest.indexOf(
+          field === "file" ? "中.md" : "中文理由",
+        );
+        const prefix = Buffer.byteLength(manifest.slice(0, splitAt));
+        fs.writeFileSync(
+          path.join(cwd, "context.jsonl"),
+          " ".repeat(65535 - prefix) + manifest,
+        );
+        const launch = buildTeammateLaunchSpec({
+          cwd,
+          profile: resolveTeammateProfile({ cwd }),
+          host,
+          contextManifests: ["context.jsonl"],
+        });
+        expect(launch.contextPaths).toContain("中.md");
+        expect(launch.context).toContain("中文理由");
+        expect(launch.context).not.toContain("\ufffd");
+        if (delivery === "inline")
+          expect(launch.context).toContain("Original evidence.");
+        else expect(launch.context).not.toContain("Original evidence.");
+        expect(() => assertTeammateContextCurrent(launch, cwd)).not.toThrow();
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    },
+  );
+
   it.each(["required", "on-demand"])(
     "freezes %s references without inlining their body",
     (delivery) => {

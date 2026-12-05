@@ -237,6 +237,7 @@ export { spawnWorker } from "./api/spawn.js";
 export {
   recordCoordinationEvent,
   readCoordinationState,
+  resolveTeamworkBatchSession,
 } from "./api/coordination.js";
 export type {
   RecordCoordinationEventInput,

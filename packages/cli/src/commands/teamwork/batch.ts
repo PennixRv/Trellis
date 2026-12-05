@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import {
   resolveTeamworkSession,
   readCoordinationState,
+  resolveTeamworkBatchSession,
 } from "@pennixrv/trellis-core/teamwork";
 import {
   readTeammateReport,
@@ -66,13 +67,12 @@ export async function teamworkBatch(
   );
   const settled = await readSettledTeamworkReceipt(candidate, cwd);
   if (settled && !options.preflight) {
-    console.log(
-      JSON.stringify(
-        options.json
-          ? await buildBatchResult(candidate, settled, taskRoot, cwd)
-          : settled,
-      ),
-    );
+    const result = options.json
+      ? await buildBatchResult(candidate, settled, taskRoot, cwd)
+      : undefined;
+    console.log(JSON.stringify(result ?? settled));
+    if (result?.reports.some((item) => item.validation === "failed"))
+      process.exitCode = 1;
     if (!["AWAITING_REVIEW", "ALL_ACCEPTED"].includes(settled.status))
       process.exitCode = 1;
     return;
@@ -293,7 +293,12 @@ export async function teamworkReconcile(
     undefined,
     { allowExpired: true, historical: true },
   );
-  const ref = resolveTeamworkSession({ sessionId: plan.sessionId, cwd });
+  const ref = await resolveTeamworkBatchSession({
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
+    cwd,
+  });
   const bucket = projectDir(ref.project);
   if (options.wait !== undefined) {
     await observeTeamworkBatch(
@@ -361,10 +366,17 @@ async function observeTeamworkBatch(
   bucket: string,
   seconds: number,
 ): Promise<void> {
+  const { project: projectKey } = await resolveTeamworkBatchSession({
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
+    cwd,
+  });
   const until = performance.now() + seconds * 1000;
   while (true) {
     const projection = await readCoordinationState({
       sessionId: plan.sessionId,
+      projectKey,
       cwd,
     });
     const batch = projection.batches.find(
@@ -386,7 +398,7 @@ async function observeTeamworkBatch(
       deadline: plan.deadline,
       state: batch?.state ?? null,
     };
-    const events = await readTeamworkEvents(plan.sessionId);
+    const events = await readTeamworkEvents(plan.sessionId, projectKey);
     // A terminal transition can precede its receipt append; never repair it here.
     const recorded = events.some(
       (event) =>
@@ -399,12 +411,15 @@ async function observeTeamworkBatch(
     if (recorded) {
       const receipt = await readSettledTeamworkReceipt(plan, cwd);
       if (receipt) {
+        const result = await buildBatchResult(plan, receipt, taskRoot, cwd);
+        if (result.reports.some((item) => item.validation === "failed"))
+          process.exitCode = 1;
         console.log(
           JSON.stringify({
             ...snapshot,
             outcome: "settled",
             receipt,
-            result: await buildBatchResult(plan, receipt, taskRoot, cwd),
+            result,
           }),
         );
         return;
@@ -494,7 +509,12 @@ export async function cleanupTeamworkAttemptEvidence(
 }> {
   if (!(await readSettledTeamworkReceipt(plan, cwd)))
     throw new Error("Only durably settled batch evidence can be cleaned");
-  const ref = resolveTeamworkSession({ sessionId: plan.sessionId, cwd });
+  const ref = await resolveTeamworkBatchSession({
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
+    cwd,
+  });
   const bucket = projectDir(ref.project);
   const lock = path.join(bucket, ".worker-guard.lock");
   await acquireLock(lock);
@@ -510,6 +530,7 @@ export async function cleanupTeamworkAttemptEvidence(
       );
     const projection = await readCoordinationState({
       sessionId: plan.sessionId,
+      projectKey: ref.project,
       cwd,
     });
     const receipt = await readSettledTeamworkReceipt(plan, cwd);
@@ -765,11 +786,23 @@ export async function buildBatchResult(
   taskRoot: string,
   cwd: string,
 ): Promise<TeamworkResult> {
-  const projection = await readCoordinationState({
+  const { project: projectKey } = await resolveTeamworkBatchSession({
     sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
     cwd,
   });
-  const events = await readTeamworkEvents(plan.sessionId);
+  const projection = await readCoordinationState({
+    sessionId: plan.sessionId,
+    projectKey,
+    cwd,
+  });
+  if (
+    projection.batches.find((entry) => entry.batchId === plan.batchId)
+      ?.planHash !== plan.planHash
+  )
+    throw new Error("Batch does not match the frozen plan");
+  const events = await readTeamworkEvents(plan.sessionId, projectKey);
   const result: TeamworkResult = {
     schemaVersion: 1,
     kind: "trellis_result",
@@ -828,9 +861,13 @@ export async function buildBatchResult(
         .filter(
           (event) =>
             event.kind === "coordination" &&
+            event.entity === "assignment" &&
+            event.action === "state_transition" &&
             event.batchId === plan.batchId &&
             event.assignmentId === assignment.assignmentId &&
             event.attemptId === attempt?.attemptId &&
+            event.teammateId === attempt?.teammateId &&
+            (event.state === "ACCEPTED" || event.state === "FINAL_FAILED") &&
             typeof event.payload?.reportSha256 === "string",
         )
         .at(-1);
@@ -839,9 +876,12 @@ export async function buildBatchResult(
           ? review.state === "ACCEPTED"
             ? "accepted"
             : "rejected"
-          : projected?.state === "AWAITING_REVIEW"
-            ? "pending"
-            : "execution_failed";
+          : projected?.state === "ACCEPTED" &&
+              projected.attemptId === attempt?.attemptId
+            ? "accepted"
+            : projected?.state === "AWAITING_REVIEW"
+              ? "pending"
+              : "execution_failed";
       if (review && receipt.status !== "ALL_ACCEPTED")
         result.semanticValidation =
           receipt.status === "AWAITING_REVIEW" ? "partial" : "failed";
@@ -878,6 +918,12 @@ export async function buildBatchResult(
       );
       item.worklogPath = path.join(path.dirname(file), "worklog.md");
       try {
+        if (
+          projected?.state === "ACCEPTED" &&
+          projected.attemptId === attempt.attemptId &&
+          !review
+        )
+          throw new Error("Accepted report has no matching review digest");
         const report = readTeammateReport({
           taskRoot,
           briefPath: assignment.briefPath,
@@ -893,6 +939,11 @@ export async function buildBatchResult(
             inputRevision: plan.inputRevision,
           },
           sourceDigest: assignment.sourceDigest,
+          reportSha256:
+            review?.kind === "coordination" &&
+            typeof review.payload?.reportSha256 === "string"
+              ? review.payload.reportSha256
+              : undefined,
         });
         if (
           assignment.execution.launch.reportVersion === 2 &&
@@ -901,13 +952,7 @@ export async function buildBatchResult(
           throw new Error("Report does not match the frozen result contract");
         item.report = report.content ?? null;
         item.validation = report.content ? "passed" : "legacy";
-        item.artifact = {
-          path: file,
-          sha256: crypto
-            .createHash("sha256")
-            .update(fs.readFileSync(file))
-            .digest("hex"),
-        };
+        item.artifact = report.artifact;
       } catch (error) {
         item.validation = "failed";
         item.error = [
@@ -919,5 +964,7 @@ export async function buildBatchResult(
       }
     }
   }
+  if (result.reports.some((item) => item.validation === "failed"))
+    result.semanticValidation = "failed";
   return result;
 }

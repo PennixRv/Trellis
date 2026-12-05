@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import {
   appendEvent,
   readTeamworkEvents,
@@ -13,6 +14,46 @@ import {
 } from "../internal/store/coordination.js";
 import { resolveTeamworkSession } from "./resolve.js";
 import type { TeamworkSessionScope } from "../internal/store/schema.js";
+import {
+  currentProjectKey,
+  eventsPath,
+  listProjects,
+  projectKey,
+} from "../internal/store/paths.js";
+
+/** Locate an existing batch by its frozen identity, not the caller's checkout. */
+export async function resolveTeamworkBatchSession(input: {
+  sessionId: string;
+  batchId: string;
+  planHash: string;
+  cwd?: string;
+}): Promise<ReturnType<typeof resolveTeamworkSession>> {
+  const projects = new Set([
+    ...listProjects(),
+    currentProjectKey(),
+    ...(input.cwd ? [projectKey(input.cwd)] : []),
+  ]);
+  const matches: string[] = [];
+  for (const project of projects) {
+    if (!fs.existsSync(eventsPath(input.sessionId, project))) continue;
+    const events = await readTeamworkEvents(input.sessionId, project);
+    const batch = reduceCoordinationState(events).batches.find(
+      (entry) => entry.batchId === input.batchId,
+    );
+    if (!batch) continue;
+    if (batch.planHash === input.planHash) matches.push(project);
+  }
+  if (matches.length > 1)
+    throw new Error(
+      `Batch '${input.batchId}' exists in multiple project buckets`,
+    );
+  if (matches.length === 1)
+    return resolveTeamworkSession({
+      sessionId: input.sessionId,
+      projectKey: matches[0],
+    });
+  return resolveTeamworkSession({ sessionId: input.sessionId, cwd: input.cwd });
+}
 
 export interface RecordCoordinationEventInput {
   sessionId: string;

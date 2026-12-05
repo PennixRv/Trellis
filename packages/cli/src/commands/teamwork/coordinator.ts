@@ -12,6 +12,7 @@ import {
   readTeamworkEvents,
   readCoordinationState,
   recordCoordinationEvent,
+  resolveTeamworkBatchSession,
   type CoordinationState,
 } from "@pennixrv/trellis-core/teamwork";
 
@@ -363,6 +364,12 @@ async function recordRecoveryReconciliation(input: {
   reason: string;
 }): Promise<TeamworkReceipt> {
   const { plan, cwd, by, existingState, projection, capacity, reason } = input;
+  const { project: projectKey } = await resolveTeamworkBatchSession({
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
+    cwd,
+  });
   if (
     existingState !== "RECONCILIATION_REQUIRED" &&
     existingState !== "AWAITING_REVIEW" &&
@@ -371,6 +378,7 @@ async function recordRecoveryReconciliation(input: {
   ) {
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       cwd,
       by,
       batchId: plan.batchId,
@@ -385,6 +393,7 @@ async function recordRecoveryReconciliation(input: {
   const receipt = reconciliationReceipt(plan, projection, capacity);
   await appendAction({
     sessionId: plan.sessionId,
+    projectKey,
     cwd,
     by,
     batchId: plan.batchId,
@@ -394,6 +403,7 @@ async function recordRecoveryReconciliation(input: {
   });
   await appendAction({
     sessionId: plan.sessionId,
+    projectKey,
     cwd,
     by,
     batchId: plan.batchId,
@@ -411,8 +421,15 @@ async function recoverExistingBatch(input: {
   by: string;
   capacity: number;
 }): Promise<TeamworkReceipt | undefined> {
+  const { project: projectKey } = await resolveTeamworkBatchSession({
+    sessionId: input.plan.sessionId,
+    batchId: input.plan.batchId,
+    planHash: input.plan.planHash,
+    cwd: input.cwd,
+  });
   const projection = await readCoordinationState({
     sessionId: input.plan.sessionId,
+    projectKey,
     cwd: input.cwd,
   });
   const existing = projection.batches.find(
@@ -424,6 +441,7 @@ async function recoverExistingBatch(input: {
   }
   const events = await readTeamworkEvents({
     sessionId: input.plan.sessionId,
+    projectKey,
     cwd: input.cwd,
   });
   if (
@@ -465,6 +483,7 @@ async function recoverExistingBatch(input: {
     if (receipts.length === 0) {
       await appendAction({
         sessionId: input.plan.sessionId,
+        projectKey,
         cwd: input.cwd,
         by: input.by,
         batchId: input.plan.batchId,
@@ -508,6 +527,7 @@ function transitionState(
 async function appendTransition(input: {
   sessionId: string;
   cwd?: string;
+  projectKey?: string;
   by: string;
   batchId: string;
   entity: "batch" | "assignment" | "attempt" | "teammate";
@@ -528,6 +548,7 @@ async function appendTransition(input: {
   transitionState(input.states, input.id, input.state, input.entity);
   await recordCoordinationEvent({
     sessionId: input.sessionId,
+    projectKey: input.projectKey,
     ...(input.cwd ? { cwd: input.cwd } : {}),
     by: input.by,
     batchId: input.batchId,
@@ -552,6 +573,7 @@ async function appendTransition(input: {
 async function appendAction(input: {
   sessionId: string;
   cwd?: string;
+  projectKey?: string;
   by: string;
   batchId: string;
   entity: "batch" | "assignment" | "attempt" | "teammate";
@@ -573,6 +595,7 @@ async function appendAction(input: {
 }): Promise<void> {
   await recordCoordinationEvent({
     sessionId: input.sessionId,
+    projectKey: input.projectKey,
     ...(input.cwd ? { cwd: input.cwd } : {}),
     by: input.by,
     batchId: input.batchId,
@@ -628,6 +651,12 @@ export async function runTeamworkCoordinator(
   });
   assertTeamworkPlanCurrent(plan, input.taskRoot);
   const cwd = input.cwd ?? input.taskRoot;
+  const { project: projectKey } = await resolveTeamworkBatchSession({
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
+    cwd,
+  });
   const frozenLaunches = new Map<
     string,
     {
@@ -656,6 +685,7 @@ export async function runTeamworkCoordinator(
   const by = input.by ?? "main";
   const existing = await readCoordinationState({
     sessionId: plan.sessionId,
+    projectKey,
     cwd,
   });
   const settled = existing.batches.find(
@@ -735,6 +765,7 @@ export async function runTeamworkCoordinator(
   }
   await appendTransition({
     sessionId: plan.sessionId,
+    projectKey,
     by,
     batchId: plan.batchId,
     entity: "batch",
@@ -754,6 +785,7 @@ export async function runTeamworkCoordinator(
   });
   await appendTransition({
     sessionId: plan.sessionId,
+    projectKey,
     by,
     batchId: plan.batchId,
     entity: "batch",
@@ -765,6 +797,7 @@ export async function runTeamworkCoordinator(
   for (const assignment of plan.assignments) {
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "assignment",
@@ -776,6 +809,7 @@ export async function runTeamworkCoordinator(
     });
     await appendAction({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "assignment",
@@ -786,6 +820,7 @@ export async function runTeamworkCoordinator(
   }
   await appendTransition({
     sessionId: plan.sessionId,
+    projectKey,
     by,
     batchId: plan.batchId,
     entity: "batch",
@@ -808,6 +843,7 @@ export async function runTeamworkCoordinator(
   async function reconcile(reason: string): Promise<TeamworkReceipt> {
     await appendAction({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "batch",
@@ -817,6 +853,7 @@ export async function runTeamworkCoordinator(
     if (batchStates.get(plan.batchId) !== "RECONCILIATION_REQUIRED") {
       await appendTransition({
         sessionId: plan.sessionId,
+        projectKey,
         by,
         batchId: plan.batchId,
         entity: "batch",
@@ -838,6 +875,7 @@ export async function runTeamworkCoordinator(
     };
     await appendAction({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "batch",
@@ -855,6 +893,7 @@ export async function runTeamworkCoordinator(
       if (!assignment) continue;
       await appendTransition({
         sessionId: plan.sessionId,
+        projectKey,
         by,
         batchId: plan.batchId,
         entity: "assignment",
@@ -901,6 +940,7 @@ export async function runTeamworkCoordinator(
     input.runtime.prepare?.(context);
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "assignment",
@@ -916,6 +956,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "attempt",
@@ -929,6 +970,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "teammate",
@@ -957,6 +999,7 @@ export async function runTeamworkCoordinator(
     });
     await appendAction({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "attempt",
@@ -968,6 +1011,7 @@ export async function runTeamworkCoordinator(
     });
     await appendAction({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "attempt",
@@ -981,6 +1025,7 @@ export async function runTeamworkCoordinator(
       context.providerSessionId = launchReceipt.providerSessionId;
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "attempt",
@@ -997,6 +1042,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "teammate",
@@ -1011,6 +1057,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "assignment",
@@ -1058,6 +1105,7 @@ export async function runTeamworkCoordinator(
     if (activeWork.leaseReleased) return;
     await appendAction({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "attempt",
@@ -1088,6 +1136,7 @@ export async function runTeamworkCoordinator(
     const transitionKey = `continuation:${current.continuations}`;
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "attempt",
@@ -1105,6 +1154,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "teammate",
@@ -1120,6 +1170,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "assignment",
@@ -1145,6 +1196,7 @@ export async function runTeamworkCoordinator(
     if (batchStates.get(plan.batchId) === "RUNNING") {
       await appendTransition({
         sessionId: plan.sessionId,
+        projectKey,
         by,
         batchId: plan.batchId,
         entity: "batch",
@@ -1233,6 +1285,7 @@ export async function runTeamworkCoordinator(
     const { assignment, context, retryCount } = activeWork;
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "attempt",
@@ -1250,6 +1303,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "teammate",
@@ -1285,6 +1339,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "attempt",
@@ -1299,6 +1354,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "assignment",
@@ -1327,6 +1383,7 @@ export async function runTeamworkCoordinator(
     }
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "assignment",
@@ -1349,6 +1406,7 @@ export async function runTeamworkCoordinator(
     const { assignment, context, retryCount } = activeWork;
     await recordCoordinationEvent({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "attempt",
@@ -1410,6 +1468,7 @@ export async function runTeamworkCoordinator(
     }
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "teammate",
@@ -1425,6 +1484,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "attempt",
@@ -1442,6 +1502,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "assignment",
@@ -1455,6 +1516,7 @@ export async function runTeamworkCoordinator(
     });
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "assignment",
@@ -1473,6 +1535,7 @@ export async function runTeamworkCoordinator(
   async function settle(): Promise<TeamworkReceipt> {
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "batch",
@@ -1486,6 +1549,7 @@ export async function runTeamworkCoordinator(
     const status = pendingReview ? "AWAITING_REVIEW" : "SETTLED_WITH_FAILURE";
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "batch",
@@ -1495,10 +1559,15 @@ export async function runTeamworkCoordinator(
     });
     const receipt = terminalReceiptFromProjection(
       plan,
-      await readCoordinationState({ sessionId: plan.sessionId, cwd }),
+      await readCoordinationState({
+        sessionId: plan.sessionId,
+        projectKey,
+        cwd,
+      }),
     );
     await appendAction({
       sessionId: plan.sessionId,
+      projectKey,
       by,
       batchId: plan.batchId,
       entity: "batch",
@@ -1547,6 +1616,7 @@ export async function runTeamworkCoordinator(
           pending.shift();
           await appendTransition({
             sessionId: plan.sessionId,
+            projectKey,
             by,
             batchId: plan.batchId,
             entity: "assignment",
@@ -1639,6 +1709,7 @@ export async function runTeamworkCoordinator(
       const transitionKey = `continuation:${current.continuations}`;
       await appendTransition({
         sessionId: plan.sessionId,
+        projectKey,
         by,
         batchId: plan.batchId,
         entity: "attempt",
@@ -1656,6 +1727,7 @@ export async function runTeamworkCoordinator(
       });
       await appendTransition({
         sessionId: plan.sessionId,
+        projectKey,
         by,
         batchId: plan.batchId,
         entity: "teammate",
@@ -1671,6 +1743,7 @@ export async function runTeamworkCoordinator(
       });
       await appendTransition({
         sessionId: plan.sessionId,
+        projectKey,
         by,
         batchId: plan.batchId,
         entity: "assignment",
@@ -1688,6 +1761,7 @@ export async function runTeamworkCoordinator(
       });
       await appendTransition({
         sessionId: plan.sessionId,
+        projectKey,
         by,
         batchId: plan.batchId,
         entity: "attempt",
@@ -1705,6 +1779,7 @@ export async function runTeamworkCoordinator(
       });
       await appendTransition({
         sessionId: plan.sessionId,
+        projectKey,
         by,
         batchId: plan.batchId,
         entity: "teammate",
@@ -1777,13 +1852,21 @@ export async function assertTeamworkReceiptDurable(
   receipt: TeamworkReceipt,
   cwd?: string,
 ): Promise<void> {
+  const { project: projectKey } = await resolveTeamworkBatchSession({
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
+    cwd,
+  });
   const [state, events] = await Promise.all([
     readCoordinationState({
       sessionId: plan.sessionId,
+      projectKey,
       ...(cwd ? { cwd } : {}),
     }),
     readTeamworkEvents({
       sessionId: plan.sessionId,
+      projectKey,
       ...(cwd ? { cwd } : {}),
     }),
   ]);
@@ -1827,8 +1910,15 @@ export async function reconcileTeamworkBatch(input: {
     }
 > {
   const { plan, cwd } = input;
+  const { project: projectKey } = await resolveTeamworkBatchSession({
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
+    cwd,
+  });
   const projection = await readCoordinationState({
     sessionId: plan.sessionId,
+    projectKey,
     cwd,
   });
   const batch = projection.batches.find(
@@ -1836,7 +1926,11 @@ export async function reconcileTeamworkBatch(input: {
   );
   if (batch?.planHash !== plan.planHash)
     throw new Error("Batch does not match the frozen plan");
-  const events = await readTeamworkEvents({ sessionId: plan.sessionId, cwd });
+  const events = await readTeamworkEvents({
+    sessionId: plan.sessionId,
+    projectKey,
+    cwd,
+  });
   const resolving = events.some(
     (event) =>
       event.kind === "coordination" &&
@@ -1967,6 +2061,7 @@ export async function reconcileTeamworkBatch(input: {
   for (const attempt of attempts) {
     await recordCoordinationEvent({
       sessionId: plan.sessionId,
+      projectKey,
       cwd,
       by,
       batchId: plan.batchId,
@@ -1981,6 +2076,7 @@ export async function reconcileTeamworkBatch(input: {
     if (!["FINAL_FAILED", "REPORT_SUBMITTED"].includes(attempt.state))
       await appendTransition({
         sessionId: plan.sessionId,
+        projectKey,
         cwd,
         by,
         batchId: plan.batchId,
@@ -2003,6 +2099,7 @@ export async function reconcileTeamworkBatch(input: {
     if (teammate && !["FAILED", "REPORT_SUBMITTED"].includes(teammate.state))
       await appendTransition({
         sessionId: plan.sessionId,
+        projectKey,
         cwd,
         by,
         batchId: plan.batchId,
@@ -2022,6 +2119,7 @@ export async function reconcileTeamworkBatch(input: {
     if (!["ACCEPTED", "FINAL_FAILED"].includes(assignment.state))
       await appendTransition({
         sessionId: plan.sessionId,
+        projectKey,
         cwd,
         by,
         batchId: plan.batchId,
@@ -2042,6 +2140,7 @@ export async function reconcileTeamworkBatch(input: {
   ))
     await recordCoordinationEvent({
       sessionId: plan.sessionId,
+      projectKey,
       cwd,
       by,
       batchId: plan.batchId,
@@ -2060,6 +2159,7 @@ export async function reconcileTeamworkBatch(input: {
   ]);
   await recordCoordinationEvent({
     sessionId: plan.sessionId,
+    projectKey,
     cwd,
     by,
     batchId: plan.batchId,
@@ -2077,6 +2177,7 @@ export async function reconcileTeamworkBatch(input: {
   if (batch.state !== "SETTLING")
     await appendTransition({
       sessionId: plan.sessionId,
+      projectKey,
       cwd,
       by,
       batchId: plan.batchId,
@@ -2088,6 +2189,7 @@ export async function reconcileTeamworkBatch(input: {
     });
   await appendTransition({
     sessionId: plan.sessionId,
+    projectKey,
     cwd,
     by,
     batchId: plan.batchId,
@@ -2099,10 +2201,11 @@ export async function reconcileTeamworkBatch(input: {
   });
   const receipt = terminalReceiptFromProjection(
     plan,
-    await readCoordinationState({ sessionId: plan.sessionId, cwd }),
+    await readCoordinationState({ sessionId: plan.sessionId, projectKey, cwd }),
   );
   await appendAction({
     sessionId: plan.sessionId,
+    projectKey,
     cwd,
     by,
     batchId: plan.batchId,
@@ -2120,7 +2223,17 @@ export async function readSettledTeamworkReceipt(
   plan: TeamworkPlan,
   cwd: string,
 ): Promise<TeamworkReceipt | undefined> {
-  const state = await readCoordinationState({ sessionId: plan.sessionId, cwd });
+  const { project: projectKey } = await resolveTeamworkBatchSession({
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
+    cwd,
+  });
+  const state = await readCoordinationState({
+    sessionId: plan.sessionId,
+    projectKey,
+    cwd,
+  });
   const batch = state.batches.find((entry) => entry.batchId === plan.batchId);
   if (
     !batch ||
@@ -2146,6 +2259,12 @@ export async function reviewTeamworkReport(input: {
   by?: string;
 }): Promise<TeamworkReceipt> {
   const { plan, taskRoot, cwd } = input;
+  const { project: projectKey } = await resolveTeamworkBatchSession({
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
+    cwd,
+  });
   if (!input.reason.trim())
     throw new Error("Review requires an explicit reason");
   const assignment = plan.assignments.find(
@@ -2159,6 +2278,7 @@ export async function reviewTeamworkReport(input: {
       assertTeamworkPlanCurrent(plan, taskRoot);
       const projection = await readCoordinationState({
         sessionId: plan.sessionId,
+        projectKey,
         cwd,
       });
       const batch = projection.batches.find(
@@ -2181,7 +2301,33 @@ export async function reviewTeamworkReport(input: {
       );
       if (!work?.attemptId || !work.teammateId)
         throw new Error("Review has no matching report attempt");
-      readTeammateReport({
+      if (work.state !== "AWAITING_REVIEW") {
+        const events = await readTeamworkEvents({
+          sessionId: plan.sessionId,
+          projectKey,
+        });
+        const reviewed = events
+          .filter(
+            (event) =>
+              event.kind === "coordination" &&
+              event.entity === "assignment" &&
+              event.action === "state_transition" &&
+              event.batchId === plan.batchId &&
+              event.assignmentId === assignment.assignmentId &&
+              event.attemptId === work.attemptId &&
+              event.teammateId === work.teammateId &&
+              event.state === work.state,
+          )
+          .at(-1);
+        if (
+          reviewed?.kind !== "coordination" ||
+          reviewed.payload?.reportSha256 !== input.reportSha256
+        )
+          throw new Error(
+            "Review digest does not match the original disposition",
+          );
+      }
+      const report = readTeammateReport({
         taskRoot,
         briefPath: assignment.briefPath,
         attemptId: work.attemptId,
@@ -2196,22 +2342,14 @@ export async function reviewTeamworkReport(input: {
           inputRevision: plan.inputRevision,
         },
         sourceDigest: assignment.sourceDigest,
+        reportSha256: input.reportSha256,
       });
-      const reportFile = path.join(
-        taskRoot,
-        path.dirname(assignment.briefPath),
-        "attempts",
-        work.attemptId,
-        "report.json",
-      );
-      const reportSha256 = crypto
-        .createHash("sha256")
-        .update(fs.readFileSync(reportFile))
-        .digest("hex");
-      if (reportSha256 !== input.reportSha256)
-        throw new Error(
-          "Review report digest does not match the inspected report",
-        );
+      const reportSha256 = report.artifact.sha256;
+      if (
+        assignment.execution.launch.reportVersion === 2 &&
+        report.schemaVersion !== 2
+      )
+        throw new Error("Report does not match the frozen result contract");
       const state = input.decision === "accepted" ? "ACCEPTED" : "FINAL_FAILED";
       if (work.state !== "AWAITING_REVIEW" && work.state !== state)
         throw new Error("Report already has a different final disposition");
@@ -2242,6 +2380,7 @@ export async function reviewTeamworkReport(input: {
       if (work.state === "AWAITING_REVIEW")
         await appendTransition({
           sessionId: plan.sessionId,
+          projectKey,
           cwd,
           by,
           batchId: plan.batchId,
@@ -2262,6 +2401,7 @@ export async function reviewTeamworkReport(input: {
         });
       let updated = await readCoordinationState({
         sessionId: plan.sessionId,
+        projectKey,
         cwd,
       });
       const remaining = updated.assignments.filter(
@@ -2273,6 +2413,7 @@ export async function reviewTeamworkReport(input: {
       ) {
         await appendTransition({
           sessionId: plan.sessionId,
+          projectKey,
           cwd,
           by,
           batchId: plan.batchId,
@@ -2285,12 +2426,14 @@ export async function reviewTeamworkReport(input: {
         });
         updated = await readCoordinationState({
           sessionId: plan.sessionId,
+          projectKey,
           cwd,
         });
       }
       const receipt = terminalReceiptFromProjection(plan, updated);
       await appendAction({
         sessionId: plan.sessionId,
+        projectKey,
         cwd,
         by,
         batchId: plan.batchId,
