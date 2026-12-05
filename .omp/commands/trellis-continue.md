@@ -16,14 +16,21 @@ Follow the active phase breadcrumb to the matching bundled phase Skill and its w
 
 Without hook context, use `python3 ./.trellis/scripts/task.py phase show <task>`
 and explicitly read the applicable spec indexes and guidelines. If the route is
-missing, inspect recorded requirements and authorization, choose the ordered
+missing, inspect the Goal Exploration and Requirements Confirmation Phase baseline and recorded authorization, choose the ordered
 phases with evidence for omissions, then initialize through the native CLI.
 Reuse existing confirmations; resume only the known unfinished action.
 
-Task lifecycle status and business phase are separate. A planning task may remain in Goal Exploration and Requirements Confirmation Phase, Decision Space Construction and Consolidation Phase, or Solution Design and Convergence Phase. `in_progress` marks authorized Task Implementation and Test Verification Phase; `completed` and `cancelled` are terminal lifecycle states. Delivery Review and On-Site Closeout Phase remains explicit.
+Task lifecycle status, business phase and current implementation admission are separate. `in_progress` does not prove the current phase is implementation or that authorization survived a return. `task.py start` can bind the session without starting implementation. Read `phase show` and the lifecycle when the breadcrumb is absent or conflicts with the known task; an accepted closeout with no active phase still needs native `complete` or `cancel`. Resume from verified references without reloading unaffected history. `completed` and `cancelled` are terminal lifecycle states.
 
 ## Phase operations
 
 Resume the known unfinished action first. Reassess auxiliary methods only when the problem, phase, or available capabilities have changed; reuse still-valid Skill bodies and decisions. Select relevant host-declared methods directly, or use an available workflow router for unclear combinations. Do not restart discovery, preload a collection, infer paths from old summaries, or repeat settled questions. Auxiliary methods do not change task state or action permissions.
 
 Use the native task CLI for phase artifact revisions, acceptance, evidence-backed skips, waiting, blocking, resuming, returning to an earlier phase, route changes, implementation authorization, completion, and cancellation. Read task.py help for current arguments. Do not create a second status record or use formal session handoff to resume task work.
+
+When a real answer arrives or a blocker clears, record that evidence first. If
+the current phase is `waiting_user` or `blocked`, run native `phase resume`
+before refreshing artifacts or accepting results; then recheck the current
+revision and authorization. An answered question, a passing local test or a
+progress update is not a request-completion boundary. Continue independent
+authorized work; pause only actions that depend on the unresolved input.

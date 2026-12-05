@@ -50,7 +50,19 @@ python3 ./.trellis/scripts/task.py cancel <task> --reason "<reason>" --evidence-
 python3 ./.trellis/scripts/task.py reopen <task> --reason "<reason>" --evidence-ref <reference>
 ```
 
-使用 `phase artifact`、`accept`、`skip`、`wait`、`block`、`resume`、`return`、`route` 和 `authorize` 执行对应的阶段操作。准确参数以 `task.py --help` 为准。跳过阶段必须提供理由和证据；目标探索与需求核对阶段不可省略。
+使用 `phase artifact`、`preflight`、`accept`、`skip`、`wait`、`block`、`resume`、`return`、`route` 和 `authorize` 核验或执行阶段操作。准确参数以 `task.py --help` 为准。只有决策空间构造与归并阶段、解决方案设计与收敛阶段可以有据省略；实施路线仍须通过任务实施与测试验证阶段，所有路线都须通过交付审查与现场收尾阶段。明确撤回仍使用原生取消路线，不假装已经实施。
+
+任务阶段、当前请求及依赖动作的停点不同。可查事实和独立且已授权的动作继续；必要未决事项在就绪时直接用宿主允许的同步入口提问，只有依赖该答案的动作暂停。必须用普通文本时直接说明问题；有独立工作先完成。请求已核验、用户明确要求停止，或具体外部依赖阻断全部剩余已授权动作时才结束回合。宿主权限和业务决定分别取得，进度、空答、Hook 纠偏或交付审查接受都不是任务终态。Codex 原生回合证据用 `task.py turn record`，有界维护用 `bounded_reply --scope maintenance`，无可继续工作的外部阻断用 `external_block --no-independent-work --blocker <具体阻断>`；两者都须核对实际动作及证据，不授予额外权限。
+
+### 补充、提问与相称流程
+
+- 用户明确要求补充当前方案的停止点、既有规范或同目标验收细节，直接核对、落实到当前方案及验证并继续，不询问是否纳入或重新确认基线。未接受的候选直接完善；已接受的核心合同保持可追溯，支持证据和决定写当前自然落点，不无区别绑定为上游合同。补充不能只记入台账却遗漏交付。
+- 真正改变目标、交付主体、权限、安全或重大成本时，只处理剩余实质选择及最早受影响阶段；不得以冻结文档或复制旧摘要冒用批准。格式、路径和回执解析问题由代理自行修正，不构成用户选择。
+- 主控在宿主允许且原生阻塞式提问工具可用时直接调用；同步提问期间阶段保持 active，不先制造 `phase wait`。收到答案后记录真实语义与影响并继续；工具返回 complete 不等于用户接受方案。正文提问仅用于实际宿主例外或必要人工操作，团队成员／委派执行者仍向主控报告。
+- taskless、短路线和复杂依赖采用现有相应能力，不因补充增加固定访谈轮次，也不把局部失败、后台等待或单项验证当成全局外阻。真实安全审批、明确停止和不可替代的人工作业保持。
+- 首次确认前先 `phase artifact` 绑定实际产物及覆盖证据，再 `phase preflight --result-ref <产物>`；需求与决策预检复用接受校验，设计保留原接口。预检只读，不接受、不授权；`artifact` 回执字段位于顶层，不按 `phase show` 的完整结构解析。
+- 新初始化项目默认启用 Markdown 格式门禁；已有项目可在 `.trellis/config.yaml` 添加 `markdown_format_gate: true`。启用后，`phase preflight` 和 `phase accept` 检查当前阶段绑定的 Markdown，不回查已接受文档。用 `python3 ./.trellis/scripts/markdown_format.py --preview <文件>` 查看位置和可确定的最小改法；网页引用标记须改成已核实的来源，不自动补链接。保存并读回文档，再重新绑定后接受。门禁和预览都不会写入文档。
+- 恢复沿已知任务和工具断点继续，只补缺失、冲突或接口必要事实，不重新全量启动。输出保留影响行动的结果和限制；用户明确要求的报告约定仍须遵守，不编造风险或重复内部自证。
 
 只有阶段路线已到达获准的实施入口时，`task.py start` 才会将任务从 `planning` 改为 `in_progress`。分析任务可在交付审查与现场收尾阶段后仍处于 `planning` 时完成。`complete` 将任务移入 `completed/YYYY-MM/<task>`，`cancel` 将任务移入 `cancelled/<task>`，并在同一事务中清除任务的运行时会话指针。
 
@@ -59,6 +71,8 @@ python3 ./.trellis/scripts/task.py reopen <task> --reason "<reason>" --evidence-
 `phase return` 默认采用 `contract_change`，使受影响阶段接受和实施授权失效。合同不变的局部实施或证据返工可显式使用 `--return-kind execution_rework`，目标限于实施或交付阶段，可重入当前阶段；CLI 核验需求、已接受合同、授权摘要、路线 revision 和已声明依赖准入仍有效后，保留授权，清理目标阶段及下游的接受事实。不能以此修改目标、合同或绕过待决依赖。普通局部修复可直接在当前活动阶段完成，无需为了记录进展而回流。
 
 新接受的 `implementation_contract`（以及省略设计阶段时新授权的合同）必须包含 `## 验收覆盖` 表，表头固定为 `接受条件 | 工作包 | Owner | 验证入口 | 交付证据 | 停止条件`，至少一行且各单元格非空。CLI 负责结构检查，阶段 Skill 负责逐条核对已接受条件的语义覆盖。既有接受和授权不会因本次升级自动失效；再次接受或授权时执行新检查。
+
+新实施合同用 `## 实施步骤` 记录编号复选框，按需分组，每项写清动作、前置、完成证据和停止点；短任务可只有一个工作包。已接受合同保持不变，执行时在 `execution.md` 引用编号并留证。验收通过不等于已获准写入；项目阶段批准不能替代实际写入工具对目标和候选的原生确认。只阻断依赖失败或缺少授权的步骤，不增加复选框格式的 CLI 拒绝门禁。
 
 旧布局须先预览 `task.py migrate-layout`，核对后执行 `task.py migrate-layout --apply`；旧 `archive/YYYY-MM` 中已完成的任务保留原月份，其他任务按真实状态放置。迁移会同步 JSON/JSONL 机器引用、会话指针和运行态索引，保留任务身份与父子关系，不重授历史授权。未完成事务会阻止普通任务命令，须用 `task.py migrate-layout --recover` 恢复；输入被外部改动时停止并保留现场。路径或产物内容改变导致接受证据失效时，须经原生阶段接受或 continuity 核对重新收敛。
 
@@ -100,7 +114,11 @@ flowchart LR
   task_implementation -->|"交付候选"| delivery_review_and_closeout
 ```
 
-图示表达常见阶段转换，不是固定路线矩阵。目标探索与需求核对阶段保留当前目标和需求基线的用户确认；后续业务阶段可按任务需要和现有证据省略。进入决策空间构造与归并阶段或解决方案设计与收敛阶段的路线均须保留该确认。`no_go` 仍须经过交付审查与现场收尾阶段。正式会话交接是独立附加操作，只有用户明确要求时才执行，也不是任务推进或收尾的前置条件。
+图示表达常见阶段转换，不是固定路线矩阵。决策空间构造与归并阶段关注尚待查清的实质取舍，解决方案设计与收敛阶段关注所选方案尚未处置的交付风险；两者不必同时展开。已经证实可复用与尚未查明不同。待接受的 `analysis_conclusion` 或 `no_go` 不得进入实施路线；发现不应实施时，按原生 `phase route` 更正至交付路线，再接受结果。正式会话交接是独立附加操作，只有用户明确要求时才执行，也不是任务推进或收尾的前置条件。
+
+新初始化的复杂路线在需求的 `## Acceptance Criteria`、`## 验收条件` 或 `## 验收标准` 中给每条清单项唯一编号，如 `A1`。决策空间构造与归并阶段和解决方案设计与收敛阶段的覆盖表据此核对缺项；现有未启用合同和有据短路线不额外补表。`## 省略依据` 表列为 `适用对象 | 省略理由 | 依据 | 重入条件`，适用对象写阶段标识，依据指向任务内文件。省略解决方案设计与收敛阶段但仍须实施时，证据须含当前实施合同；运行中 `phase skip` 用 `--contract-ref` 指明合同。
+
+实际排除原复杂因素时，填写 `## 降级依据` 表，列为 `适用对象 | 不再适用的理由 | 依据 | 重入条件`，对象为 `complexity_reduction`，在理由中指出受影响阶段。当前证据及其前提失效时先由原生路线入口重核，不靠改标签绕过。未启用的既有任务仅在明确选择时用 `phase route --enable-coverage` 回到目标探索与需求核对阶段启用，不批量改变历史接受。
 
 <!-- 宿主 Hook 从以下区块读取每轮工作流提示。 -->
 
@@ -111,6 +129,10 @@ flowchart LR
 [workflow-state:task_error]
 活动任务记录无法读取。停止修改任务状态，依据现有任务资产修复该记录后再继续。
 [/workflow-state:task_error]
+
+[workflow-state:closeout_pending]
+交付审查与现场收尾阶段已接受，任务尚未终结。用 `task.py phase show <task>` 核对收尾处置；继续可执行的归档前置，不把阶段接受当成任务完成。
+[/workflow-state:closeout_pending]
 
 [workflow-state:planning]
 任务尚未初始化阶段路线。核对需求后，按适用性选择有序阶段，并为省略阶段记录理由和证据，再使用 `task.py phase init`。解决方案设计与收敛阶段的实施合同获接受且另行取得实施授权前，不得开始实施。
@@ -127,10 +149,12 @@ flowchart LR
 [/workflow-state:goal_exploration_and_requirements]
 
 [workflow-state:decision_space_construction_and_merging]
+有补充或变更输入时，先用 `trellis-request-intake` 判断影响。
 读取 `trellis-decision-space-construction-and-merging` 及其 `workflow.md`。只有条件依赖会改变下游选择时才使用决策树；本阶段无实质价值时，记录有证据支持的跳过理由。
 [/workflow-state:decision_space_construction_and_merging]
 
 [workflow-state:solution_design_and_convergence]
+有补充或变更输入时，先用 `trellis-request-intake` 判断影响。
 读取 `trellis-solution-design-and-convergence` 及其 `workflow.md`。接受阶段前解决保留给用户决定的事项；已接受的实施合同不等同于实施授权。
 [/workflow-state:solution_design_and_convergence]
 
@@ -164,7 +188,7 @@ flowchart LR
 
 #### 4.1 实施已授权合同
 
-读取任务实施与测试验证阶段 Skill、源码 owner 仓库适用的 `AGENTS.md` 和规范。按合同顺序推进必要工作包。Teamwork 仅提供只读协作；只有明确授权委派 Git worktree 写入时才使用 Paseo。
+读取任务实施与测试验证阶段 Skill、源码 owner 仓库适用的 `AGENTS.md` 和规范。按合同顺序推进必要工作包。Teamwork 仅提供只读协作；只有明确授权委派实施包时才使用 Paseo。按批准目标复用现有 checkout／submodule（directory）或使用独立 worktree，不默认创建新树或切换分支。
 
 #### 4.2 验证与集成
 
@@ -194,11 +218,13 @@ Teamwork 的报告、工作日志、事件及诊断先审查用途与引用，�
 | `pennix-decision-grill` | 需要用户决定时同步提问；由 Trellis 记录结果。 |
 | Trellis Teamwork | 提供可选协作和只读证据；不选择阶段、不接受工作，也不写入产品代码。 |
 | Pennix Lifecycle | 路线需要时核验组件和 Paseo 的已安装版本及就绪状态。 |
-| Paseo | 管理已授权的 Paseo workspace 与委派 Git worktree 运行事实；不管理任务阶段或接受。 |
+| Paseo | 管理已授权的 workspace、Agent、输入队列与 directory／worktree 运行事实；不管理任务阶段或接受。 |
 | 组件 owner 仓库 | 管理组件源码、测试、文档、原生工作流资产及组件验收。 |
 | Hooks | 注入当前上下文或运行辅助检查；不构成权限边界。 |
 
 根据实际工作选择工具和 Skill。组件已安装或列在阶段表中，不代表必须调用。可选组件缺失时，不阻塞不依赖该组件的路线。
+
+主控负责用户决定、阶段及成果接受；只读成员返回证据，委派节点直接完成授权包并交回候选或必要阻断。目标仓库有自己的 Trellis 资产不改变节点角色。Hooks 按原生身份和有效委派上下文分流；环境变量只定位资料，不授予权限，失效上下文不回退成目标主控。主控的回合退出登记不要求节点执行，也不替代包的接受与运行资源关闭。
 
 ## 定制本工作流
 

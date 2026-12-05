@@ -249,8 +249,10 @@ describe("trellis template constants", () => {
     );
     expect(deliveryDiagram).toContain("使当前交付候选失效并判断最早受影响阶段");
     expect(deliveryDiagram).toContain(
-      "Trellis CLI 将路线收敛为仅‘交付审查与现场收尾阶段’并记录原因",
+      "Trellis CLI 保留需求首阶段，将当前阶段转至交付审查与现场收尾，并记录撤回原因",
     );
+    expect(deliveryDiagram).not.toContain("路线收敛为仅");
+    expect(deliveryWorkflow).toContain("保留已有接受，不补造尚未发生的需求接受");
     expect(deliveryDiagram).toContain("关联子任务如何处置？");
     expect(deliveryDiagram).toContain("记录子任务标识与依据后解除父子关系");
     expect(deliveryDiagram).toContain("另行执行子任务自身的取消流程");

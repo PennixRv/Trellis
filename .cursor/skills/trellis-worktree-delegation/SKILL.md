@@ -1,6 +1,6 @@
 ---
 name: trellis-worktree-delegation
-description: 在 Trellis 已授权实施阶段，把完整结果包交由同机 Paseo 独立工作树执行，管理绑定、准备、返工、恢复及 owner 集成；不用于 Teamwork 只读审查或普通研究。
+description: 在 Trellis 已授权实施阶段，把完整结果包交由同机 Paseo 在现有 checkout 或独立 worktree 执行，管理输入、持续语境、恢复及 owner 接受；不用于 Teamwork 只读审查或普通研究。
 ---
 
 # Paseo 并行协作（Paseo-based-parallelism）

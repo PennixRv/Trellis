@@ -230,6 +230,7 @@ function loadBreadcrumbs(workflowPath) {
   } catch {
     return {}
   }
+  if (/planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(content)) return {}
   const result = {}
   for (const match of content.matchAll(TAG_RE)) {
     const status = match[1]
@@ -251,19 +252,26 @@ function getActiveTask(ctx, platformInput = null) {
     return { id: taskRef.split("/").pop(), status: "stale", source: active.source }
   }
   const taskJsonPath = join(taskDir, "task.json")
-  if (!existsSync(taskJsonPath)) return null
+  if (!existsSync(taskJsonPath)) return { id: taskRef.split("/").pop(), status: "task_error" }
   try {
     const data = JSON.parse(readFileSync(taskJsonPath, "utf-8"))
     const status = typeof data.status === "string" ? data.status : ""
     if (!status) return null
     const phaseWorkflow = data.meta?.task_workflow
     const phases = phaseWorkflow?.phases
-    const phaseId = phaseWorkflow?.current_phase_id || phaseWorkflow?.phase_ids?.at(-1)
+    const phaseId = phaseWorkflow?.current_phase_id
     const phase = typeof phaseId === "string" ? phases?.[phaseId] : null
     const id = data.id || taskRef.split("/").pop()
+    if (["completed", "cancelled"].includes(status)) return { id, status }
     if (typeof phaseId === "string" && phase && typeof phase.status === "string") {
-      return { id, status: phaseId, phaseStatus: phase.status, source: active.source }
+      return { id, status: phaseId, lifecycle: status, phaseStatus: phase.status, source: active.source }
     }
+    if (phaseWorkflow?.current_phase_id === null &&
+        phases?.delivery_review_and_closeout?.status === "accepted" &&
+        ["delivery_ready", "no_go", "cancelled"].includes(phaseWorkflow.closeout_disposition)) {
+      return { id, status: "closeout_pending", lifecycle: status }
+    }
+    if (data.meta && "task_workflow" in data.meta) return { id, status: "task_error", lifecycle: status }
     return { id, status, source: active.source }
   } catch {
     return null
@@ -277,17 +285,17 @@ function getActiveTask(ctx, platformInput = null) {
  *   "Refer to workflow.md for current step." line
  * - no_task pseudo-status (id === null) → header omits task info
  */
-function buildBreadcrumb(id, status, templates, phaseStatus = null) {
+function buildBreadcrumb(id, status, templates, phaseStatus = null, lifecycle = null) {
   let body = templates[status]
   if (body === undefined) {
-    body = "Refer to workflow.md for current step."
+    body = "Refer to workflow.md for current step. Verify unavailable workflow context with task.py phase show <task>."
   }
   const header = id === null
     ? `Status: ${status}`
     : phaseStatus
       ? `Task: ${id}\nPhase: ${status} (${phaseStatus})`
       : `Task: ${id} (${status})`
-  return `<workflow-state>\n${header}\n${body}\n</workflow-state>`
+  return `<workflow-state>\n${header}${lifecycle ? `\nLifecycle: ${lifecycle}` : ""}\n${body}\n</workflow-state>`
 }
 
 // OpenCode 1.2.x expects plugins to be factory functions (see the native plugin factory contract).
@@ -323,7 +331,7 @@ export default async ({ directory }) => {
           const templates = loadBreadcrumbs(resolveWorkflowMd(ctx, directory, platformInput))
           const task = getActiveTask(ctx, platformInput)
           const breadcrumb = task
-            ? buildBreadcrumb(task.id, task.status, templates, task.phaseStatus)
+            ? buildBreadcrumb(task.id, task.status, templates, task.phaseStatus, task.lifecycle)
             : buildBreadcrumb(null, "no_task", templates)
 
           prependEphemeralText(messages, breadcrumb)

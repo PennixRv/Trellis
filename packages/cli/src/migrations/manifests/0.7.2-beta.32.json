@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.32",
+  "description": "Keep cancellation guidance aligned with native route invariants",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Correct the delivery-review withdrawal diagram and prose: requirements remains the first phase while the current phase moves to cancellation review. Preserve existing acceptance without inventing acceptance for unfinished requirements. Clarify the same controller route in bilingual Paseo guides.",
+  "migrations": [],
+  "notes": "Documentation-only correction after beta.31. No runtime, task-data or delegation-format change; update generated Skills through native Trellis update."
+}

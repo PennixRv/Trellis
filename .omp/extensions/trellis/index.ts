@@ -202,7 +202,7 @@ function displayProjectPath(projectRoot: string, filePath: string, taskDir?: str
 function resolveActiveTaskStatus(
    projectRoot: string,
    contextKey: string | null,
-): { status: string; phaseStatus: string | null; taskDir: string | null; taskTitle: string | null } {
+): { status: string; phaseStatus: string | null; lifecycle?: string; taskDir: string | null; taskTitle: string | null } {
    const sessionsDir = join(projectRoot, ".trellis", ".runtime", "sessions");
    if (!existsSync(sessionsDir)) return { status: "no_task", phaseStatus: null, taskDir: null, taskTitle: null };
 
@@ -264,15 +264,22 @@ function resolveActiveTaskStatus(
    const phaseWorkflow = taskMeta && typeof taskMeta === "object" && !Array.isArray(taskMeta)
       ? (taskMeta as Record<string, unknown>).task_workflow as Record<string, unknown> | undefined
       : undefined;
-   const route = phaseWorkflow?.phase_ids;
-   const phaseId = phaseWorkflow?.current_phase_id || (Array.isArray(route) ? route[route.length - 1] : undefined);
+   const lifecycle = typeof taskData.status === "string" ? taskData.status : "planning";
+   const phaseId = phaseWorkflow?.current_phase_id;
    const phaseMap = phaseWorkflow?.phases;
    const phase = typeof phaseId === "string" && phaseMap && typeof phaseMap === "object" && !Array.isArray(phaseMap)
       ? (phaseMap as Record<string, Record<string, unknown>>)[phaseId]
       : null;
+   const closeout = phaseMap && typeof phaseMap === "object"
+      ? (phaseMap as Record<string, Record<string, unknown>>).delivery_review_and_closeout
+      : null;
+   const terminal = ["completed", "cancelled"].includes(lifecycle);
+   const pending = phaseId === null && closeout?.status === "accepted"
+      && ["delivery_ready", "no_go", "cancelled"].includes(String(phaseWorkflow?.closeout_disposition));
    return {
-      status: typeof phaseId === "string" && phase ? phaseId : (typeof taskData.status === "string" ? taskData.status : "planning"),
-      phaseStatus: typeof phase?.status === "string" ? phase.status : null,
+      status: terminal ? lifecycle : pending ? "closeout_pending" : typeof phaseId === "string" && phase ? phaseId : phaseWorkflow ? "task_error" : lifecycle,
+      phaseStatus: !terminal && typeof phase?.status === "string" ? phase.status : null,
+      lifecycle,
       taskDir,
       taskTitle: typeof taskData.title === "string" ? taskData.title : null,
    };
@@ -820,14 +827,14 @@ class TurnContextCache {
          return { workflowMsg: this.workflowMsg };
       }
 
-      const { status, phaseStatus } = resolveActiveTaskStatus(projectRoot, contextKey);
+      const { status, phaseStatus, lifecycle } = resolveActiveTaskStatus(projectRoot, contextKey);
 
       const workflowPath = join(projectRoot, ".trellis", "workflow.md");
       let workflowMd = "";
       try { workflowMd = readFileSync(workflowPath, "utf-8"); } catch { }
 
       let workflowBody = "";
-      if (workflowMd) {
+      if (workflowMd && !/planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(workflowMd)) {
          const blocks = parseWorkflowStateBlocks(workflowMd);
          const activeBlock = blocks.find((b) => b.status === status);
          if (activeBlock) {
@@ -835,13 +842,13 @@ class TurnContextCache {
          }
       }
       if (!workflowBody) {
-         workflowBody = "Refer to workflow.md for current step.";
+         workflowBody = "Workflow prompt unavailable; verify task.py phase show <task>.";
       }
 
       // When skip keyword is present, skip workflow state injection this turn
       this.workflowMsg = this.skipThisTurn
          ? ""
-         : `<workflow-state>\n${phaseStatus ? `Phase: ${status} (${phaseStatus})\n` : ""}${workflowBody}\n</workflow-state>\n\n<session-overview>\n${SESSION_OVERVIEW_TEXT}\n</session-overview>`;
+         : `<workflow-state>\n${lifecycle ? `Lifecycle: ${lifecycle}\n` : ""}${phaseStatus ? `Phase: ${status} (${phaseStatus})\n` : ""}${workflowBody}\n</workflow-state>\n\n<session-overview>\n${SESSION_OVERVIEW_TEXT}\n</session-overview>`;
 
       this.key = cacheKey;
       this.timestamp = now;

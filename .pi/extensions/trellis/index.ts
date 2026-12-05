@@ -471,7 +471,9 @@ const WF_RE =
   /\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n([\s\S]*?)\n\s*\[\/workflow-state:\1\]/g;
 function workflowBreadcrumb(root: string, key: string | null): string {
   const wf = readText(resolveWorkflowMd(root, key));
-  if (!wf) return "";
+  if (!wf || /planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(wf)) {
+    return "<workflow-state>\nWorkflow source unavailable; verify task.py phase show <task>.\n</workflow-state>";
+  }
   const templates: Record<string, string> = {};
   for (const m of wf.matchAll(WF_RE)) {
     const s = m[1] ?? "",
@@ -491,15 +493,18 @@ function workflowBreadcrumb(root: string, key: string | null): string {
         lookup = status;
       }
       const meta = d.meta as JsonObject | undefined;
-      if (isObj(meta) && "task_workflow" in meta) {
+      if (!["completed", "cancelled"].includes(status) && isObj(meta) && "task_workflow" in meta) {
         const state = meta.task_workflow;
-        const routed = isObj(state) && Array.isArray(state.phase_ids) ? state.phase_ids : [];
-        const phase = isObj(state) && str(state.current_phase_id === null ? routed.at(-1) : state.current_phase_id);
+        const phase = isObj(state) && str(state.current_phase_id);
         const phases = isObj(state) && isObj(state.phases) ? state.phases : null;
         const record = phase && phases?.[phase];
         if (phase && isObj(record) && str(record.status)) {
           lookup = phase;
           header += `; phase=${phase}; state=${str(record.status) ?? "unknown"}`;
+        } else if (isObj(state) && state.current_phase_id === null && isObj(phases?.delivery_review_and_closeout)
+                   && phases.delivery_review_and_closeout.status === "accepted"
+                   && ["delivery_ready", "no_go", "cancelled"].includes(str(state.closeout_disposition) ?? "")) {
+          lookup = "closeout_pending";
         } else {
           lookup = "task_error";
         }

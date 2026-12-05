@@ -5,9 +5,20 @@ description: "Routes a new request by its relationship to the active task, exist
 
 # Trellis Request Intake
 
-Use this entry skill to route a new request. First check its relationship to the active task: a change to the same goal returns to the earliest affected phase; independent work needs its own intake. Do not put unrelated work into the active task or bypass its ownership and acceptance gates. To resume existing work, use trellis-continue and the current native task facts.
+Use this entry skill to route new input. Check it against the active task and its accepted artifacts:
+
+- Supporting evidence that leaves the goal, constraints, acceptance criteria, basis for comparing candidates, and authorization intact belongs in the current phase's evidence records. Preserve accepted artifacts and continue the phase; do not stop at acknowledging the evidence.
+- An explicit same-scope supplement is already an instruction to incorporate it, not a question about whether to include it. Update the current proposal, relevant verification and evidence, then continue. Do not ask for a new baseline just because text or supporting files changed. Revise an unaccepted candidate directly; keep accepted core contracts separate from mutable supporting records.
+- A material change to any of those facts returns to the earliest affected phase. Pause only actions that depend on what changed. If the user also requests work whose scope is still clear and authorized, complete it before waiting for clarification about the change, unless workflow dependencies or explicit user instructions require waiting. Do not infer a pause from new evidence.
+- Independent work needs its own intake. Do not put it into the active task, abandon that task, or bypass its ownership and acceptance gates.
+
+To resume without new input, use trellis-continue and the current native task facts.
 
 Reuse verified evidence and existing authorization. Follow the taskless route in workflow.md only when all of these are true: the goal is clear; the scope and owner are bounded; risk is controlled; the user has authorized the actual action; success can be verified in the current session; and the work needs no persistent route, coordination, design, review, release, installation, migration, external delivery, or dedicated rollback plan. A bounded irreversible action additionally needs exact target verification, an acceptable recovery or loss boundary, and a stop condition. User authorization alone is not sufficient. Read-only inspection, bounded diagnosis, low-impact native-owner maintenance or cleanup, small single-surface edits, and rerunning existing checks are examples, not an allowlist. Intake ends when the request reaches its appropriate phase; do not repeat session initialization or conduct a second requirements or planning workflow here.
+
+When an accepted contract already exists and the user now explicitly authorizes its implementation, record that actual approval and use the native authorization/start route. Do not reopen requirements or ask them to approve the same plan again. Genuine scope changes and native execution approvals remain separate.
+
+Routine self-review and verification do not by themselves require a task. Where Codex turn evidence is active, record a verified bounded maintenance or edit as `bounded_reply --scope maintenance`, with references to the actual action and its verification, not as inspection or task completion. An unrelated active task keeps its own state.
 
 ## Start the task
 

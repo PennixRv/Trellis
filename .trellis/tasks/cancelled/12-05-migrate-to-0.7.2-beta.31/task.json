@@ -1,0 +1,138 @@
+{
+  "id": "migrate-to-0.7.2-beta.31",
+  "name": "migrate-to-0.7.2-beta.31",
+  "title": "Migrate to v0.7.2-beta.31",
+  "description": "Breaking change migration from v0.7.2-beta.22 to v0.7.2-beta.31",
+  "status": "cancelled",
+  "dev_type": null,
+  "scope": "migration",
+  "package": null,
+  "priority": "P1",
+  "creator": "trellis-update",
+  "assignee": "penn",
+  "createdAt": "2026-12-05",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "task_workflow": {
+      "schema_version": 1,
+      "coverage_contract_version": 1,
+      "task_route_revision": "2",
+      "task_kind": "analysis",
+      "complexity": "standard",
+      "project_context": "existing",
+      "phase_ids": [
+        "goal_exploration_and_requirements",
+        "delivery_review_and_closeout"
+      ],
+      "current_phase_id": null,
+      "input_revision": "4",
+      "phases": {
+        "goal_exploration_and_requirements": {
+          "status": "skipped",
+          "input_revision": "1",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "artifact_refs": [],
+          "result_revision": "0",
+          "result_ref": null,
+          "outcome_kind": null,
+          "reason": "Root D05-D08 withdraw duplicate local authority; update and acceptance owned at root",
+          "evidence_refs": [
+            "closeout.md"
+          ],
+          "acceptance": null
+        },
+        "delivery_review_and_closeout": {
+          "status": "accepted",
+          "input_revision": "3",
+          "artifact_revision": "9e77e244daa3fa0cc46659079c10ba1424861db4704515babab4fb1f90ea32b0",
+          "artifact_refs": [
+            "closeout.md"
+          ],
+          "result_revision": "1",
+          "result_ref": "closeout.md",
+          "outcome_kind": "cancelled",
+          "reason": null,
+          "evidence_refs": [
+            "closeout.md"
+          ],
+          "acceptance": {
+            "artifact_revision": "9e77e244daa3fa0cc46659079c10ba1424861db4704515babab4fb1f90ea32b0",
+            "result_revision": "1",
+            "input_revision": "3",
+            "task_route_revision": "2",
+            "evidence_refs": [
+              "closeout.md"
+            ]
+          }
+        }
+      },
+      "route_dependency_admission": null,
+      "implementation_authorization": null,
+      "closeout_disposition": "cancelled",
+      "skip_records": {
+        "decision_space_construction_and_merging": {
+          "reason": "Retire automatic duplicate proposal under root D05-D08; no independent product implementation",
+          "evidence_refs": [
+            "closeout.md"
+          ],
+          "task_route_revision": "2",
+          "input_revision": "2",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "solution_design_and_convergence": {
+          "reason": "Retire automatic duplicate proposal under root D05-D08; no independent product implementation",
+          "evidence_refs": [
+            "closeout.md"
+          ],
+          "task_route_revision": "2",
+          "input_revision": "2",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "task_implementation": {
+          "reason": "Retire automatic duplicate proposal under root D05-D08; no independent product implementation",
+          "evidence_refs": [
+            "closeout.md"
+          ],
+          "task_route_revision": "2",
+          "input_revision": "2",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "goal_exploration_and_requirements": {
+          "reason": "Root D05-D08 withdraw duplicate local authority; update and acceptance owned at root",
+          "evidence_refs": [
+            "closeout.md"
+          ],
+          "task_route_revision": "2",
+          "input_revision": "2",
+          "artifact_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "return_record": {
+        "from": "goal_exploration_and_requirements",
+        "to": "delivery_review_and_closeout",
+        "return_kind": "withdrawal",
+        "reason": "Root D05-D08 withdraw duplicate local authority; update and acceptance owned at root",
+        "evidence_refs": [
+          "closeout.md"
+        ],
+        "task_route_revision": "2"
+      }
+    },
+    "task_cancellation": {
+      "reason": "Withdraw automatic local proposal; root T1/R1 owns actual update",
+      "evidence_refs": [
+        "closeout.md"
+      ]
+    }
+  }
+}

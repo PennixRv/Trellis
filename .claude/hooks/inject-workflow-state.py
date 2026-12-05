@@ -44,7 +44,6 @@ import re
 import sys
 import queue
 import threading
-import subprocess
 from pathlib import Path
 
 # Force UTF-8 on stdin/stdout/stderr on Windows. Default codepage there is
@@ -414,15 +413,20 @@ def _load_hook_input() -> dict:
 def main() -> int:
     if os.environ.get("TRELLIS_DELEGATION_CONTEXT"):
         try:
-            locator = Path(os.environ["TRELLIS_DELEGATION_CONTEXT"])
-            if locator.is_symlink() or locator.stat().st_size > 256 * 1024:
-                raise ValueError("invalid delegation context")
-            context = json.loads(locator.read_text(encoding="utf8"))
-            result = subprocess.run([sys.executable, str(Path(context["control_root"]) / ".trellis/scripts/get_context.py")], capture_output=True, text=True, timeout=15)
-            message = result.stdout.strip() if result.returncode == 0 else "Delegated node blocked: invalid/stale context; preserve resources and report to controller."
+            # Validate stable locators through the same node boundary as get_context.
+            root = Path(__file__).resolve().parents[2]
+            sys.path.insert(0, str(root / ".trellis/scripts"))
+            from common.worktree_delegation import node_context  # type: ignore[import-not-found]
+
+            data = _load_hook_input()
+            os.chdir(str(data.get("cwd") or os.getcwd()))
+            context = node_context()
+            message = json.dumps({"delegated_node": context,
+                                  "instruction": "Read node_method_ref and the current contract; do not enter controller phases or task/turn governance."},
+                                 ensure_ascii=False)
             if len(message.encode()) > 256 * 1024:
                 raise ValueError("oversized delegation context")
-        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        except Exception:
             message = "Delegated node blocked: missing/invalid execution context; do not enter controller workflow."
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": message}}))
         return 0
