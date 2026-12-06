@@ -34,3 +34,6 @@ delete process.env.CURSOR_PROJECT_DIR;
 delete process.env.GEMINI_PROJECT_DIR;
 delete process.env.KIRO_PROJECT_DIR;
 delete process.env.COPILOT_PROJECT_DIR;
+
+// Simulated task controllers must use their fixture, not the real delegated task.
+delete process.env.TRELLIS_DELEGATION_CONTEXT;

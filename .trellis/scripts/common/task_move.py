@@ -153,7 +153,7 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict])
                 if data.get("status") in {"completed", "cancelled"}}
     terminal_hashes = {hashlib.sha256(ref.encode()).hexdigest() for ref in terminal}
     terminal_refs = terminal | {str(root / ref) for ref in terminal}
-    for folder in ("sessions", "continuity", "task-ownership"):
+    for folder in ("sessions", "continuity", "task-ownership", "task-ownership-fences"):
         for path in sorted((runtime / folder).glob("*.json")):
             record = _read(path)
             if folder == "sessions" and record.get("current_task") in terminal_refs:
@@ -234,7 +234,7 @@ def recover_layout(root: Path) -> None:
             if candidate.name != "task.json" and candidate.suffix != ".jsonl":
                 raise ValueError(f"Invalid recovery task file: {relative}")
         elif not (len(parts) == 4 and parts[:2] == (".trellis", ".runtime")
-                  and parts[2] in {"sessions", "continuity", "task-ownership"} and candidate.suffix == ".json"):
+                  and parts[2] in {"sessions", "continuity", "task-ownership", "task-ownership-fences"} and candidate.suffix == ".json"):
             raise ValueError(f"Recovery file is outside the task transaction: {relative}")
     if journal["state"] == "pending":
         moved = {}

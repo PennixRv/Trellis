@@ -17,7 +17,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[3] / "src/templates/trellis/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from common import active_task, session_context, task_runtime, task_workflow, worktree_delegation
+from common import active_task, session_context, task_continuity, task_runtime, task_workflow, worktree_delegation
 from common.task_move import layout_lock
 
 
@@ -70,6 +70,24 @@ class TaskRuntimeTest(unittest.TestCase):
         with mock.patch("common.io.os.replace", side_effect=OSError("injected failure")):
             self.assertFalse(active_task.compare_and_set_active_task(self.root, "test-session", self.a, self.b))
         self.assertEqual(path.read_bytes(), original)
+
+    def test_failed_owner_write_leaves_a_durable_fence(self):
+        owner = task_continuity._ownership_path(self.root, self.a)
+        record = {"schema_version": 1, "task_id": "01-a", "task_path": self.a}
+        write_json = task_continuity.write_json
+
+        def fail_owner(path, data):
+            return False if path == owner else write_json(path, data)
+
+        with mock.patch.object(task_continuity, "write_json", side_effect=fail_owner):
+            self.assertFalse(task_continuity._write_owner(owner, record))
+        self.assertFalse(owner.exists())
+        fence = task_continuity._ownership_fence_path(owner)
+        self.assertEqual(json.loads(fence.read_text()), record)
+        with self.assertRaisesRegex(task_continuity.ContinuityError, "ownership record is missing"):
+            task_continuity._load_owner(owner)
+        self.assertTrue(task_continuity.clear_task_runtime_records(self.root, self.a))
+        self.assertFalse(fence.exists())
 
     def test_query_and_direct_helpers_reuse_one_fixed_anchor(self):
         self.pointer()

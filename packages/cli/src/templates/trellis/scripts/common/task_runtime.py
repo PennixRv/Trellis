@@ -111,7 +111,7 @@ def preview(root: Path, task: str | None = None) -> dict:
     task_key = hashlib.sha256(task_path.encode()).hexdigest() if task_path else None
     protocol = _protocol(root)
     items: list[dict] = []
-    for family in ("sessions", "task-phase", "task-ownership", "continuity", ""):
+    for family in ("sessions", "task-phase", "task-ownership", "task-ownership-fences", "continuity", ""):
         directory = runtime / family
         if not directory.exists():
             continue
@@ -126,7 +126,7 @@ def preview(root: Path, task: str | None = None) -> dict:
             if family and path.suffix not in {".json", ".lock"}:
                 continue
             if task_dir and not (family == "task-phase" and path.stem == task_dir.name or
-                                 family in {"continuity", "task-ownership"} and path.stem == task_key):
+                                 family in {"continuity", "task-ownership", "task-ownership-fences"} and path.stem == task_key):
                 continue
             if len(items) >= MAX_FILES:
                 raise ValueError("runtime preview limit exceeded; nothing may be removed")

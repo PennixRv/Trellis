@@ -44,6 +44,21 @@ def _ownership_path(root: Path, task_path: str) -> Path:
     return root / ".trellis" / ".runtime" / "task-ownership" / f"{_key(task_path)}.json"
 
 
+def _ownership_fence_path(path: Path) -> Path:
+    return path.parent.parent / "task-ownership-fences" / path.name
+
+
+def _write_owner(path: Path, record: dict) -> bool:
+    # Persist the fence first: losing the owner must never reopen ordinary writes.
+    fence_path = _ownership_fence_path(path)
+    try:
+        fence_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    fence = {"schema_version": 1, "task_id": record["task_id"], "task_path": record["task_path"]}
+    return write_json(fence_path, fence) and write_json(path, record)
+
+
 @contextlib.contextmanager
 def _record_lock(path: Path):
     lock_path = path.with_suffix(".lock")
@@ -157,6 +172,10 @@ def _submodule_facts(root: Path) -> list[dict]:
 
 
 def _projection(root: Path, directory: Path, data: dict, task_id: str) -> dict:
+    task_path = directory.relative_to(root).as_posix()
+    owner = _load_owner(_ownership_path(root, task_path))
+    if owner is not None and (owner["task_id"] != task_id or owner["task_path"] != task_path):
+        raise ContinuityError("TASK_TRANSFER_WITHHELD", "ownership record does not match the projected task")
     meta = data.get("meta")
     if not isinstance(meta, dict):
         raise ContinuityError("TASK_CONTINUITY_WITHHELD", "task metadata is invalid")
@@ -374,14 +393,29 @@ def _direct_pointer(root: Path, task_path: str | None = None) -> tuple[str, str 
 
 
 def _load_owner(path: Path) -> dict | None:
+    fence_path = _ownership_fence_path(path)
+    fence, reason = read_json_checked(fence_path)
+    if fence is None and reason != JSON_READ_MISSING:
+        raise ContinuityError("TASK_TRANSFER_WITHHELD", f"ownership fence cannot be read: {fence_path} ({reason}); preserve it and recover the original ownership record")
+    if fence is not None:
+        if (set(fence) != {"schema_version", "task_id", "task_path"}
+                or fence["schema_version"] != 1
+                or not isinstance(fence["task_id"], str) or not fence["task_id"]
+                or not isinstance(fence["task_path"], str)
+                or _key(fence["task_path"]) != path.stem):
+            raise ContinuityError("TASK_TRANSFER_WITHHELD", f"ownership fence is invalid: {fence_path}")
     record, _ = _read_record(path)
     if record is None:
+        if fence is not None:
+            raise ContinuityError("TASK_TRANSFER_WITHHELD", f"ownership record is missing: {path}; fence remains at {fence_path}; restore the original record before retrying transfer status, do not remove the fence or start a new transfer")
         return None
     required = {"schema_version", "task_id", "task_path", "package_id", "package_digest", "generation", "status", "source_session_id", "target_session_id", "continuity_digest", "route"}
     if not required.issubset(record) or set(record) - required - {"target_continuity_digest", "recovery_history"} or record.get("schema_version") != 1 or not isinstance(record.get("generation"), int):
         raise ContinuityError("TASK_TRANSFER_WITHHELD", "ownership record has an invalid shape")
     if "target_continuity_digest" in record and (not isinstance(record["target_continuity_digest"], str) or not PACKAGE_DIGEST_RE.fullmatch(record["target_continuity_digest"])):
         raise ContinuityError("TASK_TRANSFER_WITHHELD", "target continuity digest is invalid")
+    if fence is not None and any(fence[key] != record[key] for key in ("task_id", "task_path")):
+        raise ContinuityError("TASK_TRANSFER_WITHHELD", f"ownership record and fence identities differ: {path}")
     return record
 
 
@@ -510,13 +544,13 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                         raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "managed teamwork runtime artifacts remain; reconcile the original batch first")
                     record.setdefault("recovery_history", []).append({"generation": record["generation"], "status": record["status"], "target_session_id": record["target_session_id"], "requested_by": context_key, "reason": args.reason})
                     record.update({"status": "recovery_required", "generation": record["generation"] + 1, "target_continuity_digest": current_digest})
-                    if not write_json(path, record):
+                    if not _write_owner(path, record):
                         raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not fence the previous generation before recovery")
                     for session in {record["source_session_id"], record["target_session_id"]} - {None}:
                         if not clear_active_task_if_matches(root, session, record["task_path"]):
                             raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "a prior session pointer changed; preserve the current generation")
                     record.update({"status": "ready", "target_session_id": None})
-                    if not write_json(path, record):
+                    if not _write_owner(path, record):
                         raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not persist explicit recovery")
                     print(json.dumps(record, ensure_ascii=False, sort_keys=True))
                     return 0
@@ -536,7 +570,11 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                     active = resolve_active_task(root)
                     if active.task_path != record["task_path"] or active.context_key != context_key:
                         raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "source task pointer restoration could not be verified")
-                    path.unlink(missing_ok=True)
+                    try:
+                        _ownership_fence_path(path).unlink(missing_ok=True)
+                        path.unlink()
+                    except OSError as error:
+                        raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", f"could not release ownership record: {path}") from error
                     print(json.dumps({"status": "released", "generation": record["generation"], "task_id": task_id}, ensure_ascii=False, sort_keys=True))
                     return 0
                 if operation == "seal" and record["status"] == "quiescing":
@@ -544,15 +582,15 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                 elif operation == "retire" and record["status"] in {"sealed", "retiring", "recovery_required"}:
                     if record["status"] == "sealed":
                         record.update({"status": "retiring", "generation": record["generation"] + 1})
-                        if not write_json(path, record):
+                        if not _write_owner(path, record):
                             raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not record source retirement")
                     if current_path is not None and not compare_and_set_active_task(root, context_key, record["task_path"], None):
                         record["status"] = "recovery_required"
-                        write_json(path, record)
+                        _write_owner(path, record)
                         raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "source pointer changed during retirement")
                     if resolve_active_task(root).task_path is not None:
                         record["status"] = "recovery_required"
-                        write_json(path, record)
+                        _write_owner(path, record)
                         raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "source pointer remains after retirement")
                     record["status"] = "ready"
                 elif operation == "claim" and (record["status"] in {"ready", "claiming", "recovery_required", "claimed"} or recovered_claim):
@@ -564,7 +602,7 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                         record.update({"status": "claiming", "generation": record["generation"] + 1, "target_session_id": context_key})
                         if recovered_claim:
                             record["target_continuity_digest"] = current_digest
-                        if not write_json(path, record):
+                        if not _write_owner(path, record):
                             raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not record target claim")
                     elif record["status"] == "claimed":
                         previous_target = record["target_session_id"]
@@ -573,20 +611,20 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                         if previous_target is not None and not clear_active_task_if_matches(root, previous_target, record["task_path"]):
                             raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "previous target pointer could not be cleared")
                         record.update({"status": "claiming", "generation": record["generation"] + 1, "target_session_id": context_key})
-                        if not write_json(path, record):
+                        if not _write_owner(path, record):
                             raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not record target takeover")
                     if not clear_active_task_if_matches(root, record["source_session_id"], record["task_path"]):
                         record["status"] = "recovery_required"
-                        write_json(path, record)
+                        _write_owner(path, record)
                         raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "source pointer could not be retired during claim")
                     if current_path is None and not compare_and_set_active_task(root, context_key, None, record["task_path"]):
                         record["status"] = "recovery_required"
-                        write_json(path, record)
+                        _write_owner(path, record)
                         raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "target pointer could not be claimed")
                     active = resolve_active_task(root)
                     if active.task_path != record["task_path"] or active.context_key != context_key:
                         record["status"] = "recovery_required"
-                        write_json(path, record)
+                        _write_owner(path, record)
                         raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "target pointer verification failed")
                     record["status"] = "claimed"
                 elif operation == "consume" and record["status"] == "claimed":
@@ -595,7 +633,7 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                     record.update({"status": "consumed", "generation": record["generation"] + 1})
                 else:
                     raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", f"cannot apply {operation} while ownership is {record['status']}")
-            if not write_json(path, record):
+            if not _write_owner(path, record):
                 raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not atomically update ownership record")
         print(json.dumps(record, ensure_ascii=False, sort_keys=True))
         return 0
@@ -629,7 +667,8 @@ def clear_task_runtime_records(repo_root: Path, task_path: str) -> bool:
     from .task_move import layout_lock
 
     with layout_lock(repo_root):
-        for path in (_continuity_path(repo_root, task_path), _ownership_path(repo_root, task_path)):
+        owner_path = _ownership_path(repo_root, task_path)
+        for path in (_continuity_path(repo_root, task_path), owner_path, _ownership_fence_path(owner_path)):
             try:
                 path.unlink(missing_ok=True)
             except OSError:

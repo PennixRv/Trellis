@@ -940,7 +940,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       const key = createHash("sha256").update(oldRef).digest("hex");
       const runtimeFiles = [
         path.join(root, ".trellis/.runtime/sessions/stale.json"),
-        ...["continuity", "task-ownership"].map((folder) =>
+        ...["continuity", "task-ownership", "task-ownership-fences"].map((folder) =>
           path.join(root, ".trellis/.runtime", folder, key + ".json"),
         ),
       ];
@@ -3688,6 +3688,249 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       expect(missingDigest.status).toBe(1);
       expect(missingDigest.stdout).toContain("TASK_TRANSFER_INVALID_INPUT");
     }
+  });
+
+  it.each(["quiescing", "sealed", "ready", "claimed", "consumed"])(
+    "withholds missing ownership in %s without changing the task or granting a new owner",
+    (state) => {
+      execFileSync("git", ["init", "--quiet"], { cwd: root });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.com",
+          "commit",
+          "--allow-empty",
+          "--quiet",
+          "-m",
+          "fixture",
+        ],
+        { cwd: root },
+      );
+      runOkAs(root, "source-session", "start", TASK);
+      const taskPath = `.trellis/tasks/in_progress/${TASK}`;
+      const taskJson = path.join(root, taskPath, "task.json");
+      const originalTask = fs.readFileSync(taskJson, "utf-8");
+      const packageArgs = [
+        "--task-id",
+        TASK,
+        "--task-path",
+        taskPath,
+        "--package-id",
+        "handoff-package",
+        "--package-digest",
+        "a".repeat(64),
+      ];
+      const transfer = (session: string, action: string, generation: number) =>
+        runTaskAs(
+          root,
+          session,
+          "transfer",
+          action,
+          ...packageArgs,
+          "--expected-generation",
+          String(generation),
+          "--explicit-user-request",
+        );
+      expect(
+        JSON.parse(transfer("source-session", "status", 0).stdout).status,
+      ).toBe("absent");
+      const steps = [
+        ["source-session", "quiesce", "quiescing"],
+        ["source-session", "seal", "sealed"],
+        ["source-session", "retire", "ready"],
+        ["target-session", "claim", "claimed"],
+        ["target-session", "consume", "consumed"],
+      ];
+      let generation = 0;
+      for (const [session, action, expected] of steps) {
+        const result = transfer(session, action, generation++);
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout).status).toBe(expected);
+        if (expected === state) break;
+      }
+      const key = createHash("sha256").update(taskPath).digest("hex") + ".json";
+      const owners = path.join(root, ".trellis/.runtime/task-ownership");
+      const owner = path.join(owners, key);
+      const fence = path.join(
+        root,
+        ".trellis/.runtime/task-ownership-fences",
+        key,
+      );
+      const ownerBefore = fs.readFileSync(owner, "utf-8");
+      const fenceBefore = fs.readFileSync(fence, "utf-8");
+      fs.rmSync(owners, { recursive: true });
+
+      const status = transfer("target-session", "status", generation);
+      expect(status.status).toBe(1);
+      expect(JSON.parse(status.stdout)).toMatchObject({
+        status: "withheld",
+        code: "TASK_TRANSFER_WITHHELD",
+      });
+      expect(status.stdout).toContain(owner);
+      expect(status.stdout).toContain(fence);
+      for (const session of [
+        "source-session",
+        "target-session",
+        "foreign-session",
+      ]) {
+        const write = runTaskAs(
+          root,
+          session,
+          "set-meta",
+          TASK,
+          "owner",
+          session,
+        );
+        expect(write.status).toBe(1);
+        expect(write.stdout + write.stderr).toContain("TASK_TRANSFER_ACTIVE");
+        expect(runTaskAs(root, session, "start", TASK).status).toBe(1);
+      }
+      expect(transfer("source-session", "quiesce", 0).status).toBe(1);
+      expect(transfer("target-session", "consume", generation).status).toBe(1);
+      expect(
+        runTaskAs(root, "source-session", "rename", TASK, "renamed").status,
+      ).toBe(1);
+      const currentSession = ["claimed", "consumed"].includes(state)
+        ? "target-session"
+        : "source-session";
+      if (state !== "ready") {
+        const continuity = runTaskAs(
+          root,
+          currentSession,
+          "continuity",
+          "show",
+        );
+        expect(continuity.status).toBe(1);
+        expect(JSON.parse(continuity.stdout).status).toBe("withheld");
+      }
+      expect(fs.readFileSync(taskJson, "utf-8")).toBe(originalTask);
+      expect(fs.readFileSync(fence, "utf-8")).toBe(fenceBefore);
+      expect(fs.existsSync(owners)).toBe(false);
+
+      fs.mkdirSync(owners);
+      fs.writeFileSync(owner, ownerBefore);
+      const restored = transfer("target-session", "status", generation);
+      expect(restored.status).toBe(0);
+      expect(JSON.parse(restored.stdout)).toMatchObject({
+        status: state,
+        generation,
+      });
+    },
+  );
+
+  it("rejects corrupt ownership and fence records while preserving normal release and consume", () => {
+    execFileSync("git", ["init", "--quiet"], { cwd: root });
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "--quiet",
+        "-m",
+        "fixture",
+      ],
+      { cwd: root },
+    );
+    runOkAs(root, "source-session", "start", TASK);
+    const taskPath = `.trellis/tasks/in_progress/${TASK}`;
+    const packageArgs = [
+      "--task-id",
+      TASK,
+      "--task-path",
+      taskPath,
+      "--package-id",
+      "handoff-package",
+      "--package-digest",
+      "a".repeat(64),
+    ];
+    const transfer = (session: string, action: string, generation: number) =>
+      runTaskAs(
+        root,
+        session,
+        "transfer",
+        action,
+        ...packageArgs,
+        "--expected-generation",
+        String(generation),
+        "--explicit-user-request",
+      );
+    const key = createHash("sha256").update(taskPath).digest("hex") + ".json";
+    const owner = path.join(root, ".trellis/.runtime/task-ownership", key);
+    const fence = path.join(
+      root,
+      ".trellis/.runtime/task-ownership-fences",
+      key,
+    );
+    expect(transfer("source-session", "quiesce", 0).status).toBe(0);
+    const ownerBefore = fs.readFileSync(owner, "utf-8");
+    const fenceBefore = fs.readFileSync(fence, "utf-8");
+    for (const file of [owner, fence]) {
+      fs.writeFileSync(file, "{ damaged");
+      expect(transfer("target-session", "status", 1).status).toBe(1);
+      expect(
+        runTaskAs(root, "source-session", "set-meta", TASK, "owner", "unsafe")
+          .status,
+      ).toBe(1);
+      expect(fs.readFileSync(file, "utf-8")).toBe("{ damaged");
+      fs.writeFileSync(file, file === owner ? ownerBefore : fenceBefore);
+    }
+    fs.writeFileSync(
+      fence,
+      JSON.stringify({ ...JSON.parse(fenceBefore), task_id: "wrong-task" }),
+    );
+    expect(transfer("target-session", "status", 1).stdout).toContain(
+      "TASK_TRANSFER_WITHHELD",
+    );
+    fs.writeFileSync(fence, fenceBefore);
+    expect(transfer("target-session", "claim", 1).stdout).toContain(
+      "TASK_TRANSFER_INVALID_TRANSITION",
+    );
+    expect(transfer("source-session", "release", 1).status).toBe(0);
+    expect(fs.existsSync(owner)).toBe(false);
+    expect(fs.existsSync(fence)).toBe(false);
+    expect(
+      JSON.parse(transfer("source-session", "status", 0).stdout).status,
+    ).toBe("absent");
+    runOkAs(root, "source-session", "set-meta", TASK, "owner", "released");
+
+    expect(transfer("source-session", "quiesce", 0).status).toBe(0);
+    expect(transfer("source-session", "seal", 1).status).toBe(0);
+    fs.unlinkSync(fence); // An existing legacy owner has no witness yet.
+    const legacy = transfer("target-session", "status", 2);
+    expect(JSON.parse(legacy.stdout).status).toBe("sealed");
+    expect(fs.existsSync(fence)).toBe(false);
+    expect(transfer("target-session", "claim", 2).stdout).toContain(
+      "TASK_TRANSFER_INVALID_TRANSITION",
+    );
+    expect(transfer("source-session", "retire", 2).status).toBe(0);
+    expect(fs.existsSync(fence)).toBe(true);
+    expect(transfer("target-session", "claim", 3).status).toBe(0);
+    expect(transfer("target-session", "consume", 4).status).toBe(0);
+    const consumed = fs.readFileSync(owner, "utf-8");
+    expect(transfer("target-session", "consume", 5).stdout).toContain(
+      "TASK_TRANSFER_INVALID_TRANSITION",
+    );
+    expect(fs.readFileSync(owner, "utf-8")).toBe(consumed);
+    expect(
+      runTaskAs(root, "source-session", "set-meta", TASK, "owner", "old-source")
+        .status,
+    ).toBe(1);
+    runOkAs(root, "target-session", "set-meta", TASK, "owner", "target");
+    const retained = JSON.parse(
+      runOkAs(root, "target-session", "runtime", TASK),
+    ).items as { path: string; eligible: boolean }[];
+    expect(
+      retained.find((item) =>
+        item.path.endsWith(`task-ownership-fences/${key}`),
+      )?.eligible,
+    ).toBe(false);
   });
 
   it("captures fresh continuity and fences explicit ownership transfer by generation", () => {

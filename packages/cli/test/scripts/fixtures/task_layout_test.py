@@ -18,6 +18,7 @@ SCRIPTS = Path(__file__).resolve().parents[3] / "src/templates/trellis/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from common.task_layout import iter_task_dirs, task_location, task_status_dir
+from common.task_continuity import _ownership_fence_path, _write_owner
 from common.task_move import _plan, apply_plan, journal_path, recover_layout, relocate_task
 from common.task_utils import find_task_by_name, resolve_task_dir
 
@@ -200,14 +201,25 @@ class TaskLayoutTest(unittest.TestCase):
                   "package_id": "history", "package_digest": "a" * 64, "generation": 4,
                   "status": "consumed", "source_session_id": "source", "target_session_id": "target",
                   "continuity_digest": "b" * 64, "target_continuity_digest": "c" * 64, "route": {}}
-        old_owner.write_text(json.dumps(record))
+        self.assertTrue(_write_owner(old_owner, record))
+        old_fence = _ownership_fence_path(old_owner)
         active = SimpleNamespace(context_key="target", task_path=relative)
         with mock.patch("common.active_task.resolve_active_task", return_value=active):
             apply_plan(self.root, _plan(self.root, [(directory, destination)], {}))
         self.assertFalse(old_owner.exists())
         new_owner = owners / (hashlib.sha256(new_relative.encode()).hexdigest() + ".json")
         self.assertEqual(json.loads(new_owner.read_text()), {**record, "task_path": new_relative})
+        self.assertFalse(old_fence.exists())
+        self.assertEqual(json.loads(_ownership_fence_path(new_owner).read_text()),
+                         {"schema_version": 1, "task_id": "01-a", "task_path": new_relative})
         self.assertTrue(destination.exists())
+        active.task_path = new_relative
+        data = json.loads((destination / "task.json").read_text())
+        data["status"] = "cancelled"
+        with mock.patch("common.active_task.resolve_active_task", return_value=active):
+            relocate_task(self.root, destination, data)
+        self.assertFalse(new_owner.exists())
+        self.assertFalse(_ownership_fence_path(new_owner).exists())
 
     def test_recovery_checks_all_inputs_before_moving_or_overwriting(self):
         directory = self.task("01-a")
