@@ -74,6 +74,13 @@ approved same-checkout package with matching runtime/role configuration and a
 stable locator. Never change launchEnv to retrofit old agents, revive old
 authorization, or reuse a quarantined agent.
 
+Reopening and rebinding the same child must pin its accepted predecessor to the
+existing `retired-<attempt>.json` record before replacing `record.json`. Start
+reads that exact frozen source, validates the same control/task/binding identity,
+and marks that predecessor as reused; it must not select the newly bound current
+record. This is not a historical-agent selection API. Missing, redirected,
+modified or already-reused source records remain failures.
+
 Integration ancestry checks use the frozen `integration_ref`, including the
 post-closure check and owner takeover. Legacy bindings qualify their explicit
 branch as `refs/heads/<branch>`; a same-named tag is never an integration target.

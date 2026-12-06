@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.36",
+  "description": "Preserve missing task-ownership fences and exact same-task agent reuse",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Persist a minimal independent task witness before ownership writes and withhold missing ownership instead of reopening ordinary task writes. Pin a normally accepted same-task reuse source to its retired record before replacing the current binding.",
+  "migrations": [],
+  "notes": "Upgrade the synchronized CLI/core/adapter cohort through its owner and run native trellis update. Existing task, handoff, binding and candidate formats are retained. Preserve ownership witnesses and original evidence; a failed or retained current binding does not become an arbitrary historical-agent selection route."
+}

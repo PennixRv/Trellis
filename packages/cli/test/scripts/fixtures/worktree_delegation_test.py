@@ -294,6 +294,81 @@ class Delegation(unittest.TestCase):
             with self.assertRaisesRegex(TaskWorkflowError, "normally accepted"):
                 d.reuse_source(self.root, self.child.name, next_record)
 
+    def test_same_task_rebind_reuses_the_accepted_archive_not_its_new_current_record(self):
+        previous = self.modern_record()
+        previous.update(status="retired", owner_acceptance={"head_commit": previous["binding"]["base_commit"]},
+                        closure_evidence={"disposition": "integrated", "native_closure": {
+                            "observation": {"agent": {"status": "closed", "activeTurn": None}},
+                            "queue": {"items": []}, "background": {"items": []}, "inputs_resolved": True}})
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, previous)
+        d.projection(self.root, self.child, previous, path)
+        contract.task_inputs(self.child)[0]["branch"] = "main"
+        self.auth["route_dependency_admission"] = {
+            "admission_state": "ready", "task_route_revision": "1", "evidence_refs": ["native.md"],
+            "dependencies": ["pennix-lifecycle", "paseo", "git"]}
+        bind = argparse.Namespace(command="delegate-bind", child_task=str(self.child), result_path=None,
+            target_repo=str(self.target), integration_branch="main", settings_ref="settings.json",
+            requirements_ref="requirements.json", target_mode="directory", package_ref=None,
+            reuse_task=self.child.name)
+        calls = []
+
+        def native(_record, operation, payload):
+            calls.append(operation)
+            if operation == "capability":
+                return {"identity": {"pid": 1},
+                    "features": dict.fromkeys(("queue", "queue_management", "background_work", "runtime_close"), True),
+                    "models": [{"id": "native-model", "thinkingOptions": [{"id": "high"}]}],
+                    "modes": [{"id": "full-access"}]}
+            if operation == "inspect":
+                return {"identity": {"pid": 1}, "agents": [], "lifecycle": {"autoArchiveAfterMerge": False},
+                        "page_info": {"next_cursor": None, "complete": True}}
+            if operation == "reuse-agent":
+                return {"agent": {"id": previous["agent_id"], "workspaceId": previous["workspace_id"]}}
+            raise AssertionError(operation)
+
+        with patch.object(d, "get_repo_root", return_value=self.root), \
+             patch("common.task_workflow.get_repo_root", return_value=self.root), \
+             patch("common.task_workflow._task_dir", return_value=self.child), \
+             patch.object(d, "attach_package"), patch.object(d, "package_admission"), \
+             patch.object(d, "send_input") as send, patch.object(d, "adapter", side_effect=native), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(d.run(bind), 0)
+            bound = d.read(path)
+            archive = path.with_name(f"retired-{previous['attempt_id']}.json")
+            self.assertEqual(bound["reuse_source"]["record_ref"], str(archive))
+            self.assertEqual(d.read(archive), previous)
+            for invalid_ref in (str(self.root / "foreign.json"), str(archive) + ".other"):
+                changed = copy.deepcopy(bound)
+                changed["reuse_source"]["record_ref"] = invalid_ref
+                with self.assertRaisesRegex(TaskWorkflowError, "exact current or retired"):
+                    d.reuse_source(self.root, self.child.name, changed)
+            for wrong in ("missing", "foreign", "reused", "binding"):
+                saved = copy.deepcopy(previous)
+                if wrong == "missing":
+                    archive.unlink()
+                else:
+                    if wrong == "foreign":
+                        saved["control_project_id"] = "foreign"
+                    elif wrong == "reused":
+                        saved["reused_by"] = {"attempt_id": "another"}
+                    else:
+                        saved["binding"]["binding_revision"] = "wrong"
+                    d.save(archive, saved)
+                with self.subTest(wrong=wrong), self.assertRaises(TaskWorkflowError):
+                    d.reuse_source(self.root, self.child.name, bound)
+                d.save(archive, previous)
+            self.assertEqual(d.run(argparse.Namespace(
+                command="delegate-start", child_task=str(self.child))), 0)
+            current = d.read(path)
+            self.assertEqual(current["agent_id"], previous["agent_id"])
+            self.assertEqual(current["workspace_id"], previous["workspace_id"])
+            self.assertNotEqual(current["attempt_id"], previous["attempt_id"])
+            self.assertEqual(current["execution_permission"], "preparation")
+            self.assertEqual(d.read(archive)["reused_by"]["attempt_id"], current["attempt_id"])
+            self.assertEqual(calls, ["capability", "inspect", "reuse-agent"])
+            send.assert_called_once()
+
     def test_historical_recovery_never_resurrects_permission_and_transferred_agents_cannot_be_interrupted(self):
         record = self.modern_record()
         record.update(status="retired", intent=None, execution_permission="implementation",

@@ -314,7 +314,16 @@ def checkout_claim(record: dict, path: Path, *, release=False):
 def reuse_source(root: Path, task_ref: str, record: dict) -> tuple[dict, Path]:
     from .task_workflow import _task_dir, _assert_delegated_record_closed
     previous_dir = _task_dir(task_ref)
-    previous, previous_path = current(root, previous_dir, require_authorization=False)
+    previous_path = runtime_path(root, previous_dir.name)
+    reference = record.get("reuse_source")
+    if reference and reference["record_ref"] != str(previous_path):
+        attempt_id = reference.get("attempt_id")
+        if not isinstance(attempt_id, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt_id):
+            fail("reuse source attempt identity is invalid")
+        previous_path = previous_path.with_name(f"retired-{attempt_id}.json")
+        if reference["record_ref"] != str(previous_path):
+            fail("reuse source must be the exact current or retired controller record")
+    previous = _read_bound_record(root, previous_dir, previous_path)
     _assert_delegated_record_closed(previous_dir.name, previous)
     binding = previous["binding"]
     if (binding.get("format_version") != 3 or previous.get("quarantined") or previous.get("reused_by")
@@ -334,15 +343,21 @@ def reuse_source(root: Path, task_ref: str, record: dict) -> tuple[dict, Path]:
     return previous, previous_path
 
 
-def current(root: Path, child_dir: Path, *, require_authorization: bool = True) -> tuple[dict, Path]:
-    path = runtime_path(root, child_dir.name)
+def _read_bound_record(root: Path, child_dir: Path, path: Path) -> dict:
     record = read(path)
     b = record["binding"]
+    child, parent, _, _ = task_inputs(child_dir, require_authorization=False)
+    if record.get("control_project_id") != digest(str(root).encode()) or b.get("parent_task_id") != parent["id"] or b.get("child_task_id") != child["id"] or b.get("binding_revision") != digest({k: v for k, v in b.items() if k != "binding_revision"}):
+        fail("existing controller/target binding identity does not match; preserve resources")
+    return record
+
+
+def current(root: Path, child_dir: Path, *, require_authorization: bool = True) -> tuple[dict, Path]:
+    path = runtime_path(root, child_dir.name)
     if not require_authorization:
-        child, parent, _, _ = task_inputs(child_dir, require_authorization=False)
-        if record.get("control_project_id") != digest(str(root).encode()) or b.get("parent_task_id") != parent["id"] or b.get("child_task_id") != child["id"] or b.get("binding_revision") != digest({k: v for k, v in b.items() if k != "binding_revision"}):
-            fail("existing controller/target binding identity does not match; preserve resources")
-        return record, path
+        return _read_bound_record(root, child_dir, path), path
+    record = read(path)
+    b = record["binding"]
     if b.get("format_version") not in {2, 3}:
         fail("incomplete legacy binding; inspect/interrupt and retain the old attempt before rebinding")
     frozen = freeze(root, child_dir, Path(b["target_locator"]), b["execution_branch"], b["integration_branch"], b["settings_ref"], b["requirements_ref"], b["base_commit"], target_mode=b.get("target_mode"))

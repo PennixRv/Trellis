@@ -307,6 +307,8 @@ def run(args):
             attach_package(child_dir, record, args.package_ref, getattr(args, "package_id", None))
             if getattr(args, "reuse_task", None):
                 source, source_path = reuse_source(root, args.reuse_task, record)
+                if source_path == path:
+                    source_path = path.with_name(f"retired-{source['attempt_id']}.json")
                 record["reuse_source"] = {"task": args.reuse_task, "record_ref": str(source_path),
                                           "attempt_id": source["attempt_id"],
                                           "binding_revision": source["binding"]["binding_revision"]}
