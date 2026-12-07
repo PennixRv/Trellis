@@ -94,6 +94,53 @@ it("distinguishes evidence links from inventory links", () => {
   );
 });
 
+it("resolves an old absolute evidence path through the archived task location", () => {
+  const taskName = "11-12-evidence";
+  const archivedTask = path.join(
+    root,
+    ".trellis/tasks/completed/2026-11",
+    taskName,
+  );
+  const oldTask = path.join(root, ".trellis/tasks/in_progress", taskName);
+  fs.mkdirSync(archivedTask, { recursive: true });
+  fs.writeFileSync(
+    path.join(archivedTask, "task.json"),
+    JSON.stringify({ status: "completed", id: taskName }),
+  );
+  const archivedReport = path.join(
+    archivedTask,
+    "teammates/batch/work/attempts/attempt/report.json",
+  );
+  fs.mkdirSync(path.dirname(archivedReport), { recursive: true });
+  fs.writeFileSync(archivedReport, "{}");
+  fs.writeFileSync(
+    path.join(archivedTask, "result.json"),
+    JSON.stringify({
+      reports: [
+        {
+          artifact: {
+            path: path.join(
+              oldTask,
+              "teammates/batch/work/attempts/attempt/report.json",
+            ),
+          },
+        },
+      ],
+    }),
+  );
+
+  const checked = inspectEvidenceReferences(root, [archivedReport]);
+  expect(checked.complete).toBe(true);
+  expect(checked.protected).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        target: archivedReport,
+        role: "artifact",
+      }),
+    ]),
+  );
+});
+
 it("retains session events while native attempt evidence still needs replay, without making a plan locator permanent", () => {
   fs.writeFileSync(
     path.join(task, "plan.json"),

@@ -48,6 +48,7 @@ import {
   readBatchReservations,
   writeBatchReservation,
 } from "./batch-reservation.js";
+import { isCleanupEligibleState } from "./cleanup-policy.js";
 
 export async function teamworkBatch(
   planPath: string,
@@ -534,7 +535,11 @@ export async function cleanupTeamworkAttemptEvidence(
       cwd,
     });
     const receipt = await readSettledTeamworkReceipt(plan, cwd);
-    if (!receipt || projection.issues.length)
+    if (
+      !receipt ||
+      !isCleanupEligibleState(receipt.status) ||
+      projection.issues.length
+    )
       throw new Error("Settled evidence changed or requires reconciliation");
     const candidates: {
       scope: "task" | "project-runtime";

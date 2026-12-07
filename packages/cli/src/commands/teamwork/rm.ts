@@ -17,6 +17,7 @@ import {
 } from "./evidence-references.js";
 import { withLock } from "./store/lock.js";
 import { readBatchReservations } from "./batch-reservation.js";
+import { isCleanupEligibleState } from "./cleanup-policy.js";
 
 import {
   sessionDir,
@@ -149,8 +150,7 @@ async function previewSession(
       projection.issues.length ||
       projection.leases.length ||
       projection.batches.some(
-        (batch) =>
-          !["ALL_ACCEPTED", "SETTLED_WITH_FAILURE"].includes(batch.state),
+        (batch) => !isCleanupEligibleState(batch.state),
       ) ||
       projection.attempts.some((attempt) => !attempt.terminal) ||
       projection.teammates.some((teammate) => !teammate.terminal)
@@ -356,6 +356,7 @@ export async function teamworkSessionPrune(
     console.log("(nothing to prune)");
     return;
   }
+  const deletable = candidates.filter((item) => item.preview.eligible);
 
   // Show what we're about to do
   for (const c of candidates) {
@@ -373,7 +374,7 @@ export async function teamworkSessionPrune(
   );
   if (opts.dryRun || !opts.yes) {
     console.log(
-      `\n(dry-run) would remove ${candidates.length} Teamwork session(s)`,
+      `\n(dry-run) would remove ${deletable.length} Teamwork session(s)`,
     );
     return {
       digest,
@@ -402,7 +403,7 @@ export async function teamworkSessionPrune(
       );
     }
   }
-  console.log(`\nRemoved ${removed}/${candidates.length} Teamwork session(s)`);
+  console.log(`\nRemoved ${removed}/${deletable.length} Teamwork session(s)`);
   return {
     digest,
     removed,

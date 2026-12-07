@@ -49,6 +49,20 @@ export function inspectEvidenceReferences(
     issues: [],
   };
   const candidates = new Set(targets.map((file) => path.resolve(file)));
+  const tasksRoot = path.resolve(cwd, ".trellis/tasks");
+  const archivedTargets = [...candidates].flatMap((target) => {
+    let directory = path.dirname(target);
+    while (
+      directory.startsWith(tasksRoot + path.sep) &&
+      directory !== tasksRoot
+    ) {
+      if (fs.existsSync(path.join(directory, "task.json"))) {
+        return [{ root: directory, name: path.basename(directory) }];
+      }
+      directory = path.dirname(directory);
+    }
+    return [];
+  });
   const documents: string[] = [];
   let bytes = 0;
   let count = 0;
@@ -153,7 +167,27 @@ export function inspectEvidenceReferences(
           paths.push(path.resolve(parent, raw));
           parent = path.dirname(parent);
         }
-        return paths.find((candidate) => candidates.has(candidate));
+        const direct = paths.find((candidate) => candidates.has(candidate));
+        if (direct) return direct;
+
+        const absolute = path.resolve(raw);
+        const relative = path.relative(tasksRoot, absolute);
+        const parts = relative.split(path.sep);
+        for (const target of archivedTargets) {
+          const active =
+            parts.length >= 2 &&
+            ["planning", "in_progress", "cancelled"].includes(parts[0]) &&
+            parts[1] === target.name;
+          const terminal =
+            parts.length >= 3 &&
+            ["completed", "archive"].includes(parts[0]) &&
+            parts[2] === target.name;
+          if (!active && !terminal) continue;
+          const suffix = parts.slice(active ? 2 : 3);
+          const mapped = path.resolve(target.root, ...suffix);
+          if (candidates.has(mapped)) return mapped;
+        }
+        return undefined;
       };
       const record = (target: string, role: string, hard: boolean): void => {
         if (target === file) return;

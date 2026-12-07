@@ -23,6 +23,7 @@ import {
   sessionDir,
   workerFile,
 } from "../../src/commands/teamwork/store/paths.js";
+import { isCleanupEligibleState } from "../../src/commands/teamwork/cleanup-policy.js";
 
 describe("Teamwork cleanup preserves unverified process evidence", () => {
   let root: string;
@@ -231,6 +232,37 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
       "\nRemoved 1/1 Teamwork session(s)",
     );
   });
+  it("keeps protected sessions out of prune deletion counts", async () => {
+    const docs = path.join(root, "docs");
+    fs.mkdirSync(docs);
+    fs.writeFileSync(
+      path.join(docs, "result.json"),
+      JSON.stringify({
+        kind: "trellis_result",
+        association: { sessionId: "cleanup" },
+        reports: [],
+      }),
+    );
+    const preview = await teamworkSessionPrune({
+      all: true,
+      dryRun: true,
+      yes: true,
+    });
+    if (!preview) throw new Error("missing prune preview");
+    expect(preview.candidates[0]?.eligible).toBe(false);
+    expect(console.log).toHaveBeenCalledWith(
+      "\n(dry-run) would remove 0 Teamwork session(s)",
+    );
+    await teamworkSessionPrune({
+      all: true,
+      yes: true,
+      confirm: preview.digest,
+    });
+    expect(fs.existsSync(sessionDir("cleanup"))).toBe(true);
+    expect(console.log).toHaveBeenCalledWith(
+      "\nRemoved 0/0 Teamwork session(s)",
+    );
+  });
   it("prune waits for an event writer and preserves its new evidence", async () => {
     const preview = await teamworkSessionPrune({ all: true });
     if (!preview) throw new Error("missing prune preview");
@@ -314,4 +346,10 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
     await teamworkSessionRm("cleanup", { confirm: preview.digest });
     expect(fs.existsSync(sessionDir("cleanup"))).toBe(false);
   });
+});
+
+it("only fully settled batch states are cleanup eligible", () => {
+  expect(isCleanupEligibleState("AWAITING_REVIEW")).toBe(false);
+  expect(isCleanupEligibleState("ALL_ACCEPTED")).toBe(true);
+  expect(isCleanupEligibleState("SETTLED_WITH_FAILURE")).toBe(true);
 });

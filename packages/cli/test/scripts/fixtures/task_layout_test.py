@@ -141,6 +141,25 @@ class TaskLayoutTest(unittest.TestCase):
         self.assertEqual(json.loads((destination / "task.json").read_text()), data)
         self.assertFalse(directory.exists())
 
+    def test_terminal_move_preserves_historical_references(self):
+        directory = self.task("in_progress/01-a", "in_progress")
+        old_report = directory / "report.json"
+        history = directory / "history.jsonl"
+        old_reference = str(old_report)
+        data = json.loads((directory / "task.json").read_text())
+        data["meta"] = {"artifact_ref": old_reference}
+        (directory / "task.json").write_text(json.dumps(data) + "\n")
+        history.write_text(json.dumps({"artifact": old_reference}) + "\n")
+        data["status"] = "completed"
+
+        destination = relocate_task(self.root, directory, data)
+
+        moved = json.loads((destination / "task.json").read_text())
+        self.assertEqual(moved["status"], "completed")
+        self.assertEqual(moved["meta"]["artifact_ref"], old_reference)
+        self.assertEqual((destination / "history.jsonl").read_text(),
+                         json.dumps({"artifact": old_reference}) + "\n")
+
     def test_failure_rolls_back_every_move_and_file(self):
         first, second = self.task("01-a"), self.task("02-b")
         original = (first / "task.json").read_bytes()

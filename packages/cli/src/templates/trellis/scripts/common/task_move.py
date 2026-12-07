@@ -120,6 +120,13 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict])
 
     before: dict[str, str | None] = {}
     after: dict[str, str | None] = {}
+    terminal_moves = {
+        directory
+        for directory, data in updates.items()
+        if data.get("status") in {"completed", "cancelled"}
+        and task_status_dir(directory, get_tasks_dir(root))
+        not in {"completed", "cancelled"}
+    }
 
     def change(path: Path, text: str | None):
         relative = path.relative_to(root).as_posix()
@@ -131,9 +138,12 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict])
     directories = iter_task_dirs(get_tasks_dir(root), legacy=True) if mapping else iter(updates)
     for directory in directories:
         data = updates.get(directory, _read(directory / "task.json"))
-        replacement = _rewrite(data, rewrites)
+        preserve_history = directory in terminal_moves
+        replacement = data if preserve_history else _rewrite(data, rewrites)
         if directory in updates or replacement != data:
             change(directory / "task.json", _json(replacement))
+        if preserve_history:
+            continue
         for path in sorted(directory.glob("*.jsonl")):
             lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
             changed = False
