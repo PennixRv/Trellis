@@ -40,11 +40,12 @@ _PHASE_INDEX_HEADINGS = {"## 阶段索引", "## Phase Index"}
 _NEXT_PHASE_SECTION_RE = re.compile(r"^#{2,3}\s+")
 
 
-def _read_workflow() -> str:
+def _read_workflow() -> tuple[str, str]:
     path = _workflow_md_path()
     if not path.exists():
         raise FileNotFoundError(f"workflow.md not found: {path}")
-    return path.read_text(encoding="utf-8")
+    content = path.read_bytes().decode("utf-8")
+    return content, workflow_selection.workflow_source_notice(path, content)
 
 
 def _parse_marker(line: str) -> tuple[bool, list[str]] | None:
@@ -69,7 +70,7 @@ def get_phase_index() -> str:
     ``get_step`` on demand. ``[workflow-state:STATUS]`` tag blocks are
     consumed by the per-turn hook, so they're stripped from this output.
     """
-    text = _read_workflow()
+    text, source = _read_workflow()
     lines = text.splitlines()
 
     start: int | None = None
@@ -96,7 +97,7 @@ def get_phase_index() -> str:
         r"\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n.*?\n\s*\[/workflow-state:\1\]\n?",
         _re.DOTALL,
     )
-    return tag_re.sub("", section).rstrip() + "\n"
+    return source + "\n\n" + tag_re.sub("", section).rstrip() + "\n"
 
 
 def get_step(step_id: str) -> str:
@@ -104,7 +105,7 @@ def get_step(step_id: str) -> str:
 
     Body ends at the next `####` or `---` or `##` heading (whichever comes first).
     """
-    text = _read_workflow()
+    text, source = _read_workflow()
     lines = text.splitlines()
 
     start: int | None = None
@@ -130,7 +131,7 @@ def get_step(step_id: str) -> str:
             end = j
             break
 
-    return "\n".join(lines[start:end]).rstrip() + "\n"
+    return source + "\n\n" + "\n".join(lines[start:end]).rstrip() + "\n"
 
 
 def _platform_matches(platform: str, block_names: list[str]) -> bool:

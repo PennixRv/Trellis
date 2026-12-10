@@ -51,6 +51,12 @@ function captureOmpHandlers(): Map<string, OmpEventHandler> {
   return handlers;
 }
 
+function requiredHandler(handlers: Map<string, OmpEventHandler>, name: string): OmpEventHandler {
+  const handler = handlers.get(name);
+  if (!handler) throw new Error(`OMP extension did not register ${name}`);
+  return handler;
+}
+
 function makeOmpProject(): { root: string; taskDir: string; sessionId: string } {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "trellis-omp-") );
   const taskDir = path.join(root, ".trellis", "tasks", "08-13-context-limits");
@@ -85,6 +91,77 @@ async function runSessionStart(root: string, sessionId: string): Promise<string>
 }
 
 describe("omp templates", () => {
+
+  it.each([1, 250, 4096])("reports actionable task-context degradation without exceeding a %i-byte content budget", async (cap) => {
+    const { root, taskDir, sessionId } = makeOmpProject();
+    try {
+      fs.writeFileSync(path.join(taskDir, "prd.md"), "# Authoritative task\nRequired behavior.\n");
+      fs.writeFileSync(path.join(root, ".trellis/config.yaml"), `context_injection:\n  max_total_bytes: ${cap}\n`);
+      fs.writeFileSync(path.join(root, ".trellis/workflow.md"), "[workflow-state:in_progress]\nCurrent guidance\n[/workflow-state:in_progress]\n");
+      const messages: { customType?: string; content?: string }[] = [];
+      const warnings: string[] = [];
+      const handlers = new Map<string, OmpEventHandler>();
+      loadOmpExtension()({
+        on: (event, handler) => handlers.set(event, handler),
+        sendMessage: async (message) => { messages.push(message as { customType?: string; content?: string }); },
+      });
+      const ctx = { cwd: root, sessionManager: { getSessionId: () => sessionId }, ui: { notify: (text: string, level: string) => { if (level === "warning") warnings.push(text); } } };
+      await requiredHandler(handlers, "session_start")({}, ctx);
+      const taskContext = messages.find((message) => message.customType === "trellis-task-context")?.content ?? "";
+      expect(Buffer.byteLength(taskContext)).toBeLessThanOrEqual(cap);
+      const before = await requiredHandler(handlers, "before_agent_start")({}, ctx) as { message: { content: string } };
+      if (cap < 4096) {
+        expect(taskContext).toBe("");
+        expect(warnings.join("\n")).toContain(`max_total_bytes=${cap}`);
+        expect(before.message.content).toContain("Task context was not projected");
+        expect(before.message.content).toContain(".trellis/tasks/08-13-context-limits/task.json");
+        expect(before.message.content).toContain("required_read");
+      } else {
+        expect(taskContext).toContain("Required behavior");
+        expect(warnings).toEqual([]);
+        expect(before.message.content).not.toContain("Task context was not projected");
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the selected live guidance, reports its changed revision, and diagnoses missing/rejected sources", async () => {
+    const { root, taskDir, sessionId } = makeOmpProject();
+    try {
+      fs.writeFileSync(path.join(taskDir, "task.json"), JSON.stringify({ status: "in_progress", workflow: "live" }));
+      const originalTask = fs.readFileSync(path.join(taskDir, "task.json"));
+      fs.mkdirSync(path.join(root, ".trellis/workflows"), { recursive: true });
+      const source = path.join(root, ".trellis/workflows/live.md");
+      fs.writeFileSync(path.join(root, ".trellis/workflow.md"), "[workflow-state:in_progress]\nGLOBAL FALLBACK\n[/workflow-state:in_progress]\n");
+      fs.writeFileSync(source, "[workflow-state:in_progress]\nLIVE FIRST\n[/workflow-state:in_progress]\n");
+      const handlers = captureOmpHandlers();
+      const ctx = { cwd: root, sessionManager: { getSessionId: () => sessionId } };
+      const turn = async () => {
+        await requiredHandler(handlers, "input")({ text: "continue" }, ctx);
+        return (await requiredHandler(handlers, "before_agent_start")({}, ctx) as { message: { content: string } }).message.content;
+      };
+      const first = await turn();
+      expect(first).toContain(source);
+      expect(first).toContain("LIVE FIRST");
+      fs.writeFileSync(source, "[workflow-state:in_progress]\nLIVE UPDATED\n[/workflow-state:in_progress]\n");
+      const second = await turn();
+      expect(second).toContain("LIVE UPDATED");
+      expect(second.match(/Guidance revision \(sha256\): (\w+)/)?.[1]).not.toBe(first.match(/Guidance revision \(sha256\): (\w+)/)?.[1]);
+      expect(second).toContain("accepted task contracts and authorization remain authoritative");
+      for (const rejected of [false, true]) {
+        if (rejected) fs.writeFileSync(source, "<!-- planning-inline -->");
+        else fs.unlinkSync(source);
+        const text = await turn();
+        expect(text).toContain("Workflow source unavailable");
+        expect(text).toContain(source);
+        expect(text).not.toContain("GLOBAL FALLBACK");
+      }
+      expect(fs.readFileSync(path.join(taskDir, "task.json"))).toEqual(originalTask);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it("getExtensionTemplate returns a non-empty string", () => {
     const extension = getExtensionTemplate();

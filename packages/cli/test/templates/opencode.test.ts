@@ -1329,6 +1329,27 @@ describe("opencode inject-workflow-state layered default (parity with Python)", 
     expect(await breadcrumb()).toContain("GLOBAL_BREADCRUMB");
   });
 
+  it("identifies same-ID guidance updates consistently in SessionStart and turn context", async () => {
+    writeFileSync(join(dir, ".trellis/config.yaml"), "default_workflow: tdd\n");
+    const source = join(dir, ".trellis/workflows/tdd.md");
+    const first = await breadcrumb();
+    expect(first).toContain(source);
+    const session = buildSessionContext(new TrellisContext(dir));
+    expect(session).toContain(source);
+    expect(session.match(/Guidance revision \(sha256\): (\w+)/)?.[1])
+      .toBe(first.match(/Guidance revision \(sha256\): (\w+)/)?.[1]);
+    writeFileSync(source, noTaskBlock("UPDATED GUIDANCE"));
+    const second = await breadcrumb();
+    expect(second).toContain("UPDATED GUIDANCE");
+    expect(second.match(/Guidance revision \(sha256\): (\w+)/)?.[1])
+      .not.toBe(first.match(/Guidance revision \(sha256\): (\w+)/)?.[1]);
+    writeFileSync(source, "<!-- planning-inline -->");
+    expect(await breadcrumb()).toContain("Workflow source unavailable");
+    const rejectedSession = buildSessionContext(new TrellisContext(dir));
+    expect(rejectedSession).toContain("Retired workflow source rejected");
+    expect(rejectedSession).not.toContain("GLOBAL_BREADCRUMB");
+  });
+
   it("team default routes the breadcrumb to the team variant", async () => {
     writeFileSync(
       join(dir, ".trellis", "config.yaml"),
@@ -1361,12 +1382,14 @@ describe("opencode inject-workflow-state layered default (parity with Python)", 
     expect(await breadcrumb()).toContain("GLOBAL_BREADCRUMB");
   });
 
-  it("team default naming a missing file falls through to global", async () => {
+  it("diagnoses a missing team source without loading global guidance", async () => {
     writeFileSync(
       join(dir, ".trellis", "config.yaml"),
       "default_workflow: nope\n",
     );
-    expect(await breadcrumb()).toContain("GLOBAL_BREADCRUMB");
+    const text = await breadcrumb();
+    expect(text).toContain("No fallback guidance was loaded");
+    expect(text).not.toContain("GLOBAL_BREADCRUMB");
   });
 
   it(".developer with only name= is backward-safe -> global breadcrumb", async () => {

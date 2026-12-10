@@ -4,7 +4,7 @@
  *
  * A task's workflow is resolved through a precedence chain, highest to lowest,
  * each layer mapping an id to `.trellis/workflows/<id>.md` and falling through
- * when unset, invalid, or naming a missing file:
+ * only when unset; missing or rejected selected sources are diagnosed:
  *   1. Per-task pin  — active task's task.json `workflow`.
  *   2. Personal      — `.developer` `workflow=<id>` (gitignored, per-developer).
  *   3. Team default  — config.yaml `default_workflow` (git-tracked, shared).
@@ -22,6 +22,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 
 const TEMPLATE_SCRIPTS = path.resolve(
   __dirname,
@@ -112,6 +113,41 @@ describe.skipIf(!hasPython())("layered workflow default resolution", () => {
     expect(resolve(tmp, null)).toBe(".trellis/workflow.md");
   });
 
+  it("phase context identifies live content changes at the same workflow ID without writing task state", () => {
+    const taskDir = setupRepo(tmp, { taskWorkflow: "channel" });
+    if (!taskDir) throw new Error("Missing fixture task");
+    const taskFile = path.join(taskDir, "task.json");
+    const before = fs.readFileSync(taskFile);
+    const source = path.join(tmp, ".trellis", "workflows", "channel.md");
+    const sessionDir = path.join(tmp, ".trellis", ".runtime", "sessions");
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionDir, "guidance.json"), JSON.stringify({
+      current_task: ".trellis/tasks/in_progress/t1",
+    }));
+    const runPhase = () => spawnSync("python3", [".trellis/scripts/get_context.py", "--mode", "phase"], {
+      cwd: tmp, encoding: "utf8", env: { ...process.env, TRELLIS_CONTEXT_ID: "guidance" },
+    });
+    fs.writeFileSync(source, "## Phase Index\r\nFirst guidance.\r\n");
+    const first = runPhase();
+    expect(first.status, first.stderr).toBe(0);
+    expect(first.stdout).toContain(`Guidance source: ${source}`);
+    expect(first.stdout).toContain(createHash("sha256").update(fs.readFileSync(source)).digest("hex"));
+    fs.writeFileSync(source, "## Phase Index\nUpdated wording.\n");
+    const second = runPhase();
+    expect(second.status, second.stderr).toBe(0);
+    expect(second.stdout).toContain("Updated wording");
+    expect(second.stdout).toContain("Accepted task artifacts and implementation authorization remain authoritative");
+    expect(second.stdout.match(/Guidance revision \(sha256\): (\w+)/)?.[1])
+      .not.toBe(first.stdout.match(/Guidance revision \(sha256\): (\w+)/)?.[1]);
+    expect(fs.readFileSync(taskFile)).toEqual(before);
+    fs.unlinkSync(source);
+    const missing = runPhase();
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain(source);
+    expect(missing.stderr).toContain("No fallback guidance was loaded");
+    expect(missing.stdout).not.toContain("GLOBAL");
+  });
+
   it("refuses retired workflow instructions in a selected library variant", () => {
     setupRepo(tmp, { config: "default_workflow: native\n" });
     fs.writeFileSync(path.join(tmp, ".trellis/workflows/native.md"), "<!-- planning-inline -->");
@@ -151,9 +187,12 @@ describe.skipIf(!hasPython())("layered workflow default resolution", () => {
     expect(resolve(tmp, taskDir)).toBe(".trellis/workflows/channel.md");
   });
 
-  it("team default naming a missing file falls through to global", () => {
+  it("diagnoses a missing team default without loading global guidance", () => {
     setupRepo(tmp, { config: "default_workflow: nope\n" });
-    expect(resolve(tmp, null)).toBe(".trellis/workflow.md");
+    const result = spawnSync("python3", ["-c", DRIVER, tmp], { cwd: tmp, encoding: "utf8" });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("No fallback guidance was loaded");
+    expect(result.stderr).toContain("nope.md");
   });
 
   it("commented default_workflow is ignored -> global", () => {
@@ -161,20 +200,25 @@ describe.skipIf(!hasPython())("layered workflow default resolution", () => {
     expect(resolve(tmp, null)).toBe(".trellis/workflow.md");
   });
 
-  it("personal override naming a missing file falls back to team", () => {
+  it("diagnoses a missing personal override without loading the team default", () => {
     setupRepo(tmp, {
       config: "default_workflow: tdd\n",
       developer: "name=x\nworkflow=nope\n",
     });
-    expect(resolve(tmp, null)).toBe(".trellis/workflows/tdd.md");
+    const result = spawnSync("python3", ["-c", DRIVER, tmp], { cwd: tmp, encoding: "utf8" });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("No fallback guidance was loaded");
   });
 
-  it("per-task pin naming a missing file falls through to personal", () => {
+  it("diagnoses a missing task pin without loading personal guidance", () => {
     const taskDir = setupRepo(tmp, {
       developer: "name=x\nworkflow=native\n",
       taskWorkflow: "ghost",
     });
-    expect(resolve(tmp, taskDir)).toBe(".trellis/workflows/native.md");
+    const result = spawnSync("python3", ["-c", DRIVER, tmp, taskDir ?? ""], { cwd: tmp, encoding: "utf8" });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("ghost.md");
+    expect(result.stderr).toContain("No fallback guidance was loaded");
   });
 
   it(".developer with only name= is backward-safe (no personal override)", () => {
@@ -190,7 +234,7 @@ describe.skipIf(!hasPython())("layered workflow default resolution", () => {
     expect(resolve(tmp, taskDir)).toBe(".trellis/workflows/tdd.md");
   });
 
-  it("invalid per-task id (path traversal) warns and falls through", () => {
+  it("diagnoses an invalid per-task id without loading fallback guidance", () => {
     const taskDir = setupRepo(tmp, {
       config: "default_workflow: tdd\n",
       taskWorkflow: "../../etc/passwd",
@@ -199,8 +243,8 @@ describe.skipIf(!hasPython())("layered workflow default resolution", () => {
       cwd: tmp,
       encoding: "utf-8",
     });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.stdout.trim()).toBe(".trellis/workflows/tdd.md");
+    expect(r.status).not.toBe(0);
+    expect(r.stdout.trim()).toBe("");
     expect(r.stderr).toContain("invalid workflow id");
   });
 

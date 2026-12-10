@@ -391,25 +391,16 @@ describe("pi templates", () => {
         workflow: "../../outside",
       }),
     );
-    const warning = vi
-      .spyOn(console, "error")
-      .mockImplementation(() => undefined);
-    expect(workflowBreadcrumbForTest(root, "pi-test")).toContain(
-      "PERSONAL WORKFLOW",
-    );
-    expect(warning).toHaveBeenCalledOnce();
-    warning.mockRestore();
+    expect(workflowBreadcrumbForTest(root, "pi-test")).toContain("No fallback guidance was loaded");
+    expect(workflowBreadcrumbForTest(root, "pi-test")).not.toContain("PERSONAL WORKFLOW");
 
     writeFileSync(join(root, ".trellis", ".developer"), "workflow=missing\n");
-    expect(workflowBreadcrumbForTest(root, null)).toContain("TEAM WORKFLOW");
+    expect(workflowBreadcrumbForTest(root, null)).toContain("Workflow source unavailable");
+    expect(workflowBreadcrumbForTest(root, null)).not.toContain("TEAM WORKFLOW");
 
-    writeFileSync(
-      join(root, ".trellis", "config.yaml"),
-      "# default_workflow: team\n",
-    );
-    expect(workflowBreadcrumbForTest(root, null)).toContain(
-      "No active task. First classify",
-    );
+    writeFileSync(join(root, ".trellis", ".developer"), "name=test\n");
+    writeFileSync(join(root, ".trellis", "config.yaml"), "# default_workflow: team\n");
+    expect(workflowBreadcrumbForTest(root, null)).toContain("No active task. First classify");
   });
 
   it("uses the native phase breadcrumb and refuses malformed phase state", () => {

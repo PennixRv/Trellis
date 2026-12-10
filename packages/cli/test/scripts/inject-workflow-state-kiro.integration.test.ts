@@ -111,7 +111,8 @@ describeFn("Kiro hook output branch", () => {
     const { stdout, status } = runHook(tmp, "inject-workflow-state.py", "KIRO_PROJECT_DIR");
     expect(status).toBe(0);
     expect(stdout).not.toContain("Retired planning-inline sample.");
-    expect(stdout).toContain("verifying the native workflow source");
+    expect(stdout).toContain("Retired native workflow cannot be activated");
+    expect(stdout).toContain("task.py phase show");
   });
 
   it("reports malformed native workflow records instead of falling back to lifecycle", () => {

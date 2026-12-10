@@ -31,6 +31,28 @@ describe.each(["shared-hooks", "codex/hooks", "copilot/hooks"])(
         env: environment,
       });
     }
+    it("reports live guidance provenance and never substitutes global guidance for a missing or rejected source", () => {
+      fs.cpSync(path.join(templates, "trellis/scripts"), path.join(repo, ".trellis/scripts"), { recursive: true });
+      fs.mkdirSync(path.join(repo, ".trellis/workflows"), { recursive: true });
+      fs.writeFileSync(path.join(repo, ".trellis/config.yaml"), "default_workflow: selected\n");
+      fs.writeFileSync(path.join(repo, ".trellis/workflow.md"), "## 阶段索引\nGLOBAL FALLBACK\n## 目标探索与需求核对阶段\n");
+      const source = path.join(repo, ".trellis/workflows/selected.md");
+      fs.writeFileSync(source, "## 阶段索引\nLIVE GUIDANCE\n## 目标探索与需求核对阶段\n");
+      const loaded = invoke(JSON.stringify({ cwd: repo }));
+      expect(loaded.status, loaded.stderr).toBe(0);
+      expect(loaded.stdout).toContain("Guidance revision (sha256):");
+      expect(loaded.stdout).toContain(source);
+      expect(loaded.stdout).toContain("LIVE GUIDANCE");
+      for (const rejected of [false, true]) {
+        if (rejected) fs.writeFileSync(source, "<!-- planning-inline -->");
+        else fs.unlinkSync(source);
+        const result = invoke(JSON.stringify({ cwd: repo }));
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toContain("Workflow source unavailable");
+        expect(result.stderr).toContain(source);
+        expect(result.stdout).not.toContain("GLOBAL FALLBACK");
+      }
+    });
     it("discovers root and legacy indexes and applies package scope before package indexes", () => {
       fs.cpSync(
         path.join(templates, "trellis/scripts"),

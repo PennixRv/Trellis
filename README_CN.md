@@ -73,16 +73,23 @@ trellis init --cursor --opencode --codex -u your-name
 1. **用自然语言描述你的需求。**
 2. **与 AI 一起头脑风暴**，一次只回答一个问题，直到 PRD 足够清晰，然后开始实现。
 3. **交由 AI 自主推进** —— AI 会调用 `trellis-implement` 编写代码，并自动依据 Spec、lint、type-check 与测试进行校验。
-4. **当工作完成或会话上下文接近上限时，输入 `/trellis:finish-work`**。Trellis 会归档任务并更新工作日志。
+4. **当工作完成或会话上下文接近上限时，输入 `/trellis:finish-work`** 记录会话进展。任务完成或取消仍须经过已接受的交付收尾及原生 Task CLI。
 
 ## 工作原理
 
-Trellis 内部运行一个 4 阶段循环，skill 与子代理均由系统自动调用：
+Trellis 从五个业务阶段中选择有序路线：
 
-1. **Plan（规划）** —— `trellis-brainstorm` 逐题梳理需求并写入 `prd.md`；涉及资料调研的部分派发给 `trellis-research` 子代理处理。阶段产出为一组精选的 Spec 与研究文件，由 `implement.jsonl` / `check.jsonl` 编排。
-2. **Implement（实现）** —— `trellis-implement` 子代理依据 PRD 编写代码，所需上下文已按 `implement.jsonl` 自动注入，不会执行 git commit。
-3. **Verify（验证）** —— `trellis-check` 子代理基于 diff 对照 Spec 逐项核查，并运行 lint、type-check 与测试，在能力范围内自动修复。
-4. **Finish（收尾）** —— 执行最终检查后，`trellis-update-spec` 将本轮新增的认知沉淀回 `.trellis/spec/`，为下一次会话积累上下文。
+1. **目标探索与需求核对** —— 明确目标、范围、约束和成功条件。
+2. **决策空间构造与归并** —— 构造可信候选，核对证据及重要取舍。
+3. **解决方案设计与收敛** —— 审阅完整方案；实施合同接受与实施授权分别取得。
+4. **任务实施与测试验证** —— 实施已授权合同，按项目规范验证实际行为。
+5. **交付审查与现场收尾** —— 核对交付和遗留，经原生 CLI 完成或取消任务；会话日志单独保留。
+
+`trellis-start` 加载会话上下文，`trellis-continue` 续接已有任务，`trellis-request-intake` 路由新请求。阶段 Skills 管理探索和方案收敛；原生子代理可选，Teamwork 团队成员按角色合同贡献只读研究、审查和验证证据。
+
+工作流指导可在同一 workflow ID 下更新。阶段上下文及每轮提示显示选定来源和内容 revision；已接受的任务资产、实施合同和授权保持不变。普通文案更新不强制重规划；范围、行为、验收或授权变化时，由主控使用原生 `task.py phase return` 回到最早受影响阶段，重新接受、授权。选定来源缺失或被拒绝时明确诊断，不静默替换。
+
+OMP 的任务正文受 `context_injection.max_total_bytes` 限制。预算无法容纳任务块时，SessionStart 发出警告，每轮提示给出预算值和权威任务文件定位。先读取这些文件及 JSONL 引用，或提高预算，再使用缺失的上下文。`.trellis/.version` 只记录发行版本，不证明生成 Skill 的实际字节；打包来源、渲染后的生成内容和来源提交须与版本号分别报告。
 
 ## 资源
 

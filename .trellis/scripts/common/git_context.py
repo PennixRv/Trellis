@@ -103,7 +103,10 @@ def main() -> None:
         else:
             print(get_context_packages_text())
     elif args.mode == "phase":
-        content = get_step(args.step) if args.step else get_phase_index()
+        try:
+            content = get_step(args.step) if args.step else get_phase_index()
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"Workflow source unavailable: {error}\nInspect task.py phase show <task>; do not replace accepted task contracts with fallback guidance.\n")
         if not content.strip():
             if args.step:
                 parser.exit(2, f"Step not found: {args.step}\n")

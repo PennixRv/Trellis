@@ -1,6 +1,7 @@
 /* global process */
 import { existsSync, readFileSync, readdirSync, statSync } from "fs";
 import { join } from "path";
+import { createHash } from "node:crypto";
 import { execFileSync } from "child_process";
 import { platform } from "os";
 import { debugLog } from "./trellis-context.js";
@@ -432,6 +433,106 @@ function buildCompactCurrentState(ctx, platformInput, specIndexPaths) {
   return lines.join("\n");
 }
 
+// Per-task workflow selection (mirrors the Python resolver in
+// .trellis/scripts/common/workflow_selection.py). Ids are restricted to
+// [A-Za-z0-9_-]+ so a task.json value can never traverse outside
+// .trellis/workflows/.
+const WORKFLOW_ID_RE = /^[A-Za-z0-9_-]+$/
+
+// Map a workflow id to its .trellis/workflows/<id>.md file if valid and
+// present, else "". Shared by every resolution layer. Never throws.
+function libraryVariant(directory, workflowId) {
+  if (!workflowId || !WORKFLOW_ID_RE.test(workflowId)) return ""
+  const variantPath = join(directory, ".trellis", "workflows", `${workflowId}.md`)
+  try {
+    if (statSync(variantPath).isFile()) return variantPath
+  } catch {
+    // ENOENT etc. — missing variant file.
+  }
+  return ""
+}
+
+// Personal override id from the gitignored .developer file (`workflow=<id>`
+// line). "" when absent/unreadable. Never throws.
+function developerWorkflowId(directory) {
+  try {
+    const text = readFileSync(join(directory, ".trellis", ".developer"), "utf-8")
+    for (const line of text.split(/\r?\n/)) {
+      if (line.startsWith("workflow=")) return line.slice("workflow=".length).trim()
+    }
+  } catch {
+    // No .developer / unreadable — no personal override.
+  }
+  return ""
+}
+
+// Team-shared default id from config.yaml's top-level `default_workflow:` key.
+// Commented lines (starting with '#') are naturally excluded by the anchor.
+// "" when unset/unreadable. Never throws.
+const DEFAULT_WORKFLOW_RE = /^default_workflow:\s*(['"]?)([A-Za-z0-9_-]+)\1\s*(?:#.*)?$/m
+function configDefaultWorkflowId(directory) {
+  try {
+    const text = readFileSync(join(directory, ".trellis", "config.yaml"), "utf-8")
+    const m = text.match(DEFAULT_WORKFLOW_RE)
+    if (m) return m[2]
+  } catch {
+    // No config.yaml / unreadable — no team default.
+  }
+  return ""
+}
+
+/**
+ * Resolve which workflow markdown file feeds this turn's breadcrumbs.
+ *
+ * Precedence (identical across all Trellis consumers), highest to lowest —
+ * each layer resolves an id to .trellis/workflows/<id>.md and falls through
+ * only when unset; missing or rejected selected sources are diagnosed:
+ *   1. Per-task pin  — active task's task.json "workflow" (session-bound; a
+ *      bad id / missing file is diagnosed without fallback).
+ *   2. Personal      — .developer `workflow=<id>` (gitignored, per-developer).
+ *   3. Team default  — config.yaml `default_workflow` (git-tracked, shared).
+ *   4. Global        — .trellis/workflow.md.
+ * With neither a pin nor the personal/team keys set, this is the global path.
+ * Unavailable selections throw so both consumers emit an explicit diagnostic.
+ */
+export function resolveWorkflowMd(ctx, directory, platformInput) {
+  const globalPath = join(directory, ".trellis", "workflow.md")
+
+  // 1. Per-task pin (session-bound explicit choice).
+  let workflowId = ""
+  try {
+    const active = ctx.getActiveTask(platformInput)
+    if (active.taskPath && !active.stale) {
+      const taskDir = ctx.resolveTaskDir(active.taskPath)
+      if (taskDir) {
+        const data = JSON.parse(readFileSync(join(taskDir, "task.json"), "utf-8"))
+        if (data && typeof data.workflow === "string") workflowId = data.workflow
+      }
+    }
+  } catch {
+    // No active task / unreadable task.json — not a selection.
+    workflowId = ""
+  }
+  if (workflowId) {
+    const pinned = libraryVariant(directory, workflowId)
+    if (pinned) return pinned
+    throw new Error(`Workflow source unavailable for task selection ${JSON.stringify(workflowId)} in ${join(directory, ".trellis", "workflows")}; restore the source or explicitly change/clear it with task.py workflow. No fallback guidance was loaded.`)
+  }
+
+  // 2. Personal override, then 3. team default. Only unset layers fall through.
+  for (const id of [developerWorkflowId(directory), configDefaultWorkflowId(directory)]) {
+    if (!id) continue
+    const selected = libraryVariant(directory, id)
+    if (selected) return selected
+    throw new Error(`Workflow source unavailable for configured default ${JSON.stringify(id)} in ${join(directory, ".trellis", "workflows")}; restore the source or explicitly change the default. No fallback guidance was loaded.`)
+  }
+  return globalPath
+}
+
+export function workflowSourceNotice(source, content) {
+  return `Guidance source: ${source}\nGuidance revision (sha256): ${createHash("sha256").update(content).digest("hex")}\nGuidance may update; accepted task contracts and authorization remain authoritative. Material changes require task.py phase return to the earliest affected phase; wording-only updates do not.`;
+}
+
 export function buildSessionContext(ctx, platformInput = null) {
   const directory = ctx.directory;
   const contextKey =
@@ -463,12 +564,24 @@ Trellis compact SessionStart context. Use it to orient the session; load details
   parts.push(buildCompactCurrentState(ctx, platformInput, paths));
   parts.push("</current-state>");
 
-  const workflowContent = ctx.readProjectFile(".trellis/workflow.md");
+  let workflowContent = "";
+  let workflowSource = "";
+  try {
+    workflowSource = resolveWorkflowMd(ctx, directory, platformInput);
+    workflowContent = readFileSync(workflowSource, "utf-8");
+    if (/planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(workflowContent)) {
+      throw new Error(`Retired workflow source rejected: ${workflowSource}`);
+    }
+  } catch (error) {
+    workflowContent = "";
+    parts.push(`<trellis-workflow>Workflow source unavailable: ${String(error)}; inspect task.py phase show <task>. No fallback guidance was loaded.</trellis-workflow>`);
+  }
   if (workflowContent) {
     const allLines = workflowContent.split("\n");
     const overviewLines = [
       "# 工作流会话摘要",
-      "完整说明：.trellis/workflow.md。阶段详情：读取当前阶段提示指定的 Skill。",
+      workflowSourceNotice(workflowSource, workflowContent),
+      "阶段详情：读取当前阶段提示指定的 Skill。",
       "",
     ];
 

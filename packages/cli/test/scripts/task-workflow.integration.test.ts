@@ -2030,6 +2030,39 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(readState(root).implementation_authorization).toBeNull();
   });
 
+  it("keeps accepted authority across guidance updates and requires native return for contract changes", () => {
+    const designPath = prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    const before = readState(root);
+    fs.mkdirSync(path.join(root, ".trellis/workflows"), { recursive: true });
+    const source = path.join(root, ".trellis/workflows/live.md");
+    fs.writeFileSync(source, "## Phase Index\nCurrent guidance.\n");
+    runOkAs(root, "guidance", "start", TASK);
+    runOkAs(root, "guidance", "workflow", "live");
+    const phaseContext = () => spawnSync(
+      "python3", [".trellis/scripts/get_context.py", "--mode", "phase"],
+      { cwd: root, encoding: "utf8", env: { ...process.env, TRELLIS_CONTEXT_ID: "guidance" } },
+    );
+    const first = phaseContext();
+    fs.writeFileSync(source, "## Phase Index\nNew wording, same authorized contract.\n");
+    const second = phaseContext();
+    expect(second.status, second.stderr).toBe(0);
+    expect(second.stdout).not.toBe(first.stdout);
+    expect(readState(root)).toEqual(before);
+    expect(readState(root).implementation_authorization).not.toBeNull();
+
+    fs.appendFileSync(designPath, "\nDifferent acceptance and scope.\n");
+    const stale = runTask(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
+      "--contract-ref", "design.md", "--approval-ref", "user-message:old-approval");
+    expect(stale.status).toBe(1);
+    expect(stale.stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
+    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1",
+      "--target-phase", SOLUTION_DESIGN_AND_CONVERGENCE, "--reason", "Contract changed, not merely guidance",
+      "--evidence-ref", "design.md");
+    expect(readState(root).current_phase_id).toBe(SOLUTION_DESIGN_AND_CONVERGENCE);
+    expect(readState(root).implementation_authorization).toBeNull();
+  });
+
   it("keeps task status in planning when the authorized contract changes before start", () => {
     const designPath = prepareImplementationContract(root);
     authorizeImplementation(root, "design.md");

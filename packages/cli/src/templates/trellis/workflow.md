@@ -90,6 +90,10 @@ python3 ./.trellis/scripts/add_session.py --title "<title>" --summary "<summary>
 
 每个 task 的 workflow selector（`task.json.workflow`、开发者偏好或 `config.yaml` 默认值）用于选择工作流文档。它独立于任务的 `phase_ids` 和 `current_phase_id`，不会创建另一条阶段路线。
 
+指导正文可以在同一 workflow ID 下更新。阶段上下文和每轮提示显示实际来源及内容 revision；比较这两项识别指导变化，不为每个任务复制完整 workflow。指导更新不修改已接受的目标、artifact revision、实施合同或授权。普通文案更新继续当前工作；若确实需要改变范围、行为、验收或授权，由主控使用原生 `phase return`（`contract_change`）回到最早受影响阶段，再接受、授权当前合同。选定来源缺失或被拒绝时，修复来源或显式更改选择，不静默改读其他指导。
+
+OMP 的任务正文受 `context_injection.max_total_bytes` 限制。预算不足以容纳任务块时，正文不突破预算；SessionStart 发出警告，每轮工作流提示提供预算值和任务文件定位。先读取任务目录中的 `task.json`、`prd.md`、`info.md` 及上下文 JSONL 引用的权威文件，或提高预算；空投影不代表任务上下文已经读取。
+
 ## 阶段索引
 
 任务路线从下表列出的业务阶段中按需选取，组成有序路线；每个阶段对应一个提供本阶段流程和图示的 Skill。
@@ -231,5 +235,7 @@ Teamwork 的报告、工作日志、事件及诊断先审查用途与引用，�
 本文件中的 `[workflow-state:...]` 区块是每轮任务提示的源文本。阶段 ID 必须与 `packages/core/src/task/phase.ts` 一致；修改阶段索引或标题时同步更新宿主解析器。`get_context.py --mode phase` 返回阶段索引；`--step <phase.step>` 返回对应章节。
 
 打包 Skill 位于 `packages/cli/src/templates/common/bundled-skills/`。每个阶段 Skill 都有自己的 `workflow.md` 流程和图示；宿主 configurator 从该目录发现打包 Skill。
+
+`.trellis/.version` 表示项目记录的发行版本，不证明生成 Skill 与该版本的正文完全一致。生成来源应分别核对打包 Skill 源文件、宿主占位符替换后的内容和生成文件；版本号、来源提交及实际字节证据分别记录。
 
 修改模板后，更新相关测试，并验证默认工作流与阶段提示注入。不要增加任务归档命令，也不要把正式会话交接纳入任务生命周期。

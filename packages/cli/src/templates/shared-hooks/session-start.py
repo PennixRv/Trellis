@@ -789,14 +789,8 @@ def _strip_breadcrumb_tag_blocks(content: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", stripped).strip()
 
 
-def _resolve_workflow_md(root: Path, input_data: dict) -> Path:
-    """Resolve the active task's workflow file, falling back to the global one.
-
-    The per-task resolution rule lives in common.workflow_selection inside
-    .trellis/scripts. Older installed projects may not ship that module, and
-    hooks must never crash the session — ANY failure (import error, old
-    scripts tree, resolver bug) falls back to the global workflow.md.
-    """
+def _resolve_workflow_md(root: Path, input_data: dict) -> Path | None:
+    """Resolve live guidance; rejected selections never load another source."""
     try:
         scripts_dir = root / ".trellis" / "scripts"
         if str(scripts_dir) not in sys.path:
@@ -806,19 +800,38 @@ def _resolve_workflow_md(root: Path, input_data: dict) -> Path:
         return resolve_workflow_md(
             root, input_data, platform=_detect_platform(input_data)
         )
-    except Exception:
-        return root / ".trellis" / "workflow.md"
+    except ModuleNotFoundError as error:
+        if error.name in {"common", "common.workflow_selection"}:
+            return root / ".trellis" / "workflow.md"
+        print(f"Workflow source unavailable: {error}", file=sys.stderr)
+        return None
+    except (ImportError, OSError, ValueError) as error:
+        print(f"Workflow source unavailable: {error}", file=sys.stderr)
+        return None
 
 
-def _build_workflow_overview(workflow_path: Path) -> str:
+def _build_workflow_overview(workflow_path: Path | None) -> str:
     """Inject only the compact Phase Index summary for SessionStart."""
-    content = read_file(workflow_path)
+    if workflow_path is None:
+        return "Workflow source unavailable; inspect task.py phase show <task> and repair the selected source. No fallback guidance was loaded."
+    try:
+        content = workflow_path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError):
+        content = ""
     if not content:
-        return "No workflow.md found"
+        return f"Workflow source unavailable: {workflow_path}; repair the source and inspect task.py phase show <task>."
+    if re.search(r"planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径", content):
+        return f"Workflow source rejected: {workflow_path}; inspect task.py phase show <task>. No fallback guidance was loaded."
+    try:
+        from common.workflow_selection import workflow_source_notice  # type: ignore[import-not-found]
+        source = workflow_source_notice(workflow_path, content)
+    except ImportError:
+        source = f"Guidance source: {workflow_path}; legacy scripts cannot report its revision. Update project scripts to enable provenance."
 
     out_lines = [
         "# Development Workflow - Session Summary",
-        "Full guide: .trellis/workflow.md. Phase detail: load the Skill named in the active phase breadcrumb.",
+        source,
+        "Phase detail: load the Skill named in the active phase breadcrumb.",
         "",
     ]
 

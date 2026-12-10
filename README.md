@@ -87,6 +87,10 @@ Trellis selects an ordered route through five business phases:
 
 `trellis-start` initializes session context, `trellis-continue` resumes an existing task, and `trellis-request-intake` routes a new request. Exploration and plan convergence belong to the phase Skills. Native sub-agents are optional; Teamwork teammates contribute research, review, and verification under their role contract.
 
+Workflow guidance stays live, even at the same workflow ID. Phase context and turn breadcrumbs identify the selected source and its content revision; accepted task artifacts, implementation contracts, and authorization remain unchanged. Wording updates do not require replanning. Changes to scope, behavior, acceptance, or authorization require the controller's native `task.py phase return` to the earliest affected phase and renewed acceptance/authorization. A missing or rejected selected source is diagnosed rather than silently replaced.
+
+OMP keeps task content within `context_injection.max_total_bytes`. When no task block fits, SessionStart warns and the turn breadcrumb gives the budget and authoritative task-file location. Read those files (including JSONL references) or increase the budget before relying on the missing context. `.trellis/.version` records a distribution version, not proof of generated Skill bytes: report the bundled source, rendered generated content, and source commit separately from the version.
+
 ## Resources
 
 New projects start with a neutral `.trellis/spec/index.md` and shared thinking

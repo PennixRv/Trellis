@@ -123,6 +123,19 @@ describe("trellis workflow integration", () => {
     expect(hashes[PATHS.WORKFLOW_GUIDE_FILE]).toBeTruthy();
   });
 
+  it("generates phase Skill bytes from the bundled source independently of the version marker", async () => {
+    await init({ yes: true, codex: true });
+    const relative = "trellis-task-implementation/workflow.md";
+    const source = fs.readFileSync(path.resolve(__dirname, "../../src/templates/common/bundled-skills", relative));
+    const generated = path.join(tmpDir, ".agents/skills", relative);
+    expect(fs.readFileSync(generated)).toEqual(source);
+    const versionFile = path.join(tmpDir, ".trellis/.version");
+    const version = fs.readFileSync(versionFile, "utf8");
+    fs.appendFileSync(generated, "\nLocal wording edit.\n");
+    expect(fs.readFileSync(versionFile, "utf8")).toBe(version);
+    expect(fs.readFileSync(generated)).not.toEqual(source);
+  });
+
   it.each(["true", "false", null])("update preserves the Markdown gate setting: %s", async (setting) => {
     await init({ yes: true });
     const configPath = path.join(tmpDir, ".trellis", "config.yaml");
