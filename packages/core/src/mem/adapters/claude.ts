@@ -20,7 +20,7 @@ import {
   readJsonl,
   readJsonlFirst,
 } from "../internal/jsonl.js";
-import { CLAUDE_PROJECTS, claudeProjectDirFromCwd } from "../internal/paths.js";
+import { CLAUDE_PROJECTS } from "../internal/paths.js";
 import { parseTaskPyCommandsAll } from "../phase.js";
 import { searchInDialogue } from "../search.js";
 import type {
@@ -69,19 +69,11 @@ interface ClaudeIndex {
 export function claudeListSessions(f: MemFilter): MemSessionInfo[] {
   if (!fs.existsSync(CLAUDE_PROJECTS)) return [];
   const out: MemSessionInfo[] = [];
-  const allDirs = (): string[] =>
-    fs.readdirSync(CLAUDE_PROJECTS).map((d) => path.join(CLAUDE_PROJECTS, d));
-  // --cwd fast path: derive the single project dir from the cwd. If the
-  // derived name does not exist on disk (e.g. Claude changed its sanitization
-  // scheme), fall back to scanning every project dir — the per-session
-  // `sameProject(cwd, f.cwd)` check below still scopes the results, so we never
-  // silently return 0.
-  const projectDirs: string[] = f.cwd
-    ? (() => {
-        const derived = claudeProjectDirFromCwd(f.cwd);
-        return fs.existsSync(derived) ? [derived] : allDirs();
-      })()
-    : allDirs();
+  // Bucket spellings are lossy and historical aliases may coexist. Only
+  // session metadata can establish project membership.
+  const projectDirs = fs
+    .readdirSync(CLAUDE_PROJECTS)
+    .map((d) => path.join(CLAUDE_PROJECTS, d));
 
   for (const dir of projectDirs) {
     let entries: fs.Dirent[];
@@ -125,7 +117,7 @@ export function claudeListSessions(f: MemFilter): MemSessionInfo[] {
       // Interval overlap: cross-day sessions that started before --since but
       // were still active inside the window must survive.
       if (!inRangeOverlap(created, updated, f)) continue;
-      if (f.cwd && cwd && !sameProject(cwd, f.cwd)) continue;
+      if (!sameProject(cwd, f.cwd)) continue;
 
       out.push({
         platform: "claude",

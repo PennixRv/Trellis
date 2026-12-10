@@ -22,7 +22,7 @@ import { isCleanupEligibleState } from "./cleanup-policy.js";
 import {
   sessionDir,
   teamworkRoot,
-  currentProjectKey,
+  currentProjectBuckets,
   eventsPath,
   lockPath,
   listProjects,
@@ -271,7 +271,7 @@ export async function teamworkSessionPrune(
     scope === "global"
       ? [GLOBAL_PROJECT_KEY]
       : scope === "project"
-        ? [currentProjectKey()]
+        ? currentProjectBuckets()
         : listProjects();
   // Unscoped prune stays repo-wide by design; users want to clean across
   // projects with one command.

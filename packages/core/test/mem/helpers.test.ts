@@ -1,9 +1,8 @@
 /**
  * Pure-function unit tests for the mem retrieval primitives.
  *
- * These helpers don't touch the filesystem; strings / objects in, strings /
- * objects out. Migrated from the CLI `mem-helpers` suite when the logic moved
- * into `@pennixrv/trellis-core/mem`.
+ * Project filtering resolves directory aliases but never reads session content.
+ * Migrated from the CLI `mem-helpers` suite when retrieval moved into core.
  */
 
 import { describe, it, expect } from "vitest";
@@ -194,6 +193,10 @@ describe("sameProject", () => {
 
   it("returns true when sessionCwd is a subdirectory of target", () => {
     expect(sameProject("/Users/me/repo/src", "/Users/me/repo")).toBe(true);
+  });
+
+  it("treats the filesystem root as an ancestor", () => {
+    expect(sameProject("/tmp/mem-history", "/")).toBe(true);
   });
 
   it("returns false for sibling paths sharing a prefix", () => {

@@ -43,6 +43,24 @@ export class MemSessionNotFoundError extends Error {
   }
 }
 
+/** An id or prefix must identify exactly one session within the requested scope. */
+export class MemSessionAmbiguousError extends Error {
+  readonly warnings: MemWarning[];
+  constructor(
+    id: string,
+    matches: MemSessionInfo[],
+    warnings: MemWarning[] = [],
+  ) {
+    super(
+      `mem session id is ambiguous: ${id} (${matches
+        .map((s) => `${s.platform}:${s.id} at ${s.cwd ?? "(unknown cwd)"}`)
+        .join(", ")}). Use a full id, --cwd or --platform.`,
+    );
+    this.name = "MemSessionAmbiguousError";
+    this.warnings = warnings;
+  }
+}
+
 /** Fill platform / limit defaults so internal helpers see a complete filter. */
 export function resolveFilter(filter?: MemFilter): MemFilter {
   return {
@@ -153,15 +171,20 @@ function searchSessionWithChildren(
   return searchInDialogue(merged, kw);
 }
 
-/** Resolve a session by exact id or id prefix, scanning every project. */
+/** Resolve an exact id or unique prefix without broadening the caller's scope. */
 export function findSessionById(
   id: string,
   f: MemFilter,
   warnings: MemWarning[] = [],
 ): MemSessionInfo | undefined {
-  const wide: MemFilter = { ...f, cwd: undefined, limit: WIDE_LIMIT };
+  const wide: MemFilter = { ...f, limit: WIDE_LIMIT };
   const all = listAll(wide, warnings);
-  return all.find((s) => s.id === id) ?? all.find((s) => s.id.startsWith(id));
+  const exact = all.filter((s) => s.id === id);
+  const matches =
+    exact.length > 0 ? exact : all.filter((s) => s.id.startsWith(id));
+  if (matches.length > 1)
+    throw new MemSessionAmbiguousError(id, matches, warnings);
+  return matches[0];
 }
 
 interface PhaseSlice {

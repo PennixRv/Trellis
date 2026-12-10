@@ -128,7 +128,7 @@ export function readMemContext(
   let turns: DialogueTurn[] = extractDialogue(s, warnings);
   let mergedChildren = 0;
   if (options.includeChildren === true) {
-    const all = listAll({ ...f, cwd: undefined, limit: WIDE_LIMIT }, warnings);
+    const all = listAll({ ...f, limit: WIDE_LIMIT }, warnings);
     const childIndex = buildChildIndex(all);
     const kids = childIndex.get(s.id) ?? [];
     mergedChildren = kids.length;

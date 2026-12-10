@@ -24,6 +24,7 @@ import {
   listMemSessions,
   MEM_SOURCE_KINDS,
   MemSessionNotFoundError,
+  MemSessionAmbiguousError,
   readMemContext,
   searchMemSessions,
 } from "@pennixrv/trellis-core/mem";
@@ -366,6 +367,10 @@ function cmdContext(argv: Argv): void {
       includeChildren,
     });
   } catch (error) {
+    if (error instanceof MemSessionAmbiguousError) {
+      printWarnings(error.warnings);
+      die(error.message);
+    }
     if (error instanceof MemSessionNotFoundError) {
       printWarnings(error.warnings);
       die(`session not found: ${id}`);
@@ -449,6 +454,10 @@ function cmdExtract(argv: Argv): void {
   try {
     result = extractMemDialogue({ sessionId: id, filter: f, phase, grep });
   } catch (error) {
+    if (error instanceof MemSessionAmbiguousError) {
+      printWarnings(error.warnings);
+      die(error.message);
+    }
     if (error instanceof MemSessionNotFoundError) {
       printWarnings(error.warnings);
       die(`session not found: ${id}`);

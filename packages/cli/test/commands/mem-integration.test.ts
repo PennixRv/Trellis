@@ -214,6 +214,104 @@ describe("runMem subcommand integration", () => {
 
   // ---------- list ----------
 
+  it.each(["context", "extract"])(
+    "%s keeps default cwd scope and requires --global for another project",
+    (command) => {
+      vi.spyOn(process, "cwd").mockReturnValue(`${projectCwd}-other`);
+      expect(() =>
+        runMem([command, sessionId, "--platform", "claude", "--json"]),
+      ).toThrow(/__exit__:2/);
+      expect(errs.join("\n")).toMatch(/session not found/);
+      expect(logs).toEqual([]);
+      runMem([
+        command,
+        sessionId,
+        "--platform",
+        "claude",
+        "--global",
+        "--json",
+      ]);
+      expect(
+        (JSON.parse(logs.join("\n")) as { session: { cwd: string } }).session
+          .cwd,
+      ).toBe(projectCwd);
+    },
+  );
+
+  it.each(["context", "extract"])(
+    "%s rejects an ambiguous prefix but accepts an exact id",
+    (command) => {
+      for (const id of ["prefix", "prefix-a", "prefix-b"]) {
+        writeJsonl(nodePath.join(projectDir, `${id}.jsonl`), [
+          {
+            type: "user",
+            cwd: projectCwd,
+            timestamp: "2026-04-15T10:00:00Z",
+            message: { role: "user", content: id },
+          },
+        ]);
+      }
+      expect(() =>
+        runMem([command, "prefix-", "--cwd", projectCwd, "--json"]),
+      ).toThrow(/__exit__:2/);
+      expect(errs.join("\n")).toMatch(/ambiguous/);
+      expect(logs).toEqual([]);
+      runMem([command, "prefix", "--cwd", projectCwd, "--json"]);
+      expect(
+        (JSON.parse(logs.join("\n")) as { session: { id: string } }).session.id,
+      ).toBe("prefix");
+    },
+  );
+
+  it("list and context read historical alias buckets alongside an existing canonical bucket", () => {
+    const real = nodePath.join(fakeHome, "cli-project");
+    const alias = nodePath.join(fakeHome, "cli-alias");
+    nodeFs.mkdirSync(real);
+    nodeFs.symlinkSync(
+      real,
+      alias,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    try {
+      for (const [id, cwd, bucket] of [
+        ["real-id", real, real.replace(/[/\\:_.]/g, "-")],
+        ["alias-id", alias, "historical-alias"],
+      ]) {
+        writeJsonl(nodePath.join(CLAUDE_PROJECTS, bucket, `${id}.jsonl`), [
+          {
+            type: "user",
+            cwd,
+            timestamp: "2026-04-15T10:00:00Z",
+            message: { role: "user", content: id },
+          },
+        ]);
+      }
+      runMem(["list", "--cwd", real, "--platform", "claude", "--json"]);
+      expect(
+        (JSON.parse(logs.join("\n")) as { id: string }[])
+          .map((s) => s.id)
+          .sort(),
+      ).toEqual(["alias-id", "real-id"]);
+      logs.length = 0;
+      runMem([
+        "context",
+        "alias-id",
+        "--cwd",
+        real,
+        "--platform",
+        "claude",
+        "--json",
+      ]);
+      expect(
+        (JSON.parse(logs.join("\n")) as { session: { cwd: string } }).session
+          .cwd,
+      ).toBe(alias);
+    } finally {
+      nodeFs.unlinkSync(alias);
+      nodeFs.rmdirSync(real);
+    }
+  });
+
   it("list: prints the session in cwd-scoped output", () => {
     runMem(["list", "--cwd", projectCwd]);
     const joined = logs.join("\n");

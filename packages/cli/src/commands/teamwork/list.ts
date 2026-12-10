@@ -18,7 +18,7 @@ import {
 } from "./store/events.js";
 import {
   sessionDir,
-  currentProjectKey,
+  currentProjectBuckets,
   listProjects,
   projectDir,
 } from "./store/paths.js";
@@ -64,7 +64,7 @@ export async function teamworkSessionList(
       ? [GLOBAL_PROJECT_KEY]
       : opts.allProjects
         ? listProjects().filter((project) => project !== GLOBAL_PROJECT_KEY)
-        : [currentProjectKey()];
+        : currentProjectBuckets();
 
   const summaries: TeamworkSessionSummary[] = [];
   for (const project of projects) {

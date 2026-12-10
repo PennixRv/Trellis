@@ -10,7 +10,7 @@ export interface TeamworkSessionAddressOptions {
   scope?: TeamworkSessionScope;
   /** Storage project bucket key. Not the create-event `project` slug. */
   projectKey?: string;
-  /** cwd used to derive the project bucket when scope is "project". */
+  /** Explicit cwd selects its project even when scope is omitted. */
   cwd?: string;
 }
 
@@ -21,8 +21,7 @@ export interface MutationCommonOptions {
 }
 
 export interface CreateTeamworkSessionOptions
-  extends TeamworkSessionAddressOptions,
-    MutationCommonOptions {
+  extends TeamworkSessionAddressOptions, MutationCommonOptions {
   type?: "chat" | "forum";
   task?: string;
   project?: string;
@@ -37,8 +36,7 @@ export interface CreateTeamworkSessionOptions
 }
 
 export interface SendMessageOptions
-  extends TeamworkSessionAddressOptions,
-    MutationCommonOptions {
+  extends TeamworkSessionAddressOptions, MutationCommonOptions {
   idempotencyKey?: string;
   text: string;
   to?: string | string[];
@@ -52,8 +50,7 @@ export interface SendMessageOptions
 }
 
 export interface PostThreadOptions
-  extends TeamworkSessionAddressOptions,
-    MutationCommonOptions {
+  extends TeamworkSessionAddressOptions, MutationCommonOptions {
   idempotencyKey?: string;
   action:
     | "opened"
@@ -75,8 +72,7 @@ export interface PostThreadOptions
 }
 
 export interface ContextMutationOptions
-  extends TeamworkSessionAddressOptions,
-    MutationCommonOptions {
+  extends TeamworkSessionAddressOptions, MutationCommonOptions {
   context: ContextEntry[];
 }
 
@@ -85,15 +81,13 @@ export interface ThreadContextMutationOptions extends ContextMutationOptions {
 }
 
 export interface RenameThreadOptions
-  extends TeamworkSessionAddressOptions,
-    MutationCommonOptions {
+  extends TeamworkSessionAddressOptions, MutationCommonOptions {
   thread: string;
   newThread: string;
 }
 
 export interface SetTeamworkSessionTitleOptions
-  extends TeamworkSessionAddressOptions,
-    MutationCommonOptions {
+  extends TeamworkSessionAddressOptions, MutationCommonOptions {
   title: string;
 }
 

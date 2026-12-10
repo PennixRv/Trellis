@@ -8,6 +8,7 @@
 
 import * as path from "node:path";
 
+import { canonicalProjectPath } from "../internal/project-path.js";
 import type { MemFilter } from "./types.js";
 
 /** Single-point range check: `since ≤ t ≤ until`. Pass-through when `iso` is
@@ -63,7 +64,14 @@ export function sameProject(
 ): boolean {
   if (!target) return true;
   if (!sessionCwd) return false;
-  const a = path.resolve(sessionCwd);
-  const b = path.resolve(target);
-  return a === b || a.startsWith(b + path.sep);
+  const relative = path.relative(
+    canonicalProjectPath(target),
+    canonicalProjectPath(sessionCwd),
+  );
+  return (
+    relative === "" ||
+    (relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative))
+  );
 }

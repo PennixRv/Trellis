@@ -38,6 +38,7 @@ const {
   extractMemDialogue,
   listMemProjects,
   MemSessionNotFoundError,
+  MemSessionAmbiguousError,
 } = await import("../../src/mem/index.js");
 
 const CLAUDE_PROJECTS = nodePath.join(fakeHome, ".claude", "projects");
@@ -208,6 +209,152 @@ afterAll(() => {
   nodeFs.rmSync(fakeHome, { recursive: true, force: true });
 });
 
+describe("project-scoped session identity", () => {
+  function seedAt(
+    id: string,
+    cwd: string | undefined,
+    bucket = "historical",
+  ): void {
+    writeJsonl(nodePath.join(CLAUDE_PROJECTS, bucket, `${id}.jsonl`), [
+      {
+        type: "user",
+        cwd,
+        timestamp: "2026-04-15T10:00:00Z",
+        message: { role: "user", content: `owner ${cwd ?? "unknown"}` },
+      },
+    ]);
+  }
+
+  it("does not resolve an exact id or prefix outside the requested project", () => {
+    seedAt("outside-only", `${projectCwd}-other`);
+    for (const id of ["outside-only", "outside"]) {
+      for (const read of [readMemContext, extractMemDialogue]) {
+        expect(() =>
+          read({
+            sessionId: id,
+            filter: { platform: "claude", cwd: projectCwd },
+          }),
+        ).toThrow(MemSessionNotFoundError);
+        expect(
+          read({
+            sessionId: id,
+            filter: { platform: "claude" },
+          }).session.cwd,
+        ).toBe(`${projectCwd}-other`);
+      }
+    }
+  });
+
+  it("prefers an in-scope exact id and rejects ambiguous in-scope prefixes", () => {
+    seedAt("prefix", projectCwd);
+    seedAt("prefix-a", projectCwd);
+    seedAt("prefix-b", projectCwd);
+    seedAt("prefix-c", `${projectCwd}-other`);
+    for (const read of [readMemContext, extractMemDialogue]) {
+      expect(
+        read({
+          sessionId: "prefix",
+          filter: { platform: "claude", cwd: projectCwd },
+        }).session.id,
+      ).toBe("prefix");
+      expect(() =>
+        read({
+          sessionId: "prefix-",
+          filter: { platform: "claude", cwd: projectCwd },
+        }),
+      ).toThrow(MemSessionAmbiguousError);
+    }
+    expect(
+      readMemContext({
+        sessionId: "prefix-c",
+        filter: { platform: "claude", cwd: `${projectCwd}-other` },
+      }).session.cwd,
+    ).toBe(`${projectCwd}-other`);
+  });
+
+  it("requires a platform when exact ids collide across sources", () => {
+    seedAt("same-id", projectCwd);
+    seedPiSession("same-id", projectCwd);
+    expect(() =>
+      readMemContext({
+        sessionId: "same-id",
+        filter: { cwd: projectCwd },
+      }),
+    ).toThrow(MemSessionAmbiguousError);
+    expect(
+      readMemContext({
+        sessionId: "same-id",
+        filter: { cwd: projectCwd, platform: "pi" },
+      }).session.platform,
+    ).toBe("pi");
+  });
+
+  it("selects the exact owner for duplicate ids in two projects", () => {
+    seedAt("duplicated", projectCwd, "owner-a");
+    seedAt("duplicated", `${projectCwd}-other`, "owner-b");
+    for (const cwd of [projectCwd, `${projectCwd}-other`]) {
+      for (const read of [readMemContext, extractMemDialogue]) {
+        expect(
+          read({
+            sessionId: "duplicated",
+            filter: { platform: "claude", cwd },
+          }).session.cwd,
+        ).toBe(cwd);
+      }
+    }
+    expect(() =>
+      readMemContext({
+        sessionId: "duplicated",
+        filter: { platform: "claude" },
+      }),
+    ).toThrow(MemSessionAmbiguousError);
+  });
+
+  it("reads aliases, descendant directories and old buckets even when the current bucket exists", () => {
+    const real = nodePath.join(fakeHome, "scope-project");
+    const alias = nodePath.join(fakeHome, "scope-alias");
+    nodeFs.mkdirSync(nodePath.join(real, "child"), { recursive: true });
+    nodeFs.symlinkSync(
+      real,
+      alias,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    try {
+      seedAt("canonical", real, real.replace(/[/\\:_.]/g, "-"));
+      seedAt("legacy", alias, "old-alias-bucket");
+      seedAt("descendant", nodePath.join(real, "child"), "old-child-bucket");
+      seedAt("sibling", `${real}-other`, "other-bucket");
+      seedAt("unknown", undefined, "old-alias-bucket");
+      for (const cwd of [real, alias]) {
+        const ids = listMemSessions({
+          filter: { platform: "claude", cwd },
+        })
+          .map((s) => s.id)
+          .sort();
+        expect(ids).toEqual(["canonical", "descendant", "legacy"]);
+        expect(
+          readMemContext({
+            sessionId: "legacy",
+            filter: { platform: "claude", cwd },
+          }).session.cwd,
+        ).toBe(alias);
+      }
+      seedPiSession("pi-alias", alias);
+      seedPiSession("pi-child", nodePath.join(real, "child"));
+      expect(
+        listMemSessions({
+          filter: { platform: "pi", cwd: real },
+        })
+          .map((s) => s.id)
+          .sort(),
+      ).toEqual(["pi-alias", "pi-child"]);
+    } finally {
+      nodeFs.unlinkSync(alias);
+      nodeFs.rmSync(real, { recursive: true, force: true });
+    }
+  });
+});
+
 // ---------- OpenCode sub-agent fixture ----------
 //
 // OpenCode is the only platform with a native `parent_id`, so the
@@ -242,7 +389,7 @@ const OPENCODE_DB = nodePath.join(
 );
 
 /** One parent session plus one sub-agent child, each with a single user turn. */
-function seedOpencodeParentChild(): void {
+function seedOpencodeParentChild(foreignChild = false): void {
   if (!SQLITE_PY) throw new Error("python unavailable");
   const { execFileSync } =
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -264,6 +411,10 @@ db.execute("INSERT INTO message VALUES ('m_parent', 'ses_parent', 1000, ?)", (js
 db.execute("INSERT INTO message VALUES ('m_child', 'ses_child', 1100, ?)", (json.dumps({"role": "user"}),))
 db.execute("INSERT INTO part VALUES ('p1', 'm_parent', 'ses_parent', 1000, ?)", (json.dumps({"type": "text", "text": "parent mentions orchards"}),))
 db.execute("INSERT INTO part VALUES ('p2', 'm_child', 'ses_child', 1100, ?)", (json.dumps({"type": "text", "text": "child found the marmalade recipe"}),))
+if ${foreignChild ? "True" : "False"}:
+    db.execute("INSERT INTO session VALUES ('ses_foreign', 'ses_parent', 'foreign child', ?, 1100, 1900)", (cwd + "-other",))
+    db.execute("INSERT INTO message VALUES ('m_foreign', 'ses_foreign', 1100, ?)", (json.dumps({"role": "user"}),))
+    db.execute("INSERT INTO part VALUES ('p3', 'm_foreign', 'ses_foreign', 1100, ?)", (json.dumps({"type": "text", "text": "outside project dialogue"}),))
 db.commit()
 db.close()
 `;
@@ -347,6 +498,28 @@ describe.skipIf(!SQLITE_PY)("OpenCode sub-agent merging", () => {
     expect(alone.turns.map((t) => t.text)).toEqual([
       "parent mentions orchards",
     ]);
+  });
+
+  it("does not broaden cwd scope when merging a related session", () => {
+    seedOpencodeParentChild(true);
+    const scoped = readMemContext({
+      sessionId: "ses_parent",
+      filter: { platform: "opencode", cwd: projectCwd },
+      includeChildren: true,
+      turns: 10,
+    });
+    expect(scoped.mergedChildren).toBe(1);
+    expect(scoped.turns.map((turn) => turn.text)).not.toContain(
+      "outside project dialogue",
+    );
+    expect(
+      readMemContext({
+        sessionId: "ses_parent",
+        filter: { platform: "opencode" },
+        includeChildren: true,
+        turns: 10,
+      }).mergedChildren,
+    ).toBe(2);
   });
 
   it("extractMemDialogue warns but returns the full dialogue for --phase", () => {

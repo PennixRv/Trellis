@@ -22,12 +22,7 @@ import {
 } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
 import { readJsonl, readJsonlFirst } from "../internal/jsonl.js";
-import {
-  PI_AGENT_DIR,
-  piProjectDirFromCwd,
-  piSessionRoots,
-  walkDir,
-} from "../internal/paths.js";
+import { piSessionRoots, walkDir } from "../internal/paths.js";
 import { parseTaskPyCommandsAll } from "../phase.js";
 import { searchInDialogue } from "../search.js";
 import type {
@@ -143,7 +138,6 @@ export function piListSessions(f: MemFilter): MemSessionInfo[] {
 }
 
 function candidateFiles(f: MemFilter): string[] {
-  const defaultRoot = path.join(PI_AGENT_DIR, "sessions");
   const seen = new Set<string>();
   const out: string[] = [];
 
@@ -159,11 +153,7 @@ function candidateFiles(f: MemFilter): string[] {
   };
 
   for (const root of piSessionRoots(f.cwd)) {
-    if (f.cwd && path.resolve(root) === path.resolve(defaultRoot)) {
-      pushJsonlFiles(piProjectDirFromCwd(f.cwd));
-    } else {
-      pushJsonlFiles(root);
-    }
+    pushJsonlFiles(root);
   }
   return out;
 }

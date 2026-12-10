@@ -1,5 +1,25 @@
 // Public Teamwork API surface.
 export {
+  teamworkRoot,
+  projectKey,
+  currentProjectKey,
+  currentProjectBuckets,
+  projectDir,
+  isSafeName,
+  assertSafeName,
+  sessionDir,
+  eventsPath,
+  lockPath,
+  workerFile,
+  workerLockPath,
+  ensureBucketMarker,
+  listProjects,
+  resolveTeamworkSessionProjectForCreate,
+  resolveExistingTeamworkSession,
+  selectExistingTeamworkSessionProject,
+} from "./internal/store/paths.js";
+
+export {
   listSessionDescendants,
   type SessionDescendants,
 } from "./internal/store/session-relations.js";
@@ -125,9 +145,7 @@ export {
   matchesEventFilter,
 } from "./internal/store/filter.js";
 
-export {
-  reduceTeamworkSessionMetadata,
-} from "./internal/store/teamwork-session-metadata.js";
+export { reduceTeamworkSessionMetadata } from "./internal/store/teamwork-session-metadata.js";
 
 export {
   canTransition,
@@ -155,13 +173,9 @@ export {
   collectThreadTimeline,
 } from "./internal/store/thread-state.js";
 
-export {
-  createTeamworkSession,
-} from "./api/create.js";
+export { createTeamworkSession } from "./api/create.js";
 
-export {
-  sendMessage,
-} from "./api/send.js";
+export { sendMessage } from "./api/send.js";
 
 export {
   findUnacknowledgedWorkerTurn,
@@ -176,10 +190,7 @@ export type {
   WorkerInboxErrorCode,
 } from "./api/inbox.js";
 
-export {
-  postThread,
-  renameThread,
-} from "./api/post-thread.js";
+export { postThread, renameThread } from "./api/post-thread.js";
 
 export {
   addTeamworkSessionContext,
@@ -203,9 +214,7 @@ export {
 } from "./api/read.js";
 export type { ReadTeamworkEventsOptions } from "./api/read.js";
 
-export {
-  watchTeamworkEvents,
-} from "./api/watch.js";
+export { watchTeamworkEvents } from "./api/watch.js";
 export type { WatchTeamworkSessionOptions } from "./api/watch.js";
 
 export {
@@ -244,10 +253,7 @@ export type {
   RecordCoordinationEventInput,
   ReadCoordinationStateInput,
 } from "./api/coordination.js";
-export {
-  requestInterrupt,
-  interruptWorker,
-} from "./api/interrupt.js";
+export { requestInterrupt, interruptWorker } from "./api/interrupt.js";
 export type {
   InterruptWorkerInput,
   InterruptWorkerResult,

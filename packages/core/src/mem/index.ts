@@ -17,6 +17,7 @@ export {
   searchMemSessions,
   extractMemDialogue,
   MemSessionNotFoundError,
+  MemSessionAmbiguousError,
 } from "./sessions.js";
 
 export { readMemContext } from "./context.js";

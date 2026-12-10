@@ -13,7 +13,7 @@ export interface ResolveTeamworkSessionOptions {
   scope?: TeamworkSessionScope;
   /** Storage project bucket key. Wins when set. */
   projectKey?: string;
-  /** cwd used to derive the project bucket when scope is "project". */
+  /** Explicit cwd selects its project even when scope is omitted. */
   cwd?: string;
   /**
    * If true, do not require the Teamwork Session to exist on disk. Used for the
@@ -27,7 +27,9 @@ export interface ResolveTeamworkSessionOptions {
  * or cwd-derived defaults. Mirrors the CLI's scope-resolution rules so
  * downstream consumers behave the same way.
  */
-export function resolveTeamworkSession(opts: ResolveTeamworkSessionOptions): TeamworkSessionRef {
+export function resolveTeamworkSession(
+  opts: ResolveTeamworkSessionOptions,
+): TeamworkSessionRef {
   if (opts.projectKey) {
     const project = opts.projectKey;
     return {

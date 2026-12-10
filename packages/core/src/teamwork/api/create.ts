@@ -1,12 +1,11 @@
 import fs from "node:fs";
 
+import { canonicalProjectPath } from "../../internal/project-path.js";
 import {
   appendEvent,
   type CreateTeamworkEvent,
 } from "../internal/store/events.js";
-import {
-  ensureBucketMarker,
-} from "../internal/store/paths.js";
+import { ensureBucketMarker } from "../internal/store/paths.js";
 import { parseTeamworkSessionType } from "../internal/store/schema.js";
 import { assertSessionIdentity } from "../internal/store/session-relations.js";
 import { resolveTeamworkSession } from "./resolve.js";
@@ -19,7 +18,8 @@ import type { CreateTeamworkSessionOptions } from "./types.js";
 export async function createTeamworkSession(
   opts: CreateTeamworkSessionOptions,
 ): Promise<CreateTeamworkEvent> {
-  if (opts.ownerSessionId !== undefined) assertSessionIdentity(opts.ownerSessionId);
+  if (opts.ownerSessionId !== undefined)
+    assertSessionIdentity(opts.ownerSessionId);
   const ref = resolveTeamworkSession({
     sessionId: opts.sessionId,
     scope: opts.scope ?? "project",
@@ -38,7 +38,7 @@ export async function createTeamworkSession(
 
   ensureBucketMarker(ref.project);
 
-  const cwd = opts.cwd ?? process.cwd();
+  const cwd = canonicalProjectPath(opts.cwd ?? process.cwd());
 
   const event = await appendEvent(
     opts.sessionId,
