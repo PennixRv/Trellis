@@ -65,11 +65,42 @@ sequence. Only an unparseable final fragment is removed. The sequence sidecar
 is repaired against the committed JSONL tail, so a visible EOF event's sequence
 is not reused. Keyed replay keeps the original event.
 
-Sequence recovery and limited latest-event pages scan backwards in 64 KiB
-chunks. Watches share Core's incremental reader, read at most 64 KiB per chunk,
-and retain only an unfinished record between chunks. Large individual records
-still require their own decoding space; read-all APIs intentionally return the
-full history. These I/O bounds are not token or cost estimates.
+Sequence recovery and limited latest/before-cursor pages scan backwards in
+64 KiB chunks. `afterSeq` pages instead stream forwards and stop as soon as
+the oldest requested page is full. They do not scan the remaining suffix or
+discard a newer page to recover the older one. Without an index, a forward
+page still reads the prefix up to its cursor.
+
+The inbox restart guard scans backwards only through events newer than its
+saved cursor. It stops at a matching ambiguous turn start or at the cursor,
+without materializing the history before watch replay. The Core predicate
+`findUnacknowledgedWorkerTurn` returns that durable fact; it does not claim
+the worker process is live or approve replay. Watches keep their existing
+ascending replay/follow order and cancellation behavior.
+
+Forward and reverse snapshot readers retain fragments of one unfinished record
+and scan each chunk once. A record spanning chunks is joined once when its
+boundary is known, rather than copying and rescanning its growing prefix on
+each read. Watches share Core's incremental reader and read at most 64 KiB per
+chunk. Large individual records still require their own decoding space;
+read-all APIs intentionally return the full history.
+
+`packages/core/test/teamwork/read-bounds.test.ts` measures actual file-handle
+reads and record concatenations:
+
+- In a 40,000-event, **12,388,908-byte** history, each of the first three
+  `afterSeq` pages with `limit: 1` reads **65,536 bytes**, not the remaining
+  history. Latest/before-cursor pages also read one chunk in that fixture.
+- A recent inbox restart check reads **65,536 bytes**, both when it finds an
+  ambiguous start and when it stops at the saved cursor. A match behind a
+  **310,070-byte** suffix reads **327,680 bytes**: that suffix plus less than
+  one chunk.
+- A **2,100,019-byte** UTF-8 record is concatenated exactly once per snapshot
+  direction, with and without its final newline. Closing a page or predicate
+  iterator closes its file handle and stops further reads.
+
+These are deterministic local fixture measurements, not provider latency,
+token, cost or long-run resource measurements.
 
 Injected context warns when the assembled UTF-8 prompt exceeds **500,000
 bytes**. This is not a total hard cap. Each source file has a separate

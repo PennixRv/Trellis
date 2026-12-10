@@ -2,7 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 
-import { readJsonlTail } from "./jsonl-tail.js";
+import { readJsonlTail } from "./jsonl.js";
 
 /** Parse the sidecar file content. Returns null on missing / non-integer. */
 function parseSidecar(text: string): number | null {

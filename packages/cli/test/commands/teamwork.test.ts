@@ -1,6 +1,7 @@
 import { spawn as spawnChild } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -605,6 +606,67 @@ describe("Teamwork Session storage and forums", () => {
     expect((await readTeamworkEvents("cursor-failure")).at(-1)).toMatchObject({
       kind: "error",
       message: expect.stringContaining("delivery outcome is unknown"),
+    });
+  });
+
+  it("checks only the restart suffix before replaying an older queued message", async () => {
+    const sessionId = "suffix-restart";
+    await createTeamworkSession(sessionId, { by: "main" });
+    const file = eventsPath(sessionId);
+    fs.writeFileSync(
+      file,
+      Array.from({ length: 40000 }, (_, i) =>
+        JSON.stringify({
+          seq: i + 1,
+          kind: "message",
+          by: "other",
+          text: "x".repeat(256),
+        }),
+      ).join("\n") + "\n",
+    );
+    fs.writeFileSync(workerFile(sessionId, "worker", "inbox-cursor"), "40000");
+    fs.appendFileSync(
+      file,
+      [
+        JSON.stringify({
+          seq: 40001,
+          kind: "message",
+          by: "main",
+          to: "worker",
+          text: "ambiguous",
+        }),
+        JSON.stringify({
+          seq: 40002,
+          kind: "turn_started",
+          by: "worker",
+          worker: "worker",
+          inputSeq: 40001,
+        }),
+      ].join("\n"),
+    );
+    const syncRead = vi.spyOn(fs, "readFileSync");
+    const asyncRead = vi.spyOn(fsp, "readFile");
+    const deliver = vi.fn();
+    await runInboxWatcher({
+      sessionId,
+      workerName: "worker",
+      ctx: undefined,
+      child: { stdin: { write: vi.fn() } } as never,
+      signal: AbortSignal.timeout(1000),
+      adapter: { isReady: () => true, deliverMessage: deliver } as never,
+    });
+    expect(deliver).not.toHaveBeenCalled();
+    expect(syncRead.mock.calls.filter(([target]) => target === file)).toEqual(
+      [],
+    );
+    expect(asyncRead.mock.calls.filter(([target]) => target === file)).toEqual(
+      [],
+    );
+    expect((await readTeamworkEvents(sessionId)).at(-1)).toMatchObject({
+      kind: "error",
+      message: expect.stringContaining(
+        "delivery outcome is unknown for input 40001",
+      ),
     });
   });
 

@@ -1,0 +1,233 @@
+import fs from "node:fs";
+import fsp, { type FileHandle } from "node:fs/promises";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  createTeamworkSession,
+  findUnacknowledgedWorkerTurn,
+  readTeamworkEvents,
+} from "../../src/teamwork/index.js";
+import {
+  readJsonlForward,
+  readJsonlTail,
+} from "../../src/teamwork/internal/store/jsonl.js";
+import { eventsPath } from "../../src/teamwork/internal/store/paths.js";
+import { setupTeamworkSessionTmp, type TmpEnv } from "./setup.js";
+
+function measureReads(file: string) {
+  const handles: FileHandle[] = [];
+  const open = fsp.open.bind(fsp);
+  vi.spyOn(fsp, "open").mockImplementation(async (...args) => {
+    const handle = await open(...args);
+    if (args[0] === file) {
+      vi.spyOn(handle, "read");
+      vi.spyOn(handle, "close");
+      handles.push(handle);
+    }
+    return handle;
+  });
+  const syncRead = vi.spyOn(fs, "readFileSync");
+  const asyncRead = vi.spyOn(fsp, "readFile");
+  return async () => {
+    expect(syncRead.mock.calls.filter(([target]) => target === file)).toEqual(
+      [],
+    );
+    expect(asyncRead.mock.calls.filter(([target]) => target === file)).toEqual(
+      [],
+    );
+    for (const handle of handles) expect(handle.close).toHaveBeenCalledTimes(1);
+    const results = await Promise.all(
+      handles.flatMap((handle) =>
+        vi.mocked(handle.read).mock.results.map((result) => result.value),
+      ),
+    );
+    return results.reduce((bytes, result) => bytes + result.bytesRead, 0);
+  };
+}
+
+describe("Teamwork bounded snapshot reads", () => {
+  let env: TmpEnv;
+  beforeEach(() => {
+    env = setupTeamworkSessionTmp();
+    vi.spyOn(process, "cwd").mockReturnValue(env.projectDir);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    env.cleanup();
+  });
+
+  async function largeHistory(sessionId: string): Promise<string> {
+    await createTeamworkSession({ sessionId, by: "main" });
+    const file = eventsPath(sessionId);
+    fs.writeFileSync(
+      file,
+      "broken-prefix\n" +
+        Array.from({ length: 40000 }, (_, i) =>
+          JSON.stringify({
+            seq: i + 1,
+            kind: "message",
+            by: "other",
+            text: "x".repeat(256),
+          }),
+        ).join("\n") +
+        "\n",
+    );
+    expect(fs.statSync(file).size).toBe(12_388_908);
+    return file;
+  }
+
+  it("stops each oldest-after-cursor page before traversing a large suffix", async () => {
+    const file = await largeHistory("early-pages");
+    // A corrupt row does not consume a page slot.
+    fs.appendFileSync(file, "broken-tail");
+    const bytes = measureReads(file);
+    for (const afterSeq of [1, 2, 3]) {
+      expect(
+        await readTeamworkEvents({
+          sessionId: "early-pages",
+          afterSeq,
+          limit: 1,
+        }),
+      ).toMatchObject([{ seq: afterSeq + 1 }]);
+      expect(await bytes()).toBe(afterSeq * 64 * 1024);
+    }
+    expect(
+      await readTeamworkEvents({
+        sessionId: "early-pages",
+        afterSeq: 0,
+        limit: 0,
+      }),
+    ).toEqual([]);
+    expect(await bytes()).toBe(3 * 64 * 1024);
+  });
+
+  it("keeps newest and before-cursor pages on the bounded reverse path", async () => {
+    const file = await largeHistory("recent-pages");
+    const bytes = measureReads(file);
+    expect(
+      await readTeamworkEvents({ sessionId: "recent-pages", limit: 1 }),
+    ).toMatchObject([{ seq: 40000 }]);
+    expect(await bytes()).toBe(64 * 1024);
+    expect(
+      await readTeamworkEvents({
+        sessionId: "recent-pages",
+        beforeSeq: 40000,
+        limit: 2,
+      }),
+    ).toMatchObject([{ seq: 39998 }, { seq: 39999 }]);
+    expect(await bytes()).toBe(2 * 64 * 1024);
+  });
+
+  it.each([true, false])(
+    "stops the restart guard at a matching start or its cursor (match=%s)",
+    async (match) => {
+      const file = await largeHistory("restart-guard");
+      fs.appendFileSync(
+        file,
+        [
+          JSON.stringify({
+            seq: 40001,
+            kind: "turn_started",
+            worker: "worker",
+            inputSeq: 40000,
+          }),
+          JSON.stringify({
+            seq: 40002,
+            kind: "turn_started",
+            worker: "other",
+            inputSeq: 40001,
+          }),
+          JSON.stringify({
+            seq: 40003,
+            kind: "turn_started",
+            worker: "worker",
+            inputSeq: match ? 40001 : 39999,
+          }),
+        ].join("\n"),
+      );
+      const bytes = measureReads(file);
+      const result = await findUnacknowledgedWorkerTurn({
+        sessionId: "restart-guard",
+        workerId: "worker",
+        afterSeq: 40000,
+      });
+      if (match) expect(result).toMatchObject({ seq: 40003, inputSeq: 40001 });
+      else expect(result).toBeUndefined();
+      expect(await bytes()).toBe(64 * 1024);
+    },
+  );
+
+  it("finds an ambiguous turn beyond the first reverse chunk without scanning older history", async () => {
+    const file = await largeHistory("deep-restart");
+    const suffix = [
+      JSON.stringify({
+        seq: 40001,
+        kind: "turn_started",
+        worker: "worker",
+        inputSeq: 40001,
+      }),
+      ...Array.from({ length: 1000 }, (_, i) =>
+        JSON.stringify({
+          seq: 40002 + i,
+          kind: "message",
+          by: "other",
+          text: "x".repeat(256),
+        }),
+      ),
+    ].join("\n");
+    fs.appendFileSync(file, suffix);
+    const bytes = measureReads(file);
+    expect(
+      await findUnacknowledgedWorkerTurn({
+        sessionId: "deep-restart",
+        workerId: "worker",
+        afterSeq: 40000,
+      }),
+    ).toMatchObject({ seq: 40001 });
+    const scanned = await bytes();
+    expect(scanned).toBe(5 * 64 * 1024);
+    expect(scanned).toBeLessThanOrEqual(Buffer.byteLength(suffix) + 64 * 1024);
+  });
+
+  it.each([true, false])(
+    "decodes a long UTF-8 record once per direction (newline=%s)",
+    async (newline) => {
+      await createTeamworkSession({ sessionId: "long-record", by: "main" });
+      const file = eventsPath("long-record");
+      const prefix = '{"seq":1}\n';
+      const record = JSON.stringify({ seq: 2, text: "中".repeat(700000) });
+      fs.writeFileSync(file, prefix + record + (newline ? "\n" : ""));
+      const bytes = measureReads(file);
+      const concatenate = Buffer.concat.bind(Buffer);
+      const copied: number[] = [];
+      const concat = vi
+        .spyOn(Buffer, "concat")
+        .mockImplementation((fragments, ...args) => {
+          copied.push(
+            fragments.reduce((sum, fragment) => sum + fragment.byteLength, 0),
+          );
+          return concatenate(fragments, ...args);
+        });
+      for await (const line of readJsonlTail(file)) {
+        if (!line.text) continue;
+        expect(line).toEqual({
+          text: record,
+          start: Buffer.byteLength(prefix),
+        });
+        break;
+      }
+      expect(await bytes()).toBeLessThanOrEqual(fs.statSync(file).size);
+      expect(concat).toHaveBeenCalledTimes(1);
+      expect(copied).toEqual([Buffer.byteLength(record)]);
+      concat.mockClear();
+      copied.length = 0;
+      const forward: string[] = [];
+      for await (const line of readJsonlForward(file)) forward.push(line);
+      expect(forward).toEqual([prefix.trimEnd(), record]);
+      expect(concat).toHaveBeenCalledTimes(1);
+      expect(copied).toEqual([Buffer.byteLength(record)]);
+      expect(await bytes()).toBeLessThanOrEqual(2 * fs.statSync(file).size);
+    },
+  );
+});

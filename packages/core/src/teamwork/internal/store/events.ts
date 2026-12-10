@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 
-import { readJsonlTail } from "./jsonl-tail.js";
+import { readJsonlForward, readJsonlTail } from "./jsonl.js";
 import { withLock } from "./lock.js";
 import { recordSessionBinding } from "./session-relations.js";
 import { redactDiagnostic } from "./diagnostics.js";
@@ -632,6 +632,20 @@ export async function readTeamworkEvents(
   const cap = limit ?? DEFAULT_CURSOR_PAGE_SIZE;
   if (cap === 0 || !fs.existsSync(file)) return [];
   const page: TeamworkEvent[] = [];
+  if (afterSeq !== undefined) {
+    for await (const text of readJsonlForward(file)) {
+      let event: TeamworkEvent;
+      try {
+        event = JSON.parse(text) as TeamworkEvent;
+      } catch {
+        continue;
+      }
+      if (event.seq <= afterSeq) continue;
+      page.push(event);
+      if (page.length >= cap) break;
+    }
+    return page;
+  }
   for await (const { text } of readJsonlTail(file)) {
     let event: TeamworkEvent;
     try {
@@ -639,12 +653,9 @@ export async function readTeamworkEvents(
     } catch {
       continue;
     }
-    if (afterSeq !== undefined && event.seq <= afterSeq) break;
     if (beforeSeq !== undefined && event.seq >= beforeSeq) continue;
     page.push(event);
-    // afterSeq selects the oldest page after the cursor, not the newest one.
-    if (afterSeq === undefined && page.length >= cap) break;
-    if (afterSeq !== undefined && page.length > cap) page.shift();
+    if (page.length >= cap) break;
   }
   return page.reverse();
 }

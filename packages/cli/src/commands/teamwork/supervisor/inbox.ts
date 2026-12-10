@@ -15,13 +15,14 @@ import type { Readable, Writable } from "node:stream";
 
 import {
   DEFAULT_INBOX_POLICY,
+  findUnacknowledgedWorkerTurn,
   matchesInboxPolicy,
   type InboxPolicy,
 } from "@pennixrv/trellis-core/teamwork";
 
 import type { WorkerAdapter } from "../adapters/index.js";
-import { appendEvent, readTeamworkEvents } from "../store/events.js";
-import { workerFile } from "../store/paths.js";
+import { appendEvent } from "../store/events.js";
+import { currentProjectKey, workerFile } from "../store/paths.js";
 import { watchEvents } from "../store/watch.js";
 import type { TurnTracker } from "./turns.js";
 import { buildTaskInput } from "../prompt.js";
@@ -49,12 +50,12 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
   // respawn after kill → last forwarded seq (no replay).
   let cursor = readInboxCursor(sessionId, workerName);
   let contextSent = false;
-  const unresolved = (await readTeamworkEvents(sessionId)).find(
-    (event) =>
-      event.kind === "turn_started" &&
-      event.worker === workerName &&
-      event.inputSeq > cursor,
-  );
+  const unresolved = await findUnacknowledgedWorkerTurn({
+    sessionId,
+    projectKey: currentProjectKey(),
+    workerId: workerName,
+    afterSeq: cursor,
+  });
   if (unresolved) {
     await appendEvent(sessionId, {
       kind: "error",

@@ -1,8 +1,13 @@
+import fs from "node:fs";
+
 import {
   readTeamworkEvents as readEventsInternal,
   type TeamworkEvent,
   type MessageTeamworkEvent,
+  type TurnStartedTeamworkEvent,
 } from "../internal/store/events.js";
+import { readJsonlTail } from "../internal/store/jsonl.js";
+import { eventsPath } from "../internal/store/paths.js";
 import { matchesInboxPolicy } from "../internal/store/inbox.js";
 import { watchEvents } from "../internal/store/watch.js";
 import { reduceWorkerRegistry } from "../internal/store/worker-state.js";
@@ -73,6 +78,37 @@ function resolve(input: TeamworkSessionAddressOptions): ReturnType<typeof resolv
     ...(input.projectKey !== undefined ? { projectKey: input.projectKey } : {}),
     ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
   });
+}
+
+/**
+ * A durable turn start beyond the saved delivery cursor makes replay ambiguous.
+ * Scan only the suffix after that cursor, stopping at the first matching start.
+ */
+export async function findUnacknowledgedWorkerTurn(
+  input: TeamworkSessionAddressOptions & {
+    workerId: string;
+    afterSeq: number;
+  },
+): Promise<TurnStartedTeamworkEvent | undefined> {
+  const ref = resolve(input);
+  const file = eventsPath(input.sessionId, ref.project);
+  if (!fs.existsSync(file)) return undefined;
+  for await (const { text } of readJsonlTail(file)) {
+    let event: TeamworkEvent;
+    try {
+      event = JSON.parse(text) as TeamworkEvent;
+    } catch {
+      continue;
+    }
+    if (event.seq <= input.afterSeq) return undefined;
+    if (
+      event.kind === "turn_started" &&
+      event.worker === input.workerId &&
+      event.inputSeq > input.afterSeq
+    )
+      return event;
+  }
+  return undefined;
 }
 
 /**

@@ -164,6 +164,7 @@ export {
 } from "./api/send.js";
 
 export {
+  findUnacknowledgedWorkerTurn,
   readWorkerInbox,
   watchWorkerInbox,
   WorkerInboxError,
