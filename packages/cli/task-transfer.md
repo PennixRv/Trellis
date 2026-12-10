@@ -36,9 +36,11 @@ The latter records an actual user request; it is not permission to invent one.
 
 Package validation, complete paginated core reading, and a sealed source
 lifecycle receipt do not replace native `retire`. An ordinary target `claim`
-before source retirement is rejected. The existing explicit sealed-source
-recovery remains available only after reconciling the live projection and
-pinning its digest. This does not make the package's source lifecycle ready.
+before source retirement is rejected. If a `sealed` or `ready` transfer has no
+target and the live projection has changed, inspect it with `status
+--include-current` and pin its digest using `claim --expected-continuity-digest`.
+This still checks the original route and package, and does not make a sealed
+package's source lifecycle ready.
 
 `status` returns the task ID/path, package ID/digest, generation, status,
 `source_session_id`, `target_session_id`, immutable `continuity_digest` and

@@ -3322,7 +3322,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(secondStatus.status).toBe("absent");
   });
 
-  it("recovers a sealed source into an unbound direct session without changing its source digest", () => {
+  it.each(["sealed", "ready"])("recovers a %s transfer", (state) => {
     const current = runTaskAs(root, "target-session", "current", "--json");
     expect(JSON.parse(current.stdout)).toMatchObject({
       current_task: null,
@@ -3378,25 +3378,30 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(
       JSON.parse(transfer("source-session", "seal", 1).stdout).status,
     ).toBe("sealed");
+    if (state === "ready") {
+      expect(JSON.parse(transfer("source-session", "retire", 2).stdout).status).toBe("ready");
+    }
+    const generation = state === "ready" ? 3 : 2;
     fs.writeFileSync(
       path.join(root, "authorized-repair.md"),
       "Explicitly reviewed local repair\n",
     );
     const inspected = JSON.parse(
-      transfer("target-session", "status", 2, "--include-current").stdout,
+      transfer("target-session", "status", generation, "--include-current").stdout,
     );
     const targetDigest = inspected.current_continuity_digest as string;
     expect(inspected.current_projection.task).toMatchObject({
       id: TASK,
       path: taskPath,
     });
+    expect(inspected).toMatchObject({ status: state, generation, target_session_id: null });
     expect(inspected.continuity_digest).toBe(sourceDigest);
     expect(
       JSON.parse(runTaskAs(root, "target-session", "current", "--json").stdout)
         .current_task,
     ).toBeNull();
     expect(targetDigest).not.toBe(sourceDigest);
-    expect(JSON.parse(transfer("target-session", "claim", 2).stdout).code).toBe(
+    expect(JSON.parse(transfer("target-session", "claim", generation).stdout).code).toBe(
       "TASK_TRANSFER_STALE_CONTINUITY",
     );
     expect(
@@ -3404,7 +3409,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
         transfer(
           "target-session",
           "claim",
-          2,
+          generation,
           "--expected-continuity-digest",
           sourceDigest,
         ).stdout,
@@ -3415,7 +3420,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
         transfer(
           "target-session",
           "claim",
-          1,
+          generation - 1,
           "--expected-continuity-digest",
           targetDigest,
         ).stdout,
@@ -3426,7 +3431,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
         transfer(
           "source-session",
           "claim",
-          2,
+          generation,
           "--expected-continuity-digest",
           targetDigest,
         ).stdout,
@@ -3439,7 +3444,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       "claim",
       ...packageArgs,
       "--expected-generation",
-      "2",
+      String(generation),
       "--expected-continuity-digest",
       targetDigest,
     );
@@ -3454,19 +3459,20 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       "sessions",
       "source-session.json",
     );
-    const pointerBefore = fs.readFileSync(sourcePointer, "utf-8");
+    const pointerBefore =
+      state === "sealed" ? fs.readFileSync(sourcePointer, "utf-8") : null;
     fs.writeFileSync(sourcePointer, "{ not json");
     const interrupted = transfer(
       "target-session",
       "claim",
-      2,
+      generation,
       "--expected-continuity-digest",
       targetDigest,
     );
     expect(JSON.parse(interrupted.stdout).code).toBe(
       "TASK_TRANSFER_RECOVERY_REQUIRED",
     );
-    expect(JSON.parse(transfer("other-session", "claim", 3).stdout).code).toBe(
+    expect(JSON.parse(transfer("other-session", "claim", generation + 1).stdout).code).toBe(
       "TASK_TRANSFER_WITHHELD",
     );
     const ownershipDir = path.join(
@@ -3486,15 +3492,19 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       ownershipPath,
       JSON.stringify({ ...recovering, status: "claiming" }),
     );
-    expect(JSON.parse(transfer("other-session", "claim", 3).stdout).code).toBe(
+    expect(JSON.parse(transfer("other-session", "claim", generation + 1).stdout).code).toBe(
       "TASK_TRANSFER_WITHHELD",
     );
-    fs.writeFileSync(sourcePointer, pointerBefore);
-    const claimed = transfer("target-session", "claim", 3);
+    if (pointerBefore === null) {
+      fs.unlinkSync(sourcePointer);
+    } else {
+      fs.writeFileSync(sourcePointer, pointerBefore);
+    }
+    const claimed = transfer("target-session", "claim", generation + 1);
     expect(claimed.status).toBe(0);
     expect(JSON.parse(claimed.stdout)).toMatchObject({
       status: "claimed",
-      generation: 3,
+      generation: generation + 1,
       source_session_id: "source-session",
       target_session_id: "target-session",
       continuity_digest: sourceDigest,
@@ -3513,21 +3523,21 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
         .status,
     ).toBe(1);
     expect(
-      JSON.parse(transfer("other-session", "consume", 3).stdout).code,
+      JSON.parse(transfer("other-session", "consume", generation + 1).stdout).code,
     ).toBe("TASK_TRANSFER_WITHHELD");
     expect(
-      JSON.parse(transfer("target-session", "consume", 3).stdout).status,
+      JSON.parse(transfer("target-session", "consume", generation + 1).stdout).status,
     ).toBe("consumed");
     fs.appendFileSync(
       path.join(root, "authorized-repair.md"),
       "A later reviewed repair\n",
     );
     const afterConsume = JSON.parse(
-      transfer("target-session", "status", 4, "--include-current").stdout,
+      transfer("target-session", "status", generation + 2, "--include-current").stdout,
     );
     expect(afterConsume).toMatchObject({
       status: "consumed",
-      generation: 4,
+      generation: generation + 2,
       continuity_digest: sourceDigest,
       target_continuity_digest: targetDigest,
     });

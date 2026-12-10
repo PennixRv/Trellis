@@ -519,12 +519,14 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                         raise ContinuityError("TASK_TRANSFER_INVALID_INPUT", "expected continuity digest must be a SHA-256 digest")
                     if args.expected_continuity_digest != current_digest:
                         raise ContinuityError("TASK_TRANSFER_STALE_CONTINUITY", "current task projection differs from the explicitly checked snapshot")
-                # Recovery acknowledges a live target snapshot without rebasing the source package.
+                # An unclaimed transfer may acknowledge a new snapshot without changing its source binding.
                 recovered_claim = (
-                    operation == "claim" and record["status"] == "sealed"
+                    operation == "claim" and record["status"] in {"sealed", "ready"}
+                    and record["target_session_id"] is None
                     and args.expected_continuity_digest == current_digest
                 )
-                if operation not in {"release", "recover"} and current_digest != record.get("target_continuity_digest", record["continuity_digest"]) and not recovered_claim:
+                bound_digest = record.get("target_continuity_digest", record["continuity_digest"])
+                if operation not in {"release", "recover"} and current_digest != bound_digest and not recovered_claim:
                     raise ContinuityError("TASK_TRANSFER_STALE_CONTINUITY", "task continuity changed during ownership transfer")
                 if operation != "release" and _route_snapshot(data) != record["route"]:
                     raise ContinuityError("TASK_TRANSFER_STALE_ROUTE", "task phase, route, input, or implementation authorization changed")
@@ -600,7 +602,7 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                         raise ContinuityError("TASK_TRANSFER_WITHHELD", "target session already has a current task")
                     if record["status"] in {"ready", "sealed"}:
                         record.update({"status": "claiming", "generation": record["generation"] + 1, "target_session_id": context_key})
-                        if recovered_claim:
+                        if recovered_claim and current_digest != bound_digest:
                             record["target_continuity_digest"] = current_digest
                         if not _write_owner(path, record):
                             raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not record target claim")
