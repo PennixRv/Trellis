@@ -1067,9 +1067,13 @@ export default function(pi: ExtensionAPI): void {
       // run breadcrumb cleanup even when nothing else changed.
       const cached = turnCache.get(projectRoot, contextKey, taskNoticeFor(projectRoot, contextKey));
       const skipping = !cached.workflowMsg;
+      const workflowChanged = projectedMessages.some(
+         (message) => message.role === "custom" && message.customType === "trellis-workflow-state"
+            && message.content !== cached.workflowMsg,
+      );
 
       // Fast path: no task change, no compaction, not skipping — all persisted context is current.
-      if (!taskContextChanged && !skipping && lastInjectionTs > lastCompactionTs) return;
+      if (!taskContextChanged && !workflowChanged && !skipping && lastInjectionTs > lastCompactionTs) return;
 
       if (skipping) {
          // Skip turn (escape hatch): drop any persisted breadcrumb from an
@@ -1086,6 +1090,11 @@ export default function(pi: ExtensionAPI): void {
       for (let i = projectedMessages.length - 1; i >= 0; i--) {
          if (projectedMessages[i].role === "custom" && projectedMessages[i].customType === "trellis-workflow-state") {
             lastInjectionTs = Date.now();
+            if (projectedMessages[i].content !== cached.workflowMsg) {
+               return { messages: projectedMessages.map((message, index) => index === i
+                  ? { ...message, content: cached.workflowMsg }
+                  : message) };
+            }
             return taskContextChanged ? { messages: projectedMessages } : undefined;
          }
       }

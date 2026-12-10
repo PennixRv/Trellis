@@ -163,6 +163,33 @@ describe("omp templates", () => {
     }
   });
 
+  it("refreshes the actionable diagnostic when a live task budget shrinks and recovers", async () => {
+    const { root, taskDir, sessionId } = makeOmpProject();
+    try {
+      const config = path.join(root, ".trellis/config.yaml");
+      fs.writeFileSync(config, "context_injection:\n  max_total_bytes: 4096\n");
+      fs.writeFileSync(path.join(taskDir, "prd.md"), "Required task behavior.\n");
+      fs.writeFileSync(path.join(root, ".trellis/workflow.md"), "[workflow-state:in_progress]\nLive guidance\n[/workflow-state:in_progress]\n");
+      const handlers = captureOmpHandlers();
+      const ctx = { cwd: root, sessionManager: { getSessionId: () => sessionId } };
+      await requiredHandler(handlers, "input")({ text: "continue" }, ctx);
+      const first = await requiredHandler(handlers, "before_agent_start")({}, ctx) as { message: { content: string } };
+      const oldWorkflow = { role: "custom", customType: "trellis-workflow-state", content: first.message.content };
+      const originalMessages = [oldWorkflow];
+      fs.writeFileSync(config, "context_injection:\n  max_total_bytes: 1\n");
+      const degraded = await requiredHandler(handlers, "context")({ messages: originalMessages }, ctx) as { messages: typeof originalMessages };
+      expect(degraded.messages.find((message) => message.customType === "trellis-workflow-state")?.content).toContain("max_total_bytes=1");
+      expect(degraded.messages.some((message) => message.customType === "trellis-task-context")).toBe(false);
+      expect(oldWorkflow.content).not.toContain("Task context was not projected");
+      fs.writeFileSync(config, "context_injection:\n  max_total_bytes: 4096\n");
+      const restored = await requiredHandler(handlers, "context")({ messages: degraded.messages }, ctx) as { messages: typeof originalMessages };
+      expect(restored.messages.find((message) => message.customType === "trellis-task-context")?.content).toContain("Required task behavior");
+      expect(restored.messages.find((message) => message.customType === "trellis-workflow-state")?.content).not.toContain("Task context was not projected");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("getExtensionTemplate returns a non-empty string", () => {
     const extension = getExtensionTemplate();
     expect(extension.length).toBeGreaterThan(0);
