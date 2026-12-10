@@ -210,6 +210,10 @@ def _record_start_state(
 def cmd_start(args: argparse.Namespace) -> int:
     """Set active task."""
     repo_root = get_repo_root()
+    active = resolve_active_task(repo_root)
+    if active.error:
+        print(active.error["message"], file=sys.stderr)
+        return 1
     task_input = args.dir
 
     if not task_input:
@@ -296,6 +300,9 @@ def cmd_finish(args: argparse.Namespace) -> int:
     """Clear active task."""
     repo_root = get_repo_root()
     active = clear_active_task(repo_root)
+    if active.error:
+        print(active.error["message"], file=sys.stderr)
+        return 1
     current = active.task_path
 
     if not current:
@@ -325,7 +332,7 @@ def cmd_current(args: argparse.Namespace) -> int:
 
     if getattr(args, "json", False):
         task_obj = None
-        read_error = None
+        read_error = active.error
         if active.task_path:
             task_json_path = repo_root / active.task_path / FILE_TASK_JSON
             data, reason = read_json_checked(task_json_path)
@@ -380,7 +387,13 @@ def cmd_current(args: argparse.Namespace) -> int:
         print(f"Source: {active.source}")
         if active.stale:
             print("State: stale")
+        if active.error:
+            print(active.error["message"], file=sys.stderr)
         return 0 if active.task_path else 1
+
+    if active.error:
+        print(active.error["message"], file=sys.stderr)
+        return 1
 
     if active.task_path:
         print(active.task_path)
@@ -406,6 +419,9 @@ def cmd_workflow(args: argparse.Namespace) -> int:
         return 1
 
     active = resolve_active_task(repo_root)
+    if active.error:
+        print(active.error["message"], file=sys.stderr)
+        return 1
     if not active.task_path:
         print(colored("Error: No current task set", Colors.RED))
         print("Hint: run task.py start <dir> first")

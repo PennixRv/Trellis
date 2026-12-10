@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .io import JSON_READ_MISSING, read_json as _io_read_json, read_json_checked, write_json as _io_write_json
+from .io import JSON_READ_EMPTY, JSON_READ_MISSING, read_json as _io_read_json, read_json_checked, write_json as _io_write_json
 
 DIR_WORKFLOW = ".trellis"
 DIR_TASKS = "tasks"
@@ -169,6 +169,7 @@ class ActiveTask:
     source_type: str
     context_key: str | None = None
     stale: bool = False
+    error: dict[str, str] | None = None
 
     @property
     def source(self) -> str:
@@ -177,6 +178,8 @@ class ActiveTask:
             return f"session:{self.context_key}"
         if self.source_type == "session-fallback" and self.context_key:
             return f"session-fallback:{self.context_key}"
+        if self.source_type == "session-error" and self.context_key:
+            return f"session-error:{self.context_key}"
         return self.source_type
 
 
@@ -628,6 +631,40 @@ def _context_path(repo_root: Path, context_key: str) -> Path:
     return _runtime_sessions_dir(repo_root) / f"{context_key}.json"
 
 
+def _read_session_context(context_path: Path) -> tuple[dict | None, dict[str, str] | None]:
+    """Keep an absent session distinct from an unreadable or malformed pointer."""
+    context, reason = read_json_checked(context_path)
+    if reason == JSON_READ_MISSING:
+        return None, None
+    # Clearing a minimal pointer can leave a valid session with no other fields.
+    if reason == JSON_READ_EMPTY:
+        return {}, None
+    if context is not None:
+        task_ref = context.get("current_task")
+        if task_ref is None or isinstance(task_ref, str):
+            return context, None
+        reason = "invalid-current-task"
+    return None, {
+        "file": str(context_path),
+        "reason": reason or "invalid",
+        "message": (
+            f"Invalid session pointer {context_path}: {reason}. "
+            "Preserve the file and restore a valid session JSON object with current_task "
+            "set to the intended task path or null; then retry."
+        ),
+    }
+
+
+def _active_from_session(repo_root: Path, context_key: str, source_type: str) -> ActiveTask | None:
+    context, error = _read_session_context(_context_path(repo_root, context_key))
+    if error:
+        return ActiveTask(None, "session-error", context_key, stale=True, error=error)
+    return _active_from_ref(
+        _string_value(context.get("current_task")) if context else None,
+        repo_root, source_type, context_key,
+    )
+
+
 @contextlib.contextmanager
 def _session_file_lock(context_path: Path):
     """Serialize pointer changes with task moves and ownership transactions."""
@@ -658,9 +695,7 @@ def resolve_active_task(
         allow_environment_context=allow_environment_context,
     )
     if context_key:
-        context = _read_json(_context_path(repo_root, context_key)) or {}
-        task_ref = _string_value(context.get("current_task"))
-        active = _active_from_ref(task_ref, repo_root, "session", context_key)
+        active = _active_from_session(repo_root, context_key, "session")
         if active:
             return active
 
@@ -688,13 +723,7 @@ def _resolve_single_session_fallback(repo_root: Path) -> ActiveTask | None:
         return None
 
     session_file = session_files[0]
-    context = _read_json(session_file) or {}
-    task_ref = _string_value(context.get("current_task"))
-    if not task_ref:
-        return None
-
-    fallback_key = session_file.stem
-    return _active_from_ref(task_ref, repo_root, "session-fallback", fallback_key)
+    return _active_from_session(repo_root, session_file.stem, "session-fallback")
 
 
 def _utc_now() -> str:
@@ -749,7 +778,11 @@ def set_active_task(
         if not allowed:
             return None
         with _session_file_lock(context_path):
-            context = _read_json(context_path) or {}
+            context, error = _read_session_context(context_path)
+            if error:
+                print(error["message"], file=sys.stderr)
+                return None
+            context = context or {}
             context.update(_context_metadata(platform_input, platform, context_key))
             context["current_task"] = canonical
             context.setdefault("current_run", None)

@@ -100,18 +100,26 @@ describe.skipIf(!canRun)("uninstall uncommitted-data guard", () => {
     const specFile = path.join(tmpDir, ".trellis", "spec", "my-rules.md");
     fs.mkdirSync(path.dirname(specFile), { recursive: true });
     fs.writeFileSync(specFile, "unsaved work");
+    const manifest = path.join(tmpDir, ".trellis/.template-hashes.json");
+    const data = JSON.parse(fs.readFileSync(manifest, "utf8")) as {
+      hashes: Record<string, string>;
+    };
+    data.hashes[".claude/projects/private.jsonl"] = "poisoned";
+    const originalManifest = JSON.stringify(data);
+    fs.writeFileSync(manifest, originalManifest);
 
-    const exitSpy = vi
-      .spyOn(process, "exit")
-      .mockImplementation(((code?: number) => {
-        throw new Error(`process.exit(${code ?? 0})`);
-      }) as never);
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation(((
+      code?: number,
+    ) => {
+      throw new Error(`process.exit(${code ?? 0})`);
+    }) as never);
 
     await expect(uninstall({ yes: true })).rejects.toThrow("process.exit(1)");
     expect(exitSpy).toHaveBeenCalledWith(1);
     // Nothing was deleted — the spec and the tree survive.
     expect(fs.existsSync(specFile)).toBe(true);
     expect(fs.existsSync(path.join(tmpDir, ".trellis"))).toBe(true);
+    expect(fs.readFileSync(manifest, "utf8")).toBe(originalManifest);
   });
 
   it("TRELLIS_ALLOW_DIRTY_UNINSTALL=1 overrides the guard", async () => {

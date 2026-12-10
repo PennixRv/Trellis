@@ -91,24 +91,22 @@ export function withMarkdownFormatGate(
 const JOURNAL_MERGE_UNION_PATTERN = /journal-\*\.md\s+merge=union/;
 
 /**
- * Ensure the project-root `.gitattributes` carries the journal `merge=union`
- * rule, without ever overwriting a user's existing file wholesale.
+ * Plan an additive journal `merge=union` rule without writing shared attributes.
  *
- * - No `.gitattributes` yet: write the bundled template directly.
+ * - No `.gitattributes` yet: return the bundled template.
  * - Existing file that already has a `journal-*.md merge=union` rule (user's
  *   own or from a previous `trellis init`/`update`): no-op, avoids duplicates.
- * - Existing file without that rule: append the bundled template content.
+ * - Existing file without that rule: return its content with the template appended.
  *
  * Intentionally does NOT go through the standard `writeFile` conflict-prompt
  * flow — this file is additive-only and never a candidate for whole-file
  * overwrite.
  */
-export function ensureGitattributes(cwd: string): void {
+export function planGitattributes(cwd: string): string | undefined {
   const targetPath = path.join(cwd, ".gitattributes");
 
   if (!fs.existsSync(targetPath)) {
-    fs.writeFileSync(targetPath, gitattributesTemplate);
-    return;
+    return gitattributesTemplate;
   }
 
   const existing = fs.readFileSync(targetPath, "utf-8");
@@ -117,7 +115,13 @@ export function ensureGitattributes(cwd: string): void {
   }
 
   const separator = existing.endsWith("\n") ? "\n" : "\n\n";
-  fs.writeFileSync(targetPath, existing + separator + gitattributesTemplate);
+  return existing + separator + gitattributesTemplate;
+}
+
+export function ensureGitattributes(cwd: string): void {
+  const content = planGitattributes(cwd);
+  if (content !== undefined)
+    fs.writeFileSync(path.join(cwd, ".gitattributes"), content);
 }
 
 /**

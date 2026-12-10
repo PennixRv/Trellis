@@ -117,7 +117,7 @@ describeFn("Kiro hook output branch", () => {
   it("reports malformed native workflow records instead of falling back to lifecycle", () => {
     const directory = path.join(tmp, ".trellis/tasks/in_progress/task");
     fs.mkdirSync(directory, { recursive: true });
-    const script = `import importlib.util,json,types\nfrom pathlib import Path\nspec=importlib.util.spec_from_file_location('workflow_hook',${JSON.stringify(path.join(SHARED_HOOKS, "inject-workflow-state.py"))})\nm=importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\nm._resolve_active_task=lambda *args:types.SimpleNamespace(task_path=${JSON.stringify(directory)},stale=False,source='fixture')\nprint(json.dumps(m.get_active_task(Path(${JSON.stringify(tmp)}),{})))`;
+    const script = `import importlib.util,json,types\nfrom pathlib import Path\nspec=importlib.util.spec_from_file_location('workflow_hook',${JSON.stringify(path.join(SHARED_HOOKS, "inject-workflow-state.py"))})\nm=importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\nm._resolve_active_task=lambda *args:types.SimpleNamespace(task_path=${JSON.stringify(directory)},stale=False,source='fixture',error=None)\nprint(json.dumps(m.get_active_task(Path(${JSON.stringify(tmp)}),{})))`;
     for (const workflow of [
       null,
       {},

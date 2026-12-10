@@ -127,7 +127,9 @@ export class AblationConflictError extends Error {
 
   public constructor(conflicts: AblationConflict[]) {
     super(
-      `Restore refused because ${conflicts.length} Trellis-managed path(s) changed while ablated.`,
+      `Restore refused because ${conflicts.length} Trellis-managed path(s) changed while ablated:\n` +
+        conflicts.map((entry) => `  ${entry.relativePath}`).join("\n") +
+        "\nPreserve these edits separately, return the paths to their ablated state, then retry trellis restore.",
     );
     this.name = "AblationConflictError";
     this.conflicts = conflicts;

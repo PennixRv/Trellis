@@ -59,6 +59,7 @@ import {
 import { VERSION } from "../../src/constants/version.js";
 import { DIR_NAMES, FILE_NAMES, PATHS } from "../../src/constants/paths.js";
 import { computeHash } from "../../src/utils/template-hash.js";
+import { fingerprintPath } from "../../src/utils/ablation-store.js";
 import {
   loadAssetBackup,
   planAssetRestore,
@@ -232,6 +233,8 @@ describe("update() integration", () => {
   });
 
   beforeEach(() => {
+    process.exitCode = 0;
+    vi.mocked(inquirer.prompt).mockReset().mockResolvedValue({ proceed: true });
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-update-int-"));
     vi.spyOn(process, "cwd").mockReturnValue(tmpDir);
     registryDownload.files.clear();
@@ -250,6 +253,7 @@ describe("update() integration", () => {
   });
 
   afterEach(() => {
+    process.exitCode = 0;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -323,9 +327,13 @@ describe("update() integration", () => {
     const config = ".codex/config.toml";
     const original = readProjectFile(config);
     const older = original.replace("enabled = false", "enabled = true");
-    const suffix = '\r\nuser_agents_option = 7\r\n[mcp_servers.external]\r\ncommand = "fixture"\r\n';
+    const suffix =
+      '\r\nuser_agents_option = 7\r\n[mcp_servers.external]\r\ncommand = "fixture"\r\n';
     fs.writeFileSync(projectFile(config), older + suffix);
-    writeHashesV2(hashFilePath(), {...readHashesV2(hashFilePath()), [config]: computeHash(older)});
+    writeHashesV2(hashFilePath(), {
+      ...readHashesV2(hashFilePath()),
+      [config]: computeHash(older),
+    });
     await update({ yes: true, force: true });
     expect(readProjectFile(config)).toBe(original + suffix);
     expect(readHashesV2(hashFilePath())[config]).toBe(computeHash(original));
@@ -871,6 +879,84 @@ describe("update() integration", () => {
     expect(entries.filter((e) => e.startsWith(".backup-")).length).toBe(0);
   });
 
+  it.each(["dry-run", "cancel"])(
+    "keeps the entire project unchanged before consent: %s",
+    async (mode) => {
+      await setupProject();
+      const hashes = readHashesV2(hashFilePath());
+      hashes[".claude/projects/private.jsonl"] = computeHash("private");
+      writeHashesV2(hashFilePath(), hashes);
+      writeProjectFile(".claude/projects/private.jsonl", "private");
+      writeProjectFile(".gitattributes", "# user attributes\n*.png binary\n");
+      writeProjectFile(MANAGED_FILE, "# user customization\n");
+      const before = fingerprintPath(tmpDir);
+      vi.mocked(inquirer.prompt).mockImplementation(async () => {
+        expect(fingerprintPath(tmpDir)).toEqual(before);
+        return { proceed: false };
+      });
+
+      await update(mode === "dry-run" ? { dryRun: true } : {});
+
+      expect(fingerprintPath(tmpDir)).toEqual(before);
+      expect(process.exitCode).toBe(mode === "cancel" ? 1 : 0);
+    },
+  );
+
+  it("reviews receipt-only repairs and backs up the unpruned manifest before writing", async () => {
+    await setupProject();
+    await update({ force: true });
+    const hashes = readHashesV2(hashFilePath());
+    hashes[".claude/projects/private.jsonl"] = computeHash("private");
+    writeHashesV2(hashFilePath(), hashes);
+    const original = readProjectFile(".trellis/.template-hashes.json");
+    const before = fingerprintPath(tmpDir);
+    vi.mocked(inquirer.prompt).mockImplementationOnce(async () => {
+      expect(fingerprintPath(tmpDir)).toEqual(before);
+      return { proceed: true };
+    });
+
+    await update({});
+
+    expect(inquirer.prompt).toHaveBeenCalled();
+    expect(readHashesV2(hashFilePath())).not.toHaveProperty(
+      ".claude/projects/private.jsonl",
+    );
+    const backupDirs = fs
+      .readdirSync(projectFile(".trellis"))
+      .filter((entry) => entry.startsWith(".backup-"));
+    expect(
+      backupDirs.some(
+        (entry) =>
+          readProjectFile(
+            `.trellis/${entry}/files/.trellis/.template-hashes.json`,
+          ) === original,
+      ),
+    ).toBe(true);
+  });
+
+  it("preserves shared attributes added during confirmation", async () => {
+    await setupProject();
+    writeProjectFile(".gitattributes", "# before prompt\n");
+    vi.mocked(inquirer.prompt).mockImplementationOnce(async () => {
+      writeProjectFile(".gitattributes", "# before prompt\n*.png binary\n");
+      return { proceed: true };
+    });
+    await update({});
+    expect(readProjectFile(".gitattributes")).toContain(
+      "# before prompt\n*.png binary\n",
+    );
+    expect(readProjectFile(".gitattributes")).toContain(
+      "journal-*.md merge=union",
+    );
+    const backups = fs
+      .readdirSync(projectFile(".trellis"))
+      .filter((entry) => entry.startsWith(".backup-"));
+    expect(backups).toHaveLength(1);
+    expect(readProjectFile(`.trellis/${backups[0]}/files/.gitattributes`)).toBe(
+      "# before prompt\n*.png binary\n",
+    );
+  });
+
   it("#3 user-deleted file (with stored hash) is not re-added on update", async () => {
     await setupProject();
 
@@ -1216,6 +1302,7 @@ describe("update() integration", () => {
 
     await update({});
 
+    expect(process.exitCode).toBe(1);
     // Version should NOT be changed
     expect(fs.readFileSync(versionPath, "utf-8")).toBe("99.99.99");
   });

@@ -30,6 +30,7 @@ import { init } from "../../src/commands/init.js";
 import { uninstall } from "../../src/commands/uninstall.js";
 import { DIR_NAMES } from "../../src/constants/paths.js";
 import { loadHashes } from "../../src/utils/template-hash.js";
+import { fingerprintPath } from "../../src/utils/ablation-store.js";
 
 // eslint-disable-next-line @typescript-eslint/no-empty-function
 const noop = () => {};
@@ -38,12 +39,13 @@ describe("uninstall() integration", () => {
   let tmpDir: string;
 
   beforeEach(() => {
+    process.exitCode = 0;
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-uninstall-int-"));
     vi.spyOn(process, "cwd").mockReturnValue(tmpDir);
     vi.spyOn(console, "log").mockImplementation(noop);
     vi.spyOn(console, "error").mockImplementation(noop);
     // Default: confirm = yes for all prompts.
-    vi.mocked(inquirer.prompt).mockResolvedValue({ proceed: true });
+    vi.mocked(inquirer.prompt).mockReset().mockResolvedValue({ proceed: true });
     // Force prompt path (treat stdin as TTY in test env).
     Object.defineProperty(process.stdin, "isTTY", {
       configurable: true,
@@ -52,6 +54,7 @@ describe("uninstall() integration", () => {
   });
 
   afterEach(() => {
+    process.exitCode = 0;
     vi.restoreAllMocks();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -65,11 +68,11 @@ describe("uninstall() integration", () => {
 
   it("#2 errors when manifest is missing but .trellis/ exists", async () => {
     fs.mkdirSync(path.join(tmpDir, DIR_NAMES.WORKFLOW));
-    const exitSpy = vi
-      .spyOn(process, "exit")
-      .mockImplementation(((code?: number) => {
-        throw new Error(`process.exit(${code ?? 0})`);
-      }) as never);
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation(((
+      code?: number,
+    ) => {
+      throw new Error(`process.exit(${code ?? 0})`);
+    }) as never);
 
     await expect(uninstall({ yes: true })).rejects.toThrow("process.exit(1)");
     expect(exitSpy).toHaveBeenCalledWith(1);
@@ -127,6 +130,38 @@ describe("uninstall() integration", () => {
       }
     }
   });
+
+  it.each(["dry-run", "cancel", "non-tty"])(
+    "never persists manifest pruning before consent: %s",
+    async (mode) => {
+      await init({ yes: true, claude: true, force: true });
+      const manifest = path.join(tmpDir, ".trellis/.template-hashes.json");
+      const data = JSON.parse(fs.readFileSync(manifest, "utf8")) as {
+        hashes: Record<string, string>;
+      };
+      data.hashes[".claude/projects/private.jsonl"] = "poisoned";
+      fs.writeFileSync(manifest, JSON.stringify(data));
+      const before = fingerprintPath(tmpDir);
+      vi.mocked(inquirer.prompt).mockImplementation(async () => {
+        expect(fingerprintPath(tmpDir)).toEqual(before);
+        return { proceed: false };
+      });
+      if (mode === "non-tty") {
+        Object.defineProperty(process.stdin, "isTTY", {
+          configurable: true,
+          value: false,
+        });
+        vi.spyOn(process, "exit").mockImplementation((() => {
+          throw new Error("process.exit(1)");
+        }) as never);
+        await expect(uninstall({})).rejects.toThrow("process.exit(1)");
+      } else {
+        await uninstall(mode === "dry-run" ? { dryRun: true } : {});
+        expect(process.exitCode).toBe(mode === "cancel" ? 1 : 0);
+      }
+      expect(fingerprintPath(tmpDir)).toEqual(before);
+    },
+  );
 
   it("#4 dry-run does not modify anything", async () => {
     await init({ yes: true, claude: true, force: true });
@@ -308,7 +343,9 @@ describe("uninstall() integration", () => {
     // We need this file in the manifest for it to be processed. If init
     // didn't track it, add it manually so the scrubber path runs.
     const hashes = loadHashes(tmpDir);
-    if (!Object.prototype.hasOwnProperty.call(hashes, ".claude/settings.json")) {
+    if (
+      !Object.prototype.hasOwnProperty.call(hashes, ".claude/settings.json")
+    ) {
       hashes[".claude/settings.json"] = "synthetic-hash";
       const hashFile = path.join(
         tmpDir,
@@ -325,10 +362,9 @@ describe("uninstall() integration", () => {
 
     // .trellis/ is gone, but settings.json should remain (had user fields).
     if (fs.existsSync(settingsPath)) {
-      const after = JSON.parse(fs.readFileSync(settingsPath, "utf-8")) as Record<
-        string,
-        unknown
-      >;
+      const after = JSON.parse(
+        fs.readFileSync(settingsPath, "utf-8"),
+      ) as Record<string, unknown>;
       expect(after.model).toBe("claude-sonnet-4");
       expect(after.permissions).toEqual({ allow: ["Bash(git:*)"] });
 

@@ -80,6 +80,7 @@ import { replacePythonCommandLiterals } from "../configurators/shared.js";
 import { printZcodeSetupHint } from "../configurators/zcode.js";
 import {
   ensureGitattributes,
+  planGitattributes,
   withMarkdownFormatGate,
 } from "../configurators/workflow.js";
 import { pruneOrphanManifestKeys } from "../utils/manifest-prune.js";
@@ -1235,6 +1236,18 @@ function collectUnchangedFileHashRepairs(
   for (const file of changes.unchangedFiles) {
     const key = toPosix(file.relativePath);
     const recorded = hashes[key];
+    const markdownTemplate =
+      key === FILE_NAMES.AGENTS
+        ? agentsMdContent
+        : key === COPILOT_INSTRUCTIONS_PATH
+          ? getCopilotInstructions()
+          : undefined;
+    // Merged Markdown can be unchanged while containing unreceipted user text.
+    if (
+      markdownTemplate !== undefined &&
+      file.newContent !== replacePythonCommandLiterals(markdownTemplate)
+    )
+      continue;
 
     if (recorded === undefined) {
       if (key === FILE_NAMES.AGENTS) continue;
@@ -2199,6 +2212,7 @@ export async function update(options: UpdateOptions): Promise<void> {
           chalk.red("Error: Trellis not initialized in this directory."),
         );
         console.log(chalk.gray("Run 'trellis init' first."));
+        process.exitCode = 1;
         return;
       }
 
@@ -2256,6 +2270,7 @@ export async function update(options: UpdateOptions): Promise<void> {
               `  2. Force downgrade: trellis update --allow-downgrade\n`,
             ),
           );
+          process.exitCode = 1;
           return;
         }
 
@@ -2318,6 +2333,7 @@ export async function update(options: UpdateOptions): Promise<void> {
       // buggy versions of `trellis init` over-hashed (e.g. .codex/sessions/*).
       // Include codex in known-platforms when codexUpgradeNeeded so legacy Codex
       // markers under .agents/skills/ survive into the upgrade flow.
+      let prunedManifest: TemplateHashes | undefined;
       {
         const configuredPlatforms = new Set<AITool>(
           getConfiguredPlatforms(cwd),
@@ -2327,15 +2343,16 @@ export async function update(options: UpdateOptions): Promise<void> {
           cwd,
           [...configuredPlatforms],
           hashes,
-          { persist: !options.dryRun },
+          { persist: false },
         );
         if (prune.pruned.length > 0) {
           console.log(
             chalk.gray(
-              `   Pruned ${prune.pruned.length} orphan manifest entries from .template-hashes.json`,
+              `   Will prune ${prune.pruned.length} orphan manifest entries from .template-hashes.json`,
             ),
           );
           hashes = prune.hashes;
+          prunedManifest = prune.hashes;
         }
       }
 
@@ -2576,13 +2593,23 @@ export async function update(options: UpdateOptions): Promise<void> {
         );
       }
 
-      // Ensure project-root .gitattributes carries the journal merge=union rule.
-      // Additive-only (see ensureGitattributes) — runs regardless of whether
-      // other template files changed, so it must sit before the "nothing to do"
-      // early-return below. Never touches disk in --dry-run.
-      if (!options.dryRun) {
-        ensureGitattributes(cwd);
-      }
+      const gitattributesUpdate = planGitattributes(cwd);
+      if (gitattributesUpdate !== undefined)
+        console.log(
+          chalk.cyan("  Will add journal merge rule: .gitattributes"),
+        );
+      if (unchangedFileHashRepairs.size > 0)
+        console.log(
+          chalk.cyan(
+            `  Will repair ${unchangedFileHashRepairs.size} template hash receipt(s)`,
+          ),
+        );
+      if (discardMixedCodexReceipt)
+        console.log(
+          chalk.cyan(
+            `  Will remove mixed-content receipt: ${CODEX_CONFIG_PATH}`,
+          ),
+        );
 
       // Check if there's anything to do
       const isUpgrade = cliVsProject > 0;
@@ -2602,37 +2629,15 @@ export async function update(options: UpdateOptions): Promise<void> {
         changes.changedFiles.length === 0 &&
         !hasPendingMigrations &&
         !hasSafeDeletes &&
-        nativeRetirement.deletions.length === 0
+        nativeRetirement.deletions.length === 0 &&
+        prunedManifest === undefined &&
+        gitattributesUpdate === undefined &&
+        unchangedFileHashRepairs.size === 0 &&
+        !discardMixedCodexReceipt &&
+        isSameVersion
       ) {
         assertCurrentExecutionTree(cwd);
-        // The "already up to date" exit still has to repair the receipt: this is
-        // exactly the clean tree where every file is `unchanged`, so it is the run
-        // where a wrong entry would otherwise be skipped again.
-        if (!options.dryRun && unchangedFileHashRepairs.size > 0) {
-          updateHashes(cwd, unchangedFileHashRepairs);
-        }
-
-        if (!options.dryRun && discardMixedCodexReceipt)
-          removeHash(cwd, CODEX_CONFIG_PATH);
-        if (isSameVersion) {
-          console.log(chalk.green("✓ Already up to date!"));
-        } else {
-          // Version changed but no file changes needed — still update the version stamp
-          if (!options.dryRun) updateVersionFile(cwd);
-          if (isUpgrade) {
-            console.log(
-              chalk.green(
-                `✓ No file changes needed for ${projectVersion} → ${cliVersion}`,
-              ),
-            );
-          } else if (isDowngrade) {
-            console.log(
-              chalk.green(
-                `✓ No file changes needed for ${projectVersion} → ${cliVersion} (downgrade)`,
-              ),
-            );
-          }
-        }
+        console.log(chalk.green("✓ Already up to date!"));
         if (zcodeConfigured) printZcodeSetupHint();
         return;
       }
@@ -2729,6 +2734,7 @@ export async function update(options: UpdateOptions): Promise<void> {
 
         if (!proceed) {
           console.log(chalk.yellow("Update cancelled."));
+          process.exitCode = 1;
           return;
         }
       }
@@ -2765,6 +2771,7 @@ export async function update(options: UpdateOptions): Promise<void> {
         ];
       });
       const backupDir = createFullBackup(cwd, [
+        ...(gitattributesUpdate !== undefined ? [".gitattributes"] : []),
         ...nativeRetirement.deletions.map((entry) => entry.path),
         ...templates.keys(),
         ...changes.changedFiles.map((file) => `${file.relativePath}.new`),
@@ -2779,6 +2786,10 @@ export async function update(options: UpdateOptions): Promise<void> {
           chalk.gray(`\nBackup created: ${path.relative(cwd, backupDir)}/`),
         );
       }
+
+      // Re-read shared attributes after the prompt so other writers' rules survive.
+      ensureGitattributes(cwd);
+      if (prunedManifest) saveHashes(cwd, prunedManifest);
 
       // Execute migrations if --migrate flag is set
       if (options.migrate && classifiedMigrations) {

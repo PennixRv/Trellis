@@ -171,6 +171,8 @@ def get_active_task(
     prompt.
     """
     active = _resolve_active_task(root, input_data)
+    if active.error:
+        return active.context_key or "session", "task_error", active.error["message"], None, None
     if not active.task_path:
         return None
 
@@ -370,6 +372,8 @@ def build_breadcrumb(
         header = f"Task: {task_id} ({status})"
     if lifecycle is not None:
         header += f"\nLifecycle: {lifecycle}"
+    if status == "task_error" and source:
+        header += f"\nSource: {source}"
     return f"<workflow-state>\n{header}\n{body}\n</workflow-state>"
 
 
@@ -456,7 +460,7 @@ def main() -> int:
         )
     else:
         task_id, status, source, phase_status, lifecycle = task
-        source_for_breadcrumb = None if platform == "codex" else source
+        source_for_breadcrumb = source if status == "task_error" or platform != "codex" else None
         breadcrumb = build_breadcrumb(
             task_id, status, templates, source_for_breadcrumb,
             phase_status=phase_status,

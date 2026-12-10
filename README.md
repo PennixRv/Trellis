@@ -163,7 +163,25 @@ This is different from `trellis uninstall` (permanent removal) and
 `TRELLIS_HOOKS=0` (hooks only). Ablation does not launch agents, manage
 worktrees, hide Git changes, or remove the global CLI, channel logs, or host
 transcripts. If a managed path changes while ablated, restore refuses all
-writes until the conflict is resolved.
+writes and lists the conflicting project-relative paths, including mixed
+`AGENTS.md` files. Preserve your new edits separately, return those paths to
+their ablated state, then retry `trellis restore`.
+
+</details>
+
+<details>
+<summary><strong>Can I review asset maintenance before it writes?</strong></summary>
+
+Use `trellis update --dry-run` or `trellis uninstall --dry-run` to preview.
+Planning does not prune the manifest or change shared configuration.
+Declining confirmation exits non-zero and leaves project files unchanged.
+Update also requests consent for receipt repairs and missing journal merge
+rules, and snapshots them before writing. Existing batch flags still provide
+explicit consent.
+
+A missing session pointer or a valid `current_task: null` means no active
+task. A corrupt pointer instead reports its exact file and repair guidance;
+Trellis preserves it rather than silently replacing it with an empty session.
 
 </details>
 

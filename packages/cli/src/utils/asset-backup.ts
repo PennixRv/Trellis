@@ -142,6 +142,7 @@ function assetPath(relative: string): boolean {
   return (
     !PROTECTED.test(relative) &&
     (relative === "AGENTS.md" ||
+      relative === ".gitattributes" ||
       ALL_MANAGED_DIRS.some(
         (entry) => relative === entry || relative.startsWith(`${entry}/`),
       ))

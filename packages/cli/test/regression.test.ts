@@ -5723,7 +5723,7 @@ print(json.dumps({
     );
   });
 
-  it("[issue #469] finish preserves a malformed exact session when another session exists", () => {
+  it("[issue #469] finish diagnoses a malformed exact session without using another session", () => {
     setupTaskRepo();
     writeProjectFile(
       path.join(".trellis", ".runtime", "sessions", "codex_malformed.json"),
@@ -5733,8 +5733,9 @@ print(json.dumps({
     const taskScriptPath = path.join(tmpDir, ".trellis", "scripts", "task.py");
     const sessionsDir = path.join(tmpDir, ".trellis", ".runtime", "sessions");
 
-    const output = execSync(
-      `${pythonCmd} ${JSON.stringify(taskScriptPath)} finish`,
+    const result = spawnSync(
+      pythonCmd,
+      [taskScriptPath, "finish"],
       {
         cwd: tmpDir,
         encoding: "utf-8",
@@ -5742,20 +5743,19 @@ print(json.dumps({
       },
     );
 
-    expect(output).toContain("No current task set");
-    expect(fs.existsSync(path.join(sessionsDir, "codex_malformed.json"))).toBe(
-      true,
-    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Invalid session pointer");
+    expect(result.stderr).toContain("codex_malformed.json");
+    expect(result.stderr).toContain("Preserve the file");
+    expect(
+      fs.readFileSync(path.join(sessionsDir, "codex_malformed.json"), "utf8"),
+    ).toBe("{");
     expect(fs.existsSync(path.join(sessionsDir, "codex_other.json"))).toBe(
       true,
     );
   });
 
-  it("[audit] a non-UTF-8 session file degrades to no active task", () => {
-    // The tolerant `read_json` caught FileNotFoundError / JSONDecodeError /
-    // OSError. UnicodeDecodeError is none of those, so a session file that is
-    // not UTF-8 raised straight out of a read whose whole contract is to
-    // return None, and the hook path failed instead of degrading.
+  it("[audit] a non-UTF-8 session pointer is diagnosed and preserved without a traceback", () => {
     setupTaskRepo();
     const sessionsDir = path.join(tmpDir, ".trellis", ".runtime", "sessions");
     fs.mkdirSync(sessionsDir, { recursive: true });
@@ -5772,8 +5772,12 @@ print(json.dumps({
     });
 
     expect(proc.stderr ?? "").not.toContain("UnicodeDecodeError");
-    expect(proc.status).toBe(0);
-    expect(proc.stdout).toContain("No current task set");
+    expect(proc.status).toBe(1);
+    expect(proc.stderr).toContain("undecodable");
+    expect(proc.stderr).toContain("codex_binary.json");
+    expect(fs.readFileSync(path.join(sessionsDir, "codex_binary.json"))).toEqual(
+      Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x7d]),
+    );
   });
 
   // ------------------------------------------------------------

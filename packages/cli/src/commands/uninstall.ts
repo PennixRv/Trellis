@@ -211,24 +211,20 @@ export async function uninstall(options: UninstallOptions = {}): Promise<void> {
       // user-owned paths (.codex/sessions/, .claude/projects/, pre-existing
       // AGENTS.md, etc.) never reach the deletion list. See PRD R3.
       //
-      // Dry-run: still compute the pruned hashes (so the plan reflects post-prune
-      // reality) but pass `persist: false` so no disk write happens. The actual
-      // disk write defers to executePlan time, where we'd be rewriting the
-      // manifest only to delete the whole .trellis/ dir anyway — but the
-      // computation must remain to keep the rendered plan honest.
+      // Plan in memory: execution removes the manifest with .trellis/ anyway.
       const configuredPlatforms = getConfiguredPlatforms(cwd);
       const { pruned, hashes: prunedHashes } = pruneOrphanManifestKeys(
         cwd,
         [...configuredPlatforms],
         hashes,
-        { persist: !options.dryRun },
+        { persist: false },
       );
       if (pruned.length > 0) {
         // Surface counts only — listing every poisoned entry would alarm users
         // without giving them an actionable signal.
         console.log(
           chalk.gray(
-            `   Pruned ${pruned.length} orphan manifest entries (user-owned files trellis did not write).`,
+            `   Excluding ${pruned.length} orphan manifest entries (user-owned files trellis did not write).`,
           ),
         );
       }
@@ -301,6 +297,7 @@ export async function uninstall(options: UninstallOptions = {}): Promise<void> {
         const ok = await promptContinue();
         if (!ok) {
           console.log(chalk.yellow("Uninstall cancelled. No files modified."));
+          process.exitCode = 1;
           return;
         }
       }

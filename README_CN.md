@@ -148,7 +148,22 @@ Trellis 管理的全部项目级表面。请新开一个 agent 会话进行对�
 它不同于永久删除的 `trellis uninstall`，也不同于只关闭 hooks 的
 `TRELLIS_HOOKS=0`。消融不会启动 agent、管理 worktree、隐藏 Git 变更，
 也不会删除全局 CLI、channel 日志或宿主会话记录。如果消融期间某个受管理
-路径被修改，恢复会拒绝全部写入，直到冲突被处理。
+路径被修改，恢复会拒绝全部写入，并列出冲突的项目相对路径，包括混合归属的
+`AGENTS.md`。请先另存新增内容，将这些路径恢复到消融后的状态，再运行
+`trellis restore`。
+
+</details>
+
+<details>
+<summary><strong>可以在写入前审阅资产维护操作吗？</strong></summary>
+
+使用 `trellis update --dry-run` 或 `trellis uninstall --dry-run` 预览。
+规划不会裁剪清单，也不会修改共享配置。拒绝确认时，命令以非零状态退出，
+项目文件保持不变。更新还会为收据修复和缺失的 journal 合并规则请求确认，
+并在写入前创建快照；现有批量处理选项仍表示明确同意。
+
+会话指针不存在，或合法记录中的 `current_task` 为 `null`，均表示没有活动任务。
+指针损坏时，Trellis 会报告准确文件及修复方法，保留原文件，不会将其静默替换为空会话。
 
 </details>
 

@@ -183,6 +183,33 @@ describe("ablate()/restore() integration", () => {
     expect(projectFingerprint()).toEqual(before);
   });
 
+  it("names a mixed AGENTS restore conflict without losing edits or recovery state", async () => {
+    await initialize();
+    const agents = path.join(projectDir, "AGENTS.md");
+    fs.appendFileSync(
+      agents,
+      "\n<!-- codegraph:start -->external<!-- codegraph:end -->\n",
+    );
+    await ablate({ yes: true });
+    fs.appendFileSync(agents, "\nnew user policy  \r\n");
+    const before = projectFingerprint();
+    const stateFile = getTransactionPaths(projectDir).stateFile;
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8")) as {
+      status: string;
+    };
+
+    await expect(restore({ yes: true })).rejects.toThrow(
+      /changed while ablated:\n {2}AGENTS\.md\nPreserve these edits separately/,
+    );
+
+    expect(projectFingerprint()).toEqual(before);
+    expect(fs.readFileSync(agents, "utf8")).toContain("new user policy  \r\n");
+    expect(JSON.parse(fs.readFileSync(stateFile, "utf8"))).toEqual({
+      ...state,
+      status: "conflict",
+    });
+  });
+
   it("#5 repeated ablate is rejected and repeated restore is a friendly no-op", async () => {
     await initialize();
     await ablate({ yes: true });

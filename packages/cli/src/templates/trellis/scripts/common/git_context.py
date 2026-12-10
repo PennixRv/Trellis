@@ -27,7 +27,7 @@ from .packages_context import (
     get_context_packages_text,
     get_context_packages_json,
 )
-from .paths import get_repo_root
+from .paths import get_current_task, get_repo_root
 from .spec_match import match_specs_for_file
 from .workflow_phase import (
     filter_platform,
@@ -86,6 +86,11 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+
+    try:
+        get_current_task(get_repo_root())
+    except ValueError as error:
+        parser.exit(1, f"{error}\n")
 
     if args.mode == "record":
         if args.json:
