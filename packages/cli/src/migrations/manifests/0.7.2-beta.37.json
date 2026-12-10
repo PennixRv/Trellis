@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.37",
+  "description": "Resume retired task transfers after an explicit review of the current checkout",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Allow a direct target to claim an unassigned ready transfer after reconciling and pinning its current continuity digest. Package identity, generation, original route, and task-write fences still apply.",
+  "migrations": [],
+  "notes": "Update the synchronized CLI, core and adapter through their owner, then run native project update. Existing ownership records and source digests are preserved."
+}
