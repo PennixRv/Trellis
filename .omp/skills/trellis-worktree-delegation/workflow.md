@@ -53,9 +53,13 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 
 `delegate-followup <child> --instructions-ref <子任务内文件>` 在同一未变包内续接。同 Agent 正在运行时使用原生 queue，不默认 steer/interrupt；每次输入持久保存准确 prompt、messageId、冻结 context 和候选路径。input ID 就是原生 messageId。节点结果 version 2 按输入／实际批次保留，主控从完整公开 timeline 关联多输入到一个 turn；外部输入污染、缺页、epoch 不可恢复、未知发送和旧结果都阻止接受。no-op 仍需本轮证据。
 
+尚无 execute、许可仍为 preparation 时，同一 followup 命令用于补充准备信息，保存新的 prepare 输入，不重发首轮，也不授业务源码写权。wait／inspect 会展示当前准备 blocked；主控可补已批准的只读资料引用，节点不能改用主控 Task CLI。最新准备输入仍排队、未消费或 missing 非空时，旧 ready 不触发 execute；准备续接仍核准确 base、干净源码、身份与父授权，未知或污染输入须先保全和核验。进入实施后，followup 保持原业务续接语义。
+
 超范围的新需求走独立批准任务或包。父合同整体冻结；修改父合同会撤销其旧绑定，不新增可变的包级权限。
 
 正常包关闭后，同一控制根可在新绑定显式使用 `--reuse-task <旧子任务>` 复用语境。旧包须正常 owner 接受、原生运行关闭、输入全部已消费、队列与后台工作为空，并具有准确稳定 locator；checkout、运行设置、角色和节点方法必须匹配。新包仍重新准备，历史输入不覆盖。旧格式、配置不符或 quarantined Agent 不复用，也不私改 launchEnv。
+
+同一子任务经原生 reopen 并重新取得有效合同／授权后，也可显式复用自己上一正常包。bind 将其准确旧 attempt 固定到已有 retired 记录，再写新 current；start 读取该冻结来源，不能把已覆盖的 current 当旧包。失败或未接受的当前包不能借此选择任意历史 Agent；先按原生入口保全，不手改 record 或 locator。
 
 ## 未知结果和安全停止
 
@@ -80,6 +84,8 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 预览的 evidence.acceptance_candidate 已给出这些准确字段；审查当前源码与候选后再保存为接受文件，不自行重算或把预览当作接受。
 
 `delegate-reconcile --disposition integrated` 先预览，再用 `--execute --reason ... --approval-ref ... --writer-evidence-ref <当前外部 writer 证据> --acceptance-ref <准确接受文件>` 核销。所有应完成输入都须消费并有对应候选；队列、原生运行和后台 writer 必须关闭。执行核销通过原生 `kill_agent` 关闭运行态，保留未归档的历史和 checkout，不 delete。实施阶段接受前必须完成资源核销，idle 不足。
+
+已恢复的历史输入可以保留其真实 blocked，不能为了核销补写 ready 或 result。每个历史批次仍核准确身份和消费，最新准备必须 ready／missing=[]，当前业务输入必须交合格 result／remaining=[]；未恢复的当前阻断不能作为接受结果。
 
 dirty 或半成品使用 `--disposition retained` 保全实际 HEAD/status，不要求合格 result；retained 不是成果接受。owner 后续接手完成源码时，可在有效授权内以 owner-result-ref 登记 version 1、kind=owner_result 的独立结果，包含准确 attempt、binding、base、head、changed_paths、source_commits、checks 和空 remaining，再显式请求 integrated；它不冒充旧 Agent 的消费／自检证据。
 

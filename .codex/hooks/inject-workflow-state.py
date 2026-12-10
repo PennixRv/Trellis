@@ -171,6 +171,8 @@ def get_active_task(
     prompt.
     """
     active = _resolve_active_task(root, input_data)
+    if active.error:
+        return active.context_key or "session", "task_error", active.error["message"], None, None
     if not active.task_path:
         return None
 
@@ -248,12 +250,9 @@ def _resolve_workflow_md(root: Path, input_data: dict) -> Path | None:
         return candidate
     except ImportError:
         return None
-    try:
-        return resolve_workflow_md(
-            root, input_data, platform=_detect_platform(input_data)
-        )
-    except (OSError, ValueError):
-        return None
+    return resolve_workflow_md(
+        root, input_data, platform=_detect_platform(input_data)
+    )
 
 
 def load_breadcrumbs(root: Path, input_data: dict) -> dict[str, str]:
@@ -268,15 +267,26 @@ def load_breadcrumbs(root: Path, input_data: dict) -> dict[str, str]:
     field) is honored via _resolve_workflow_md; without a selection this
     reads the global .trellis/workflow.md exactly as before.
     """
-    workflow = _resolve_workflow_md(root, input_data)
+    try:
+        workflow = _resolve_workflow_md(root, input_data)
+    except (OSError, ValueError) as error:
+        return {"__source__": f"Workflow source unavailable: {error}"}
     if workflow is None or not workflow.is_file():
         return {}
     try:
-        content = workflow.read_text(encoding="utf-8")
+        content = workflow.read_bytes().decode("utf-8")
     except (OSError, UnicodeError):
         return {}
 
-    result: dict[str, str] = {}
+    import hashlib
+    result: dict[str, str] = {
+        "__source__": (
+            f"Guidance source: {workflow.as_posix()}\n"
+            f"Guidance revision (sha256): {hashlib.sha256(content.encode('utf-8')).hexdigest()}\n"
+            "Guidance may update; accepted task contracts and authorization remain authoritative. "
+            "Material changes require task.py phase return to the earliest affected phase; wording-only updates do not."
+        )
+    }
     for match in _TAG_RE.finditer(content):
         status = match.group(1)
         body = match.group(2).strip()
@@ -370,6 +380,10 @@ def build_breadcrumb(
         header = f"Task: {task_id} ({status})"
     if lifecycle is not None:
         header += f"\nLifecycle: {lifecycle}"
+    if templates.get("__source__"):
+        header += f"\n{templates['__source__']}"
+    if status == "task_error" and source:
+        header += f"\nSource: {source}"
     return f"<workflow-state>\n{header}\n{body}\n</workflow-state>"
 
 
@@ -456,7 +470,7 @@ def main() -> int:
         )
     else:
         task_id, status, source, phase_status, lifecycle = task
-        source_for_breadcrumb = None if platform == "codex" else source
+        source_for_breadcrumb = source if status == "task_error" or platform != "codex" else None
         breadcrumb = build_breadcrumb(
             task_id, status, templates, source_for_breadcrumb,
             phase_status=phase_status,

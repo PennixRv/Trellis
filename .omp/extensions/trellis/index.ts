@@ -426,6 +426,7 @@ function readContextInjectionLimits(projectRoot: string): ContextInjectionLimits
 }
 
 class ContextBudget {
+   hasProjection = false;
    private totalBytesUsed: number;
    private terminalSummaryEmitted = false;
    private stopped = false;
@@ -451,11 +452,17 @@ class ContextBudget {
    emitCandidate(primary: string | null, fallback: string | null): string | null {
       if (primary !== null) {
          const direct = this.emit(primary);
-         if (direct !== null) return direct;
+         if (direct !== null) {
+            this.hasProjection = true;
+            return direct;
+         }
       }
       if (fallback !== null) {
          const notice = this.emit(fallback);
-         if (notice !== null) return notice;
+         if (notice !== null) {
+            this.hasProjection = true;
+            return notice;
+         }
       }
       return this.emitTerminalSummary();
    }
@@ -714,7 +721,7 @@ function buildTaskContext(projectRoot: string, taskDir: string): string {
       if (fileChunks.length > 0) parts.push(fileChunks.join(""));
    }
 
-   if (parts.length === 0) return "";
+   if (parts.length === 0 || !budget.hasProjection) return "";
    const context = `${prefix}${parts.join("")}${suffix}`;
    if (limits.max_total_bytes <= 0 || Buffer.byteLength(context, "utf-8") <= limits.max_total_bytes) return context;
    const suffixBytes = Buffer.byteLength(suffix, "utf-8");
@@ -802,6 +809,33 @@ function shouldSkipWorkflowState(
 const SESSION_OVERVIEW_TEXT =
    "Trellis workflow system active. Use skills and agents as directed by the workflow state.";
 
+function resolveWorkflowMd(root: string, taskDir: string | null): string {
+   const selectedSource = (id: string): string => {
+      if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error(`Invalid workflow selection ${JSON.stringify(id)}; explicitly correct task.py workflow or the configured default. No fallback guidance was loaded.`);
+      const selected = join(root, ".trellis", "workflows", `${id}.md`);
+      if (!existsSync(selected)) throw new Error(`Workflow source unavailable: ${selected}; restore the source or explicitly change/clear task.py workflow or the configured default. No fallback guidance was loaded.`);
+      return selected;
+   };
+   let pinned = "";
+   if (taskDir) {
+      const task = JSON.parse(readFileSync(join(taskDir, "task.json"), "utf-8"));
+      pinned = typeof task.workflow === "string" ? task.workflow : "";
+   }
+   if (pinned) return selectedSource(pinned);
+   let personal = "";
+   const developerPath = join(root, ".trellis", ".developer");
+   if (existsSync(developerPath)) {
+      personal = readFileSync(developerPath, "utf-8").match(/^workflow=(.*)$/m)?.[1]?.trim() ?? "";
+   }
+   if (personal) return selectedSource(personal);
+   const configPath = join(root, ".trellis", "config.yaml");
+   const team = existsSync(configPath)
+      ? readFileSync(configPath, "utf-8").match(/^default_workflow:\s*(['"]?)([A-Za-z0-9_-]+)\1\s*(?:#.*)?$/m)?.[2] ?? ""
+      : "";
+   if (team) return selectedSource(team);
+   return join(root, ".trellis", "workflow.md");
+}
+
 class TurnContextCache {
    private key: string | null = null;
    private timestamp = 0;
@@ -817,9 +851,9 @@ class TurnContextCache {
       this.key = null;
    }
 
-   get(projectRoot: string, contextKey: string | null): { workflowMsg: string } {
+   get(projectRoot: string, contextKey: string | null, taskNotice = ""): { workflowMsg: string } {
       const now = Date.now();
-      const cacheKey = `${projectRoot}:${contextKey ?? ""}`;
+      const cacheKey = `${projectRoot}:${contextKey ?? ""}:${taskNotice}`;
       if (
          this.key === cacheKey &&
          now - this.timestamp < TurnContextCache.TTL_MS
@@ -827,14 +861,25 @@ class TurnContextCache {
          return { workflowMsg: this.workflowMsg };
       }
 
-      const { status, phaseStatus, lifecycle } = resolveActiveTaskStatus(projectRoot, contextKey);
+      const { status, phaseStatus, lifecycle, taskDir } = resolveActiveTaskStatus(projectRoot, contextKey);
 
-      const workflowPath = join(projectRoot, ".trellis", "workflow.md");
+      let workflowPath = "";
       let workflowMd = "";
-      try { workflowMd = readFileSync(workflowPath, "utf-8"); } catch { }
+      let sourceNotice = "";
+      try {
+         workflowPath = resolveWorkflowMd(projectRoot, taskDir);
+         workflowMd = readFileSync(workflowPath, "utf-8");
+         if (/planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(workflowMd)) {
+            throw new Error(`Retired workflow source rejected: ${workflowPath}`);
+         }
+         sourceNotice = `Guidance source: ${workflowPath}\nGuidance revision (sha256): ${createHash("sha256").update(workflowMd).digest("hex")}\nGuidance may update; accepted task contracts and authorization remain authoritative. Material changes require task.py phase return to the earliest affected phase; wording-only updates do not.`;
+      } catch (error) {
+         workflowMd = "";
+         sourceNotice = `Workflow source unavailable: ${String(error)}; repair the selected source and inspect task.py phase show <task>.`;
+      }
 
       let workflowBody = "";
-      if (workflowMd && !/planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(workflowMd)) {
+      if (workflowMd) {
          const blocks = parseWorkflowStateBlocks(workflowMd);
          const activeBlock = blocks.find((b) => b.status === status);
          if (activeBlock) {
@@ -848,7 +893,7 @@ class TurnContextCache {
       // When skip keyword is present, skip workflow state injection this turn
       this.workflowMsg = this.skipThisTurn
          ? ""
-         : `<workflow-state>\n${lifecycle ? `Lifecycle: ${lifecycle}\n` : ""}${phaseStatus ? `Phase: ${status} (${phaseStatus})\n` : ""}${workflowBody}\n</workflow-state>\n\n<session-overview>\n${SESSION_OVERVIEW_TEXT}\n</session-overview>`;
+         : `<workflow-state>\n${lifecycle ? `Lifecycle: ${lifecycle}\n` : ""}${phaseStatus ? `Phase: ${status} (${phaseStatus})\n` : ""}${sourceNotice}\n${taskNotice ? `${taskNotice}\n` : ""}${workflowBody}\n</workflow-state>\n\n<session-overview>\n${SESSION_OVERVIEW_TEXT}\n</session-overview>`;
 
       this.key = cacheKey;
       this.timestamp = now;
@@ -884,6 +929,7 @@ interface TaskContextCache {
    taskDir: string;
    signature: string;
    content: string;
+   notice: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -912,8 +958,16 @@ export default function(pi: ExtensionAPI): void {
          return taskContextCache.content;
       }
       const content = buildTaskContext(root, taskDir);
-      taskContextCache = { projectRoot: root, taskDir, signature, content };
+      const notice = content ? "" : `Task context was not projected (max_total_bytes=${readContextInjectionLimits(root).max_total_bytes}); required_read: ${displayProjectPath(root, taskDir)}/task.json, prd.md, info.md and context JSONL files. Read the authoritative files before continuing, or increase context_injection.max_total_bytes in .trellis/config.yaml. This diagnostic is outside the bounded task-content payload.`;
+      taskContextCache = { projectRoot: root, taskDir, signature, content, notice };
       return content;
+   };
+
+   const taskNoticeFor = (root: string, contextKey: string | null): string => {
+      const { taskDir } = resolveActiveTaskStatus(root, contextKey);
+      if (!taskDir) return "";
+      getTaskContext(taskDir, root);
+      return taskContextCache?.notice ?? "";
    };
 
    pi.on("session_start", async (_event, ctx) => {
@@ -942,6 +996,8 @@ export default function(pi: ExtensionAPI): void {
                   content: taskContext,
                   display: false,
                });
+            } else {
+               ctx.ui.notify(taskContextCache?.notice ?? "Task context unavailable; read the active task files.", "warning");
             }
          }
 
@@ -960,7 +1016,7 @@ export default function(pi: ExtensionAPI): void {
       const contextKey = rememberContextKey(ctx);
 
       // Persistent injection: workflow state for this turn
-      const cached = turnCache.get(projectRoot, contextKey);
+      const cached = turnCache.get(projectRoot, contextKey, taskNoticeFor(projectRoot, contextKey));
       lastInjectionTs = Date.now();
 
       // Skip turn: inject nothing (escape hatch)
@@ -1009,11 +1065,15 @@ export default function(pi: ExtensionAPI): void {
 
       // Resolve the turn state before the fast path: a skip turn must still
       // run breadcrumb cleanup even when nothing else changed.
-      const cached = turnCache.get(projectRoot, contextKey);
+      const cached = turnCache.get(projectRoot, contextKey, taskNoticeFor(projectRoot, contextKey));
       const skipping = !cached.workflowMsg;
+      const workflowChanged = projectedMessages.some(
+         (message) => message.role === "custom" && message.customType === "trellis-workflow-state"
+            && message.content !== cached.workflowMsg,
+      );
 
       // Fast path: no task change, no compaction, not skipping — all persisted context is current.
-      if (!taskContextChanged && !skipping && lastInjectionTs > lastCompactionTs) return;
+      if (!taskContextChanged && !workflowChanged && !skipping && lastInjectionTs > lastCompactionTs) return;
 
       if (skipping) {
          // Skip turn (escape hatch): drop any persisted breadcrumb from an
@@ -1030,6 +1090,11 @@ export default function(pi: ExtensionAPI): void {
       for (let i = projectedMessages.length - 1; i >= 0; i--) {
          if (projectedMessages[i].role === "custom" && projectedMessages[i].customType === "trellis-workflow-state") {
             lastInjectionTs = Date.now();
+            if (projectedMessages[i].content !== cached.workflowMsg) {
+               return { messages: projectedMessages.map((message, index) => index === i
+                  ? { ...message, content: cached.workflowMsg }
+                  : message) };
+            }
             return taskContextChanged ? { messages: projectedMessages } : undefined;
          }
       }
@@ -1078,6 +1143,6 @@ export default function(pi: ExtensionAPI): void {
       // Record the turn's skip decision and pre-warm the cache so
       // before_agent_start and context can use it
       turnCache.beginTurn(skipThisTurn);
-      turnCache.get(projectRoot, contextKey);
+      turnCache.get(projectRoot, contextKey, taskNoticeFor(projectRoot, contextKey));
    });
 }

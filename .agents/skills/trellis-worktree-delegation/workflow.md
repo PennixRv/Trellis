@@ -59,6 +59,8 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 
 正常包关闭后，同一控制根可在新绑定显式使用 `--reuse-task <旧子任务>` 复用语境。旧包须正常 owner 接受、原生运行关闭、输入全部已消费、队列与后台工作为空，并具有准确稳定 locator；checkout、运行设置、角色和节点方法必须匹配。新包仍重新准备，历史输入不覆盖。旧格式、配置不符或 quarantined Agent 不复用，也不私改 launchEnv。
 
+同一子任务经原生 reopen 并重新取得有效合同／授权后，也可显式复用自己上一正常包。bind 将其准确旧 attempt 固定到已有 retired 记录，再写新 current；start 读取该冻结来源，不能把已覆盖的 current 当旧包。失败或未接受的当前包不能借此选择任意历史 Agent；先按原生入口保全，不手改 record 或 locator。
+
 ## 未知结果和安全停止
 
 `delegate-inspect` / `delegate-observe` 查准确现场。未知创建、发送或实例变化时，用 `delegate-reconcile --recover --workspace-id <完整 ID> --agent-id <预分配完整 UUID>` 预览；核对准确 labels、workspace、cwd 与 Git 后，显式 `--execute --reason ... --approval-ref ...` 保存重识证据。新格式未知发送只由准确队列／timeline 事实收敛，不接受自由文本声称已投递，不重放请求。旧格式的 delivery-evidence-ref 只服务原版本收尾，不补造新消息身份。

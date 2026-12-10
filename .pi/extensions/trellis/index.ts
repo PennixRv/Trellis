@@ -440,7 +440,7 @@ function configDefaultWorkflowId(root: string): string {
 }
 
 /** Mirrors common/workflow_selection.py without spawning another Python
- * process on every Pi turn. Invalid or missing selections fall through. */
+ * process on every Pi turn. Only unset selections fall through. */
 function resolveWorkflowMd(root: string, key: string | null): string {
   const taskDir = readTaskDir(root, key);
   let workflowId = "";
@@ -455,24 +455,30 @@ function resolveWorkflowMd(root: string, key: string | null): string {
   if (workflowId) {
     const pinned = workflowVariant(root, workflowId);
     if (pinned) return pinned;
-    console.error(
-      `Warning: active task selects workflow ${JSON.stringify(workflowId)} but .trellis/workflows/ has no matching file; using default workflow resolution`,
-    );
+    throw new Error(`Workflow source unavailable for task selection ${JSON.stringify(workflowId)} in ${join(root, ".trellis", "workflows")}; restore the source or explicitly change/clear it with task.py workflow. No fallback guidance was loaded.`);
   }
 
-  const personal = workflowVariant(root, developerWorkflowId(root));
-  if (personal) return personal;
-  const team = workflowVariant(root, configDefaultWorkflowId(root));
-  if (team) return team;
+  for (const id of [developerWorkflowId(root), configDefaultWorkflowId(root)]) {
+    if (!id) continue;
+    const selected = workflowVariant(root, id);
+    if (selected) return selected;
+    throw new Error(`Workflow source unavailable for configured default ${JSON.stringify(id)} in ${join(root, ".trellis", "workflows")}; restore the source or explicitly change the default. No fallback guidance was loaded.`);
+  }
   return join(root, ".trellis", "workflow.md");
 }
 
 const WF_RE =
   /\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n([\s\S]*?)\n\s*\[\/workflow-state:\1\]/g;
 function workflowBreadcrumb(root: string, key: string | null): string {
-  const wf = readText(resolveWorkflowMd(root, key));
+  let source: string;
+  try {
+    source = resolveWorkflowMd(root, key);
+  } catch (error) {
+    return `<workflow-state>\n${String(error)}\nInspect task.py phase show <task>; accepted task contracts remain authoritative.\n</workflow-state>`;
+  }
+  const wf = readText(source);
   if (!wf || /planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(wf)) {
-    return "<workflow-state>\nWorkflow source unavailable; verify task.py phase show <task>.\n</workflow-state>";
+    return `<workflow-state>\nWorkflow source unavailable: ${source}; restore the source and verify task.py phase show <task>. No fallback guidance was loaded.\n</workflow-state>`;
   }
   const templates: Record<string, string> = {};
   for (const m of wf.matchAll(WF_RE)) {
@@ -514,7 +520,7 @@ function workflowBreadcrumb(root: string, key: string | null): string {
     }
   }
   const body = templates[lookup] ?? "Refer to workflow.md for current step.";
-  return `<workflow-state>\n${header}\n${body}\n</workflow-state>`;
+  return `<workflow-state>\n${header}\nGuidance source: ${source}\nGuidance revision (sha256): ${createHash("sha256").update(wf).digest("hex")}\nGuidance may update; accepted task contracts and authorization remain authoritative. Material changes require task.py phase return to the earliest affected phase; wording-only updates do not.\n${body}\n</workflow-state>`;
 }
 
 // ── Session Overview ───────────────────────────────────────────────────
@@ -550,7 +556,9 @@ function workflowOverview(root: string, key: string | null): string {
     "--platform",
     "pi",
   ]);
-  return stdout ? `<trellis-workflow>\n${stdout}\n</trellis-workflow>` : "";
+  return stdout
+    ? `<trellis-workflow>\n${stdout}\n</trellis-workflow>`
+    : "<trellis-workflow>\nPhase guidance unavailable; inspect the selected workflow source and task.py phase show <task>. Do not substitute guidance for the accepted task contract.\n</trellis-workflow>";
 }
 
 function buildStartupContext(
