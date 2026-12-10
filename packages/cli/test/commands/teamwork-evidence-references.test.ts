@@ -94,50 +94,85 @@ it("distinguishes evidence links from inventory links", () => {
   );
 });
 
-it("resolves an old absolute evidence path through the archived task location", () => {
-  const taskName = "11-12-evidence";
-  const archivedTask = path.join(
-    root,
-    ".trellis/tasks/completed/2026-11",
-    taskName,
-  );
-  const oldTask = path.join(root, ".trellis/tasks/in_progress", taskName);
-  fs.mkdirSync(archivedTask, { recursive: true });
-  fs.writeFileSync(
-    path.join(archivedTask, "task.json"),
-    JSON.stringify({ status: "completed", id: taskName }),
-  );
-  const archivedReport = path.join(
-    archivedTask,
-    "teammates/batch/work/attempts/attempt/report.json",
-  );
-  fs.mkdirSync(path.dirname(archivedReport), { recursive: true });
-  fs.writeFileSync(archivedReport, "{}");
-  fs.writeFileSync(
-    path.join(archivedTask, "result.json"),
-    JSON.stringify({
-      reports: [
-        {
-          artifact: {
-            path: path.join(
-              oldTask,
-              "teammates/batch/work/attempts/attempt/report.json",
-            ),
+it.each(["absolute", "project-relative"] as const)(
+  "resolves an old %s evidence path through the archived task location",
+  (format) => {
+    const taskName = "11-12-evidence";
+    const archivedTask = path.join(
+      root,
+      ".trellis/tasks/completed/2026-11",
+      taskName,
+    );
+    const oldTask = path.join(root, ".trellis/tasks/in_progress", taskName);
+    fs.mkdirSync(archivedTask, { recursive: true });
+    fs.writeFileSync(
+      path.join(archivedTask, "task.json"),
+      JSON.stringify({ status: "completed", id: taskName }),
+    );
+    const archivedReport = path.join(
+      archivedTask,
+      "teammates/batch/work/attempts/attempt/report.json",
+    );
+    fs.mkdirSync(path.dirname(archivedReport), { recursive: true });
+    fs.writeFileSync(archivedReport, "{}");
+    const oldReport = path.join(
+      oldTask,
+      "teammates/batch/work/attempts/attempt/report.json",
+    );
+    fs.writeFileSync(
+      path.join(archivedTask, "result.json"),
+      JSON.stringify({
+        reports: [
+          {
+            artifact: {
+              path:
+                format === "absolute"
+                  ? oldReport
+                  : path.relative(root, oldReport),
+            },
           },
-        },
-      ],
+        ],
+      }),
+    );
+
+    const checked = inspectEvidenceReferences(root, [archivedReport]);
+    expect(checked.complete).toBe(true);
+    expect(checked.protected).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          target: archivedReport,
+          role: "artifact",
+        }),
+      ]),
+    );
+  },
+);
+
+it("blocks cleanup when an old task path matches two retained task folders", () => {
+  const oldReport = path.join(
+    root,
+    ".trellis/tasks/in_progress/11-12-evidence",
+    path.relative(task, report),
+  );
+  const secondTask = path.join(
+    root,
+    ".trellis/tasks/completed/2027-11/11-12-evidence",
+  );
+  const secondReport = path.join(secondTask, path.relative(task, report));
+  fs.mkdirSync(path.dirname(secondReport), { recursive: true });
+  fs.writeFileSync(path.join(secondTask, "task.json"), "{}");
+  fs.writeFileSync(secondReport, "{}");
+  fs.writeFileSync(
+    path.join(task, "result.json"),
+    JSON.stringify({
+      reports: [{ artifact: { path: oldReport } }],
     }),
   );
 
-  const checked = inspectEvidenceReferences(root, [archivedReport]);
-  expect(checked.complete).toBe(true);
-  expect(checked.protected).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        target: archivedReport,
-        role: "artifact",
-      }),
-    ]),
+  const checked = inspectEvidenceReferences(root, [report, secondReport]);
+  expect(checked.complete).toBe(false);
+  expect(checked.issues).toContain(
+    `Ambiguous archived evidence reference: ${path.relative(root, oldReport)}`,
   );
 });
 

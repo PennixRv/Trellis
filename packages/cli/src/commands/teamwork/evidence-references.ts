@@ -170,9 +170,10 @@ export function inspectEvidenceReferences(
         const direct = paths.find((candidate) => candidates.has(candidate));
         if (direct) return direct;
 
-        const absolute = path.resolve(raw);
+        const absolute = path.resolve(cwd, raw);
         const relative = path.relative(tasksRoot, absolute);
         const parts = relative.split(path.sep);
+        let archivedMatch: string | undefined;
         for (const target of archivedTargets) {
           const active =
             parts.length >= 2 &&
@@ -185,9 +186,16 @@ export function inspectEvidenceReferences(
           if (!active && !terminal) continue;
           const suffix = parts.slice(active ? 2 : 3);
           const mapped = path.resolve(target.root, ...suffix);
-          if (candidates.has(mapped)) return mapped;
+          if (!candidates.has(mapped)) continue;
+          if (archivedMatch && archivedMatch !== mapped) {
+            addIssue(
+              `Ambiguous archived evidence reference: ${path.relative(cwd, absolute)}`,
+            );
+            return undefined;
+          }
+          archivedMatch = mapped;
         }
-        return undefined;
+        return archivedMatch;
       };
       const record = (target: string, role: string, hard: boolean): void => {
         if (target === file) return;
