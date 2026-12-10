@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.38",
+  "description": "Live workflow sources, read-only maintenance review, and Teamwork recovery",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Report live workflow guidance separately from accepted task contracts, improve OMP budget diagnostics, review asset updates before writes, enforce per-session project ownership, and keep Teamwork evidence accessible during recovery.",
+  "migrations": [],
+  "notes": "Update the CLI, Core, and optional Paseo adapter as one release cohort, then preview and run the native project update."
+}

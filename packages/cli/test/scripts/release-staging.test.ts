@@ -9,7 +9,7 @@ const PRE_RELEASE_ADD_PATHS = [
   ".",
   ":!docs-site",
   ":(exclude,glob).trellis/**",
-  ":(exclude,glob).trellis-delegation/**",
+  ":(exclude,glob)**/.trellis-delegation/**",
 ];
 
 function git(cwd: string, ...args: string[]): string {
@@ -32,7 +32,10 @@ describe("release pre-commit staging", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  it("does not stage Trellis task or delegation artifacts", () => {
+  it.each([false, true])("does not stage Trellis task or delegation artifacts (ignored: %s)", (ignored) => {
+    if (ignored) {
+      fs.appendFileSync(path.join(tmp, ".git", "info", "exclude"), "\n/.trellis-delegation/\n");
+    }
     fs.writeFileSync(path.join(tmp, "README.md"), "release change\n");
     const taskDir = path.join(tmp, ".trellis", "tasks", "active-task");
     fs.mkdirSync(taskDir, { recursive: true });
@@ -45,7 +48,7 @@ describe("release pre-commit staging", () => {
     );
 
     expect(fs.readFileSync(RELEASE_SCRIPT, "utf-8")).toContain(
-      "git add -A -- . ':!docs-site' ':(exclude,glob).trellis/**' ':(exclude,glob).trellis-delegation/**'",
+      "git add -A -- . ':!docs-site' ':(exclude,glob).trellis/**' ':(exclude,glob)**/.trellis-delegation/**'",
     );
     git(tmp, "add", "-A", "--", ...PRE_RELEASE_ADD_PATHS);
 

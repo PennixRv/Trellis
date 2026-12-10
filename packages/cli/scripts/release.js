@@ -189,7 +189,7 @@ function main() {
   // "chore: pre-release updates" (#303). Staging .trellis/ only ever goes
   // through safe_commit.py's precise allowlist, never a blanket `git add -A`.
   run(
-    "git add -A -- . ':!docs-site' ':(exclude,glob).trellis/**' ':(exclude,glob).trellis-delegation/**'",
+    "git add -A -- . ':!docs-site' ':(exclude,glob).trellis/**' ':(exclude,glob)**/.trellis-delegation/**'",
     {
       cwd: path.resolve(CLI_DIR, "../.."),
     },
