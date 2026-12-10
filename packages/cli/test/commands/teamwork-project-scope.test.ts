@@ -10,6 +10,7 @@ import {
 import { createTeamworkSession } from "../../src/commands/teamwork/create.js";
 import { teamworkSessionMessages } from "../../src/commands/teamwork/messages.js";
 import { teamworkSessionList } from "../../src/commands/teamwork/list.js";
+import { teamworkSessionPrune } from "../../src/commands/teamwork/rm.js";
 import {
   ensureBucketMarker,
   eventsPath,
@@ -125,5 +126,106 @@ describe("CLI and SDK project identity", () => {
     expect(logs.map((line) => (JSON.parse(line) as { by: string }).by)).toEqual(
       ["old-child"],
     );
+  });
+
+  it.each(["current", "historical"])(
+    "filters each session in a mixed-owner %s bucket for list and scoped prune previews",
+    async (spelling) => {
+      const ours = path.join(tmp, "a_b");
+      const theirs = path.join(tmp, "a-b");
+      fs.mkdirSync(ours);
+      fs.mkdirSync(theirs);
+      expect(projectKey(ours)).toBe(projectKey(theirs));
+      const bucket =
+        spelling === "current" ? projectKey(ours) : "historical-mixed";
+      ensureBucketMarker(bucket);
+      for (const [name, cwd] of [
+        ["ours", ours],
+        ["theirs", theirs],
+      ]) {
+        const file = eventsPath(name, bucket);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(
+          file,
+          JSON.stringify({
+            kind: "create",
+            seq: 1,
+            ts: "2026-01-01T00:00:00Z",
+            by: name,
+            cwd,
+          }) + "\n",
+        );
+      }
+      const foreignFile = eventsPath("theirs", bucket);
+      const original = fs.readFileSync(foreignFile);
+      vi.mocked(process.cwd).mockReturnValue(ours);
+      await teamworkSessionList({ json: true });
+      expect(
+        (JSON.parse(logs.join("\n")) as { name: string }[]).map((s) => s.name),
+      ).toEqual(["ours"]);
+      const preview = await teamworkSessionPrune({
+        scope: "project",
+        all: true,
+        dryRun: true,
+      });
+      expect(preview?.candidates.map((s) => s.name)).toEqual(["ours"]);
+      expect(preview?.removed).toBe(0);
+      expect(fs.readFileSync(foreignFile)).toEqual(original);
+
+      delete process.env.TRELLIS_TEAMWORK_PROJECT;
+      logs.length = 0;
+      await teamworkSessionList({ allProjects: true, json: true });
+      expect(
+        (JSON.parse(logs.join("\n")) as { name: string }[])
+          .map((s) => s.name)
+          .sort(),
+      ).toEqual(["ours", "theirs"]);
+      const unscoped = await teamworkSessionPrune({ all: true, dryRun: true });
+      expect(unscoped?.candidates.map((s) => s.name).sort()).toEqual([
+        "ours",
+        "theirs",
+      ]);
+
+      process.env.TRELLIS_TEAMWORK_PROJECT = bucket;
+      logs.length = 0;
+      await teamworkSessionList({ json: true });
+      expect(
+        (JSON.parse(logs.join("\n")) as { name: string }[])
+          .map((s) => s.name)
+          .sort(),
+      ).toEqual(["ours", "theirs"]);
+      const pinned = await teamworkSessionPrune({
+        scope: "project",
+        all: true,
+        dryRun: true,
+      });
+      expect(pinned?.candidates.map((s) => s.name).sort()).toEqual([
+        "ours",
+        "theirs",
+      ]);
+      expect(fs.readFileSync(foreignFile)).toEqual(original);
+    },
+  );
+
+  it("preserves markerless current-bucket discovery and the bounded old identity fallback", async () => {
+    const bucket = projectKey(root);
+    const file = eventsPath("old", bucket);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        kind: "create",
+        seq: 1,
+        ts: "2026-01-01T00:00:00Z",
+        by: "old",
+      }) + "\n",
+    );
+    await teamworkSessionList({ json: true });
+    expect(
+      (JSON.parse(logs.join("\n")) as { name: string }[]).map((s) => s.name),
+    ).toEqual(["old"]);
+    expect(
+      (await readTeamworkEvents({ sessionId: "old", cwd: root }))[0]?.by,
+    ).toBe("old");
   });
 });

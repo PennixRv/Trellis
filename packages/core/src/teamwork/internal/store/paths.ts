@@ -185,15 +185,30 @@ export function listSessionIdsInProject(project: string): string[] {
 export function currentProjectBuckets(): string[] {
   const current = currentProjectKey();
   if (process.env.TRELLIS_TEAMWORK_PROJECT) return [current];
-  const directory = canonicalProjectPath(process.cwd());
-  return [...new Set([current, ...listProjects()])].filter((project) => {
+  const cwd = process.cwd();
+  return [
+    ...new Set([current, legacyProjectKey(cwd), ...listProjects()]),
+  ].filter((project) => {
     if (project === current) return true;
     if (project === GLOBAL_PROJECT_KEY) return false;
-    return listSessionIdsInProject(project).some((name) => {
-      const cwd = readSessionCwd(eventsPath(name, project));
-      return cwd !== undefined && canonicalProjectPath(cwd) === directory;
-    });
+    return listSessionIdsInProject(project).some((name) =>
+      isTeamworkSessionInProject(name, project, cwd),
+    );
   });
+}
+
+/** Bucket spelling alone cannot establish ownership of an individual session. */
+export function isTeamworkSessionInProject(
+  name: string,
+  project: string,
+  cwd: string,
+): boolean {
+  const file = eventsPath(name, project);
+  if (!fs.existsSync(file)) return false;
+  const createdCwd = readSessionCwd(file);
+  return createdCwd === undefined
+    ? project === projectKey(cwd) || project === legacyProjectKey(cwd)
+    : canonicalProjectPath(createdCwd) === canonicalProjectPath(cwd);
 }
 
 export interface ResolveTeamworkSessionOptions {
@@ -206,7 +221,6 @@ function projectMatches(
   cwd: string | undefined,
   current: string,
 ): { all: string[]; owned: string[] } {
-  const directory = canonicalProjectPath(cwd ?? process.cwd());
   const projects = new Set([
     current,
     legacyProjectKey(cwd ?? process.cwd()),
@@ -218,14 +232,11 @@ function projectMatches(
       fs.existsSync(eventsPath(name, project)),
   );
   const pinned = !cwd && !!process.env.TRELLIS_TEAMWORK_PROJECT;
-  const owned = all.filter((project) => {
-    if (pinned) return project === current;
-    const createdCwd = readSessionCwd(eventsPath(name, project));
-    return createdCwd === undefined
-      ? project === current ||
-          project === legacyProjectKey(cwd ?? process.cwd())
-      : canonicalProjectPath(createdCwd) === directory;
-  });
+  const owned = all.filter((project) =>
+    pinned
+      ? project === current
+      : isTeamworkSessionInProject(name, project, cwd ?? process.cwd()),
+  );
   if (owned.length > 1) {
     throw new Error(
       `Teamwork Session '${name}' exists in multiple project buckets for this cwd: ${owned.join(", ")}. Select an explicit projectKey.`,
@@ -260,25 +271,27 @@ export function resolveExistingTeamworkSession(
   name: string,
   opts: ResolveTeamworkSessionOptions = {},
 ): TeamworkSessionRef {
+  const scope = opts.scope ?? (opts.cwd ? "project" : undefined);
   const current =
-    opts.scope === "global"
+    scope === "global"
       ? GLOBAL_PROJECT_KEY
       : opts.cwd
         ? projectKey(opts.cwd)
         : currentProjectKey();
   const matches =
-    opts.scope === "global"
+    scope === "global"
       ? { all: [], owned: [] }
       : projectMatches(name, opts.cwd, current);
-  const globalExists = fs.existsSync(eventsPath(name, GLOBAL_PROJECT_KEY));
+  const globalExists =
+    scope !== "project" && fs.existsSync(eventsPath(name, GLOBAL_PROJECT_KEY));
 
-  if (!opts.scope && globalExists && matches.all.length > 0) {
+  if (!scope && globalExists && matches.all.length > 0) {
     throw new Error(
       `Teamwork Session '${name}' exists in global and project scopes. Use --scope global or --scope project.`,
     );
   }
 
-  if (opts.scope !== "project" && globalExists) {
+  if (globalExists) {
     process.env.TRELLIS_TEAMWORK_PROJECT = GLOBAL_PROJECT_KEY;
     return {
       name,
@@ -290,9 +303,7 @@ export function resolveExistingTeamworkSession(
 
   const project =
     matches.owned[0] ??
-    (!opts.scope && !opts.cwd && matches.all.length === 1
-      ? matches.all[0]
-      : undefined);
+    (!scope && matches.all.length === 1 ? matches.all[0] : undefined);
   if (project !== undefined) {
     process.env.TRELLIS_TEAMWORK_PROJECT = project;
     return {
@@ -303,14 +314,14 @@ export function resolveExistingTeamworkSession(
     };
   }
 
-  if (!opts.scope && !opts.cwd && matches.all.length > 1) {
+  if (!scope && matches.all.length > 1) {
     throw new Error(
       `Teamwork Session '${name}' exists in multiple project buckets: ${matches.all.join(", ")}. Run from the owning project cwd or use --scope.`,
     );
   }
 
   throw new Error(
-    `Teamwork Session '${name}' not found in ${opts.scope ?? "current"} scope (${opts.scope === "global" ? GLOBAL_PROJECT_KEY : current})`,
+    `Teamwork Session '${name}' not found in ${scope ?? "current"} scope (${current})`,
   );
 }
 

@@ -78,6 +78,96 @@ describe("project identity and historical buckets", () => {
     ).toThrow(/not found/);
   });
 
+  it("treats explicit cwd as project scope instead of choosing a global homonym", async () => {
+    await createTeamworkSession({
+      sessionId: "homonym",
+      by: "global",
+      scope: "global",
+    });
+    await expect(
+      readTeamworkEvents({
+        sessionId: "homonym",
+        cwd: child,
+      }),
+    ).rejects.toThrow(/not found/);
+    await createTeamworkSession({
+      sessionId: "homonym",
+      by: "unrelated",
+      cwd: env.projectDir,
+    });
+    await expect(
+      readTeamworkEvents({
+        sessionId: "homonym",
+        cwd: child,
+      }),
+    ).rejects.toThrow(/not found/);
+    await createTeamworkSession({
+      sessionId: "homonym",
+      by: "child",
+      cwd: child,
+    });
+    expect(
+      (
+        await readTeamworkEvents({
+          sessionId: "homonym",
+          cwd: child,
+        })
+      )[0]?.by,
+    ).toBe("child");
+    expect(
+      (
+        await readTeamworkEvents({
+          sessionId: "homonym",
+          cwd: child,
+          scope: "global",
+        })
+      )[0]?.by,
+    ).toBe("global");
+    await expect(
+      readTeamworkEvents({
+        sessionId: "homonym",
+      }),
+    ).rejects.toThrow(/global and project scopes/);
+  });
+
+  it("does not attach creation to a differently owned session in a lossy bucket", async () => {
+    const first = path.join(env.tmpDir, "a_b");
+    const other = path.join(env.tmpDir, "a-b");
+    fs.mkdirSync(first);
+    fs.mkdirSync(other);
+    await createTeamworkSession({
+      sessionId: "occupied",
+      by: "first",
+      cwd: first,
+    });
+    expect(projectKey(first)).toBe(projectKey(other));
+    const file = eventsPath("occupied", projectKey(first));
+    const before = fs.readFileSync(file);
+    await expect(
+      createTeamworkSession({
+        sessionId: "occupied",
+        by: "other",
+        cwd: other,
+      }),
+    ).rejects.toThrow(/already exists/);
+    await expect(
+      readTeamworkEvents({
+        sessionId: "occupied",
+        cwd: other,
+      }),
+    ).rejects.toThrow(/not found/);
+    expect(fs.readFileSync(file)).toEqual(before);
+    expect(
+      (
+        await readTeamworkEvents({
+          sessionId: "occupied",
+          cwd: other,
+          projectKey: projectKey(first),
+        })
+      )[0]?.by,
+    ).toBe("first");
+  });
+
   it("creates the same bucket through absolute/relative aliases and real cd", async () => {
     const alias = path.join(env.tmpDir, "alias");
     fs.symlinkSync(

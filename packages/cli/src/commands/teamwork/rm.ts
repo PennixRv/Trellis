@@ -23,6 +23,7 @@ import {
   sessionDir,
   teamworkRoot,
   currentProjectBuckets,
+  isTeamworkSessionInProject,
   eventsPath,
   lockPath,
   listProjects,
@@ -251,6 +252,10 @@ export async function teamworkSessionPrune(
   }
 
   const scope = parseTeamworkSessionScope(opts.scope);
+  const cwd =
+    scope === "project" && !process.env.TRELLIS_TEAMWORK_PROJECT
+      ? process.cwd()
+      : undefined;
   const root = teamworkRoot();
   if (!fs.existsSync(root)) {
     console.log("(no Teamwork sessions)");
@@ -286,6 +291,12 @@ export async function teamworkSessionPrune(
     for (const name of entries) {
       if (name.startsWith(".")) continue; // skip .bucket marker
       if (keep.has(name)) continue;
+      if (
+        scope === "project" &&
+        cwd !== undefined &&
+        !isTeamworkSessionInProject(name, project, cwd)
+      )
+        continue;
       const chDir = sessionDir(name, project);
       try {
         if (!fs.statSync(chDir).isDirectory()) continue;

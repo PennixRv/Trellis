@@ -4,6 +4,7 @@ export {
   projectKey,
   currentProjectKey,
   currentProjectBuckets,
+  isTeamworkSessionInProject,
   projectDir,
   isSafeName,
   assertSafeName,

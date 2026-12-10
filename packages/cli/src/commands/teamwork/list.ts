@@ -19,6 +19,7 @@ import {
 import {
   sessionDir,
   currentProjectBuckets,
+  isTeamworkSessionInProject,
   listProjects,
   projectDir,
 } from "./store/paths.js";
@@ -59,6 +60,12 @@ export async function teamworkSessionList(
   opts: ListOptions = {},
 ): Promise<void> {
   const scope = parseTeamworkSessionScope(opts.scope);
+  const cwd =
+    scope !== "global" &&
+    !opts.allProjects &&
+    !process.env.TRELLIS_TEAMWORK_PROJECT
+      ? process.cwd()
+      : undefined;
   const projects =
     scope === "global"
       ? [GLOBAL_PROJECT_KEY]
@@ -84,6 +91,13 @@ export async function teamworkSessionList(
       continue;
     }
     for (const name of names) {
+      if (
+        scope !== "global" &&
+        !opts.allProjects &&
+        cwd !== undefined &&
+        !isTeamworkSessionInProject(name, project, cwd)
+      )
+        continue;
       const s = summarize(name, project);
       if (s) summaries.push(s);
     }

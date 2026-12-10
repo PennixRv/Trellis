@@ -20,14 +20,23 @@ const context = readMemContext({
 Teamwork honors an explicit `cwd` even when `scope` is omitted. Root and child
 directories can own different sessions with the same name. Existing paths use
 their physical identity, so relative paths, symlinks and a real `cd` agree.
+An explicit `cwd` defaults to project scope: a global homonym cannot satisfy
+that query. Use `scope: "global"` when global storage is intended.
 An explicit `projectKey` addresses the stored bucket directly; without `cwd`,
 `TRELLIS_TEAMWORK_PROJECT` remains the detached-worker override.
 
 Old Teamwork buckets stay in place. Resolution uses their creation directory
 to find the owner across aliases, and rejects multiple buckets for the same
 owner. Explicit directory queries never fall back to an unrelated project.
+When old creation metadata is missing, fallback is limited to the caller's
+current or lexical legacy bucket.
 Without an explicit directory or scope, a unique cross-project match remains
 readable. Use `scope: "global"` to select global storage.
+
+Directory-scoped listing and prune previews check each session's creation
+directory, including sessions stored together because of lossy bucket names.
+An intentionally pinned bucket override still selects that exact bucket;
+all-project listing and unscoped pruning retain their broader enumeration.
 
 Memory preserves project-and-descendant filtering. Context and extraction
 honor the same directory, platform and date filters as listing and search.
