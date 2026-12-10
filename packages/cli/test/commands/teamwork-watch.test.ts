@@ -77,4 +77,44 @@ describe("watchEvents", () => {
       await events.return(undefined);
     }
   });
+  it("reads complete EOF JSON once and then follows delimited appends", async () => {
+    const sessionId = "complete-eof";
+    await createTeamworkSession(sessionId, { by: "main" });
+    const file = eventsPath(sessionId);
+    fs.appendFileSync(
+      file,
+      JSON.stringify({ seq: 2, kind: "message", by: "worker", text: "EOF" }),
+    );
+    const abort = new AbortController();
+    const events = watchEvents(
+      sessionId,
+      {},
+      { fromStart: true, signal: abort.signal },
+    );
+    try {
+      expect((await events.next()).value).toMatchObject({ seq: 1 });
+      expect((await events.next()).value).toMatchObject({
+        seq: 2,
+        text: "EOF",
+      });
+      fs.appendFileSync(
+        file,
+        "\n" +
+          JSON.stringify({
+            seq: 3,
+            kind: "message",
+            by: "worker",
+            text: "next",
+          }) +
+          "\n",
+      );
+      expect((await events.next()).value).toMatchObject({
+        seq: 3,
+        text: "next",
+      });
+    } finally {
+      abort.abort();
+      await events.return(undefined);
+    }
+  });
 });

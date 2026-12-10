@@ -20,11 +20,12 @@ import {
 } from "@pennixrv/trellis-core/teamwork";
 
 import type { WorkerAdapter } from "../adapters/index.js";
-import { appendEvent } from "../store/events.js";
+import { appendEvent, readTeamworkEvents } from "../store/events.js";
 import { workerFile } from "../store/paths.js";
 import { watchEvents } from "../store/watch.js";
 import type { TurnTracker } from "./turns.js";
 import { buildTaskInput } from "../prompt.js";
+import { writeFileAtomic } from "../../../utils/atomic-write.js";
 
 type Child = ChildProcessByStdio<Writable, Readable, Readable>;
 
@@ -48,6 +49,20 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
   // respawn after kill → last forwarded seq (no replay).
   let cursor = readInboxCursor(sessionId, workerName);
   let contextSent = false;
+  const unresolved = (await readTeamworkEvents(sessionId)).find(
+    (event) =>
+      event.kind === "turn_started" &&
+      event.worker === workerName &&
+      event.inputSeq > cursor,
+  );
+  if (unresolved) {
+    await appendEvent(sessionId, {
+      kind: "error",
+      by: `supervisor:${workerName}`,
+      message: `inbox delivery outcome is unknown for input ${unresolved.inputSeq}; reconcile before replay`,
+    });
+    return;
+  }
 
   for await (const ev of watchEvents(
     sessionId,
@@ -104,30 +119,39 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
       if (signal.aborted) return;
     }
 
-    if (isInterrupt) {
-      const aborted = args.turnTracker?.abortCurrent();
-      if (aborted) {
+    let turn: ReturnType<TurnTracker["begin"]> | undefined;
+    try {
+      if (isInterrupt) {
+        const outcome = adapter.interrupt
+          ? await adapter.interrupt(ctx)
+          : args.turnTracker?.current()
+            ? "queued"
+            : "no-active-turn";
+        if (outcome === "failed" || outcome === "unsupported")
+          throw new Error(`provider interrupt ${outcome}`);
+        const finished =
+          outcome === "queued" ? undefined : args.turnTracker?.abortCurrent();
+        if (finished) {
+          await appendEvent(sessionId, {
+            kind: "turn_finished",
+            by: workerName,
+            worker: workerName,
+            inputSeq: finished.inputSeq,
+            turnId: finished.turnId,
+            outcome: outcome === "interrupted" ? "aborted" : "done",
+          });
+        }
         await appendEvent(sessionId, {
-          kind: "turn_finished",
+          kind: "interrupted",
           by: workerName,
           worker: workerName,
-          inputSeq: aborted.inputSeq,
-          turnId: aborted.turnId,
-          outcome: "aborted",
+          ...(finished?.turnId ? { turnId: finished.turnId } : {}),
+          reason: "user",
+          method: adapter.interrupt ? "provider" : "stdin",
+          outcome,
         });
       }
-      await appendEvent(sessionId, {
-        kind: "interrupted",
-        by: workerName,
-        worker: workerName,
-        ...(aborted?.turnId ? { turnId: aborted.turnId } : {}),
-        reason: "user",
-        method: "stdin",
-        outcome: aborted ? "interrupted" : "no-active-turn",
-      });
-    }
-    let turn = args.turnTracker?.begin(ev.seq);
-    try {
+      turn = args.turnTracker?.begin(ev.seq);
       if (turn) {
         await appendEvent(sessionId, {
           kind: "turn_started",
@@ -144,7 +168,11 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
             ? interruptText
             : text;
       if (adapter.deliverMessage)
-        await adapter.deliverMessage(input, ctx, isInterrupt);
+        await adapter.deliverMessage(
+          input,
+          ctx,
+          isInterrupt && !adapter.interrupt,
+        );
       else
         child.stdin.write(
           isInterrupt
@@ -153,7 +181,6 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
         );
       contextSent = true;
       cursor = ev.seq;
-      writeInboxCursor(sessionId, workerName, cursor);
     } catch (error) {
       await appendEvent(sessionId, {
         kind: "error",
@@ -161,7 +188,7 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
         message: `task delivery failed: ${error instanceof Error ? error.message : String(error)}`,
       }).catch(() => undefined);
       if (turn) {
-        args.turnTracker?.finish();
+        args.turnTracker?.abortCurrent();
         await appendEvent(sessionId, {
           kind: "turn_finished",
           by: workerName,
@@ -173,6 +200,16 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
         turn = undefined;
       }
       // stdin closed, worker exiting — bail out
+      return;
+    }
+    try {
+      writeInboxCursor(sessionId, workerName, cursor);
+    } catch (error) {
+      await appendEvent(sessionId, {
+        kind: "error",
+        by: `supervisor:${workerName}`,
+        message: `inbox cursor persistence failed after delivery; preserve the input for reconciliation: ${error instanceof Error ? error.message : String(error)}`,
+      });
       return;
     }
   }
@@ -203,15 +240,10 @@ function writeInboxCursor(
   workerName: string,
   seq: number,
 ): void {
-  try {
-    fs.writeFileSync(
-      workerFile(sessionId, workerName, "inbox-cursor"),
-      String(seq),
-      "utf-8",
-    );
-  } catch {
-    // ignore — cursor is best-effort; worst case we replay a message
-  }
+  writeFileAtomic(
+    workerFile(sessionId, workerName, "inbox-cursor"),
+    String(seq),
+  );
 }
 
 function sleep(ms: number): Promise<void> {

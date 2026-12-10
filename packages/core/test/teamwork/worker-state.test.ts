@@ -179,6 +179,22 @@ describe("reduceWorkerRegistry", () => {
     expect(reg.workers[0].activeTurnId).toBeUndefined();
   });
 
+  it.each(["queued", "unsupported", "failed"])(
+    "does not end the active turn for an %s interrupt outcome",
+    (outcome) => {
+      reset();
+      const reg = reduceWorkerRegistry([
+        ev("spawned", { as: "w" }),
+        ev("turn_started", { worker: "w", inputSeq: 1, turnId: "t1" }),
+        ev("interrupted", { worker: "w", method: "provider", outcome }),
+      ]);
+      expect(reg.workers[0]).toMatchObject({
+        activity: "mid-turn",
+        activeTurnId: "t1",
+      });
+    },
+  );
+
   it("derives pendingMessageCount from durable events only", () => {
     reset();
     // explicitOnly worker, two targeted messages, one broadcast.

@@ -180,13 +180,12 @@ export function assembleContext(
   }
 
   // Use Buffer.byteLength so multi-byte (CJK / emoji etc.) content isn't
-  // undercounted vs. its on-the-wire size. The user is paying tokens by
-  // bytes, not characters.
+  // undercounted. This measures UTF-8 bytes, not tokens or provider cost.
   const prompt = blocks.map(formatBlock).join("\n\n---\n\n");
   const totalBytes = Buffer.byteLength(prompt, "utf-8");
   if (totalBytes > WARN_TOTAL_BYTES) {
     process.stderr.write(
-      `[teamwork spawn] warning: context is ${Math.round(totalBytes / 1024)}KB across ${blocks.length} files — large system prompt may exceed model context\n`,
+      `[teamwork spawn] warning: context is ${totalBytes} UTF-8 bytes (> ${WARN_TOTAL_BYTES} warning threshold) across ${blocks.length} files — large system prompt may exceed model context\n`,
     );
   }
 
@@ -368,13 +367,13 @@ function readFileBlock(
   if (!stat.isFile()) return null;
   if (stat.size > MAX_PER_FILE_BYTES) {
     process.stderr.write(
-      `[teamwork spawn] --${source}: file too large (${Math.round(stat.size / 1024)}KB > ${MAX_PER_FILE_BYTES / 1024}KB cap), skipping: ${path.relative(cwd, absPath)}\n`,
+      `[teamwork spawn] --${source}: file too large (${stat.size} bytes > ${MAX_PER_FILE_BYTES} bytes cap), skipping: ${path.relative(cwd, absPath)}\n`,
     );
     return null;
   }
   if (stat.size > WARN_PER_FILE_BYTES) {
     process.stderr.write(
-      `[teamwork spawn] warning: large file (${Math.round(stat.size / 1024)}KB) included: ${path.relative(cwd, absPath)}\n`,
+      `[teamwork spawn] warning: large file (${stat.size} bytes) included: ${path.relative(cwd, absPath)}\n`,
     );
   }
   const content = fs.readFileSync(absPath, "utf-8");

@@ -9,16 +9,26 @@ export type WatchFilter = TeamworkEventFilter;
 
 interface ReadProgress {
   byteOffset: number;
+  lineStart: number;
   carry: string;
   decoder: StringDecoder;
+  more: boolean;
 }
 
 async function readNewEvents(
   filePath: string,
   state: ReadProgress,
 ): Promise<TeamworkEvent[]> {
+  if (!state.more && state.lineStart < state.byteOffset) {
+    // Re-read an unfinished EOF line: an appender may repair it in place.
+    state.byteOffset = state.lineStart;
+    state.carry = "";
+    state.decoder = new StringDecoder("utf8");
+  }
+  state.more = false;
   if (!fs.existsSync(filePath)) {
     state.byteOffset = 0;
+    state.lineStart = 0;
     state.carry = "";
     state.decoder = new StringDecoder("utf8");
     return [];
@@ -26,6 +36,7 @@ async function readNewEvents(
   const stat = await fs.promises.stat(filePath);
   if (stat.size < state.byteOffset) {
     state.byteOffset = 0;
+    state.lineStart = 0;
     state.carry = "";
     state.decoder = new StringDecoder("utf8");
   }
@@ -33,11 +44,14 @@ async function readNewEvents(
 
   const fh = await fs.promises.open(filePath, "r");
   try {
-    const length = stat.size - state.byteOffset;
+    const length = Math.min(64 * 1024, stat.size - state.byteOffset);
     const buf = Buffer.alloc(length);
-    await fh.read(buf, 0, length, state.byteOffset);
-    state.byteOffset = stat.size;
-    const text = state.carry + state.decoder.write(buf);
+    const { bytesRead } = await fh.read(buf, 0, length, state.byteOffset);
+    const newline = buf.subarray(0, bytesRead).lastIndexOf(0x0a);
+    if (newline >= 0) state.lineStart = state.byteOffset + newline + 1;
+    state.byteOffset += bytesRead;
+    state.more = bytesRead > 0 && state.byteOffset < stat.size;
+    const text = state.carry + state.decoder.write(buf.subarray(0, bytesRead));
     const lines = text.split("\n");
     state.carry = lines.pop() ?? "";
     const events: TeamworkEvent[] = [];
@@ -48,6 +62,15 @@ async function readNewEvents(
         events.push(JSON.parse(t) as TeamworkEvent);
       } catch {
         continue;
+      }
+    }
+    if (!state.more && state.carry.trim()) {
+      try {
+        events.push(JSON.parse(state.carry) as TeamworkEvent);
+        state.carry = "";
+        state.lineStart = state.byteOffset;
+      } catch {
+        // Retain an incomplete EOF record until more bytes arrive.
       }
     }
     return events;
@@ -85,8 +108,10 @@ export async function* watchEvents(
   }
   const state: ReadProgress = {
     byteOffset: initialOffset,
+    lineStart: initialOffset,
     carry: "",
     decoder: new StringDecoder("utf8"),
+    more: false,
   };
   const sinceSeq = opts.sinceSeq;
 
@@ -133,6 +158,8 @@ export async function* watchEvents(
         if (opts.signal?.aborted) return;
       }
 
+      if (state.more) continue;
+      if (opts.signal?.aborted) return;
       await new Promise<void>((resolve) => {
         resolveNext = resolve;
       });

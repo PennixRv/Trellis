@@ -319,71 +319,78 @@ describe("real provider transport contracts", () => {
     ).toBe(false);
   });
 
-  it("Codex awaits initialize/model pagination/thread and confirms turn interruption", async () => {
-    let interrupted = false;
-    const fixture = wire((frame, reply) => {
-      if (frame.method === "initialize") reply({});
-      if (frame.method === "model/list")
-        reply(
-          frame.params?.cursor
-            ? {
-                data: [
-                  {
-                    id: "chosen",
-                    supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-                  },
-                ],
-                nextCursor: null,
-              }
-            : { data: [], nextCursor: "next" },
-        );
-      if (frame.method === "thread/start")
-        reply({ thread: { id: "thread-1" } });
-      if (frame.method === "turn/start")
-        reply({ turn: { id: interrupted ? "turn-2" : "turn-1" } });
-      if (frame.method === "turn/interrupt") {
-        interrupted = true;
-        reply({});
-      }
-    });
-    const adapter = getAdapter("codex");
-    const ctx = adapter.createCtx();
-    const results: ParseResult[] = [];
-    const lines = createInterface({ input: fixture.child.stdout });
-    lines.on("line", (line) => results.push(adapter.parseLine(line, ctx)));
-    disposers.push(() => lines.close());
-    await adapter.handshake?.({
-      child: fixture.child,
-      ctx,
-      view: {
-        cwd: "/project",
-        systemPrompt: "role",
-        model: "chosen",
-        reasoningEffort: "high",
-      },
-    });
-    await adapter.deliverMessage?.("first", ctx, false);
-    const redirect = adapter.deliverMessage?.("replacement", ctx, true);
-    await until(() => interrupted);
-    expect(
-      fixture.frames.filter((frame) => frame.method === "turn/start"),
-    ).toHaveLength(1);
-    fixture.send({
-      jsonrpc: "2.0",
-      method: "turn/completed",
-      params: { turn: { id: "turn-1", status: "interrupted" } },
-    });
-    await redirect;
-    expect(
-      fixture.frames.filter((frame) => frame.method === "turn/start"),
-    ).toHaveLength(2);
-    expect(
-      fixture.frames.find((frame) => frame.method === "turn/interrupt")?.params,
-    ).toEqual({ threadId: "thread-1", turnId: "turn-1" });
-    expect(
-      results
-        .flatMap((result) => result.events)
-        .filter((event) => event.kind === "done"),
-    ).toEqual([]);
-  });
+  it.each(["interrupted", "completed"])(
+    "Codex classifies the actual %s terminal status after an interrupt request",
+    async (status) => {
+      let interrupted = false;
+      const fixture = wire((frame, reply) => {
+        if (frame.method === "initialize") reply({});
+        if (frame.method === "model/list")
+          reply(
+            frame.params?.cursor
+              ? {
+                  data: [
+                    {
+                      id: "chosen",
+                      supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+                    },
+                  ],
+                  nextCursor: null,
+                }
+              : { data: [], nextCursor: "next" },
+          );
+        if (frame.method === "thread/start")
+          reply({ thread: { id: "thread-1" } });
+        if (frame.method === "turn/start")
+          reply({ turn: { id: interrupted ? "turn-2" : "turn-1" } });
+        if (frame.method === "turn/interrupt") {
+          interrupted = true;
+          reply({});
+        }
+      });
+      const adapter = getAdapter("codex");
+      const ctx = adapter.createCtx();
+      const results: ParseResult[] = [];
+      const lines = createInterface({ input: fixture.child.stdout });
+      lines.on("line", (line) => results.push(adapter.parseLine(line, ctx)));
+      disposers.push(() => lines.close());
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: {
+          cwd: "/project",
+          systemPrompt: "role",
+          model: "chosen",
+          reasoningEffort: "high",
+        },
+      });
+      await adapter.deliverMessage?.("first", ctx, false);
+      const redirect = adapter.interrupt?.(ctx);
+      await until(() => interrupted);
+      expect(
+        fixture.frames.filter((frame) => frame.method === "turn/start"),
+      ).toHaveLength(1);
+      fixture.send({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: { turn: { id: "turn-1", status } },
+      });
+      expect(await redirect).toBe(
+        status === "interrupted" ? "interrupted" : "no-active-turn",
+      );
+      await adapter.deliverMessage?.("replacement", ctx, false);
+      expect(
+        fixture.frames.filter((frame) => frame.method === "turn/start"),
+      ).toHaveLength(2);
+      expect(
+        fixture.frames.find((frame) => frame.method === "turn/interrupt")
+          ?.params,
+      ).toEqual({ threadId: "thread-1", turnId: "turn-1" });
+      expect(
+        results
+          .flatMap((result) => result.events)
+          .filter((event) => event.kind === "done"),
+      ).toEqual([]);
+    },
+  );
 });

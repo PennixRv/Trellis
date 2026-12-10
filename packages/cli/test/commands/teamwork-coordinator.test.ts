@@ -2570,6 +2570,189 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(fs.existsSync(`${events}.saved`)).toBe(true);
   });
 
+  it.each([
+    ["queue", "assignment", "QUEUED", "state_transition", "FINAL_FAILED"],
+    [
+      "terminal observation",
+      "attempt",
+      undefined,
+      "terminal_observed",
+      "FINAL_FAILED",
+    ],
+    [
+      "teammate report",
+      "teammate",
+      "REPORT_SUBMITTED",
+      "state_transition",
+      "FINAL_FAILED",
+    ],
+    [
+      "attempt report",
+      "attempt",
+      "REPORT_SUBMITTED",
+      "state_transition",
+      "AWAITING_REVIEW",
+    ],
+    [
+      "report pending",
+      "assignment",
+      "REPORT_PENDING",
+      "state_transition",
+      "AWAITING_REVIEW",
+    ],
+    [
+      "validation",
+      "assignment",
+      "VALIDATING",
+      "state_transition",
+      "AWAITING_REVIEW",
+    ],
+    [
+      "pending review",
+      "assignment",
+      "AWAITING_REVIEW",
+      "state_transition",
+      "AWAITING_REVIEW",
+    ],
+    [
+      "lease release",
+      "attempt",
+      undefined,
+      "lease_released",
+      "AWAITING_REVIEW",
+    ],
+    ["settling", "batch", "SETTLING", "state_transition", "AWAITING_REVIEW"],
+    [
+      "terminal batch",
+      "batch",
+      "AWAITING_REVIEW",
+      "state_transition",
+      "AWAITING_REVIEW",
+    ],
+  ] as const)(
+    "recovers the durable %s boundary without redispatch or fabricated acceptance",
+    async (_label, entity, state, action, expected) => {
+      const raw = createPlan(env.taskRoot, ["work-a"]);
+      const plan = validateTeamworkPlan(raw, env.taskRoot);
+      const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
+        writeReport(env.taskRoot, context);
+        return undefined;
+      });
+      const input = {
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          dispatch,
+          async wait() {
+            return { kind: "report" as const, terminal: true as const };
+          },
+          async continue() {
+            throw new Error("recovery must not continue provider work");
+          },
+        },
+      };
+      await runTeamworkCoordinator(input);
+      const ref = resolveTeamworkSession({
+        sessionId: plan.sessionId,
+        cwd: env.projectDir,
+      });
+      const file = path.join(ref.dir, "events.jsonl");
+      const rows = fs.readFileSync(file, "utf8").trimEnd().split("\n");
+      const boundary = rows.findIndex((row) => {
+        const event = JSON.parse(row) as Record<string, unknown>;
+        return (
+          event.kind === "coordination" &&
+          event.entity === entity &&
+          event.action === action &&
+          event.state === state
+        );
+      });
+      expect(boundary).toBeGreaterThanOrEqual(0);
+      // Simulate process death immediately after this durable append, including complete EOF.
+      fs.writeFileSync(file, rows.slice(0, boundary + 1).join("\n"));
+      const recovered = await runTeamworkCoordinator(input);
+      const result =
+        recovered.status === "RECONCILIATION_REQUIRED"
+          ? await reconcileTeamworkBatch({
+              plan,
+              cwd: env.projectDir,
+              execute: true,
+              reason: "verified terminal recovery",
+            })
+          : recovered;
+      expect(result).toMatchObject({
+        assignments: [{ assignmentId: "work-a", status: expected }],
+      });
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      const projection = await readCoordinationState({
+        sessionId: plan.sessionId,
+        cwd: env.projectDir,
+      });
+      expect(projection.leases).toEqual([]);
+      expect(projection.issues).toEqual([]);
+    },
+  );
+
+  it("reconciles a queue interrupted before every planned assignment was persisted", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a", "work-b"]);
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
+      writeReport(env.taskRoot, context);
+      return undefined;
+    });
+    const input = {
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        dispatch,
+        async wait() {
+          return { kind: "report" as const, terminal: true as const };
+        },
+        async continue() {
+          throw new Error("unused");
+        },
+      },
+    };
+    await runTeamworkCoordinator(input);
+    const file = path.join(
+      resolveTeamworkSession({ sessionId: plan.sessionId, cwd: env.projectDir })
+        .dir,
+      "events.jsonl",
+    );
+    const rows = fs.readFileSync(file, "utf8").trimEnd().split("\n");
+    const boundary = rows.findIndex((row) => {
+      const event = JSON.parse(row) as Record<string, unknown>;
+      return event.entity === "assignment" && event.state === "QUEUED";
+    });
+    fs.writeFileSync(file, rows.slice(0, boundary + 1).join("\n") + "\n");
+    expect((await runTeamworkCoordinator(input)).status).toBe(
+      "RECONCILIATION_REQUIRED",
+    );
+    expect(
+      await reconcileTeamworkBatch({
+        plan,
+        cwd: env.projectDir,
+        execute: true,
+        reason: "queue initialization interrupted before dispatch",
+      }),
+    ).toMatchObject({
+      status: "SETTLED_WITH_FAILURE",
+      assignments: [
+        { assignmentId: "work-a", status: "FINAL_FAILED" },
+        { assignmentId: "work-b", status: "FINAL_FAILED" },
+      ],
+    });
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
   it("rejects a plan hash mismatch before writing coordinator state", async () => {
     const plan = createPlan(env.taskRoot, ["work-a"]);
     (plan as { plan_hash: string }).plan_hash = "0".repeat(64);

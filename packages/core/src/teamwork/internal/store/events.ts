@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 
+import { readJsonlTail } from "./jsonl-tail.js";
 import { withLock } from "./lock.js";
 import { recordSessionBinding } from "./session-relations.js";
 import { redactDiagnostic } from "./diagnostics.js";
@@ -486,7 +487,7 @@ export interface AppendablePartial {
 /**
  * Append a Teamwork Session event atomically under its lock.
  *
- * Internally truncates a torn JSONL tail (missing final newline), then
+ * Internally repairs a torn JSONL tail or delimits complete EOF JSON, then
  * reconciles the `.seq` sidecar with the JSONL tail. Sidecar repair
  * happens automatically on corruption, missing file, or sidecar drift
  * in either direction. A torn tail must never reset `seq` to 1 or glue
@@ -608,7 +609,6 @@ export async function readTeamworkEvents(
   pagination?: ReadTeamworkEventsPagination,
 ): Promise<TeamworkEvent[]> {
   const file = eventsPath(name, project);
-  const all = readAllEvents(file);
 
   if (
     !pagination ||
@@ -616,7 +616,7 @@ export async function readTeamworkEvents(
       pagination.beforeSeq === undefined &&
       pagination.limit === undefined)
   ) {
-    return all;
+    return readAllEvents(file);
   }
 
   const { afterSeq, beforeSeq, limit } = pagination;
@@ -629,20 +629,22 @@ export async function readTeamworkEvents(
     throw new Error("readTeamworkEvents: limit must be a non-negative integer");
   }
 
-  // Events are appended in monotonic seq order; keep that as the contract.
-  if (afterSeq !== undefined) {
-    const page = all.filter((ev) => ev.seq > afterSeq);
-    const cap = limit ?? DEFAULT_CURSOR_PAGE_SIZE;
-    return page.slice(0, cap);
+  const cap = limit ?? DEFAULT_CURSOR_PAGE_SIZE;
+  if (cap === 0 || !fs.existsSync(file)) return [];
+  const page: TeamworkEvent[] = [];
+  for await (const { text } of readJsonlTail(file)) {
+    let event: TeamworkEvent;
+    try {
+      event = JSON.parse(text) as TeamworkEvent;
+    } catch {
+      continue;
+    }
+    if (afterSeq !== undefined && event.seq <= afterSeq) break;
+    if (beforeSeq !== undefined && event.seq >= beforeSeq) continue;
+    page.push(event);
+    // afterSeq selects the oldest page after the cursor, not the newest one.
+    if (afterSeq === undefined && page.length >= cap) break;
+    if (afterSeq !== undefined && page.length > cap) page.shift();
   }
-
-  if (beforeSeq !== undefined) {
-    const page = all.filter((ev) => ev.seq < beforeSeq);
-    const cap = limit ?? DEFAULT_CURSOR_PAGE_SIZE;
-    // Newest page first internally; return ascending for stable consumers.
-    return page.slice(Math.max(0, page.length - cap));
-  }
-
-  // limit only: latest N events in ascending seq order.
-  return limit !== undefined ? all.slice(Math.max(0, all.length - limit)) : all;
+  return page.reverse();
 }

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { loadAgent } from "../../src/commands/teamwork/agent-loader.js";
 import { assembleContext } from "../../src/commands/teamwork/context-loader.js";
@@ -199,6 +199,34 @@ describe("assembleContext with trusted roots (#414 repro)", () => {
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("distinguishes the aggregate byte warning from the per-file hard cap", () => {
+    const warning = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    try {
+      fs.writeFileSync(path.join(cwd, "a.md"), "a".repeat(260000));
+      fs.writeFileSync(path.join(cwd, "b.md"), "中".repeat(90000));
+      fs.writeFileSync(path.join(cwd, "limit.md"), "x".repeat(1000000));
+      fs.writeFileSync(path.join(cwd, "over.md"), "x".repeat(1000001));
+      const total = assembleContext(cwd, ["a.md", "b.md"]);
+      expect(total.paths).toEqual(["a.md", "b.md"]);
+      expect(
+        warning.mock.calls.some(([text]) =>
+          String(text).includes("500000 warning threshold"),
+        ),
+      ).toBe(true);
+      const capped = assembleContext(cwd, ["limit.md", "over.md"]);
+      expect(capped.paths).toEqual(["limit.md"]);
+      expect(
+        warning.mock.calls.some(([text]) =>
+          String(text).includes("1000001 bytes > 1000000 bytes cap"),
+        ),
+      ).toBe(true);
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it.skipIf(isWin)(

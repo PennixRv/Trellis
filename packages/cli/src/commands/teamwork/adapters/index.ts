@@ -21,6 +21,8 @@ import type { Readable, Writable } from "node:stream";
 
 import { z } from "zod";
 
+import type { InterruptOutcome } from "@pennixrv/trellis-core/teamwork";
+
 import type { ReasoningEffort } from "../profiles.js";
 import { createAcpAdapter } from "./acp.js";
 
@@ -82,6 +84,8 @@ export interface WorkerAdapter<Ctx = AdapterCtx> {
   createCtx(): Ctx;
   /** SDK transports own stdout and expose their normalized event stream here. */
   output?(child: WorkerChild, ctx: Ctx): Readable;
+  /** Return an outcome only after the provider confirms the old turn terminal. */
+  interrupt?(ctx: Ctx): Promise<InterruptOutcome>;
   deliverMessage?(
     text: string,
     ctx: Ctx,
@@ -158,6 +162,7 @@ interface CodexRpcContext extends CodexCtx {
   turnEnd?: Promise<void>;
   finishTurn?: () => void;
   interrupting?: boolean;
+  terminalStatus?: string;
   startPending?: Promise<void>;
 }
 
@@ -224,6 +229,47 @@ const codexModelPage = z.object({
   ),
   nextCursor: z.string().nullable().optional(),
 });
+
+async function interruptCodexTurn(
+  ctx: CodexRpcContext,
+): Promise<InterruptOutcome> {
+  const child = ctx.child;
+  if (!child) throw new Error("Codex transport is not ready");
+  await ctx.startPending;
+  if (!ctx.turnId || !ctx.turnEnd) return "no-active-turn";
+  ctx.terminalStatus = undefined;
+  ctx.interrupting = true;
+  try {
+    await codexRequest(child, ctx, "turn/interrupt", {
+      threadId: ctx.threadId,
+      turnId: ctx.turnId,
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        ctx.turnEnd,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new Error("Codex interrupt did not reach a terminal turn"),
+              ),
+            30_000,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (ctx.terminalStatus === "interrupted") return "interrupted";
+    if (ctx.terminalStatus === "completed") return "no-active-turn";
+    throw new Error(
+      `Codex interrupt ended with status ${ctx.terminalStatus ?? "unknown"}`,
+    );
+  } finally {
+    ctx.interrupting = false;
+  }
+}
 
 const codexAdapter: WorkerAdapter<CodexRpcContext> = {
   provider: "codex",
@@ -314,6 +360,13 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
       /* The parser reports malformed input below. */
     }
     if (method === "turn/completed" || method === "turn/aborted") {
+      const terminal = JSON.parse(line) as {
+        params?: { turn?: { status?: string } };
+      };
+      ctx.terminalStatus =
+        method === "turn/aborted"
+          ? "interrupted"
+          : terminal.params?.turn?.status;
       ctx.finishTurn?.();
       ctx.finishTurn = undefined;
       ctx.turnId = undefined;
@@ -327,41 +380,12 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     }
     return suppress ? { ...result, events: [] } : result;
   },
+  interrupt: interruptCodexTurn,
   async deliverMessage(text, ctx, interrupt) {
     const child = ctx.child;
     if (!child) throw new Error("Codex transport is not ready");
     if (interrupt) {
-      await ctx.startPending;
-      if (ctx.turnId && ctx.turnEnd) {
-        ctx.interrupting = true;
-        try {
-          await codexRequest(child, ctx, "turn/interrupt", {
-            threadId: ctx.threadId,
-            turnId: ctx.turnId,
-          });
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            await Promise.race([
-              ctx.turnEnd,
-              new Promise<never>((_, reject) => {
-                timer = setTimeout(
-                  () =>
-                    reject(
-                      new Error(
-                        "Codex interrupt did not reach a terminal turn",
-                      ),
-                    ),
-                  30_000,
-                );
-              }),
-            ]);
-          } finally {
-            if (timer) clearTimeout(timer);
-          }
-        } finally {
-          ctx.interrupting = false;
-        }
-      }
+      await interruptCodexTurn(ctx);
     } else if (ctx.turnId)
       throw new Error("Codex prompt turn is already active");
     ctx.turnEnd = new Promise((resolve) => {

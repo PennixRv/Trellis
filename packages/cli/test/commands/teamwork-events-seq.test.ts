@@ -108,3 +108,63 @@ describe("CLI appendEvent seq allocation (#527)", () => {
     ]);
   });
 });
+
+describe("complete EOF commit semantics", () => {
+  let env: TmpEnv;
+  beforeEach(() => {
+    env = setup();
+    vi.spyOn(process, "cwd").mockReturnValue(env.projectDir);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    teardown(env);
+  });
+
+  it("preserves visible complete EOF JSON and never reuses its seq", async () => {
+    const tail = JSON.stringify({
+      seq: 3,
+      kind: "message",
+      by: "worker",
+      text: "完整",
+    });
+    const file = seedEvents("complete-eof", tail);
+    expect((await readTeamworkEvents("complete-eof")).at(-1)?.seq).toBe(3);
+    expect(await readLastSeq("complete-eof")).toBe(3);
+    const appended = await appendEvent("complete-eof", {
+      kind: "message",
+      by: "main",
+      text: "next",
+    });
+    expect(appended.seq).toBe(4);
+    expect(
+      (await readTeamworkEvents("complete-eof")).map((event) => event.seq),
+    ).toEqual([1, 2, 3, 4]);
+    expect(fs.readFileSync(file, "utf8")).toContain(`${tail}\n`);
+  });
+
+  it("retains an idempotent complete EOF event instead of appending it twice", async () => {
+    seedEvents(
+      "eof-replay",
+      JSON.stringify({
+        seq: 3,
+        kind: "message",
+        by: "main",
+        text: "saved",
+        idempotencyKey: "once",
+      }),
+    );
+    const replay = await appendEvent("eof-replay", {
+      kind: "message",
+      by: "main",
+      text: "saved",
+      idempotencyKey: "once",
+    });
+    expect(replay.seq).toBe(3);
+    expect(
+      (await appendEvent("eof-replay", { kind: "message", by: "main" })).seq,
+    ).toBe(4);
+    expect(
+      (await readTeamworkEvents("eof-replay")).map((event) => event.seq),
+    ).toEqual([1, 2, 3, 4]);
+  });
+});

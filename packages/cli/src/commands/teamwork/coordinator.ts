@@ -444,6 +444,51 @@ async function recoverExistingBatch(input: {
     projectKey,
     cwd: input.cwd,
   });
+  if (["RUNNING", "CANCEL_PENDING", "SETTLING"].includes(existing.state)) {
+    const assignments = projection.assignments.filter(
+      (entry) => entry.batchId === input.plan.batchId,
+    );
+    const status = assignments.some(
+      (entry) => entry.state === "AWAITING_REVIEW",
+    )
+      ? "AWAITING_REVIEW"
+      : assignments.every((entry) => entry.state === "ACCEPTED")
+        ? "ALL_ACCEPTED"
+        : "SETTLED_WITH_FAILURE";
+    let settled = false;
+    try {
+      terminalReceiptFromProjection(input.plan, {
+        ...projection,
+        batches: projection.batches.map((entry) =>
+          entry === existing ? { ...entry, state: status } : entry,
+        ),
+      });
+      settled = true;
+    } catch {
+      // Incomplete work and protected leases still require explicit recovery.
+    }
+    if (settled) {
+      const states = new Map<string, CoordinationState>([
+        [input.plan.batchId, existing.state],
+      ]);
+      const steps: CoordinationState[] =
+        existing.state === "SETTLING" ? [status] : ["SETTLING", status];
+      for (const state of steps) {
+        await appendTransition({
+          sessionId: input.plan.sessionId,
+          projectKey,
+          cwd: input.cwd,
+          by: input.by,
+          batchId: input.plan.batchId,
+          entity: "batch",
+          id: input.plan.batchId,
+          state,
+          states,
+        });
+      }
+      return recoverExistingBatch(input);
+    }
+  }
   if (
     existing.state === "AWAITING_REVIEW" ||
     existing.state === "ALL_ACCEPTED" ||
@@ -514,16 +559,6 @@ interface ActiveAssignment {
   context: TeammateDispatchContext;
 }
 
-function transitionState(
-  states: Map<string, CoordinationState>,
-  key: string,
-  next: CoordinationState,
-  entity: "batch" | "assignment" | "attempt" | "teammate",
-): void {
-  assertCoordinationTransition(entity, states.get(key), next);
-  states.set(key, next);
-}
-
 async function appendTransition(input: {
   sessionId: string;
   cwd?: string;
@@ -545,7 +580,11 @@ async function appendTransition(input: {
   planHash?: string;
   payload?: Record<string, unknown>;
 }): Promise<void> {
-  transitionState(input.states, input.id, input.state, input.entity);
+  assertCoordinationTransition(
+    input.entity,
+    input.states.get(input.id),
+    input.state,
+  );
   await recordCoordinationEvent({
     sessionId: input.sessionId,
     projectKey: input.projectKey,
@@ -568,6 +607,7 @@ async function appendTransition(input: {
     ...(input.payload ? { payload: input.payload } : {}),
     idempotencyKey: `${input.batchId}:${input.entity}:${input.id}:${input.state}:${input.transitionKey ?? "initial"}`,
   });
+  input.states.set(input.id, input.state);
 }
 
 async function appendAction(input: {
@@ -2113,10 +2153,48 @@ export async function reconcileTeamworkBatch(input: {
         transitionKey: "reconcile",
       });
   }
-  for (const assignment of projection.assignments.filter(
-    (entry) => entry.batchId === plan.batchId,
-  )) {
-    if (!["ACCEPTED", "FINAL_FAILED"].includes(assignment.state))
+  for (const planned of plan.assignments) {
+    const assignment = projection.assignments.find(
+      (entry) =>
+        entry.batchId === plan.batchId &&
+        entry.assignmentId === planned.assignmentId,
+    );
+    const states = new Map<string, CoordinationState>();
+    if (assignment) states.set(assignment.assignmentId, assignment.state);
+    const attempt = attempts.find(
+      (entry) => entry.attemptId === assignment?.attemptId,
+    );
+    const teammate = projection.teammates.find(
+      (entry) =>
+        entry.batchId === plan.batchId &&
+        entry.teammateId === attempt?.teammateId,
+    );
+    const submitted =
+      attempt?.state === "REPORT_SUBMITTED" &&
+      attempt.terminal === true &&
+      teammate?.state === "REPORT_SUBMITTED" &&
+      teammate.terminal === true;
+    const steps: CoordinationState[] = !assignment
+      ? ["QUEUED", "FINAL_FAILED"]
+      : ["ACCEPTED", "AWAITING_REVIEW", "FINAL_FAILED"].includes(
+            assignment.state,
+          )
+        ? []
+        : submitted &&
+            ["EXECUTING", "REPORT_PENDING", "VALIDATING"].includes(
+              assignment.state,
+            )
+          ? [
+              ...(assignment.state === "EXECUTING"
+                ? ["REPORT_PENDING" as const]
+                : []),
+              ...(assignment.state !== "VALIDATING"
+                ? ["VALIDATING" as const]
+                : []),
+              "AWAITING_REVIEW",
+            ]
+          : ["FINAL_FAILED"];
+    for (const state of steps)
       await appendTransition({
         sessionId: plan.sessionId,
         projectKey,
@@ -2124,13 +2202,13 @@ export async function reconcileTeamworkBatch(input: {
         by,
         batchId: plan.batchId,
         entity: "assignment",
-        id: assignment.assignmentId,
-        assignmentId: assignment.assignmentId,
-        attemptId: assignment.attemptId,
-        teammateId: assignment.teammateId,
-        retryCount: assignment.retryCount,
-        state: "FINAL_FAILED",
-        states: new Map([[assignment.assignmentId, assignment.state]]),
+        id: planned.assignmentId,
+        assignmentId: planned.assignmentId,
+        attemptId: assignment?.attemptId,
+        teammateId: assignment?.teammateId,
+        retryCount: assignment?.retryCount ?? 0,
+        state,
+        states,
         transitionKey: "reconcile",
         payload: { reason: input.reason },
       });
@@ -2151,9 +2229,20 @@ export async function reconcileTeamworkBatch(input: {
       reason: input.reason,
       idempotencyKey: `${plan.batchId}:reconciled-release:${lease.leaseId}`,
     });
-  const accepted = projection.assignments
-    .filter((entry) => entry.batchId === plan.batchId)
-    .every((entry) => entry.state === "ACCEPTED");
+  const settledProjection = await readCoordinationState({
+    sessionId: plan.sessionId,
+    projectKey,
+    cwd,
+  });
+  const settledAssignments = settledProjection.assignments.filter(
+    (entry) => entry.batchId === plan.batchId,
+  );
+  const accepted = settledAssignments.every(
+    (entry) => entry.state === "ACCEPTED",
+  );
+  const pendingReview = settledAssignments.some(
+    (entry) => entry.state === "AWAITING_REVIEW",
+  );
   const states = new Map<string, CoordinationState>([
     [plan.batchId, batch.state],
   ]);
@@ -2195,7 +2284,11 @@ export async function reconcileTeamworkBatch(input: {
     batchId: plan.batchId,
     entity: "batch",
     id: plan.batchId,
-    state: accepted ? "ALL_ACCEPTED" : "SETTLED_WITH_FAILURE",
+    state: pendingReview
+      ? "AWAITING_REVIEW"
+      : accepted
+        ? "ALL_ACCEPTED"
+        : "SETTLED_WITH_FAILURE",
     states,
     transitionKey: "reconcile",
   });

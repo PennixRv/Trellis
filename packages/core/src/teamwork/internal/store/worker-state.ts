@@ -202,7 +202,8 @@ export function reduceWorkerRegistry(
         break;
       }
       case "interrupted": {
-        // An interrupt aborts the active turn.
+        if (ev.outcome !== "interrupted" && ev.outcome !== "no-active-turn")
+          break;
         w.activity = "idle";
         delete w.activeTurnId;
         delete w.activeTurnStartedAt;

@@ -179,4 +179,47 @@ describe("appendEvent + .seq sidecar", () => {
     );
     expect(fs.statSync(file).size).toBeGreaterThan(4096);
   });
+  it("tails large EOF records and limited pages without full-file reads", async () => {
+    await createTeamworkSession({ sessionId: "large-tail", by: "main" });
+    const file = eventsPath("large-tail");
+    const rows = Array.from({ length: 12000 }, (_, i) =>
+      JSON.stringify({
+        seq: i + 1,
+        kind: "message",
+        by: "main",
+        text: "x".repeat(80),
+      }),
+    );
+    rows.push(
+      JSON.stringify({
+        seq: 12001,
+        kind: "message",
+        by: "worker",
+        text: "中".repeat(70000),
+      }),
+    );
+    fs.writeFileSync(file, rows.join("\n"));
+    const syncRead = vi.spyOn(fs, "readFileSync");
+    const asyncRead = vi.spyOn(fsp, "readFile");
+    await sendMessage({ sessionId: "large-tail", by: "main", text: "next" });
+    const latest = await readTeamworkEvents({
+      sessionId: "large-tail",
+      limit: 2,
+    });
+    expect(latest.map((e) => e.seq)).toEqual([12001, 12002]);
+    expect(latest[0]?.text).toBe("中".repeat(70000));
+    expect(
+      await readTeamworkEvents({
+        sessionId: "large-tail",
+        afterSeq: 11998,
+        limit: 2,
+      }),
+    ).toMatchObject([{ seq: 11999 }, { seq: 12000 }]);
+    expect(syncRead.mock.calls.filter(([target]) => target === file)).toEqual(
+      [],
+    );
+    expect(asyncRead.mock.calls.filter(([target]) => target === file)).toEqual(
+      [],
+    );
+  });
 });

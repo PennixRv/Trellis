@@ -1,3 +1,5 @@
+import type { InterruptOutcome } from "@pennixrv/trellis-core/teamwork";
+
 import { PassThrough, Readable, Writable } from "node:stream";
 
 import {
@@ -23,6 +25,7 @@ export interface AcpContext {
   instructionsSent: boolean;
   agentInfo?: { name: string; version: string };
   turn?: Promise<void>;
+  stopReason?: string;
   text: string;
   generation: number;
   ready: boolean;
@@ -106,6 +109,7 @@ function prompt(ctx: AcpContext, text: string): void {
       ],
     })
     .then((response) => {
+      ctx.stopReason = response.stopReason;
       if (generation !== ctx.generation) return;
       if (response.stopReason === "end_turn") {
         ctx.instructionsSent = true;
@@ -149,12 +153,13 @@ function prompt(ctx: AcpContext, text: string): void {
     });
 }
 
-async function interrupt(ctx: AcpContext, text: string): Promise<void> {
+async function interrupt(ctx: AcpContext): Promise<InterruptOutcome> {
   const connection = requireConnection(ctx);
   const active = ctx.turn;
   if (active) {
     // Only the terminal prompt response confirms cancellation; the notification itself does not.
     ++ctx.generation;
+    ctx.stopReason = undefined;
     await connection.agent.notify("session/cancel", {
       sessionId: ctx.sessionId as string,
     });
@@ -178,7 +183,11 @@ async function interrupt(ctx: AcpContext, text: string): Promise<void> {
       if (timer) clearTimeout(timer);
     }
   }
-  prompt(ctx, text);
+  if (!active || ctx.stopReason === "end_turn") return "no-active-turn";
+  if (ctx.stopReason === "cancelled") return "interrupted";
+  throw new Error(
+    `ACP interrupt ended with status ${ctx.stopReason ?? "unknown"}`,
+  );
 }
 
 export function createAcpAdapter(
@@ -325,10 +334,10 @@ export function createAcpAdapter(
     parseLine(line): ParseResult {
       return JSON.parse(line) as ParseResult;
     },
+    interrupt,
     async deliverMessage(text, ctx, isInterrupt): Promise<void> {
-      if (isInterrupt) {
-        await interrupt(ctx, text);
-      } else prompt(ctx, text);
+      if (isInterrupt) await interrupt(ctx);
+      prompt(ctx, text);
     },
     encodeUserMessage(): string {
       throw new Error("ACP uses the SDK message transport");
