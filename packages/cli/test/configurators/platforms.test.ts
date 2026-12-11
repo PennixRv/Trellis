@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -427,10 +428,30 @@ describe("configurePlatform", () => {
     const content = fs.readFileSync(hooksPath, "utf-8");
     const expectedPythonCmd =
       process.platform === "win32" ? "python" : "python3";
-    expect(content).toContain(
-      `"command": "${expectedPythonCmd} -X utf8 .codex/hooks/inject-workflow-state.py"`,
-    );
+    const hooks = JSON.parse(content).hooks;
+    expect(hooks.UserPromptSubmit[1].hooks[0].command)
+      .toMatch(new RegExp(`^${expectedPythonCmd} -I -X utf8 -c ".+" \\.codex/hooks/inject-workflow-state\\.py$`));
     expect(content).not.toContain("{{PYTHON_CMD}}");
+  });
+
+  it("launches the registered Codex hook from a nested Git worktree directory", async () => {
+    await configurePlatform("codex", tmpDir);
+    const child = path.join(tmpDir, "package with space");
+    fs.mkdirSync(child);
+    fs.writeFileSync(path.join(tmpDir, ".git"), "gitdir: unused-by-the-hook\n");
+    fs.writeFileSync(
+      path.join(tmpDir, ".codex", "hooks", "inject-workflow-state.py"),
+      "import os, sys\nprint(os.getcwd())\nprint(sys.stdin.read())\n",
+    );
+    const config = JSON.parse(readConfiguredFile(tmpDir, ".codex/hooks.json"));
+    const command = config.hooks.UserPromptSubmit[1].hooks[0].command;
+    const result = spawnSync(command, {
+      cwd: child, input: "native hook stdin", encoding: "utf8", shell: true,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trimEnd().split(/\r?\n/)).toEqual([
+      fs.realpathSync(child), "native hook stdin",
+    ]);
   });
 
   it("configurePlatform('kiro') creates .kiro/skills directory", async () => {
@@ -1475,9 +1496,16 @@ describe("configurePlatform", () => {
   it("collectPlatformTemplates('codex') resolves placeholders in hooks.json", () => {
     const templates = collectPlatformTemplates("codex");
     expect(templates).toBeInstanceOf(Map);
-    expect(templates?.get(".codex/hooks.json")).toBe(
-      resolvePlaceholders(getCodexHooksConfig()),
-    );
+    const actual = JSON.parse(templates!.get(".codex/hooks.json")!);
+    const expected = JSON.parse(resolvePlaceholders(getCodexHooksConfig()));
+    const hooks = Object.values(actual.hooks).flat() as { hooks: { command: string }[] }[];
+    for (const { hooks: handlers } of hooks) {
+      for (const handler of handlers) {
+        expect(handler.command).toContain(" -I -X utf8 -c ");
+        handler.command = handler.command.replace(/ -I -X utf8 -c "[^"]+" /, " -X utf8 ");
+      }
+    }
+    expect(actual).toEqual(expected);
   });
 
   it("codex hooks.json template keeps PYTHON_CMD placeholder", () => {

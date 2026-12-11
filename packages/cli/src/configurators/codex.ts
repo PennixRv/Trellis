@@ -21,6 +21,19 @@ import {
   writeTemplateMap,
 } from "./shared.js";
 
+// Codex launches commands from the session cwd, not from the hook's config
+// directory. Resolve the Git boundary without depending on the host shell.
+const hookLauncher = [
+  "from pathlib import Path",
+  "import runpy, sys",
+  "cwd = Path.cwd()",
+  "root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd)",
+  "script = root / sys.argv[1]",
+  "sys.argv = sys.argv[1:]",
+  "sys.path.insert(0, str(script.parent))",
+  "runpy.run_path(str(script), run_name='__main__')",
+].join("; ");
+
 /**
  * The Codex file set — written at init and diffed by `trellis update`.
  * - .agents/skills/ — shared skills from common source, rendered with the
@@ -53,7 +66,13 @@ export function collectCodexTemplates(): Map<string, string> {
   for (const [k, v] of collectSharedHooks(".codex/hooks", "codex")) {
     files.set(k, v);
   }
-  files.set(".codex/hooks.json", resolvePlaceholders(getHooksConfig()));
+  files.set(
+    ".codex/hooks.json",
+    resolvePlaceholders(getHooksConfig()).replaceAll(
+      " -X utf8 .codex/hooks/",
+      ` -I -X utf8 -c \\"${hookLauncher}\\" .codex/hooks/`,
+    ),
+  );
   const config = getConfigTemplate();
   files.set(`.codex/${config.targetPath}`, config.content);
 

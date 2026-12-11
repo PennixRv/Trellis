@@ -1276,6 +1276,8 @@ The same rule applies to every other hook that's positioned as "repeated reminde
 
 The hook uses `find_trellis_root()` to walk up from CWD until it finds `.trellis/`, so it works when the terminal is in a subdirectory (monorepo package, etc.) or when sub-agent spawn inherits a drifted CWD.
 
+Codex's generated registration uses a Python launcher to resolve the hook relative to the nearest Git worktree root without changing the event's working directory. It does not search past another Git boundary. A non-Git root retains the existing root-directory invocation. Updating the registration changes the native hook identity; verify or reapprove the changed Hooks using Codex's native trust flow.
+
 ZCode hook commands must also make the script path itself CWD-robust. Use the ZCode project-root placeholder in `.zcode/config.json`, for example `{{PYTHON_CMD}} "${ZCODE_PROJECT_DIR}/.zcode/hooks/inject-workflow-state.py"`, rather than `{{PYTHON_CMD}} .zcode/hooks/inject-workflow-state.py`. The Python hook's `find_trellis_root()` only runs after Python opens the script; a cwd-relative command can fail before the hook starts if ZCode launches from a nested directory such as `.github/docs/...`.
 
 ### 生命周期、阶段与目录各司其职
