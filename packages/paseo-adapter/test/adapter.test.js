@@ -202,9 +202,11 @@ test('verified closed nonarchived snapshots distinguish empty state from hidden 
   assert.deepEqual(await backgroundInventory(ref, client),
     { items: [], evidence: 'closed_nonarchived_snapshot_v0.19.1' });
   assert.equal(calls, 0);
-  version = '0.20.3';
-  assert.deepEqual(await backgroundInventory(ref, client),
-    { items: [], evidence: 'closed_nonarchived_snapshot_v0.20.3' });
+  for (const verifiedVersion of ['0.20.3', '0.21.1']) {
+    version = verifiedVersion;
+    assert.deepEqual(await backgroundInventory(ref, client),
+      { items: [], evidence: `closed_nonarchived_snapshot_v${version}` });
+  }
   assert.equal(calls, 0);
   for (const change of [
     { status: 'idle' }, { activeTurn: { turnId: 'active' } },
@@ -215,7 +217,7 @@ test('verified closed nonarchived snapshots distinguish empty state from hidden 
     await assert.rejects(backgroundInventory(ref, client), /native inventory unavailable/);
   }
   current = { status: 'closed', archivedAt: null };
-  version = '0.19.2';
+  version = '0.21.2';
   await assert.rejects(backgroundInventory(ref, client), /native inventory unavailable/);
   version = '0.19.1'; features = {};
   await assert.rejects(backgroundInventory(ref, client), /native inventory unavailable/);

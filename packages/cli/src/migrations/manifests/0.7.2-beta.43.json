@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.43",
+  "description": "Restore delegation archive and reuse on Paseo 0.21.1",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Recognize verified closed-agent background inventory semantics on Paseo 0.21.1.",
+  "migrations": [],
+  "notes": "No project template changes."
+}

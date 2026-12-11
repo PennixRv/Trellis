@@ -76,9 +76,9 @@ export function validate(request) {
 }
 export async function backgroundInventory(ref, client) {
   const snapshot = ref.current(), info = client.getLastServerInfoMessage?.();
-  // Verified on 0.19.1 and 0.20.3: close clears the provider's inventory.
+  // On these verified releases, close clears the provider's inventory.
   // A nonarchived snapshot still includes every daemon-owned item's summary.
-  if (['0.19.1', '0.20.3'].includes(info?.version) && info.features?.agentBackgroundWork === true
+  if (['0.19.1', '0.20.3', '0.21.1'].includes(info?.version) && info.features?.agentBackgroundWork === true
       && snapshot?.status === 'closed' && !snapshot.activeTurn && snapshot.archivedAt === null
       && snapshot.backgroundWork === undefined) {
     return { items: [], evidence: `closed_nonarchived_snapshot_v${info.version}` };

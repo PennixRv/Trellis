@@ -14,7 +14,7 @@ cost is confined to this optional package and Lifecycle's explicit script allowl
 The packaged SDK is pinned for reproducible installation; daemon admission uses
 the public server-info identity, operation methods and actual response contracts,
 without a general daemon version allowlist. The closed-snapshot background rule
-below is limited to the verified 0.19.1 and 0.20.3 semantics. Missing identity or required methods, other
+below is limited to the verified 0.19.1, 0.20.3 and 0.21.1 semantics. Missing identity or required methods, other
 providers and remote transports are refused. Capability output distinguishes
 `sdk_version` from the informational `daemon_version`.
 Bottom-level approval/context settings use native defaults.
@@ -62,10 +62,12 @@ boundary. There is no historical-agent count limit; incomplete pages, cursor
 cycles and excessive responses fail explicitly. Native controller consumers use
 paging for writer checks and exact IDs or scoped paging for recovery.
 
-For official 0.19.1 and 0.20.3, a fresh closed, nonarchived snapshot without a background
+For official 0.19.1, 0.20.3 and 0.21.1, a fresh closed, nonarchived snapshot without a background
 summary means the provider inventory has been removed and no daemon-owned work
 remains. A registered daemon service still produces a nonzero summary after
 runtime close. The adapter reports this specific snapshot evidence separately
 from the list API; it does not turn a failed list request into an empty result.
 Archived snapshots, active turns and unverified version semantics do not use
 this rule. Queue inventory remains a complete native query after runtime-only close.
+Before adding a daemon release to this rule, verify both the closed empty
+inventory and the still-visible daemon-owned work against that release.
