@@ -491,9 +491,14 @@ def main() -> int:
         print(breadcrumb)
         return 0
 
+    # Copilot CLI's camelCase event consumes top-level additionalContext.
+    if platform == "copilot":
+        print(json.dumps({"additionalContext": breadcrumb}))
+        return 0
+
     # Gemini CLI 0.40.x rejects "UserPromptSubmit" — its per-turn event is
     # named "BeforeAgent". Other platforms (Claude/Cursor/Qoder/CodeBuddy/
-    # Droid/Codex/Copilot) accept the original Claude-style name.
+    # Droid/Codex) accept the original Claude-style name.
     hook_event_name = (
         "BeforeAgent" if platform == "gemini" else "UserPromptSubmit"
     )

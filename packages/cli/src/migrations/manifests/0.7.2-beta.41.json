@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.41",
+  "description": "Native Copilot per-turn Hook output",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Emit top-level additionalContext for Copilot CLI so it forwards the Trellis breadcrumb to the active turn.",
+  "migrations": [],
+  "notes": "Use this release cohort for the delegation capsule, Teamwork cleanup and the verified Codex and Copilot Hook behavior."
+}

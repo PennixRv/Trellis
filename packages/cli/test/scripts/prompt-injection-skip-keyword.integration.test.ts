@@ -67,6 +67,7 @@ function runHook(
   tmp: string,
   script: string,
   prompt: string,
+  platformEnv: Record<string, string> = { CLAUDE_PROJECT_DIR: tmp },
 ): { stdout: string; stderr: string; status: number | null } {
   const r = spawnSync("python3", [path.join(SHARED_HOOKS, script)], {
     cwd: tmp,
@@ -77,7 +78,7 @@ function runHook(
       session_id: "test-session",
       prompt,
     }),
-    env: { ...process.env, CLAUDE_PROJECT_DIR: tmp },
+    env: { ...process.env, ...platformEnv },
   });
   return { stdout: r.stdout, stderr: r.stderr, status: r.status };
 }
@@ -158,6 +159,16 @@ describeFn("no-trellis skip keyword (issue #427)", () => {
   });
 
   describe("inject-workflow-state.py: default keyword", () => {
+    it("uses Copilot's native top-level additionalContext for the per-turn breadcrumb", () => {
+      const result = runHook(tmp, "inject-workflow-state.py", "normal turn", {
+        COPILOT_PROJECT_DIR: tmp,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({
+        additionalContext: expect.stringContaining("No active task."),
+      });
+    });
+
     it("emits empty stdout when the prompt contains 'no-trellis' as a standalone word", () => {
       const { stdout, status } = runHook(
         tmp,
