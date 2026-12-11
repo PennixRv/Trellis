@@ -202,6 +202,10 @@ test('verified closed nonarchived snapshots distinguish empty state from hidden 
   assert.deepEqual(await backgroundInventory(ref, client),
     { items: [], evidence: 'closed_nonarchived_snapshot_v0.19.1' });
   assert.equal(calls, 0);
+  version = '0.20.3';
+  assert.deepEqual(await backgroundInventory(ref, client),
+    { items: [], evidence: 'closed_nonarchived_snapshot_v0.20.3' });
+  assert.equal(calls, 0);
   for (const change of [
     { status: 'idle' }, { activeTurn: { turnId: 'active' } },
     { archivedAt: 'archived' }, { archivedAt: undefined },

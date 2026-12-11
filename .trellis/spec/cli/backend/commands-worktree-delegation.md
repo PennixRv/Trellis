@@ -144,5 +144,5 @@ Paseo with actual providers in two initialized submodules.
 Runtime-only closure uses the public MCP `kill_agent` on the verified native
 endpoint, not UI archive. The latter hides inventories in official 0.19.1.
 Nonarchived closed snapshots retain daemon-work summaries; the verified empty
-summary semantics are version-specific and must never become a generic error
+summary semantics apply to 0.19.1 and 0.20.3, not as a generic error
 fallback. Historical archived records without sufficient evidence stay blocked.

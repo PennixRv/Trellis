@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.40",
+  "description": "Paseo 0.20.3 closed-agent inventory compatibility",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Recognize the verified empty closed-agent background inventory on Paseo 0.20.3 so a closed, accepted delegation can be archived.",
+  "migrations": [],
+  "notes": "Use this release instead of beta.39 for Paseo 0.20.3 closure and archive."
+}

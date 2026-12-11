@@ -76,12 +76,12 @@ export function validate(request) {
 }
 export async function backgroundInventory(ref, client) {
   const snapshot = ref.current(), info = client.getLastServerInfoMessage?.();
-  // Verified 0.19.1 removes provider inventory on runtime close. A nonarchived
-  // stored snapshot still includes every daemon-owned item's summary.
-  if (info?.version === '0.19.1' && info.features?.agentBackgroundWork === true
+  // Verified on 0.19.1 and 0.20.3: close clears the provider's inventory.
+  // A nonarchived snapshot still includes every daemon-owned item's summary.
+  if (['0.19.1', '0.20.3'].includes(info?.version) && info.features?.agentBackgroundWork === true
       && snapshot?.status === 'closed' && !snapshot.activeTurn && snapshot.archivedAt === null
       && snapshot.backgroundWork === undefined) {
-    return { items: [], evidence: 'closed_nonarchived_snapshot_v0.19.1' };
+    return { items: [], evidence: `closed_nonarchived_snapshot_v${info.version}` };
   }
   const items = await client.listAgentBackgroundWork(ref.id);
   if (!Array.isArray(items)) refuse('invalid_response');
