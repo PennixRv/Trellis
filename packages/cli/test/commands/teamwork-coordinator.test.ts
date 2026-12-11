@@ -581,6 +581,61 @@ describe("TeamworkSession teammate coordinator", () => {
           reports: [{ disposition: "pending" }],
         },
       });
+      const oldExitCode = process.exitCode;
+      try {
+        recordForegroundWait(env.projectDir, plan, {
+          planPath: file,
+          taskRoot: env.taskRoot,
+        });
+        writeBatchReservation(bucket, {
+          schemaVersion: 1,
+          sessionId: plan.sessionId,
+          batchId: plan.batchId,
+          planHash: plan.planHash,
+          capacity: 1,
+          ownerPid: process.pid,
+        });
+        const reservation = batchReservationPath(
+          bucket,
+          plan.sessionId,
+          plan.batchId,
+        );
+        await teamworkReconcile(file, { task: env.taskRoot, wait: "1" });
+        expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toMatchObject({
+          outcome: "reconciliation_required",
+          receipt: { status: "AWAITING_REVIEW" },
+        });
+        expect(process.exitCode).toBe(1);
+        expect(fs.existsSync(reservation)).toBe(true);
+        await expect(
+          teamworkReconcile(file, {
+            task: env.taskRoot,
+            execute: true,
+            reason: "live coordinator must not lose its reservation",
+          }),
+        ).rejects.toThrow(/still alive/);
+        fs.unlinkSync(reservation);
+        process.exitCode = 0;
+        await teamworkBatch(file, { task: env.taskRoot, json: true });
+        expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toMatchObject({
+          outcome: "reconciliation_required",
+          blockers: [expect.stringContaining("Foreground wait")],
+        });
+        expect(process.exitCode).toBe(1);
+        expect(
+          fs.existsSync(foregroundWaitFile(env.projectDir, plan) ?? ""),
+        ).toBe(true);
+        await teamworkReconcile(file, {
+          task: env.taskRoot,
+          execute: true,
+          reason: "remove orphan wait for settled batch",
+        });
+        expect(
+          fs.existsSync(foregroundWaitFile(env.projectDir, plan) ?? ""),
+        ).toBe(false);
+      } finally {
+        process.exitCode = oldExitCode;
+      }
       expect(dispatch).toHaveBeenCalledTimes(1);
     } finally {
       finish();

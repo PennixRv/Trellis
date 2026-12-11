@@ -155,6 +155,10 @@ export function getAllScripts(): Map<string, string> {
     readTemplate("scripts/common/worktree_delegation_messages.py"),
   );
   scripts.set(
+    "common/worktree_delegation_capsule.py",
+    readTemplate("scripts/common/worktree_delegation_capsule.py"),
+  );
+  scripts.set(
     "common/worktree_delegation_transport.py",
     readTemplate("scripts/common/worktree_delegation_transport.py"),
   );

@@ -49,7 +49,7 @@ export function validate(request) {
     queue: ['agent_id', 'cwd'], withdraw: ['agent_id', 'cwd', 'client_message_id'],
     timeline: ['agent_id', 'cwd', 'cursor', 'direction', 'limit'],
     background: ['agent_id', 'cwd'], 'stop-background': ['agent_id', 'cwd', 'item_id', 'stop_token'],
-    'archive-agent': ['agent_id', 'cwd'], 'close-agent': ['agent_id', 'cwd'],
+    'archive-agent': ['agent_id', 'cwd', 'workspace_id', 'labels'], 'close-agent': ['agent_id', 'cwd'],
     'reuse-agent': ['agent_id', 'cwd', 'workspace_id', 'previous_attempt_id', 'model', 'effort', 'labels'],
   };
   keys(request.payload ?? {}, fields[request.operation]);
@@ -112,7 +112,7 @@ export async function perform(request, api, client, identity, tools = {}) {
     timeline: [[api.agents, 'ref'], [client, 'fetchAgentTimeline']],
     background: [[api.agents, 'ref'], [client, 'listAgentBackgroundWork']],
     'stop-background': [[api.agents, 'ref'], [client, 'stopAgentBackgroundWork'], [client, 'listAgentBackgroundWork']],
-    'archive-agent': [[api.agents, 'ref'], [client, 'archiveAgent']],
+    'archive-agent': [[api.agents, 'ref'], [api.agents, 'list'], [client, 'archiveAgent']],
     'close-agent': [[api.agents, 'ref'], [tools, 'close']],
     'reuse-agent': [[api.agents, 'ref'], [client, 'listAgentQueue'], [client, 'listAgentBackgroundWork'], [client, 'updateAgent'], [client, 'refreshAgent']],
   };
@@ -231,6 +231,35 @@ export async function perform(request, api, client, identity, tools = {}) {
   }
   if (op === 'archive-agent') {
     const ref = await agent();
+    const current = ref.current();
+    if (p.workspace_id && p.workspace_id !== current.workspaceId) refuse('identity_mismatch');
+    if (p.labels && ['trellis.control', 'trellis.child', 'trellis.attempt']
+      .some(key => !p.labels[key] || current.labels?.[key] !== p.labels[key])) refuse('identity_mismatch');
+    if (current.archivedAt) return { identity, agent: projectAgent(current), writer_stop_proven: false };
+    if (current.status !== 'closed' || current.activeTurn || current.backgroundWork?.length)
+      refuse('identity_mismatch');
+    if (typeof client.listAgentQueue !== 'function' || typeof client.listAgentBackgroundWork !== 'function') refuse('unsupported');
+    const [queued, background] = await Promise.all([
+      client.listAgentQueue(ref.id), backgroundInventory(ref, client),
+    ]);
+    if (typeof queued?.held !== 'boolean' || queued.items?.length !== 0
+        || background.items.length !== 0) refuse('invalid_response');
+    // Paseo's native archive cascades to its own children. A delegated row
+    // authorizes only this Agent, not any children created outside Trellis.
+    let cursor;
+    const seen = new Set();
+    do {
+      const page = await api.agents.list({ cursor, limit: 100, includeArchived: false, includeBackground: true });
+      if (!Array.isArray(page.entries) || !page.pageInfo || !('nextCursor' in page.pageInfo)) refuse('invalid_response');
+      if (page.entries.some(({ agent, ...entry }) => (agent ?? entry).labels?.['paseo.parent-agent-id'] === ref.id))
+        refuse('identity_mismatch');
+      cursor = page.pageInfo.nextCursor;
+      if (cursor != null && (typeof cursor !== 'string' || !cursor || seen.has(cursor))) refuse('invalid_response');
+      if (cursor != null) seen.add(cursor);
+    } while (cursor != null);
+    await ref.refresh();
+    if (ref.current()?.status !== 'closed' || ref.current()?.activeTurn
+        || ref.current()?.labels?.['trellis.attempt'] !== request.attempt_id) refuse('identity_mismatch');
     await client.archiveAgent(ref.id);
     await ref.refresh();
     return { identity, agent: projectAgent(ref.current()), writer_stop_proven: false };

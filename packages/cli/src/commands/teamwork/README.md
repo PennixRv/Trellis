@@ -19,6 +19,11 @@ history. They are distinct from verification of the report available now:
 - Observation may still return `outcome: "settled"` when content verification
   fails: the original coordinator has settled, but the requested evidence
   has not been recovered.
+- A matching receipt does not settle a retained capacity reservation or
+  foreground wait. Batch readback and observation return
+  `outcome: "reconciliation_required"` with the receipt and exit nonzero.
+  Continue a live coordinator or use native reconcile for an interrupted one;
+  these read paths do not release capacity or dispatch work.
 - Schema-1 reports remain readable as `validation: "legacy"`. They do not
   acquire a synthetic schema-2 answer; their recorded review remains history.
 

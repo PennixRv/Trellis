@@ -17,6 +17,7 @@ import { assertFrozenCoordination } from "./coordination.js";
 import {
   recordForegroundWait,
   clearForegroundWait,
+  hasForegroundWait,
 } from "./foreground-wait.js";
 import type { TeamworkResult } from "./result.js";
 
@@ -68,6 +69,28 @@ export async function teamworkBatch(
   );
   const settled = await readSettledTeamworkReceipt(candidate, cwd);
   if (settled && !options.preflight) {
+    const ref = await resolveTeamworkBatchSession({
+      sessionId: candidate.sessionId,
+      batchId: candidate.batchId,
+      planHash: candidate.planHash,
+      cwd,
+    });
+    const cleanup = pendingBatchCleanup(
+      cwd,
+      projectDir(ref.project),
+      candidate,
+    );
+    if (cleanup.length > 0) {
+      process.exitCode = 1;
+      console.log(
+        JSON.stringify({
+          outcome: "reconciliation_required",
+          receipt: settled,
+          blockers: cleanup,
+        }),
+      );
+      return;
+    }
     const result = options.json
       ? await buildBatchResult(candidate, settled, taskRoot, cwd)
       : undefined;
@@ -359,6 +382,27 @@ export async function teamworkReconcile(
   }
 }
 
+function pendingBatchCleanup(
+  cwd: string,
+  bucket: string,
+  plan: TeamworkPlan,
+): string[] {
+  const blockers: string[] = [];
+  if (
+    fs.existsSync(batchReservationPath(bucket, plan.sessionId, plan.batchId))
+  ) {
+    blockers.push(
+      "Capacity reservation remains; continue the original coordinator or use native reconcile",
+    );
+  }
+  if (hasForegroundWait(cwd, plan)) {
+    blockers.push(
+      "Foreground wait remains; continue the original coordinator or use native reconcile",
+    );
+  }
+  return blockers;
+}
+
 /** Observe durable facts; the original coordinator keeps execution and cleanup. */
 async function observeTeamworkBatch(
   plan: TeamworkPlan,
@@ -412,6 +456,19 @@ async function observeTeamworkBatch(
     if (recorded) {
       const receipt = await readSettledTeamworkReceipt(plan, cwd);
       if (receipt) {
+        const blockers = pendingBatchCleanup(cwd, bucket, plan);
+        if (blockers.length > 0) {
+          process.exitCode = 1;
+          console.log(
+            JSON.stringify({
+              ...snapshot,
+              outcome: "reconciliation_required",
+              receipt,
+              blockers,
+            }),
+          );
+          return;
+        }
         const result = await buildBatchResult(plan, receipt, taskRoot, cwd);
         if (result.reports.some((item) => item.validation === "failed"))
           process.exitCode = 1;

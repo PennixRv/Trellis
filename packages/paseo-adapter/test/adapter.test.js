@@ -8,6 +8,32 @@ import { validate, perform, verifyDaemonInfo, verifyLifecyclePolicy, backgroundI
 const ATTEMPT = 'a'.repeat(32);
 const nativeLabels = { 'trellis.attempt': ATTEMPT };
 const request = (operation, payload) => ({ version: 1, operation, attempt_id: ATTEMPT, binding_revision: 'b'.repeat(64), daemon_selector: {}, payload });
+test('archive is exact, refuses outstanding activity and does not replay an archived snapshot', async () => {
+  const labels = { ...nativeLabels, 'trellis.control': 'root', 'trellis.child': 'child' };
+  const state = { id: 'agent', cwd: '/fixture', workspaceId: 'w', status: 'closed', labels };
+  const ref = { id: state.id, current: () => state, refresh: async () => {} };
+  let children = [];
+  const api = { agents: { ref: () => ref, list: async () => ({ entries: children, pageInfo: { nextCursor: null } }) } };
+  let archives = 0;
+  let queued = [{ id: 'pending' }];
+  const client = {
+    listAgentQueue: async () => ({ held: false, items: queued }),
+    listAgentBackgroundWork: async () => [],
+    archiveAgent: async () => { archives++; state.archivedAt = '2026-12-11T00:00:00Z'; },
+  };
+  const action = validate(request('archive-agent', { agent_id: state.id, cwd: state.cwd, workspace_id: 'w', labels }));
+  await assert.rejects(perform(action, api, client, {}), { category: 'invalid_response' });
+  queued = [];
+  state.labels = { ...labels, 'trellis.child': 'not-this-child' };
+  await assert.rejects(perform(action, api, client, {}), { category: 'identity_mismatch' });
+  state.labels = labels;
+  children = [{ agent: { labels: { 'paseo.parent-agent-id': state.id } } }];
+  await assert.rejects(perform(action, api, client, {}), { category: 'identity_mismatch' });
+  children = [];
+  assert.equal((await perform(action, api, client, {})).agent.archivedAt, '2026-12-11T00:00:00Z');
+  await perform(action, api, client, {});
+  assert.equal(archives, 1);
+});
 test('admission uses the connected daemon identity and operation capabilities', async () => {
   for (const version of ['0.15.3', '0.15.4', '0.16.0', '1.0.0']) {
     const info = { serverId: 'same-host', version };
@@ -346,11 +372,6 @@ test('reuse requires a closed matching agent with no queue or background work', 
     await perform(validate(input), api, client, {});
     assert.deepEqual(updated, ['agent', { labels: { 'trellis.attempt': ATTEMPT } }]);
     assert.equal(reopened, true);
-    let archived = false;
-    client.archiveAgent = async () => { archived = true; };
-    const result = await perform(request('archive-agent', { agent_id: 'agent', cwd }), api, client, {});
-    assert.equal(archived, true);
-    assert.equal(result.writer_stop_proven, false);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 

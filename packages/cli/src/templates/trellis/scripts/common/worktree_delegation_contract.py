@@ -327,6 +327,7 @@ def reuse_source(root: Path, task_ref: str, record: dict) -> tuple[dict, Path]:
     _assert_delegated_record_closed(previous_dir.name, previous)
     binding = previous["binding"]
     if (binding.get("format_version") != 3 or previous.get("quarantined") or previous.get("reused_by")
+            or previous.get("archive_receipt")
             or not previous.get("owner_acceptance")
             or any(item.get("delivery") != "consumed" for item in previous.get("inputs", []))
             or previous.get("settings") != record["settings"]

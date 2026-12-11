@@ -11,16 +11,33 @@ export function foregroundWaitFile(
 ): string | undefined {
   const session = process.env.CODEX_THREAD_ID;
   if (!session) return undefined;
-  const digest = (value: string): string =>
-    crypto.createHash("sha256").update(value).digest("hex");
-  return path.join(
-    cwd,
-    ".trellis",
-    ".runtime",
-    "teamwork-waits",
-    digest(session),
-    `${digest(`${plan.sessionId}:${plan.batchId}`)}.json`,
-  );
+  return path.join(waitRoot(cwd), digest(session), waitName(plan));
+}
+
+function digest(value: string): string {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function waitRoot(cwd: string): string {
+  return path.join(cwd, ".trellis", ".runtime", "teamwork-waits");
+}
+
+function waitName(plan: TeamworkPlan): string {
+  return `${digest(`${plan.sessionId}:${plan.batchId}`)}.json`;
+}
+
+/** A matching locator remains outstanding until the protected cleanup removes it. */
+export function hasForegroundWait(cwd: string, plan: TeamworkPlan): boolean {
+  const root = waitRoot(cwd);
+  if (!fs.existsSync(root) || fs.lstatSync(root).isSymbolicLink()) return false;
+  return fs
+    .readdirSync(root, { withFileTypes: true })
+    .some(
+      (entry) =>
+        entry.isDirectory() &&
+        /^[a-f0-9]{64}$/.test(entry.name) &&
+        fs.existsSync(path.join(root, entry.name, waitName(plan))),
+    );
 }
 
 export function recordForegroundWait(
@@ -61,7 +78,7 @@ export function recordForegroundWait(
 }
 
 export function clearForegroundWait(cwd: string, plan: TeamworkPlan): void {
-  const root = path.join(cwd, ".trellis", ".runtime", "teamwork-waits");
+  const root = waitRoot(cwd);
   if (!fs.existsSync(root) || fs.lstatSync(root).isSymbolicLink()) return;
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory() || !/^[a-f0-9]{64}$/.test(entry.name)) continue;

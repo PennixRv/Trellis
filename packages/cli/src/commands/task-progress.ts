@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import type { Command } from "commander";
 
 export interface TaskProgress {
@@ -115,11 +117,67 @@ export function taskProgress(options: { json?: boolean } = {}): void {
 }
 
 export function registerTaskProgressCommand(program: Command): void {
-  program
+  const task = program
     .command("task")
-    .description("Read-only Trellis task status")
+    .description("Trellis task status and delegation view");
+  task
     .command("progress")
     .description("Summarize all four Trellis task lifecycle statuses")
     .option("--json", "output machine-readable JSON")
     .action(taskProgress);
+  task
+    .command("delegation")
+    .description(
+      "Read the current controller's delegation view, or explicitly archive a closed attempt",
+    )
+    .requiredOption("--thread <thread>", "Codex controller thread")
+    .requiredOption("--server-id <id>", "Paseo daemon identity")
+    .option("--task <id>", "Exact child task for archive")
+    .option("--archive <attempt>", "Exact accepted attempt to archive")
+    .action(
+      (opts: {
+        thread: string;
+        serverId: string;
+        task?: string;
+        archive?: string;
+      }) => {
+        if (Boolean(opts.task) !== Boolean(opts.archive))
+          throw new Error("--task and --archive must be supplied together");
+        if (!fs.existsSync(path.join(process.cwd(), ".trellis", "tasks"))) {
+          if (opts.archive) throw new Error("No Trellis controller");
+          console.log(JSON.stringify({ version: 1, rows: [] }));
+          return;
+        }
+        const entry = fileURLToPath(
+          new URL("../templates/trellis/scripts/task.py", import.meta.url),
+        );
+        try {
+          const out = execFileSync(
+            process.platform === "win32" ? "python" : "python3",
+            [
+              entry,
+              "delegate-capsule",
+              "--thread",
+              opts.thread,
+              "--server-id",
+              opts.serverId,
+              ...(opts.archive && opts.task
+                ? ["--task", opts.task, "--archive", opts.archive]
+                : []),
+            ],
+            {
+              encoding: "utf8",
+              timeout: opts.archive ? 125_000 : 3_000,
+              maxBuffer: 256 * 1024,
+            },
+          );
+          process.stdout.write(out);
+        } catch {
+          process.stderr.write(
+            "Trellis delegation view or archive unavailable; refresh before retrying.\n",
+          );
+          process.exitCode = 1;
+        }
+      },
+    );
 }

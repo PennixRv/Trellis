@@ -828,6 +828,11 @@ def main() -> int:
     p_phase.add_argument("--dependency", action="append", help="Route dependency identifier (admission)")
     p_phase.add_argument("--admission-state", choices=("ready", "missing", "stale", "incompatible", "blocked"), help="Dependency admission result")
 
+    p_capsule = subparsers.add_parser("delegate-capsule", help="Project one Paseo controller's current delegation attempts")
+    p_capsule.add_argument("--thread", required=True)
+    p_capsule.add_argument("--server-id", required=True)
+    p_capsule.add_argument("--task")
+    p_capsule.add_argument("--archive", help="Archive this exact closed and accepted attempt")
     p_delegate = subparsers.add_parser("delegate-start", help="Start an authorized child task in a Paseo worktree")
     p_delegate.add_argument("child_task", help="Linked child task directory or name")
     p_delegate_bind = subparsers.add_parser("delegate-bind", help="Freeze a linked child contract within current parent authorization")
@@ -977,6 +982,10 @@ def main() -> int:
     }
 
     try:
+        if args.command == "delegate-capsule":
+            from common.worktree_delegation_capsule import capsule
+            print(json.dumps(capsule(args), ensure_ascii=False))
+            return 0
         if args.command == "delegate-wait":
             from common.worktree_delegation import wait_for_node
             return wait_for_node(args)

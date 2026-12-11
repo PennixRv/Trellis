@@ -18,6 +18,7 @@ from common import worktree_delegation as d
 from common import worktree_delegation_contract as contract
 from common import worktree_delegation_messages as messages
 from common import worktree_delegation_transport as transport
+from common import worktree_delegation_capsule as capsule
 from common import task_continuity as continuity
 from common.task_workflow import TaskWorkflowError, _assert_delegated_record_closed
 
@@ -101,6 +102,53 @@ class Delegation(unittest.TestCase):
         path = self.target / ".trellis-delegation" / record["attempt_id"] / item["id"] / f"{kind}.json"
         d.save(path, value)
         return value
+
+    def test_capsule_projects_only_current_controller_and_archives_only_closed_accepted_attempt(self):
+        record = self.modern_record()
+        closure = {"observation": {"agent": {"id": record["agent_id"], "status": "closed"}},
+                   "queue": {"items": []}, "background": {"items": []}, "inputs_resolved": True}
+        record.update({"status": "retired", "execution_permission": "none",
+                       "daemon_identity": {"server_id": "same-host"},
+                       "closure_evidence": {"native_closure": closure},
+                       "owner_acceptance": {"attempt_id": record["attempt_id"],
+                                            "binding_revision": record["binding"]["binding_revision"], "head_commit": "head"}})
+        parent = self.child.with_name("11-09-parent")
+        parent.mkdir()
+        d.save(parent / "task.json", {"id": "parent", "children": [self.child.name], "meta": {}})
+        d.save(self.child / "task.json", {"id": "child", "parent": parent.name, "title": "fixture", "meta": {}})
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+        view = SimpleNamespace(thread="controller", server_id="same-host", task=None, archive=None)
+        active = SimpleNamespace(error=None, stale=False, task_path=str(parent))
+        with patch.object(capsule, "get_repo_root", return_value=self.root), \
+                patch("common.task_workflow.get_repo_root", return_value=self.root), \
+                patch.object(capsule, "resolve_active_task", return_value=active) as resolve, \
+                patch.object(capsule, "adapter", return_value={"agent": {"id": record["agent_id"],
+                                                                        "archivedAt": "verified"}}) as native:
+            out = capsule.capsule(view)
+            self.assertEqual(out["rows"][0]["stage"], "integrated")
+            self.assertTrue(out["rows"][0]["archiveable"])
+            self.assertNotIn("daemon_identity", json.dumps(out))
+            resolve.assert_called_with(self.root, {"session_id": "controller"}, "codex", allow_environment_context=False)
+            archive = SimpleNamespace(**{**vars(view), "task": self.child.name, "archive": "b" * 32})
+            with self.assertRaises(TaskWorkflowError):
+                capsule.capsule(archive)
+            archive.archive = record["attempt_id"]
+            resolve.return_value = SimpleNamespace(error=None, stale=False, task_path=None)
+            try:
+                with self.assertRaises(TaskWorkflowError):
+                    capsule.capsule(archive)
+            finally:
+                resolve.return_value = active
+            d.save(path, {**record, "reused_by": {"attempt_id": "b" * 32}})
+            with self.assertRaises(TaskWorkflowError):
+                capsule.capsule(archive)
+            native.assert_not_called()
+            d.save(path, record)
+            self.assertEqual(capsule.capsule(archive), {"version": 1, "archived": True})
+            self.assertTrue(capsule.capsule(view)["rows"][0]["archived"])
+            self.assertEqual(capsule.capsule(archive), {"version": 1, "archived": True})
+            native.assert_called_once()
 
     def native_delivery(self, record, *, turn="turn", queued=(), foreign=False):
         def native(_record, operation, payload):

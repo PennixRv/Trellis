@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.39",
+  "description": "Delegation capsule and Teamwork cleanup readback",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Project the selected controller's delegation attempts, safely archive an accepted closed Paseo Agent, and distinguish a settled Teamwork receipt from outstanding cleanup.",
+  "migrations": [],
+  "notes": "Update CLI, Core and optional Paseo adapter as one release cohort before refreshing project assets."
+}
