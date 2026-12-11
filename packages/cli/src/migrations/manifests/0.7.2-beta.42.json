@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.42",
+  "description": "Bounded delegation review evidence",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Include the reviewed commit and check, limitation and remaining-work counts in the controller's delegation detail.",
+  "migrations": [],
+  "notes": "The delegation contract remains version 1; the optional review summary carries no candidate file content or raw logs."
+}

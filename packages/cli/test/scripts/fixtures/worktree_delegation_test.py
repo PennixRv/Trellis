@@ -110,6 +110,8 @@ class Delegation(unittest.TestCase):
         record.update({"status": "retired", "execution_permission": "none",
                        "daemon_identity": {"server_id": "same-host"},
                        "closure_evidence": {"native_closure": closure},
+                       "result_evidence": {"head_commit": "a" * 40, "checks": [{"raw_log": "private"}],
+                                           "limitations": [], "remaining": []},
                        "owner_acceptance": {"attempt_id": record["attempt_id"],
                                             "binding_revision": record["binding"]["binding_revision"], "head_commit": "head"}})
         parent = self.child.with_name("11-09-parent")
@@ -129,6 +131,9 @@ class Delegation(unittest.TestCase):
             self.assertEqual(out["rows"][0]["stage"], "integrated")
             self.assertTrue(out["rows"][0]["archiveable"])
             self.assertNotIn("daemon_identity", json.dumps(out))
+            self.assertNotIn("private", json.dumps(out))
+            self.assertEqual(out["rows"][0]["review"], {"headCommit": "a" * 40, "checks": 1,
+                                                         "limitations": 0, "remaining": 0})
             resolve.assert_called_with(self.root, {"session_id": "controller"}, "codex", allow_environment_context=False)
             archive = SimpleNamespace(**{**vars(view), "task": self.child.name, "archive": "b" * 32})
             with self.assertRaises(TaskWorkflowError):

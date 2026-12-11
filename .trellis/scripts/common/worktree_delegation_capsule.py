@@ -6,7 +6,7 @@ from .paths import get_repo_root
 from .task_move import layout_lock, require_settled_layout
 from .task_workflow import _assert_delegated_record_closed, _load, _task_dir
 from .worktree_delegation_contract import digest, fail, read, runtime_path, save
-from .worktree_delegation_messages import agent_payload
+from .worktree_delegation_messages import agent_payload, candidate
 from .worktree_delegation_transport import adapter
 
 
@@ -59,24 +59,36 @@ def _project(root, child_dir, child, record):
     inputs = record.get("inputs", [])
     latest = inputs[-1] if inputs else {}
     archiveable = _can_archive(record)
+    result = None
+    blocked = None
     if status == "retired":
         stage = "integrated" if archiveable or record.get("reused_by") and record.get("owner_acceptance") else "retained"
+        result = record.get("result_evidence")
     elif record.get("quarantined") or record.get("cancel_requested") or record.get("safety_intent"):
         stage = "blocked"
     elif attempt and latest:
-        from .worktree_delegation_messages import candidate
         if latest.get("delivery") != "consumed":
             stage = "pending"
-        elif candidate(record, "blocked", current_head=False):
+        elif (blocked := candidate(record, "blocked", current_head=False)):
             stage = "blocked"
-        elif candidate(record, "result", current_head=False):
+        elif (result := candidate(record, "result", current_head=False)):
             stage = "candidate"
         else:
             stage = "running" if record.get("execution_permission") == "implementation" else "preparing"
     else:
         stage = "preparing"
+    review = None
+    if result or blocked:
+        report = result or blocked
+        head = report.get("head_commit")
+        counts = {key: len(value) if isinstance(value := report.get(key), list) else 0
+                  for key in ("checks", "limitations", "remaining")}
+        review = {"headCommit": head if isinstance(head, str) and len(head) in {40, 64}
+                  and all(c in "0123456789abcdef" for c in head) else None,
+                  **counts}
     return {"task": child_dir.name, "title": str(child.get("title") or child_dir.name)[:160],
             "attempt": attempt, "stage": stage, "evidence": str(child_dir.relative_to(root)),
+            "review": review,
             "agentId": record.get("agent_id") if not record.get("reused_by") else None,
             "workspaceId": record.get("workspace_id"), "archiveable": archiveable and not record.get("archive_receipt"),
             "archived": bool(record.get("archive_receipt"))}
