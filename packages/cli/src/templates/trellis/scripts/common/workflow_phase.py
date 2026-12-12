@@ -26,9 +26,6 @@ from . import workflow_selection
 from .paths import get_repo_root
 
 
-def _workflow_md_path():
-    return workflow_selection.resolve_workflow_md(get_repo_root())
-
 # Match a line that *is* a platform marker: "[A, B, C]" or "[/A, B, C]"
 _MARKER_RE = re.compile(r"^\[(/?)([A-Za-z][^\[\]]*)\]\s*$")
 
@@ -41,10 +38,7 @@ _NEXT_PHASE_SECTION_RE = re.compile(r"^#{2,3}\s+")
 
 
 def _read_workflow() -> tuple[str, str]:
-    path = _workflow_md_path()
-    if not path.exists():
-        raise FileNotFoundError(f"workflow.md not found: {path}")
-    content = path.read_bytes().decode("utf-8")
+    path, content = workflow_selection.resolve_workflow(get_repo_root())
     return content, workflow_selection.workflow_source_notice(path, content)
 
 

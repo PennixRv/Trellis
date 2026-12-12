@@ -46,36 +46,37 @@ def workflow_source_notice(path: Path, content: str) -> str:
     )
 
 
-def _global_workflow_md(repo_root: Path) -> Path:
-    candidate = repo_root / DIR_WORKFLOW / "workflow.md"
-    if not candidate.is_file():
-        raise FileNotFoundError(f"Workflow source unavailable: {candidate}; restore the source. No fallback guidance was loaded.")
-    return _current_workflow(candidate)
-
-
-def _current_workflow(candidate: Path) -> Path:
-    """Retired execution instructions may remain archived, but cannot be loaded."""
-    if candidate.is_file() and re.search(
+def _read_current_workflow(candidate: Path) -> str:
+    """Validate the exact text the consumer will use."""
+    content = candidate.read_bytes().decode("utf-8")
+    if re.search(
         r"planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径",
-        candidate.read_text(encoding="utf-8"),
+        content,
     ):
         raise ValueError(f"Retired native workflow cannot be activated: {candidate}")
-    return candidate
+    return content
 
 
-def workflow_variant(repo_root: Path, workflow_id: str | None) -> Path | None:
+def _variant_path(repo_root: Path, workflow_id: str | None) -> Path | None:
     """Map a workflow id to its library file if valid and present, else None.
 
     Shared by every layer (per-task pin, personal, team). An id with path
     separators/dots/blanks, or one whose `.trellis/workflows/<id>.md` file does
-    not exist, returns None for the caller to diagnose. A present source is checked.
+    not exist, returns None for the caller to diagnose.
     """
     if workflow_id is None or workflow_id == "":
         return None
     if not isinstance(workflow_id, str) or not WORKFLOW_ID_RE.match(workflow_id):
         return None
     variant = repo_root / DIR_WORKFLOW / DIR_WORKFLOWS / f"{workflow_id}.md"
-    return _current_workflow(variant) if variant.is_file() else None
+    return variant if variant.is_file() else None
+
+
+def workflow_variant(repo_root: Path, workflow_id: str | None) -> Path | None:
+    candidate = _variant_path(repo_root, workflow_id)
+    if candidate is not None:
+        _read_current_workflow(candidate)
+    return candidate
 
 
 def _developer_workflow_id(repo_root: Path) -> str | None:
@@ -102,7 +103,7 @@ def _default_workflow_md(repo_root: Path) -> Path:
     """Resolve personal -> team -> global; only unset layers fall through."""
     for get_id in (_developer_workflow_id, _config_default_id):
         workflow_id = get_id(repo_root)
-        variant = workflow_variant(repo_root, workflow_id)
+        variant = _variant_path(repo_root, workflow_id)
         if variant is not None:
             return variant
         if workflow_id:
@@ -111,7 +112,10 @@ def _default_workflow_md(repo_root: Path) -> Path:
                 f"restore {repo_root / DIR_WORKFLOW / DIR_WORKFLOWS / (workflow_id + '.md')} "
                 "or explicitly change the workflow default. No fallback guidance was loaded."
             )
-    return _global_workflow_md(repo_root)
+    candidate = repo_root / DIR_WORKFLOW / "workflow.md"
+    if not candidate.is_file():
+        raise FileNotFoundError(f"Workflow source unavailable: {candidate}; restore the source. No fallback guidance was loaded.")
+    return candidate
 
 
 def _task_pin_variant(repo_root: Path, task_dir: Path | None, *, task_record: dict | None = None) -> Path | None:
@@ -132,7 +136,7 @@ def _task_pin_variant(repo_root: Path, task_dir: Path | None, *, task_record: di
         return None
     if not isinstance(workflow_id, str) or not WORKFLOW_ID_RE.match(workflow_id):
         raise ValueError(f"Task '{task_dir.name}' has invalid workflow id {workflow_id!r}; explicitly select a valid workflow with task.py workflow. No fallback guidance was loaded.")
-    variant = workflow_variant(repo_root, workflow_id)
+    variant = _variant_path(repo_root, workflow_id)
     if variant is None:
         raise ValueError(f"Task '{task_dir.name}' selects workflow '{workflow_id}' but "
                          f"{repo_root / DIR_WORKFLOW / DIR_WORKFLOWS / (workflow_id + '.md')} is missing; "
@@ -141,17 +145,20 @@ def _task_pin_variant(repo_root: Path, task_dir: Path | None, *, task_record: di
     return variant
 
 
-def workflow_md_for_task(repo_root: Path, task_dir: Path | None, *, task_record: dict | None = None) -> Path:
-    """Return the workflow.md path for an already-resolved task dir (or None).
+def read_workflow_for_task(repo_root: Path, task_dir: Path | None, *, task_record: dict | None = None) -> tuple[Path, str]:
+    """Read the selected workflow once for an already-resolved task.
 
     Applies the full precedence documented in the module docstring:
     per-task pin -> personal (.developer) -> team (config.yaml) -> global.
     A present rejected source raises instead of loading a different policy.
     """
     pin = _task_pin_variant(repo_root, task_dir, task_record=task_record)
-    if pin is not None:
-        return pin
-    return _default_workflow_md(repo_root)
+    path = pin if pin is not None else _default_workflow_md(repo_root)
+    return path, _read_current_workflow(path)
+
+
+def workflow_md_for_task(repo_root: Path, task_dir: Path | None, *, task_record: dict | None = None) -> Path:
+    return read_workflow_for_task(repo_root, task_dir, task_record=task_record)[0]
 
 
 def resolve_workflow_md(
@@ -159,6 +166,14 @@ def resolve_workflow_md(
     input_data: dict | None = None,
     platform: str | None = None,
 ) -> Path:
+    return resolve_workflow(repo_root, input_data, platform)[0]
+
+
+def resolve_workflow(
+    repo_root: Path,
+    input_data: dict | None = None,
+    platform: str | None = None,
+) -> tuple[Path, str]:
     """Resolve the session-aware active task, then apply the resolution rule.
 
     ``input_data`` is the raw hook payload (session/conversation identity);
@@ -171,4 +186,4 @@ def resolve_workflow_md(
     task_dir: Path | None = None
     if active.task_path:
         task_dir = resolve_task_ref(active.task_path, repo_root)
-    return workflow_md_for_task(repo_root, task_dir)
+    return read_workflow_for_task(repo_root, task_dir)

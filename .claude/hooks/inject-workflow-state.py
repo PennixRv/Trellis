@@ -227,28 +227,29 @@ _TAG_RE = re.compile(
     re.DOTALL,
 )
 
-def _resolve_workflow_md(root: Path, task_dir: Path | None, task_record: dict | None) -> Path | None:
+def _read_workflow(root: Path, task_dir: Path | None, task_record: dict | None) -> tuple[Path, str] | None:
     """Use the native selector; only projects predating it use legacy lookup."""
     try:
         scripts_dir = root / ".trellis" / "scripts"
         if str(scripts_dir) not in sys.path:
             sys.path.insert(0, str(scripts_dir))
-        from common.workflow_selection import workflow_md_for_task  # type: ignore[import-not-found]
+        from common.workflow_selection import read_workflow_for_task  # type: ignore[import-not-found]
 
     except ModuleNotFoundError as error:
         if error.name not in {"common", "common.workflow_selection"}:
             return None
         candidate = root / ".trellis" / "workflow.md"
         try:
+            content = candidate.read_bytes().decode("utf-8")
             if re.search(r"planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径",
-                         candidate.read_text(encoding="utf-8")):
+                         content):
                 return None
         except (OSError, UnicodeError):
             return None
-        return candidate
+        return candidate, content
     except ImportError:
         return None
-    return workflow_md_for_task(root, task_dir, task_record=task_record or {})
+    return read_workflow_for_task(root, task_dir, task_record=task_record or {})
 
 
 def load_breadcrumbs(root: Path, task_dir: Path | None, task_record: dict | None) -> dict[str, str]:
@@ -260,20 +261,17 @@ def load_breadcrumbs(root: Path, task_dir: Path | None, task_record: dict | None
     in build_breadcrumb so users see the broken state and fix
     workflow.md, rather than the hook silently masking the issue.
     The active task's per-task workflow selection (task.json `workflow`
-    field) is honored via _resolve_workflow_md; without a selection this
+    field) is honored via _read_workflow; without a selection this
     reads the global .trellis/workflow.md exactly as before.
     """
     try:
-        workflow = _resolve_workflow_md(root, task_dir, task_record)
+        selected = _read_workflow(root, task_dir, task_record)
     except (OSError, ValueError) as error:
         return {"__source__": f"Workflow source unavailable: {error}"}
-    if workflow is None or not workflow.is_file():
-        return {}
-    try:
-        content = workflow.read_bytes().decode("utf-8")
-    except (OSError, UnicodeError):
+    if selected is None:
         return {}
 
+    workflow, content = selected
     import hashlib
     result: dict[str, str] = {
         "__source__": (

@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.46",
+  "description": "Reserved release number; no npm packages published",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "No published artifact. Use 0.7.2-beta.47 for the workflow read fix.",
+  "migrations": [],
+  "notes": "The release tag was not moved or reused."
+}

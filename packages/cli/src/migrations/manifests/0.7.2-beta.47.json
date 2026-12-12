@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.47",
+  "description": "Reuse validated workflow reads",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Bug Fixes:** Use the same validated workflow text for phase lookup and prompt injection.",
+  "migrations": [],
+  "notes": "Update the CLI, core and any installed Paseo adapter together. Run trellis update to refresh managed project assets."
+}

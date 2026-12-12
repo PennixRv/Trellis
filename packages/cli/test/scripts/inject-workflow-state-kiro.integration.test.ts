@@ -147,7 +147,7 @@ describeFn("Kiro hook output branch", () => {
     ).toBe("in_progress");
   });
 
-  it("reads the same task once for its phase and workflow pin, and sees the next turn's change", () => {
+  it("reads the task and its validated workflow once, and sees the next turn's change", () => {
     const directory = path.join(tmp, ".trellis/tasks/in_progress/task");
     fs.mkdirSync(directory, { recursive: true });
     fs.mkdirSync(path.join(tmp, ".trellis/workflows"));
@@ -158,10 +158,15 @@ describeFn("Kiro hook output branch", () => {
       "import json, runpy, sys",
       "from pathlib import Path",
       "original = Path.read_text",
+      "original_bytes = Path.read_bytes",
       "def observe(path, *args, **kwargs):",
-      "    if path.name in {'task.json', 'kiro_test-session.json'}: print(path.name, file=sys.stderr)",
+      "    if path.name in {'task.json', 'kiro_test-session.json'} or path.parent.name == 'workflows': print(path.name, file=sys.stderr)",
       "    return original(path, *args, **kwargs)",
+      "def observe_bytes(path):",
+      "    if path.parent.name == 'workflows': print(path.name, file=sys.stderr)",
+      "    return original_bytes(path)",
       "Path.read_text = observe",
+      "Path.read_bytes = observe_bytes",
       "runpy.run_path(sys.argv[1], run_name='__main__')",
     ].join("\n");
     for (const [pin, phase] of [
@@ -181,7 +186,7 @@ describeFn("Kiro hook output branch", () => {
       });
       expect(result.status, result.stderr).toBe(0);
       expect(result.stdout).toContain(`Guidance from ${pin}.`);
-      expect(result.stderr.trim().split("\n")).toEqual(["kiro_test-session.json", "task.json"]);
+      expect(result.stderr.trim().split("\n")).toEqual(["kiro_test-session.json", "task.json", `${pin}.md`]);
     }
   });
 
