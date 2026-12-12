@@ -355,11 +355,12 @@ describe("init() integration", () => {
     // Codex SessionStart hook was removed (de-recursion fix); the
     // <trellis-bootstrap> notice in inject-workflow-state.py invokes
     // `$trellis-start` to load workflow context, so the skill is emitted.
-    expect(
-      fs.existsSync(
-        path.join(tmpDir, ".agents", "skills", "trellis-start", "SKILL.md"),
-      ),
-    ).toBe(true);
+    const startSkill = fs.readFileSync(
+      path.join(tmpDir, ".agents", "skills", "trellis-start", "SKILL.md"),
+      "utf8",
+    );
+    expect(startSkill.match(/get_context\.py --mode packages/g)).toHaveLength(1);
+    expect(startSkill).toContain("Reload only the part that is missing");
     expect(
       fs.existsSync(
         path.join(
@@ -371,11 +372,12 @@ describe("init() integration", () => {
         ),
       ),
     ).toBe(true);
-    expect(
-      fs.existsSync(
-        path.join(tmpDir, ".agents", "skills", "trellis-continue", "SKILL.md"),
-      ),
-    ).toBe(true);
+    const continueSkill = fs.readFileSync(
+      path.join(tmpDir, ".agents", "skills", "trellis-continue", "SKILL.md"),
+      "utf8",
+    );
+    expect(continueSkill).toContain("Reuse the project and active task");
+    expect(continueSkill).toContain("or the task, phase, or workflow source changed");
     expect(
       fs.existsSync(
         path.join(tmpDir, ".agents", "skills", "trellis-meta", "SKILL.md"),

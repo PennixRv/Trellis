@@ -4,11 +4,9 @@ Load the session's Trellis context. Route a new request through `trellis-request
 
 ## Load context
 
-    {{PYTHON_CMD}} ./.trellis/scripts/get_context.py
-    {{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode phase
-    {{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode packages
-
-Read the applicable spec indexes before editing code. The active phase breadcrumb names the phase Skill and its workflow.md.
+- If the project or active task is not established, run `{{PYTHON_CMD}} ./.trellis/scripts/get_context.py` once.
+- Use the current phase breadcrumb to find the phase Skill and its `workflow.md`. If the phase route is not already available for this task and workflow source, run `{{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode phase` once.
+- Pass the established context to intake or resume. Reload only the part that is missing or whose project, task, phase, or workflow source has changed.
 
 ## Route the current request
 
@@ -26,7 +24,4 @@ Task lifecycle status does not replace the business phase route. Use Trellis CLI
 
 ## Spec context
 
-    {{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode packages
-    cat .trellis/spec/guides/index.md
-
-Read the package and layer indexes relevant to the requested changes, then follow their references.
+Before editing, read `.trellis/spec/guides/index.md` and the relevant package and layer indexes. If the package scope is not established, use `{{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode packages` once to locate those indexes.

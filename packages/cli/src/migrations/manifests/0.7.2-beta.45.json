@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.45",
+  "description": "Reuse established project context on start and resume",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Bug Fixes:** Startup and resume reuse the established task, phase route and package scope instead of rereading them by default.",
+  "migrations": [],
+  "notes": "Update the CLI, core and any installed Paseo adapter together. Run trellis update to refresh start and resume guidance."
+}
