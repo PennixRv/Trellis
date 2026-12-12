@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.44",
+  "description": "Verify reviewed approvals and durable Teamwork ownership",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Bug Fixes:** Verify real design answers and task-bound dependency evidence. Keep unsettled Teamwork task directories in place and prevent recursive delegation on resumed Codex workers.",
+  "migrations": [],
+  "notes": "Update the CLI, core and any installed Paseo adapter together. Run trellis update to refresh managed project assets."
+}
