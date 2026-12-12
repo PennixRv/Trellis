@@ -61,6 +61,10 @@ export function loadTaskRecord(
  * present but cannot be parsed as a JSON object, the write is rejected instead
  * of silently replacing potentially recoverable local data.
  *
+ * This is a standalone record writer, not a task lifecycle transaction.
+ * Use the project Task CLI for managed task creation, relocation, status and
+ * phase changes so the record and its active references move together.
+ *
  * The directory containing `task.json` is created if it does not exist.
  */
 export function writeTaskRecord(options: WriteTaskRecordOptions): void {

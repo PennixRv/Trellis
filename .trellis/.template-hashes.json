@@ -104,7 +104,7 @@
     ".claude/hooks/inject-workflow-state.py": "37689b26052bd0b5ccb0ae648299c8c3a3cc839bddddc15c9ea6fded03947073",
     ".agents/skills/trellis-update-spec/SKILL.md": "01f9415d9e50edd22ec52620142d56d0cc95d5064c9bd93ff76cce47ec2bcd35",
     ".opencode/package.json": "4b155e844fde1467e331e898b378e66820c323110ef1ecae6fce3844358535ea",
-    ".trellis/scripts/task.py": "fa9a1d437e160d2613d74c80337b6e916352274936a5846f6d1c41fcc09626da",
+    ".trellis/scripts/task.py": "f5f201ab9e67bcc4a81eadd2a0f8b886ed02545f4e3635b062d05b272dd6fe1b",
     ".agents/skills/trellis-start/SKILL.md": "7df0f0c51a76271d7e5fd2fbe02667b0a86ad5a9cb1b57b4e238648ed7583aad",
     ".trellis/scripts/common/safe_commit.py": "87a97d64a90ec64e3919a0a06e3062927ab9e3bdec26f82cfb2e15efe7b32eef",
     ".trellis/scripts/common/config.py": "e338dc37401abc61263cb53d5502c620cf5e7942314b561485424c57a7a81e79",

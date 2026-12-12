@@ -834,7 +834,7 @@ def main() -> int:
     p_capsule.add_argument("--thread", required=True)
     p_capsule.add_argument("--server-id", required=True)
     p_capsule.add_argument("--task")
-    p_capsule.add_argument("--archive", help="Archive this exact closed and accepted attempt")
+    p_capsule.add_argument("--archive", help="Retired option; archive manually from the native Paseo menu")
     p_delegate = subparsers.add_parser("delegate-start", help="Start an authorized child task in a Paseo worktree")
     p_delegate.add_argument("child_task", help="Linked child task directory or name")
     p_delegate_bind = subparsers.add_parser("delegate-bind", help="Freeze a linked child contract within current parent authorization")
