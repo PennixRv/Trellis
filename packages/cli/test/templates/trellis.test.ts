@@ -150,7 +150,8 @@ describe("trellis template constants", () => {
     )?.content ?? "";
     expect(intake).toContain("Read-only inspection, bounded diagnosis");
     expect(intake).toContain("User authorization alone is not sufficient");
-    expect(intake).toContain("stop before the create command and ask for creation approval");
+    expect(intake).toContain("ask for creation approval before `create`");
+    expect(intake).toContain("--scope independent_task_intake");
     expect(intake).toContain("explicitly ask to create a task");
     expect(intake).toContain("lifecycle action only");
   });

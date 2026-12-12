@@ -266,6 +266,10 @@ def package_admission(root: Path, child_dir: Path, record: dict, path: Path, *, 
                    and item.get("owner_acceptance")]
         if len(matches) != 1:
             fail("business dependency has no exact owner-accepted delivery")
+        producer = matches[0]
+        producer_tree = Path(producer["binding"]["target_locator"])
+        commit = producer["owner_acceptance"]["head_commit"]
+        git(producer_tree, "merge-base", "--is-ancestor", commit, integration_branch_ref(producer["binding"]))
         if matches[0].get("target_identity", {}).get("common_dir") == record["target_identity"]["common_dir"]:
             dependencies.append(matches[0]["owner_acceptance"])
     record["dependency_heads"] = [item["head_commit"] for item in dependencies]
@@ -473,3 +477,19 @@ def clean_result(record: dict, result: dict, path: Path | None = None):
     if not isinstance(result.get("checks"), list) or not isinstance(result.get("remaining"), list):
         fail("result checks/remaining required")
     return changed
+
+
+def require_package_checks(record: dict, result: dict) -> None:
+    required = record["requirements"].get("checks", [])
+    if not required:
+        return
+    by_command = {}
+    for check in result["checks"]:
+        if not isinstance(check, dict):
+            continue
+        for identifier in (check.get("command"), check.get("name")):
+            if isinstance(identifier, str) and identifier in required:
+                by_command.setdefault(identifier, set()).add(str(check.get("status")))
+    missing = [check for check in required if by_command.get(check) != {"passed"}]
+    if missing:
+        fail("explicit passing evidence is required for approved checks: " + ", ".join(missing))

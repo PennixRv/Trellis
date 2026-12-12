@@ -2408,7 +2408,13 @@ export async function reviewTeamworkReport(input: {
   return withLock(
     path.join(taskRoot, "teammates", `${plan.batchId}.review.lock`),
     async () => {
-      assertTeamworkPlanCurrent(plan, taskRoot);
+      if (input.decision === "accepted") {
+        assertTeamworkPlanCurrent(plan, taskRoot);
+        if (Date.parse(plan.deadline) <= Date.now())
+          throw new Error(
+            "An expired report can only be closed with final_failed, not accepted",
+          );
+      }
       const projection = await readCoordinationState({
         sessionId: plan.sessionId,
         projectKey,

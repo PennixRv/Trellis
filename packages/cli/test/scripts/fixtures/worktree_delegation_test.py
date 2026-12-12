@@ -235,8 +235,9 @@ class Delegation(unittest.TestCase):
             d.package_admission(self.root, self.child, record, path)
         upstream = copy.deepcopy(record)
         upstream["binding"]["package_id"] = "up"
+        commit = self.git("rev-parse", "HEAD")
         upstream.update(status="retired", closure_evidence={"disposition": "retained"},
-                        owner_acceptance={"head_commit": "approved-upstream", "source_commits": ["upstream-commit"]})
+                        owner_acceptance={"head_commit": commit, "source_commits": [commit]})
         other = d.runtime_path(self.root, "upstream")
         d.save(other, upstream)
         with self.assertRaisesRegex(TaskWorkflowError, "owner-accepted"):
@@ -244,7 +245,12 @@ class Delegation(unittest.TestCase):
         upstream["closure_evidence"]["disposition"] = "integrated"
         d.save(other, upstream)
         d.package_admission(self.root, self.child, record, path)
-        self.assertEqual(record["dependency_commits"], ["upstream-commit"])
+        self.assertEqual(record["dependency_commits"], [commit])
+        upstream["owner_acceptance"]["head_commit"] = "0" * 40
+        d.save(other, upstream)
+        with self.assertRaisesRegex(TaskWorkflowError, "merge-base"):
+            d.package_admission(self.root, self.child, record, path)
+        upstream["owner_acceptance"]["head_commit"] = commit
         upstream["target_identity"]["common_dir"] = "/other-component-git-dir"
         d.save(other, upstream)
         d.package_admission(self.root, self.child, record, path)
@@ -1464,6 +1470,17 @@ print('second safety finished before first RPC returned')
         self.assertEqual(report["changed_paths"], [])
         with self.assertRaisesRegex(TaskWorkflowError, "commit history"):
             d.clean_result(record, report)
+
+    def test_required_checks_cannot_be_omitted_or_conflicting(self):
+        record = {"requirements": {"checks": ["check scope", "check recovery"]}}
+        result = {"checks": [{"command": "check scope", "status": "passed"}]}
+        with self.assertRaisesRegex(TaskWorkflowError, "check recovery"):
+            contract.require_package_checks(record, result)
+        result["checks"].append({"name": "check recovery", "status": "passed"})
+        contract.require_package_checks(record, result)
+        result["checks"].append({"command": "check recovery", "status": "not_run"})
+        with self.assertRaisesRegex(TaskWorkflowError, "check recovery"):
+            contract.require_package_checks(record, result)
 
     def test_exact_approved_dependency_history_is_not_agent_scope(self):
         record = self.record()

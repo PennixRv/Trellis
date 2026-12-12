@@ -632,6 +632,7 @@ def run(args):
                     fail("bounded result and preserved source evidence required before retirement")
                 if result:
                     clean_result(record, result, path)
+                    contract.require_package_checks(record, result)
                     if result.get("remaining"):
                         fail("unresolved result work remains; retain or request an authorized followup")
                 if args.disposition == "integrated":

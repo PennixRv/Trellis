@@ -2379,6 +2379,31 @@ describe("TeamworkSession teammate coordinator", () => {
     });
   });
 
+  it("allows disposition but not acceptance for a report after batch expiry", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a"]);
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    const receipt = await runTeamworkCoordinator({
+      plan: raw, taskRoot: env.taskRoot, cwd: env.projectDir, host, guard, config,
+      runtime: {
+        async dispatch(context) { writeReport(env.taskRoot, context); },
+        async wait() { return {kind: "report", terminal: true}; },
+        async continue() { throw new Error("no continuation expected"); },
+      },
+    });
+    const projection = await buildBatchResult(plan, receipt, env.taskRoot, env.projectDir);
+    const reportSha256 = projection.reports[0]?.artifact?.sha256;
+    if (!reportSha256) throw new Error("expected reviewable report");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(plan.deadline) + 1);
+    try {
+      const request = {plan, taskRoot: env.taskRoot, cwd: env.projectDir,
+        assignmentId: "work-a", reportSha256, reason: "retire expired report"};
+      await expect(reviewTeamworkReport({...request, decision: "accepted"})).rejects.toThrow("expired report");
+      expect((await reviewTeamworkReport({...request, decision: "final_failed"})).status).toBe("SETTLED_WITH_FAILURE");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it.each(["directory", "malformed"] as const)(
     "settles a terminal attempt with a %s report artifact as member failure",
     async (artifactKind) => {

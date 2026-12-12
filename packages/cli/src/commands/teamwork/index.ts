@@ -660,7 +660,15 @@ export function registerTeamworkCommand(program: Command): void {
         console.log(
           JSON.stringify(
             await reviewTeamworkReport({
-              plan: loadTeamworkPlan(path.resolve(planPath), taskRoot),
+              plan:
+                options.decision === "accepted"
+                  ? loadTeamworkPlan(path.resolve(planPath), taskRoot)
+                  : validateTeamworkPlan(
+                      readPlanFile(path.resolve(planPath)),
+                      taskRoot,
+                      undefined,
+                      { allowExpired: true, historical: true },
+                    ),
               taskRoot,
               cwd: process.cwd(),
               assignmentId: options.assignment,

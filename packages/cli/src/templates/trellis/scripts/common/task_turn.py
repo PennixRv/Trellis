@@ -24,7 +24,7 @@ from .task_workflow import (
 
 KINDS = ("bounded_reply", "task_complete", "waiting_authorization",
          "waiting_input", "external_block", "user_stop")
-SCOPES = ("explanation", "inspection", "handoff_admission", "maintenance")
+SCOPES = ("explanation", "inspection", "handoff_admission", "maintenance", "independent_task_intake")
 TICKET_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_CORRECTIONS = 2
 TICKET_SECONDS = 30
@@ -335,6 +335,8 @@ def _valid_exit(evidence: object, snapshot: dict | None, turn: dict) -> bool:
         return False
     scope = evidence.get("scope")
     if scope is not None:
+        if scope == "independent_task_intake":
+            return kind == "waiting_authorization"
         return kind in {"waiting_input", "external_block"} and scope in SCOPES
     if snapshot is None:
         return kind in {"waiting_input", "waiting_authorization", "external_block"}

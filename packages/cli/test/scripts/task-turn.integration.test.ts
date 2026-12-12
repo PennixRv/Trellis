@@ -233,6 +233,20 @@ describe("native Codex turn evidence", () => {
     expect(runtime).not.toContain("Inspect this synthetic fixture.");
   });
 
+  it("allows text intake for a second task without pausing the active task", () => {
+    start();
+    bindTask();
+    const file = path.join(root, taskRef, "task.json");
+    const before = fs.readFileSync(file, "utf8");
+    const question = "Create the separate fixture task?";
+    const shared = `--no-independent-work --evidence-ref fixture:second-task --question '${question}'`;
+    expect(record(`--kind waiting_authorization ${shared}`).status).toBe(1);
+    expect(record(`--kind waiting_authorization --scope independent_task_intake ${shared}`).status).toBe(0);
+    expect(hook("Stop", { last_assistant_message: question })).toEqual({});
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    expect(JSON.parse(fs.readFileSync(session(), "utf8")).current_task).toBe(taskRef);
+  });
+
   it("consumes a synchronous tool answer without phase wait or implicit acceptance and continues work", () => {
     start();
     bindTask();
