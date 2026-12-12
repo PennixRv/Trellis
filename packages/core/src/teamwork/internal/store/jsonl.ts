@@ -21,13 +21,13 @@ export async function* readJsonlForward(file: string): AsyncGenerator<string> {
       if (bytesRead === 0) break;
       offset += bytesRead;
       let start = 0;
-      for (let i = 0; i < bytesRead; i++) {
-        if (chunk[i] !== 0x0a) continue;
-        fragments.push(chunk.subarray(start, i));
+      const data = chunk.subarray(0, bytesRead);
+      for (let end = data.indexOf(0x0a, start); end !== -1; end = data.indexOf(0x0a, start)) {
+        fragments.push(data.subarray(start, end));
         yield takeLine(fragments);
-        start = i + 1;
+        start = end + 1;
       }
-      if (start < bytesRead) fragments.push(chunk.subarray(start, bytesRead));
+      if (start < bytesRead) fragments.push(data.subarray(start));
     }
     if (fragments.length) yield takeLine(fragments);
   } finally {

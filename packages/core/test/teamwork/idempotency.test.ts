@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -7,6 +8,7 @@ import {
   sendMessage,
 } from "../../src/teamwork/index.js";
 import { appendEvent } from "../../src/teamwork/internal/store/events.js";
+import { eventsPath } from "../../src/teamwork/internal/store/paths.js";
 import { setupTeamworkSessionTmp, type TmpEnv } from "./setup.js";
 
 describe("durable idempotency", () => {
@@ -262,6 +264,29 @@ describe("durable idempotency", () => {
   });
 
   describe("appendEvent direct", () => {
+    it("finds the first matching event even with an alternate JSON escape", async () => {
+      await createTeamworkSession({ sessionId: "c", by: "main" });
+      const first = await appendEvent("c", {
+        kind: "message",
+        by: "main",
+        idempotencyKey: "café",
+      });
+      const log = eventsPath("c");
+      const persisted = await fs.readFile(log, "utf8");
+      await fs.writeFile(
+        log,
+        persisted.replace('"café"', '"caf\\u00e9"') +
+          '{"seq":3,"kind":"message","by":"main","idempotencyKey":"café"}\n',
+      );
+
+      const replay = await appendEvent("c", {
+        kind: "message",
+        by: "main",
+        idempotencyKey: "café",
+      });
+      expect(replay).toEqual(first);
+    });
+
     it("returns the same persisted event for repeated direct keyed appends", async () => {
       await createTeamworkSession({ sessionId: "c", by: "main" });
       const first = await appendEvent("c", {

@@ -508,7 +508,7 @@ export async function appendEvent(
   const sidecar = seqSidecarPath(name, project);
   return withLock(lockPath(name, project), async () => {
     await truncateIncompleteTail(jsonl);
-    const existing = findIdempotentEvent(jsonl, partial);
+    const existing = await findIdempotentEvent(jsonl, partial);
     if (existing !== undefined) return existing;
 
     if (partial.kind === "session_bound") {
@@ -532,15 +532,24 @@ export async function appendEvent(
   });
 }
 
-function findIdempotentEvent(
+async function findIdempotentEvent(
   file: string,
   partial: AppendablePartial,
-): TeamworkEvent | undefined {
+): Promise<TeamworkEvent | undefined> {
   const key = partial.idempotencyKey;
-  if (key === undefined) return undefined;
+  if (key === undefined || !fs.existsSync(file)) return undefined;
 
-  for (const ev of readAllEvents(file)) {
-    if (ev.idempotencyKey !== key) continue;
+  const encodedKey = JSON.stringify(key);
+  for await (const line of readJsonlForward(file)) {
+    // Older logs may contain equivalent JSON escapes instead of the current encoding.
+    if (!line.includes(encodedKey) && !line.includes("\\")) continue;
+    let ev: TeamworkEvent;
+    try {
+      ev = JSON.parse(line) as TeamworkEvent;
+    } catch {
+      continue;
+    }
+    if (ev?.idempotencyKey !== key) continue;
     if (ev.kind !== partial.kind) {
       throw new Error(
         `Idempotency key '${key}' was already used for ${ev.kind}; cannot reuse it for ${partial.kind}`,
