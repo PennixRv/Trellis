@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
+import { spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import {
   npmVersionMatches,
@@ -61,6 +63,26 @@ describe("release npm visibility verification", () => {
 
     expect(source).toContain("const attempts = 18;");
     expect(source).toContain("10_000");
+  });
+
+  it.skipIf(process.platform === "win32")("revalidates the registry for publish probes instead of reusing cached metadata", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-release-probe-"));
+    try {
+      fs.writeFileSync(path.join(home, "npm"), [
+        "#!/bin/sh",
+        "case \"$*\" in *--prefer-online*) ;; *) exit 42;; esac",
+        "printf '\"%s\"\\n' \"${2##*@}\"",
+      ].join("\n"), { mode: 0o700 });
+      const program = `import { npmVersionExists } from ${JSON.stringify(PREFLIGHT_SCRIPT)};
+        if (!npmVersionExists("@pennixrv/trellis", "0.7.2-beta.43")) process.exit(1);`;
+      const result = spawnSync(process.execPath, ["--input-type=module", "-e", program], {
+        env: { ...process.env, PATH: `${home}${path.delimiter}${process.env.PATH}` },
+        encoding: "utf8",
+      });
+      expect(result.status, result.stderr).toBe(0);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("normalizes npm's single-item version arrays", () => {

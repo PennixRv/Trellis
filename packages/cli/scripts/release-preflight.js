@@ -121,14 +121,9 @@ export function npmVersionValue(value) {
 
 export function npmVersionExists(pkgName, version) {
   try {
-    const out = execSync(
-      `npm view ${pkgName}@${version} version --json --registry=https://registry.npmjs.org/`,
-      { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], timeout: 15_000 },
-    ).trim();
-    if (!out) return false;
     // npm returns the literal version string for an exact-version match,
     // and an empty body for unknown versions.
-    return npmVersionMatches(out, version);
+    return npmVersionValue(npmViewVersion(`${pkgName}@${version}`)) === version;
   } catch (err) {
     const stderr = err.stderr?.toString() ?? "";
     if (stderr.includes("E404") || stderr.includes("not found")) return false;
@@ -138,11 +133,14 @@ export function npmVersionExists(pkgName, version) {
   }
 }
 
-function npmViewJSON(args) {
-  const out = execSync(
-    `npm view ${args} --json --registry=https://registry.npmjs.org/`,
-    { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], timeout: 15_000 },
-  ).trim();
+function npmViewVersion(spec) {
+  if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+@[a-zA-Z0-9._+-]+$/.test(spec))
+    throw new Error("Invalid npm release spec");
+  const args = ["view", spec, "version", "--json", "--prefer-online", "--registry=https://registry.npmjs.org/"];
+  const options = { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], timeout: 15_000 };
+  const out = (process.platform === "win32"
+    ? execSync(`npm ${args.join(" ")}`, options)
+    : execFileSync("npm", args, options)).trim();
   return out ? JSON.parse(out) : null;
 }
 
@@ -319,7 +317,7 @@ async function verifyNpm({ packageFilter }) {
   for (const pkg of packages) {
     await retry(`${pkg.name}@${v.cliVersion}`, () => {
       const version = npmVersionValue(
-        npmViewJSON(`${pkg.name}@${v.cliVersion} version`),
+        npmViewVersion(`${pkg.name}@${v.cliVersion}`),
       );
       if (version !== v.cliVersion) {
         throw new Error(
@@ -327,7 +325,7 @@ async function verifyNpm({ packageFilter }) {
         );
       }
       const taggedVersion = npmVersionValue(
-        npmViewJSON(`${pkg.name}@${tag} version`),
+        npmViewVersion(`${pkg.name}@${tag}`),
       );
       if (taggedVersion !== v.cliVersion) {
         throw new Error(
