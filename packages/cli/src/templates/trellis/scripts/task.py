@@ -816,6 +816,9 @@ def main() -> int:
     p_phase.add_argument("--target-phase", help="Earlier phase to revisit, or first affected phase for route change")
     p_phase.add_argument("--enable-coverage", action="store_true", help="Opt an existing task in by returning to requirements during phase route")
     p_phase.add_argument("--require-design-review", action="store_true", help="Require a detached design review for a new complex route")
+    p_phase.add_argument("--approval-text", help="Exact current human reply to the verified text question")
+    p_phase.add_argument("--includes-implementation-approval", action="store_true",
+                         help="For design acceptance only: the verified text reply also explicitly approves implementation")
     p_phase.add_argument("--return-kind", choices=("contract_change", "execution_rework", "withdrawal"), default="contract_change", help="Classify a return or explicitly record user withdrawal")
     p_phase.add_argument("--artifact-ref", action="append", help="Task-relative file in the current phase output")
     p_phase.add_argument("--artifact-revision", help="Current artifact_revision required for acceptance")

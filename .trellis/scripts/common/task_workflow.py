@@ -783,6 +783,8 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         if current != PHASE_IDS[0]:
             _require_current_omissions(task_dir, state)
         guarded_design = current == PHASE_IDS[2] and state.get("require_design_review")
+        if args.includes_implementation_approval and (not guarded_design or args.outcome_kind != "implementation_contract"):
+            raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "only a reviewed implementation contract can use combined acceptance and approval")
         if (args.expected_input_revision is not None or guarded_design) and args.expected_input_revision != state["input_revision"]:
             raise TaskWorkflowError("TASK_PHASE_STALE_INPUT", "use the input revision of the candidate actually presented for acceptance")
         artifact_revision = _required_text(args.artifact_revision, "--artifact-revision")
@@ -804,7 +806,12 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         elif current in _OPTIONAL_PHASES:
             _check_coverage(task_dir, state, current, outcome, result_ref)
             if guarded_design:
-                require_design_review(task_dir, state, design_preflight(task_dir, state, outcome, result_ref, artifact_revision))
+                from .task_turn import require_phase_answer
+
+                candidate = design_preflight(task_dir, state, outcome, result_ref, artifact_revision)
+                require_design_review(task_dir, state, candidate)
+                require_phase_answer(get_repo_root(), task_dir, candidate, "accept",
+                                     args.approval_text, text_only=args.includes_implementation_approval)
         if current == PHASE_IDS[3]:
             if not implementation_start_ready(data, task_dir):
                 raise TaskWorkflowError("TASK_PHASE_IMPLEMENTATION_NOT_AUTHORIZED", "Task Implementation and Test Verification Phase requires a current implementation authorization")
@@ -839,6 +846,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             "input_revision": record["input_revision"],
             "task_route_revision": state["task_route_revision"],
             "evidence_refs": evidence,
+            **({"combined_text_input_revision": state["input_revision"]} if args.includes_implementation_approval else {}),
             **({"child_dispositions": child_dispositions} if current == PHASE_IDS[4] and child_dispositions else {}),
         }
         state["input_revision"] = _increment(state["input_revision"])
@@ -1018,6 +1026,9 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "implementation authorization is recorded at the Task Implementation and Test Verification Phase entry")
         if current == PHASE_IDS[3] and record["status"] != "active":
             raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "resume the implementation phase before authorizing")
+        if state.get("require_design_review") and state.get("implementation_authorization"):
+            raise TaskWorkflowError("TASK_PHASE_APPROVAL_ANSWER_REQUIRED",
+                                    "the current contract is already authorized; return for a changed contract")
         contract_ref = _required_text(args.contract_ref, "--contract-ref")
         approval_ref = _required_text(args.approval_ref, "--approval-ref")
         if not _matches_contract(state, contract_ref):
@@ -1031,10 +1042,24 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             omitted_design.update(contract_ref=contract_ref, contract_revision=contract_revision)
             if "bound_evidence" not in omitted_design:
                 _bind_design_omission(task_dir, state, omitted_design)
-        if args.artifact_revision is not None:
-            approved_revision = design_preflight(task_dir, state, "implementation_contract", contract_ref, None)["artifact_revision"]
-            if args.artifact_revision != approved_revision:
+        if args.artifact_revision is not None or state.get("require_design_review"):
+            candidate = design_preflight(task_dir, state, "implementation_contract", contract_ref, None)
+            if args.artifact_revision is not None and args.artifact_revision != candidate["artifact_revision"]:
                 raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "authorization refers to a different candidate")
+            if state.get("require_design_review"):
+                from .task_turn import require_phase_answer
+
+                design = state["phases"][PHASE_IDS[2]]
+                combined = (design.get("acceptance") or {}).get("combined_text_input_revision")
+                if (current == PHASE_IDS[2] and combined and
+                        _increment(combined) == state["input_revision"]):
+                    try:
+                        require_phase_answer(get_repo_root(), task_dir, {**candidate, "input_revision": combined},
+                                             "accept", args.approval_text, text_only=True)
+                    except TaskWorkflowError:
+                        require_phase_answer(get_repo_root(), task_dir, candidate, "authorize", args.approval_text)
+                else:
+                    require_phase_answer(get_repo_root(), task_dir, candidate, "authorize", args.approval_text)
         state["implementation_authorization"] = {"contract_ref": contract_ref, "contract_revision": contract_revision, "approval_ref": approval_ref, "task_route_revision": state["task_route_revision"]}
         if current == PHASE_IDS[2]:
             _advance(state, current)

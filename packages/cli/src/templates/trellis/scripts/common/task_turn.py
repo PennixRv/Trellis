@@ -29,6 +29,8 @@ TICKET_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_CORRECTIONS = 2
 TICKET_SECONDS = 30
 DESIGN_QUESTION_ID = "trellis_design_accept"
+DESIGN_ACCEPT_CHOICE = "Accept this candidate"
+DESIGN_CONTINUE_CHOICE = "Keep reviewing"
 
 
 class TurnError(ValueError):
@@ -151,21 +153,34 @@ def _snapshot(root: Path, context: dict, turn: dict) -> dict | None:
 
 def begin(root: Path, event: dict) -> dict:
     key, session, turn_id = _identity(event)
-    prompt = _text(event.get("prompt"), "prompt", 1024 * 1024)
+    prompt = event.get("prompt")
+    # Codex projects only text parts here; an attachment-only UserPromptSubmit
+    # has a real session and turn but can carry an empty prompt.
+    if not isinstance(prompt, str) or len(prompt) > 1024 * 1024:
+        raise TurnError("TASK_TURN_INVALID: missing or invalid prompt")
+    prompt_digest = _digest(prompt)
     with layout_lock(root):
         require_settled_layout(root)
         path, context = _session(root, key)
         previous = _turn(context) if "turn" in context else None
-        if previous and previous["turn_id"] == turn_id and previous["prompt_digest"] == _digest(prompt):
+        if previous and previous["turn_id"] == turn_id and previous["prompt_digest"] == prompt_digest:
             _turn(context, session, turn_id)
             return previous
         turn = {"schema_version": 1, "session_id": session, "turn_id": turn_id,
-                "prompt_digest": _digest(prompt),
+                "prompt_digest": prompt_digest,
                 "corrections": 0,
                 "evidence": None, "answers": {}, "interrupted": False,
                 }
         snapshot = _snapshot(root, context, {})
         turn["observed_task"] = snapshot["path"] if snapshot else None
+        waiting = context.pop("approval_wait", None)
+        context.pop("approval_answer", None)
+        context.pop("design_acceptance", None)
+        if (prompt.strip() and isinstance(waiting, dict) and snapshot
+                and waiting.get("session_id") == session and waiting.get("task_id") == snapshot["id"]
+                and waiting.get("task_path") == snapshot["path"]
+                and waiting.get("snapshot_digest") == _digest(snapshot)):
+            context["approval_answer"] = {**waiting, "answer_turn": turn_id, "answer_digest": prompt_digest}
         context["turn"] = turn
         _save(path, context)
         return turn
@@ -407,11 +422,13 @@ def observe(root: Path, event: dict) -> dict:
         prior = turn["answers"].get(call_id)
         if not isinstance(prior, dict) or prior.get("input_digest") != input_digest:
             turn["evidence"] = None
+            context.pop("design_acceptance", None)
             _save(path, context)
             raise TurnError("TASK_TURN_WITHHELD: answer has no matching native question invocation")
         if prior.get("status") != "pending":
             if prior.get("response_digest") != response_digest:
                 turn["evidence"] = None
+                context.pop("design_acceptance", None)
                 _save(path, context)
                 raise TurnError("TASK_TURN_WITHHELD: conflicting duplicate answer")
             return {}
@@ -434,6 +451,14 @@ def observe(root: Path, event: dict) -> dict:
                             and answers[i]["answers"] and all(isinstance(v, str) and v.strip() for v in answers[i]["answers"]) for i in ids))
         turn["answers"][call_id] = {"input_digest": input_digest, "response_digest": response_digest,
                                    "status": "complete" if complete else "incomplete"}
+        requested = context.get("design_acceptance")
+        if isinstance(requested, dict) and requested.get("call_id") == call_id:
+            if (complete and ids == [DESIGN_QUESTION_ID]
+                    and answers[DESIGN_QUESTION_ID]["answers"] == [DESIGN_ACCEPT_CHOICE]
+                    and snapshot and requested.get("snapshot_digest") == _digest(snapshot)):
+                requested["response_digest"] = response_digest
+            else:
+                context.pop("design_acceptance", None)
         turn["evidence"] = None
         _save(path, context)
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext":
@@ -461,6 +486,11 @@ def question_started(root: Path, event: dict) -> None:
             task_dir = root / snapshot["path"]
             state = _state(_read(task_dir / "task.json")["meta"])
             if state.get("require_design_review"):
+                options = questions[0].get("options")
+                if (not isinstance(options, list) or len(options) != 2 or
+                        [option.get("label") if isinstance(option, dict) else None for option in options] !=
+                        [DESIGN_ACCEPT_CHOICE, DESIGN_CONTINUE_CHOICE]):
+                    raise TurnError("TASK_TURN_WITHHELD: use the two declared formal design choices")
                 review = _read(task_dir / DESIGN_REVIEW_REF)
                 expected = review.get("candidate")
                 if not isinstance(expected, dict):
@@ -468,6 +498,11 @@ def question_started(root: Path, event: dict) -> None:
                 actual = design_preflight(task_dir, state, expected.get("outcome_kind"),
                                           expected.get("result_ref"), expected.get("artifact_revision"))
                 require_design_review(task_dir, state, actual)
+                if call_id not in turn["answers"]:
+                    context["design_acceptance"] = {
+                        "call_id": call_id, "turn_id": turn_id, "session_id": session,
+                        "snapshot_digest": _digest(snapshot), "candidate_digest": _digest(actual),
+                    }
         prior = turn["answers"].get(call_id)
         if prior is not None:
             if not isinstance(prior, dict) or prior.get("input_digest") != input_digest:
@@ -508,6 +543,14 @@ def stop(root: Path, event: dict) -> dict:
                      and 0 < length <= 512 and any(_digest(message[i:i + length]) == evidence["final_text_digest"]
                                                   for i in range(len(message) - length + 1)))
         if valid:
+            if isinstance(evidence, dict) and "approval_candidate" in evidence:
+                if state.get("require_design_review"):
+                    context["approval_wait"] = {
+                        "session_id": session, "task_id": snapshot["id"], "task_path": snapshot["path"],
+                        "snapshot_digest": _digest(snapshot), "candidate_digest": evidence["approval_candidate"]["digest"],
+                        "purpose": "authorize" if snapshot["accepted_contract"] else "accept",
+                    }
+                    _save(path, context)
             return {}
         if turn["corrections"] >= MAX_CORRECTIONS:
             return {"continue": False, "systemMessage": "TASK_TURN_PROTECTION_FAILED: correction limit reached; task remains unfinished. Inspect turn evidence before continuing manually."}
@@ -528,7 +571,47 @@ def interrupt(root: Path, event: dict) -> None:
         path, context = _session(root, key)
         turn = _turn(context, session, turn_id)
         turn.update(interrupted=True, evidence=None)
+        context.pop("approval_wait", None)
+        context.pop("approval_answer", None)
+        context.pop("design_acceptance", None)
         _save(path, context)
+
+
+def require_phase_answer(root: Path, task_dir: Path, candidate: dict, purpose: str, answer: str | None,
+                         *, text_only: bool = False) -> None:
+    # Phase holds the same layout lock. A successful transition invalidates
+    # the candidate without a second transactional write.
+    key = resolve_context_key()
+    if key:
+        try:
+            _, context = _session(root, key)
+            turn = _turn(context)
+            observed = context.get("approval_answer")
+            snapshot = _snapshot(root, context, turn)
+            if (not turn["interrupted"] and snapshot
+                    and snapshot["path"] == task_dir.relative_to(root).as_posix()):
+                if (isinstance(observed, dict) and isinstance(answer, str)
+                        and answer.strip() and len(answer) <= 1024 * 1024
+                        and observed.get("session_id") == turn["session_id"]
+                        and observed.get("task_id") == snapshot["id"]
+                        and observed.get("task_path") == snapshot["path"]
+                        and observed.get("purpose") == purpose
+                        and observed.get("answer_turn") == turn["turn_id"]
+                        and observed.get("answer_digest") == turn["prompt_digest"] == _digest(answer)
+                        and observed.get("candidate_digest") == _digest(candidate)):
+                    return
+                native = context.get("design_acceptance")
+                if (not text_only and purpose == "accept" and isinstance(native, dict)
+                        and native.get("session_id") == turn["session_id"] and native.get("turn_id") == turn["turn_id"]
+                        and native.get("snapshot_digest") == _digest(snapshot)
+                        and native.get("candidate_digest") == _digest(candidate)):
+                    response = turn["answers"].get(native.get("call_id"), {})
+                    if response.get("status") == "complete" and response.get("response_digest") == native.get("response_digest"):
+                        return
+        except TurnError:
+            pass
+    raise TaskWorkflowError("TASK_PHASE_APPROVAL_ANSWER_REQUIRED",
+                            "use a matching native choice or the exact current human answer to the verified text question")
 
 
 def add_turn_commands(subparsers: argparse._SubParsersAction) -> None:

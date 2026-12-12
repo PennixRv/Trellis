@@ -87,6 +87,17 @@ describe("native Codex turn evidence", () => {
     expect(hook("Stop").decision).toBeUndefined();
   });
 
+  it("observes an attachment-only native prompt without manufacturing user instruction", () => {
+    expect(start({ prompt: "" }).hookSpecificOutput?.hookEventName).toBe("UserPromptSubmit");
+    expect(record("--kind user_stop --user-instruction 'Stop now.' --evidence-ref fixture:user-stop").status).not.toBe(0);
+    const file = session();
+    const before = fs.readFileSync(file, "utf8");
+    expect(start({ prompt: "", session_id: "" }).systemMessage).toContain("TASK_TURN_PROTECTION_FAILED");
+    expect(start({ prompt: undefined }).systemMessage).toContain("TASK_TURN_PROTECTION_FAILED");
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    expect(record().status).toBe(0);
+  });
+
   function session(sessionId = "source") {
     return path.join(root, `.trellis/.runtime/sessions/codex_${sessionId}.json`);
   }
@@ -311,7 +322,13 @@ describe("native Codex turn evidence", () => {
     const ask = (questions: ReturnType<typeof question>[]) => hook("PreToolUse", {
       tool_name: "request_user_input", tool_use_id: `ask-${++call}`, tool_input: { questions },
     }).hookSpecificOutput?.permissionDecision;
-    const formal = question("trellis_design_accept");
+    const formal = { ...question("trellis_design_accept"), options: [
+      { label: "Accept this candidate" }, { label: "Keep reviewing" },
+    ] };
+    const answer = (choice: string) => hook("PostToolUse", {
+      tool_name: "request_user_input", tool_use_id: `ask-${call}`, tool_input: { questions: [formal] },
+      tool_response: { answers: { trellis_design_accept: { answers: [choice] } } },
+    });
     expect(ask([question("ordinary")])).toBeUndefined();
     expect(ask([formal])).toBe("deny");
     expect(accept("design.md", "analysis_conclusion", candidate).stderr).toContain("TASK_PHASE_DESIGN_REVIEW_REQUIRED");
@@ -322,6 +339,10 @@ describe("native Codex turn evidence", () => {
     review(candidate, []);
     expect(ask([formal, question("ordinary")])).toBe("deny");
     expect(ask([formal])).toBeUndefined();
+    answer("Keep reviewing");
+    expect(accept("design.md", "analysis_conclusion", candidate).stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+    expect(ask([formal])).toBeUndefined();
+    answer("Accept this candidate");
     taskOk("phase", "return", taskRef, "--expected-route-revision", "1",
       "--target-phase", decisions, "--reason", "Rework at same bytes", "--evidence-ref", "fixture:rework");
     expect(accept("decisions.md", "decision_space", bind("decisions.md")).status).toBe(0);
@@ -331,7 +352,75 @@ describe("native Codex turn evidence", () => {
     expect(accept("design.md", "analysis_conclusion", candidate).stderr).toContain("TASK_PHASE_STALE_INPUT");
     review(updated, []);
     expect(ask([formal])).toBeUndefined();
+    expect(accept("design.md", "analysis_conclusion", updated).stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+    answer("Accept this candidate");
     expect(accept("design.md", "analysis_conclusion", updated).status).toBe(0);
+  });
+
+  it.each([false, true])("binds explicit text implementation approval (combined=%s)", (combined) => {
+    const dir = path.join(root, taskRef);
+    const file = (name: string) => path.join(dir, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file("task.json"), JSON.stringify({ id: "turn-fixture", status: "planning", meta: {} }));
+    fs.writeFileSync(file("prd.md"), "## 验收条件\n\n- [ ] A1: evidence\n");
+    fs.writeFileSync(file("decisions.md"), "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | decided | prd.md |\n");
+    fs.writeFileSync(file("design.md"), "## 验收覆盖\n\n| 接受条件 | 工作包 | Owner | 验证入口 | 交付证据 | 停止条件 |\n| --- | --- | --- | --- | --- | --- |\n| A1 | 1.1 | owner | test | log | stop |\n");
+    taskOk("phase", "init", taskRef, "--task-kind", "implementation", "--complexity", "complex",
+      "--project-context", "existing", "--phase-ids",
+      ["goal_exploration_and_requirements", "decision_space_construction_and_merging",
+        "solution_design_and_convergence", "task_implementation", "delivery_review_and_closeout"].join(","),
+      "--require-design-review");
+    taskOk("start", taskRef);
+    start();
+    const bind = (ref: string) => JSON.parse(taskOk("phase", "artifact", taskRef,
+      "--expected-route-revision", "1", "--artifact-ref", ref));
+    const accept = (ref: string, outcome: string, value: {artifact_revision: string; input_revision: string}, ...args: string[]) =>
+      task("phase", "accept", taskRef, "--expected-route-revision", "1", "--expected-input-revision", value.input_revision,
+        "--artifact-revision", value.artifact_revision, "--result-ref", ref, "--outcome-kind", outcome, "--evidence-ref", "fixture:user", ...args);
+    expect(accept("prd.md", "accepted", bind("prd.md")).status).toBe(0);
+    expect(accept("decisions.md", "decision_space", bind("decisions.md")).status).toBe(0);
+    bind("design.md");
+    const preview = () => JSON.parse(taskOk("phase", "preflight", taskRef, "--result-ref", "design.md",
+      "--outcome-kind", "implementation_contract"));
+    const candidate = preview();
+    const authorize = (text: string) => task("phase", "authorize", taskRef,
+      "--expected-route-revision", "1", "--contract-ref", "design.md", "--approval-ref", "fixture:user",
+      "--approval-text", text);
+    fs.writeFileSync(file("design-review.json"), JSON.stringify({ candidate, blockers: [], finding: "Ready." }));
+    const askInText = () => {
+      const question = "Do you approve this exact proposal for implementation?";
+      const evidence = record(`--kind waiting_authorization --no-independent-work --evidence-ref fixture:ask --question '${question}' --approval-result-ref design.md --approval-artifact-revision ${candidate.artifact_revision} --approval-outcome implementation_contract`);
+      expect(evidence.status, evidence.stderr).toBe(0);
+      expect(hook("Stop", { last_assistant_message: "Some other final text." }).decision).toBe("block");
+      expect(hook("Stop", { last_assistant_message: question })).toEqual({});
+    };
+    const approval = "I accept this candidate and authorize its implementation.";
+    if (combined) {
+      taskOk("phase", "wait", taskRef, "--expected-route-revision", "1", "--reason", "Only text can be used here.");
+      askInText();
+      start({ prompt: approval, turn_id: "turn-2" });
+      taskOk("phase", "resume", taskRef, "--expected-route-revision", "1");
+      const accepted = accept("design.md", "implementation_contract", preview(),
+        "--approval-text", approval, "--includes-implementation-approval");
+      expect(accepted.status, accepted.stderr).toBe(0);
+    } else {
+      const tool_input = { questions: [{ id: "trellis_design_accept", question: "Accept?",
+        options: [{ label: "Accept this candidate" }, { label: "Keep reviewing" }] }] };
+      const tool = { tool_name: "request_user_input", tool_use_id: "formal", tool_input };
+      hook("PreToolUse", tool);
+      hook("PostToolUse", { ...tool, tool_response: { answers: {
+        trellis_design_accept: { answers: ["Accept this candidate"] },
+      } } });
+      const accepted = accept("design.md", "implementation_contract", preview());
+      expect(accepted.status, accepted.stderr).toBe(0);
+      expect(authorize(approval).stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+      askInText();
+      start({ prompt: approval, turn_id: "turn-2" });
+    }
+    expect(authorize("Yes.").stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+    const approved = authorize(approval);
+    expect(approved.status, approved.stderr).toBe(0);
+    expect(authorize(approval).stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
   });
 
   it("deduplicates real answers, invalidates waits and never treats empty answers as complete", () => {
