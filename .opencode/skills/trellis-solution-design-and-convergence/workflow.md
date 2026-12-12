@@ -4,7 +4,9 @@
 
 已启用覆盖校验的复杂路线，验收覆盖表逐项使用目标探索与需求核对阶段已接受的编号。`analysis_conclusion` 或 `no_go` 仍使用 `## 验收覆盖`，但只写 `接受条件 | 结论 | 证据`，证据指向任务内文件，不造实施工作包。整体请批前运行 `task.py phase preflight <task> --outcome-kind <结果> --result-ref <当前产物>`。该检查只读，不是接受或批准；另从未用于支持方案的实际失败或边界反查验证对象、预期、失败动作及关键子约束。区分当前论据和实施后才会有的回执，不要求提前执行。
 
-新建含整体验收的复杂路线，可在 `phase init` 启用 `--require-design-review`。冻结方案后，将 `phase preflight` 的完整输出作为候选，使用同一任务目录的 `design-review.json` 记录 `candidate`、具体复核发现 `finding` 及未处置的 `blockers`。不要把复核文件加入候选产物。仍有阻断时继续查证，不请批；无阻断才用 `trellis_design_accept` 作为同步工具的单独问题 ID。接受时传入展示候选的 `--expected-input-revision`，不要用后来读取的修订冒充所展示的版本。该门禁核对复核与候选的一致性，不判断答复内容，也不签发实施批准。
+新建含整体验收的复杂路线，可在 `phase init` 启用 `--require-design-review`。冻结方案后，将 `phase preflight` 的完整输出作为候选，使用同一任务目录的 `design-review.json` 记录 `candidate`、具体复核发现 `finding` 及未处置的 `blockers`。不要把复核文件加入候选产物。仍有阻断时继续查证，不请批。同步请批允许时，用 `trellis_design_accept` 单独提问，选项依次为 `Accept this candidate` 和 `Keep reviewing`，在描述中说明本次决定的影响。只有第一项的实际单选能通过 `phase accept`；接受时传入所展示候选的 `--expected-input-revision`，不引用后来读取的修订。方案接受不批准实施。
+
+必须用正文请批并结束当前轮次时，以候选的结果引用、产物修订和结果类型登记 `waiting_authorization`，正文提出同一问题。收到明确同意后，使用 `--approval-text` 传入该次实际答复；遇到拒绝、疑问或仅表示了解时继续核对，不运行接受或授权命令。用户在同一条正文中明确接受并批准同一实施合同时，可在 `phase accept` 加上 `--includes-implementation-approval`，再用同一答复执行 `phase authorize`。否则需要单独绑定实施批准。CLI 核对话轮、候选和答复原文，授权语义仍由主控判断。
 
 方案接受按工作流的共同提问规则：宿主允许同步询问时直接问一次，不预写等待。若宿主要求在普通文本请求整体批准，且已做完独立工作，只在确需以正文问题结束回合时声明 `waiting_authorization`，以 `--approval-result-ref`、`--approval-artifact-revision` 和适用的 `--approval-outcome` 显式绑定刚核验的候选。已经接受实施合同但只差实施批准时保留接受事实，不为等待而回流。若内容、路线或上游证据改变，旧批准不能授权新候选。
 
