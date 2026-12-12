@@ -276,6 +276,9 @@ class TaskLayoutTest(unittest.TestCase):
         session = self.root / ".trellis/.runtime/sessions/test.json"
         session.parent.mkdir(parents=True)
         session.write_text(json.dumps({"current_task": relative}))
+        active_run = session.with_name("run.json")
+        keep = {"current_run": {"run_id": "another-task"}, "recovery": {"keep": True}}
+        active_run.write_text(json.dumps({"current_task": relative, **keep}))
         continuity = self.root / ".trellis/.runtime/continuity" / (hashlib.sha256(relative.encode()).hexdigest() + ".json")
         continuity.parent.mkdir(parents=True)
         continuity.write_text(json.dumps({"task_path": relative}))
@@ -286,10 +289,44 @@ class TaskLayoutTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 apply_plan(self.root, plan)
         self.assertTrue(session.exists())
+        self.assertEqual(json.loads(active_run.read_text()), {"current_task": relative, **keep})
         self.assertTrue(continuity.exists())
         relocate_task(self.root, directory, data)
         self.assertFalse(session.exists())
         self.assertFalse(continuity.exists())
+        self.assertEqual(json.loads(active_run.read_text()), keep)
+
+    def test_reopen_does_not_clear_runtime_until_destination_is_admitted(self):
+        directory = self.task("completed/2026-01/01-done", "completed")
+        destination = self.tasks / "planning/01-done"
+        destination.mkdir(parents=True)
+        sentinel = destination / "unrelated.txt"
+        sentinel.write_text("leave me intact")
+        old_ref, new_ref = [p.relative_to(self.root).as_posix() for p in (directory, destination)]
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        runtime = self.root / ".trellis/.runtime"
+        session = runtime / "sessions/test.json"
+        session.parent.mkdir(parents=True)
+        session.write_text(json.dumps({"current_task": old_ref, "current_run": {"run_id": "other"}}))
+        continuity = runtime / "continuity"
+        continuity.mkdir()
+        for ref in (old_ref, new_ref):
+            (continuity / (hashlib.sha256(ref.encode()).hexdigest() + ".json")).write_text(
+                json.dumps({"task_path": ref}))
+        inventory = {p: p.read_bytes() for p in [directory / "task.json", sentinel, session, *continuity.iterdir()]}
+
+        refused = self.run_cli("reopen", old_ref, "--reason", "user requested", "--evidence-ref", "user:request")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("destination conflict", refused.stderr)
+        self.assertEqual({p: p.read_bytes() for p in inventory}, inventory)
+        sentinel.unlink()
+        destination.rmdir()
+
+        reopened = self.run_cli("reopen", old_ref, "--reason", "user requested", "--evidence-ref", "user:request")
+        self.assertEqual(reopened.returncode, 0, reopened.stderr)
+        self.assertEqual(json.loads((destination / "task.json").read_text())["status"], "planning")
+        self.assertEqual(json.loads(session.read_text()), {"current_run": {"run_id": "other"}})
+        self.assertEqual(list(continuity.iterdir()), [])
 
 
 if __name__ == "__main__":

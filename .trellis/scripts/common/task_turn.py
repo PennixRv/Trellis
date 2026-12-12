@@ -384,6 +384,8 @@ def cli(root: Path, args: argparse.Namespace, argv: list[str]) -> dict:
 
 
 def observe(root: Path, event: dict) -> dict:
+    if event.get("tool_name") != "request_user_input":
+        return {}
     key, session, turn_id = _identity(event)
     with layout_lock(root):
         path, context = _session(root, key)
@@ -391,9 +393,6 @@ def observe(root: Path, event: dict) -> dict:
         snapshot = _snapshot(root, context, turn)
         if snapshot:
             turn["observed_task"] = snapshot["path"]
-        if event.get("tool_name") != "request_user_input":
-            _save(path, context)
-            return {}
         call_id = _text(event.get("tool_use_id"), "tool_use_id")
         input_digest = _digest(event.get("tool_input"))
         response_digest = _digest(event.get("tool_response"))
@@ -430,7 +429,8 @@ def observe(root: Path, event: dict) -> dict:
         turn["evidence"] = None
         _save(path, context)
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext":
-                "A real answer returned. Record it, resume a resolved phase wait, and continue authorized work."
+                "A real answer returned. Record its meaning and continue authorized work. "
+                "Resume only an existing phase wait that the answer actually resolves."
                 if complete else "No complete answer is established. Do not invent a choice; follow the host cancellation/empty-answer contract and continue independent authorized work."}}
 
 
@@ -482,8 +482,11 @@ def stop(root: Path, event: dict) -> dict:
             return {}
         if turn["corrections"] >= MAX_CORRECTIONS:
             return {"continue": False, "systemMessage": "TASK_TURN_PROTECTION_FAILED: correction limit reached; task remains unfinished. Inspect turn evidence before continuing manually."}
-        reason = ("Trellis turn guard: continue independent authorized work or ask the actual blocking question; "
-                  "record native task.py turn evidence before ending. This feedback is not a user answer or approval. "
+        reason = ("Trellis turn guard: continue independent authorized work. If a necessary choice is ready "
+                  "and native synchronous input is allowed, ask directly without recording a wait. "
+                  "Use native task.py turn evidence only when ending the turn; for a required text fallback "
+                  "with no independent work left, record the wait and ask once in the final response. "
+                  "This feedback is not a user answer or approval. "
                   "Correction " + str(turn["corrections"] + 1) + " of " + str(MAX_CORRECTIONS) + ".")
         turn["corrections"] += 1
         _save(path, context)

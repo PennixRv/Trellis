@@ -8,6 +8,16 @@ import { validate, perform, verifyDaemonInfo, verifyLifecyclePolicy, backgroundI
 const ATTEMPT = 'a'.repeat(32);
 const nativeLabels = { 'trellis.attempt': ATTEMPT };
 const request = (operation, payload) => ({ version: 1, operation, attempt_id: ATTEMPT, binding_revision: 'b'.repeat(64), daemon_selector: {}, payload });
+
+test('refuses a stale daemon incarnation before creating a workspace', async () => {
+  const input = validate({ ...request('prepare-workspace', { target: process.cwd(), target_mode: 'directory', title: 'bound' }),
+    daemon_selector: { server_id: 'home', pid: 100, started_at: 'old' } });
+  let created = false;
+  const api = { workspaces: { async create() { created = true; } } };
+  await assert.rejects(perform(input, api, {}, { server_id: 'home', pid: 100, started_at: 'new' }),
+    { category: 'identity_mismatch' });
+  assert.equal(created, false);
+});
 test('archive is exact, refuses outstanding activity and does not replay an archived snapshot', async () => {
   const labels = { ...nativeLabels, 'trellis.control': 'root', 'trellis.child': 'child' };
   const state = { id: 'agent', cwd: '/fixture', workspaceId: 'w', status: 'closed', labels };

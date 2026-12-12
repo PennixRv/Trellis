@@ -39,13 +39,15 @@ def main() -> int:
         if name == "UserPromptSubmit":
             begin(root, event)
             result = {"hookSpecificOutput": {"hookEventName": name, "additionalContext":
-                      "Before ending this request, record native exit evidence via a single direct "
-                      "Python .trellis/scripts/task.py turn record command from the project root. "
-                      "Use --kind and --evidence-ref; bounded_reply also needs --scope; waits need "
-                      "--no-independent-work and --question; external_block uses --no-independent-work and --blocker. "
-                      "Use turn record --help for current arguments. "
-                      "A tool answer or passing local test is not completion. Continue independent "
-                      "authorized work. This guard grants no permission or task-phase acceptance."}}
+                      "If a necessary user choice is ready and native synchronous input is allowed, "
+                      "call request_user_input directly: ask once, without a preliminary text question, "
+                      "phase wait, or turn record. Record the real answer and continue authorized work. "
+                      "Use a text question only when needed under the host rules. If no independent "
+                      "authorized work remains and the text question must end this turn, record the "
+                      "wait and ask once in the final response. "
+                      "Only when actually ending the turn, use one direct Python "
+                      ".trellis/scripts/task.py turn record command from the project root "
+                      "(see turn record --help). This guard grants no permission or task-phase acceptance."}}
         elif name == "PostToolUse":
             result = observe(root, event)
         elif name == "PreToolUse" and event.get("tool_name") == "request_user_input":

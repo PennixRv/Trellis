@@ -268,11 +268,9 @@ def _is_withdrawal_route(state: dict) -> bool:
 
 
 def _require_current_requirements_confirmation(task_dir: Path, state: dict) -> None:
-    if PHASE_IDS[0] not in state["phase_ids"]:
+    if PHASE_IDS[0] not in state["phase_ids"] or _is_withdrawal_route(state):
         return
     requirements = state["phases"].get(PHASE_IDS[0], {})
-    if requirements.get("status") == "skipped" and _is_withdrawal_route(state):
-        return
     acceptance = requirements.get("acceptance") if isinstance(requirements, dict) else None
     if (
         not isinstance(acceptance, dict)
@@ -378,6 +376,8 @@ def _check_candidate(task_dir: Path, refs: list[str], *expected_revisions: str |
 
 def _require_current_accepted_artifacts(task_dir: Path, state: dict) -> None:
     for phase_id in state["phase_ids"]:
+        if phase_id == PHASE_IDS[0] and _is_withdrawal_route(state):
+            continue
         record = state["phases"][phase_id]
         if record.get("status") != "accepted":
             continue
@@ -571,6 +571,11 @@ def _check_coverage(task_dir: Path, state: dict, phase: str, outcome: str, ref: 
             raise TaskWorkflowError("TASK_PHASE_COVERAGE_EVIDENCE_REQUIRED", f"bind coverage evidence with phase artifact first: {sorted(refs - bound)}")
 
 
+def _needs_analysis_closeout_coverage(state: dict) -> bool:
+    return (state["task_kind"] == "analysis" and not _is_withdrawal_route(state)
+            and all(phase in state["skip_records"] for phase in _OPTIONAL_PHASES))
+
+
 def _omission_basis(task_dir: Path, phase: str, refs: list[str], requirement: dict) -> dict:
     paths = [ref for ref in refs if Path(ref).suffix.lower() == ".md"]
     if not paths:
@@ -591,6 +596,13 @@ def _omission_basis(task_dir: Path, phase: str, refs: list[str], requirement: di
         raise TaskWorkflowError("TASK_PHASE_OMISSION_EVIDENCE_REQUIRED", f"## {heading} needs a row for {phase}")
     return {"refs": sorted(supporting), "digest": _artifact_digest(task_dir, sorted(supporting)),
             "requirements": requirement["artifact_revision"]}
+
+
+def _check_requirements_candidate(task_dir: Path, state: dict, ref: str) -> None:
+    if not _coverage_enabled(state):
+        return
+    _requirements_ids(task_dir, ref)
+    _bind_omissions(task_dir, state)
 
 
 def _bind_omissions(task_dir: Path, state: dict) -> None:
@@ -659,7 +671,10 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
     accepted_design_return = action == "return" and current == PHASE_IDS[2] and record.get("status") == "accepted"
     returning_to_requirements = action == "return" and args.target_phase == PHASE_IDS[0]
     rerouting_to_requirements = action == "route" and args.target_phase == PHASE_IDS[0]
-    if current != PHASE_IDS[0] and not returning_to_requirements and not rerouting_to_requirements:
+    updated_route = _validate_route(args.phase_ids) if action == "route" else []
+    withdrawing = (updated_route == [PHASE_IDS[0], PHASE_IDS[4]]
+                   and args.target_phase == PHASE_IDS[4] and args.return_kind == "withdrawal")
+    if current != PHASE_IDS[0] and not (returning_to_requirements or rerouting_to_requirements or withdrawing):
         _require_current_requirements_confirmation(task_dir, state)
     if action not in {"show", "resume", "route", "authorize", "admission"} and record.get("status") != "active" and not (reviewed_delivery or skipped_delivery or accepted_design_return):
         raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "only the active phase can be changed")
@@ -741,9 +756,8 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "design result conflicts with the route; align the route before accepting")
         if result_ref not in record["artifact_refs"]:
             raise TaskWorkflowError("TASK_PHASE_RESULT_NOT_BOUND", "--result-ref must be included in the current phase artifact refs")
-        if current == PHASE_IDS[0] and _coverage_enabled(state):
-            _requirements_ids(task_dir, result_ref)
-            _bind_omissions(task_dir, state)
+        if current == PHASE_IDS[0]:
+            _check_requirements_candidate(task_dir, state, result_ref)
         elif current in _OPTIONAL_PHASES:
             _check_coverage(task_dir, state, current, outcome, result_ref)
         if current == PHASE_IDS[3]:
@@ -761,9 +775,13 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
                 raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "Delivery Review and On-Site Closeout Phase requires --closeout-disposition delivery_ready, no_go, or cancelled")
             if outcome != args.closeout_disposition:
                 raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "Delivery Review and On-Site Closeout Phase outcome must match --closeout-disposition")
+            if _is_withdrawal_route(state) and args.closeout_disposition != "cancelled":
+                raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "a withdrawal route permits only cancellation closeout")
             if args.closeout_disposition == "cancelled":
                 if not _is_withdrawal_route(state):
                     raise TaskWorkflowError("TASK_PHASE_USER_CONFIRMATION_REQUIRED", "cancellation closeout requires a user-confirmed route to Delivery Review and On-Site Closeout Phase")
+            elif _needs_analysis_closeout_coverage(state):
+                _check_coverage(task_dir, state, current, outcome, result_ref)
             child_dispositions = _validate_child_dispositions(
                 task_dir, data, args.closeout_disposition, args.child_disposition
             )
@@ -821,7 +839,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         state["phases"][target]["input_revision"] = state["input_revision"]
         state["return_record"] = {"from": current, "to": target, "return_kind": return_kind, "authorization_retained": execution_rework, "reason": reason, "evidence_refs": evidence, "task_route_revision": state["task_route_revision"]}
     elif action == "route":
-        phases = _validate_route(args.phase_ids)
+        phases = updated_route
         task_kind = args.task_kind if args.task_kind is not None else state["task_kind"]
         complexity = args.complexity if args.complexity is not None else state["complexity"]
         project_context = args.project_context if args.project_context is not None else state["project_context"]
@@ -847,12 +865,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
                 ("project_context", project_context),
             )
         )
-        withdrawal_route = (
-            target == PHASE_IDS[4]
-            and phases == [PHASE_IDS[0], PHASE_IDS[4]]
-            and bool(evidence)
-            and args.return_kind == "withdrawal"
-        )
+        withdrawal_route = withdrawing
         if not changed and not classification_changed and target == current and not (reviewed_delivery or args.enable_coverage):
             raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "the updated route and target are unchanged")
         earliest_change = min((PHASE_IDS.index(phase) for phase in changed), default=PHASE_IDS.index(target))
@@ -1020,9 +1033,8 @@ def phase_preflight(task_dir: Path, state: dict, outcome: str | None, ref: str |
         raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "bind the current phase candidate with phase artifact before preflight")
     candidate = _check_candidate(task_dir, record["artifact_refs"], record["artifact_revision"], revision)
     if current == PHASE_IDS[0]:
-        if _coverage_enabled(state):
-            _requirements_ids(task_dir, ref)
-    elif current == PHASE_IDS[1]:
+        _check_requirements_candidate(task_dir, copy.deepcopy(state), ref)
+    elif current == PHASE_IDS[1] or (current == PHASE_IDS[4] and _needs_analysis_closeout_coverage(state)):
         _check_coverage(task_dir, state, current, outcome, ref)
     return {
         "status": "ready", "task": task_dir.name, "phase_id": current,
@@ -1168,16 +1180,7 @@ def cmd_reopen_task(args: argparse.Namespace) -> int:
             data["status"] = "planning"
             data["completedAt"] = None
             from .task_move import relocate_task
-            from .active_task import clear_task_from_sessions
-            from .task_continuity import clear_task_runtime_records
-
-            repo_root = get_repo_root()
-            # Relocation rewrites runtime paths; terminal runtime must be discarded first.
-            for runtime_dir in (task_dir, repo_root / ".trellis/tasks/planning" / task_dir.name):
-                clear_task_from_sessions(str(runtime_dir), repo_root)
-                if not clear_task_runtime_records(repo_root, runtime_dir.relative_to(repo_root).as_posix()):
-                    raise TaskWorkflowError("TASK_PHASE_RUNTIME_CLEANUP_FAILED", "could not discard terminal task runtime; task remains terminal")
-            task_dir = relocate_task(repo_root, task_dir, data)
+            task_dir = relocate_task(get_repo_root(), task_dir, data, reopening=True)
             print(json.dumps({"status": "planning", "task_lifecycle_recovery": recovery, "runtime_records_cleared": True}, ensure_ascii=False))
             return 0
     except TaskWorkflowError as error:
@@ -1342,11 +1345,10 @@ def _assert_delegated_resources_closed(task_dir: Path, data: dict) -> None:
     children = data.get("children", [])
     if not isinstance(children, list):
         raise TaskWorkflowError("TASK_PHASE_RESOURCE_ACTIVE", "linked child task list is malformed")
-    for task_id in [task_dir.name, *children]:
-        child_dir = _task_dir(task_id)
+    for child_dir in [task_dir, *(_task_dir(task_id) for task_id in children)]:
         child_data, _ = _load(child_dir)
         from .worktree_delegation import resolve_record
-        _assert_delegated_record_closed(task_id, resolve_record(get_repo_root(), child_dir, child_data))
+        _assert_delegated_record_closed(child_dir.name, resolve_record(get_repo_root(), child_dir, child_data))
 
 
 def _assert_delegated_record_closed(task_id: str, record) -> None:

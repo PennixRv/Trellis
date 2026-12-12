@@ -258,6 +258,14 @@ describe("native Codex turn evidence", () => {
     expect(fs.readFileSync(file, "utf8")).toBe(before);
   });
 
+  it("does not update turn storage for an unrelated PostToolUse event", () => {
+    start();
+    bindTask();
+    const before = fs.readFileSync(session(), "utf8");
+    expect(hook("PostToolUse", { tool_name: "Bash" })).toEqual({});
+    expect(fs.readFileSync(session(), "utf8")).toBe(before);
+  });
+
   it("deduplicates real answers, invalidates waits and never treats empty answers as complete", () => {
     start();
     expect(record().status).toBe(0);

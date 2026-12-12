@@ -15,8 +15,8 @@ export function installTeammateAssets(cwd: string): void {
   fs.writeFileSync(path.join(cwd, ".trellis/teamwork.json"), teamworkConfigTemplate);
 }
 
-export function frozenExecution(cwd: string, provider: TeammateProvider = "codex") {
+export function frozenExecution(cwd: string, provider: TeammateProvider = "codex", contextFiles?: string[]) {
   const profile = resolveTeammateProfile({ cwd, profile: "review", provider });
-  const launch = buildTeammateLaunchSpec({ cwd, profile, host: CLI_TEAMMATE_HOST });
+  const launch = buildTeammateLaunchSpec({ cwd, profile, host: CLI_TEAMMATE_HOST, contextFiles });
   return { profile, launch };
 }

@@ -86,7 +86,8 @@ def _safe_path(root: Path, relative: str) -> Path:
     return path
 
 
-def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict]) -> dict:
+def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict], *,
+          reopen: tuple[Path, Path] | None = None) -> dict:
     from .active_task import resolve_active_task
     from .task_continuity import _load_owner, _ownership_path
 
@@ -112,7 +113,8 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict])
         if delegated is not None:
             from .task_workflow import _assert_delegated_record_closed
             _assert_delegated_record_closed(source.name, delegated)
-        owner = _load_owner(_ownership_path(root, old))
+        # Reopening retires old runtime authority rather than transferring it.
+        owner = None if reopen is not None and source == reopen[0] else _load_owner(_ownership_path(root, old))
         if owner:
             active = resolve_active_task(root)
             if owner["task_id"] != (data.get("id") or data.get("name")) or owner["task_path"] != old or owner["status"] != "consumed" or active.context_key != owner["target_session_id"] or active.task_path != old:
@@ -161,18 +163,16 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict])
     runtime = root / ".trellis/.runtime"
     terminal = {directory.relative_to(root).as_posix() for directory, data in updates.items()
                 if data.get("status") in {"completed", "cancelled"}}
+    if reopen is not None:
+        terminal.update(directory.relative_to(root).as_posix() for directory in reopen)
     terminal_hashes = {hashlib.sha256(ref.encode()).hexdigest() for ref in terminal}
     terminal_refs = terminal | {str(root / ref) for ref in terminal}
     for folder in ("sessions", "continuity", "task-ownership", "task-ownership-fences"):
         for path in sorted((runtime / folder).glob("*.json")):
             record = _read(path)
             if folder == "sessions" and record.get("current_task") in terminal_refs:
-                if "turn" in record:
-                    updated = {key: _rewrite(value, rewrites) for key, value in record.items()
-                               if key != "current_task"}
-                    change(path, _json(updated))
-                else:
-                    change(path, None)
+                updated = {key: value for key, value in record.items() if key != "current_task"}
+                change(path, _json(_rewrite(updated, rewrites)) if updated else None)
                 continue
             if folder != "sessions" and path.stem in terminal_hashes:
                 change(path, None)
@@ -306,14 +306,18 @@ def apply_plan(root: Path, plan: dict) -> None:
             archive.rmdir()
 
 
-def relocate_task(root: Path, directory: Path, data: dict) -> Path:
+def relocate_task(root: Path, directory: Path, data: dict, *, reopening: bool = False) -> Path:
     """Change lifecycle status and location together; do not grant workflow authorization."""
     destination = task_location(get_tasks_dir(root), directory.name, data["status"])
     if data["status"] == "completed" and task_status_dir(directory, get_tasks_dir(root)) == "completed":
         destination = directory
     with layout_lock(root):
         require_settled_layout(root)
-        plan = _plan(root, [(directory, destination)], {directory: data})
+        if reopening and (data["status"] != "planning" or _read(directory / "task.json").get("status") not in
+                          {"completed", "cancelled"}):
+            raise ValueError("Only a terminal task can be reopened as planning")
+        plan = _plan(root, [(directory, destination)], {directory: data},
+                     reopen=(directory, destination) if reopening else None)
         apply_plan(root, plan)
     return destination
 

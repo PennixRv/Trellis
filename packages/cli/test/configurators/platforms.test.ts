@@ -1496,7 +1496,9 @@ describe("configurePlatform", () => {
   it("collectPlatformTemplates('codex') resolves placeholders in hooks.json", () => {
     const templates = collectPlatformTemplates("codex");
     expect(templates).toBeInstanceOf(Map);
-    const actual = JSON.parse(templates!.get(".codex/hooks.json")!);
+    const hooksConfig = templates?.get(".codex/hooks.json");
+    if (!hooksConfig) throw new Error("Codex hooks template is missing");
+    const actual = JSON.parse(hooksConfig);
     const expected = JSON.parse(resolvePlaceholders(getCodexHooksConfig()));
     const hooks = Object.values(actual.hooks).flat() as { hooks: { command: string }[] }[];
     for (const { hooks: handlers } of hooks) {

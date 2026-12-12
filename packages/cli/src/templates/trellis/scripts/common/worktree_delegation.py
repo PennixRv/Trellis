@@ -329,6 +329,8 @@ def run(args):
             record, path = current(root, child_dir, require_authorization=not safety_control)
             record["control_task_name"] = child_dir.name
             b = record["binding"]
+            if record.get("pending_retirement") and operation not in {"inspect", "reconcile"}:
+                fail("retirement is pending; reconcile before starting or sending any other action")
             if operation == "start":
                 if record.get("cancel_requested") or record.get("quarantined"):
                     fail("cancelled preparation cannot resume; close and retain its existing resources")
@@ -348,6 +350,7 @@ def run(args):
                 if record["status"] == "workspace_created" and not record.get("intent"):
                     assert_worktree(record)
                     package_admission(root, child_dir, record, path)
+                    checkout_claim(record, path)
                     prepare_agent(root, child_dir, record, path, rpc=rpc)
                     print(json.dumps(record, ensure_ascii=False))
                     return 0
@@ -510,6 +513,13 @@ def run(args):
                 if args.recover:
                     print(json.dumps(recover(root, child_dir, record, path, args, rpc=rpc), ensure_ascii=False))
                     return 0
+                retirement_request = {key: getattr(args, key, None) for key in (
+                    "disposition", "reason", "approval_ref", "writer_evidence_ref", "acceptance_ref")}
+                if record.get("pending_retirement"):
+                    if not args.execute or record["pending_retirement"] != retirement_request:
+                        fail("retirement is pending; retry the same approved reconciliation request")
+                    _finish_retirement(record, path)
+                    print(json.dumps(record, ensure_ascii=False)); return 0
                 if record.get("status") == "retired":
                     if b.get("format_version") == 3 and getattr(args, "owner_result_ref", None):
                         print(json.dumps(owner_takeover(record, path, child_dir, args, rpc=rpc), ensure_ascii=False))
@@ -518,6 +528,13 @@ def run(args):
                                       and record.get("agent_id")
                                       and record.get("closure_evidence", {}).get("observation", {}).get("agent", {}).get("status") != "closed")
                     if not legacy_refresh:
+                        if record.get("retirement_request") is not None:
+                            matches = (record["retirement_request"] == retirement_request if args.execute
+                                       else record["retirement_request"]["disposition"] == args.disposition)
+                            if not matches:
+                                fail("retired attempt has a different approved disposition or evidence")
+                        elif record["closure_evidence"].get("disposition") != args.disposition:
+                            fail("retired attempt has a different disposition")
                         print(json.dumps(record, ensure_ascii=False)); return 0
                 if record.get("status") == "bound" and not any(record.get(key) for key in ["intent", "attempt_id", "workspace_id", "agent_id"]):
                     if args.disposition != "retained":
@@ -556,10 +573,7 @@ def run(args):
                         if not args.reason or not args.approval_ref or not args.writer_evidence_ref:
                             fail("workspace-only retention requires explicit approval and external-writer evidence")
                         evidence["writer_evidence"] = file_ref(child_dir, args.writer_evidence_ref).read_text(encoding="utf8")
-                        checkout_claim(record, path, release=True)
-                        record.update({"status": "retired", "closure_evidence": {**evidence, "reason": args.reason,
-                                                                               "approval_ref": args.approval_ref}})
-                        save(path, record)
+                        _retire_with_claim(record, path, retirement_request, evidence)
                         print(json.dumps(record, ensure_ascii=False))
                         return 0
                     fail("partial creation requires explicit native resource mapping before retirement; preserve intent")
@@ -644,15 +658,32 @@ def run(args):
                             result["head_commit"], contract.integration_branch_ref(b))
                     if owner_acceptance is not None:
                         record["owner_acceptance"] = owner_acceptance
-                    checkout_claim(record, path, release=True)
                     evidence["result_revision"] = digest(result) if result else None
                     evidence.pop("result", None)
-                record.update({"status": "retired", "intent": None, "result_evidence": result, "closure_evidence": {**evidence, "reason": args.reason, "approval_ref": args.approval_ref}})
-                save(path, record)
+                    record["result_evidence"] = result
+                    _retire_with_claim(record, path, retirement_request, evidence)
+                else:
+                    record.update({"status": "retired", "intent": None, "result_evidence": result, "closure_evidence": {**evidence, "reason": args.reason, "approval_ref": args.approval_ref}})
+                    save(path, record)
             else:
                 fail("unsupported delegation operation")
         print(json.dumps(record, ensure_ascii=False))
         return 0
+
+
+def _retire_with_claim(record: dict, path: Path, request: dict, evidence: dict) -> None:
+    checkout_claim(record, path, check=True)
+    record.update(pending_retirement=request, retirement_request=request,
+                  closure_evidence={**evidence, "reason": request["reason"], "approval_ref": request["approval_ref"]})
+    save(path, record)
+    _finish_retirement(record, path)
+
+
+def _finish_retirement(record: dict, path: Path) -> None:
+    checkout_claim(record, path, release=True, retirement_pending=True)
+    record.update(status="retired", intent=None)
+    record.pop("pending_retirement")
+    save(path, record)
 
 
 def node_context() -> dict | None:

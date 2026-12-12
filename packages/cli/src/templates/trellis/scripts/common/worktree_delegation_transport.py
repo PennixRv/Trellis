@@ -13,6 +13,9 @@ def adapter(record: dict, operation: str, payload: dict):
         request["daemon_selector"]["home"] = record["daemon_identity"]["home"]
     if record.get("daemon_identity") and operation != "inspect":
         request["daemon_selector"]["server_id"] = record["daemon_identity"]["server_id"]
+        if operation in {"prepare-workspace", "prepare-agent", "execute", "followup", "reuse-agent"}:
+            request["daemon_selector"]["pid"] = record["daemon_identity"]["pid"]
+            request["daemon_selector"]["started_at"] = record["daemon_identity"]["started_at"]
     try:
         # A regular temp file bounds what the controller reads even if a broken
         # adapter emits excessive output. Never execute candidate-report commands.

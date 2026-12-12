@@ -103,7 +103,7 @@ class Delegation(unittest.TestCase):
         d.save(path, value)
         return value
 
-    def test_capsule_projects_only_current_controller_and_archives_only_closed_accepted_attempt(self):
+    def test_capsule_projects_current_native_state_and_leaves_archive_to_the_user(self):
         record = self.modern_record()
         closure = {"observation": {"agent": {"id": record["agent_id"], "status": "closed"}},
                    "queue": {"items": []}, "background": {"items": []}, "inputs_resolved": True}
@@ -125,11 +125,10 @@ class Delegation(unittest.TestCase):
         with patch.object(capsule, "get_repo_root", return_value=self.root), \
                 patch("common.task_workflow.get_repo_root", return_value=self.root), \
                 patch.object(capsule, "resolve_active_task", return_value=active) as resolve, \
-                patch.object(capsule, "adapter", return_value={"agent": {"id": record["agent_id"],
-                                                                        "archivedAt": "verified"}}) as native:
+                patch.object(capsule, "adapter") as native:
             out = capsule.capsule(view)
             self.assertEqual(out["rows"][0]["stage"], "integrated")
-            self.assertTrue(out["rows"][0]["archiveable"])
+            self.assertFalse(out["rows"][0]["archiveable"])
             self.assertNotIn("daemon_identity", json.dumps(out))
             self.assertNotIn("private", json.dumps(out))
             self.assertEqual(out["rows"][0]["review"], {"headCommit": "a" * 40, "checks": 1,
@@ -145,15 +144,20 @@ class Delegation(unittest.TestCase):
                     capsule.capsule(archive)
             finally:
                 resolve.return_value = active
-            d.save(path, {**record, "reused_by": {"attempt_id": "b" * 32}})
-            with self.assertRaises(TaskWorkflowError):
+            with self.assertRaisesRegex(TaskWorkflowError, "Use the native Paseo menu"):
                 capsule.capsule(archive)
             native.assert_not_called()
-            d.save(path, record)
-            self.assertEqual(capsule.capsule(archive), {"version": 1, "archived": True})
+            with_history = {**record, "archive_receipt": {"archived_at": "old"}}
+            d.save(path, with_history)
+            current = {"id": record["agent_id"], "workspaceId": record["workspace_id"], "archivedAt": None}
+            native.return_value = {"agent": current}
+            self.assertEqual(capsule.capsule(view)["rows"][0]["agentId"], record["agent_id"])
+            self.assertFalse(capsule.capsule(view)["rows"][0]["archived"])
+            native.return_value = {"agent": {**current, "archivedAt": "current"}}
             self.assertTrue(capsule.capsule(view)["rows"][0]["archived"])
-            self.assertEqual(capsule.capsule(archive), {"version": 1, "archived": True})
-            native.assert_called_once()
+            d.save(path, {**with_history, "daemon_identity": {"server_id": "other-host"}})
+            self.assertEqual(capsule.capsule(view)["rows"], [])
+            self.assertTrue(all(call.args[1] == "observe" for call in native.call_args_list))
 
     def native_delivery(self, record, *, turn="turn", queued=(), foreign=False):
         def native(_record, operation, payload):
@@ -657,7 +661,33 @@ class Delegation(unittest.TestCase):
             (directory / "followup-result/blocked.json").unlink()
             d.save(result_path, result)
             args.execute = True
+            finish = d._finish_retirement
+
+            def after_release(record, path):
+                d.checkout_claim(record, path, release=True, retirement_pending=True)
+                raise RuntimeError("interrupted after claim release")
+
+            with patch.object(d, "_finish_retirement", side_effect=after_release), \
+                 self.assertRaisesRegex(RuntimeError, "after claim release"):
+                d.run(args)
+            pending = d.read(path)
+            self.assertEqual(pending["pending_retirement"]["disposition"], "integrated")
+            claim = Path(pending["checkout_git_dir"]) / "trellis-delegation-owner.json"
+            self.assertFalse(claim.exists())
+            other = {**pending, "attempt_id": "new-writer"}
+            d.checkout_claim(other, path)
+            other_claim = d.read(claim)
+            args.reason = "different request"
+            with self.assertRaisesRegex(TaskWorkflowError, "retry the same"):
+                d.run(args)
+            args.reason = "reviewed recovery"
+            self.assertIs(d._finish_retirement, finish)
             self.assertEqual(d.run(args), 0)
+            self.assertEqual(d.read(claim), other_claim)
+            self.assertEqual(d.run(args), 0)
+            args.disposition = "retained"
+            with self.assertRaisesRegex(TaskWorkflowError, "different approved disposition"):
+                d.run(args)
         accepted = d.read(path)
         self.assertTrue(closed)
         self.assertEqual(accepted["closure_evidence"]["disposition"], "integrated")

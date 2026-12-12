@@ -646,6 +646,33 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(fs.readFileSync(file("task.json"), "utf8")).toBe(decisionBefore);
   });
 
+  it("withholds the first requirements confirmation until omitted phases have valid evidence", () => {
+    const prd = path.join(taskDirectory(root), "prd.md");
+    const file = path.join(taskDirectory(root), "task.json");
+    fs.writeFileSync(prd, "## Acceptance Criteria\n\n- [ ] A1: scoped analysis\n");
+    runOk(root, "phase", "init", TASK, "--task-kind", "analysis",
+      "--complexity", "complex", "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, SOLUTION_DESIGN_AND_CONVERGENCE, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--route-reason", "reuse an evidenced decision", "--route-evidence-ref", "prd.md");
+    const preflight = () => runTask(root, "phase", "preflight", TASK, "--result-ref", "prd.md");
+    const acceptCandidate = (revision: string) => runTask(
+      root, "phase", "accept", TASK, "--expected-route-revision", "1", "--artifact-revision", revision,
+      "--result-ref", "prd.md", "--outcome-kind", "accepted", "--evidence-ref", "fixture:confirmation",
+    );
+    const missingBasisRevision = setArtifact(root, GOAL_EXPLORATION_AND_REQUIREMENTS);
+    const before = fs.readFileSync(file, "utf8");
+    expect(preflight().stderr).toContain("TASK_PHASE_OMISSION_EVIDENCE_REQUIRED");
+    expect(acceptCandidate(missingBasisRevision).stderr).toContain("TASK_PHASE_OMISSION_EVIDENCE_REQUIRED");
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    fs.appendFileSync(prd, "\n## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n" +
+      `| ${DECISION_SPACE_CONSTRUCTION_AND_MERGING} | 已有决定 | prd.md | 决定变化 |\n`);
+    const currentRevision = setArtifact(root, GOAL_EXPLORATION_AND_REQUIREMENTS);
+    const bound = fs.readFileSync(file, "utf8");
+    expect(JSON.parse(preflight().stdout)).toMatchObject({ status: "ready", artifact_revision: currentRevision });
+    expect(fs.readFileSync(file, "utf8")).toBe(bound);
+    expect(acceptCandidate(currentRevision).status).toBe(0);
+  });
+
   it("validates coverage against the accepted requirement IDs before approval or mutation", () => {
     const file = (name: string) => path.join(taskDirectory(root), name);
     fs.writeFileSync(file("prd.md"), "# Requirements\n\n## Acceptance Criteria\n\n- [ ] **A1: first**\n- [ ] **A2: second**\n");
@@ -676,6 +703,31 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(runTask(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
       "--contract-ref", "design.md", "--approval-ref", "fixture:acceptance").stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
     expect(readState(root).implementation_authorization).toBeNull();
+  });
+
+  it("requires delivery coverage when a complex analysis omits both middle phases", () => {
+    const file = (name: string) => path.join(taskDirectory(root), name);
+    const omissions = [DECISION_SPACE_CONSTRUCTION_AND_MERGING, SOLUTION_DESIGN_AND_CONVERGENCE];
+    fs.writeFileSync(file("prd.md"), "## Acceptance Criteria\n\n- [ ] A1: first\n- [ ] A2: second\n"
+      + "\n## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n"
+      + omissions.map((phase) => `| ${phase} | existing analysis | prd.md | scope change |\n`).join(""));
+    runOk(root, "phase", "init", TASK, "--task-kind", "analysis", "--complexity", "complex",
+      "--project-context", "existing", "--phase-ids", [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--route-reason", "use existing evidence", "--route-evidence-ref", "prd.md");
+    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+    fs.writeFileSync(file("review.md"), "## 验收覆盖\n\n| 接受条件 | 结论 | 证据 |\n| --- | --- | --- |\n| A1 | first result | review.md |\n");
+    const revision = setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT, "review.md");
+    const before = fs.readFileSync(file("task.json"), "utf8");
+    const preflight = () => runTask(root, "phase", "preflight", TASK, "--result-ref", "review.md", "--outcome-kind", "delivery_ready");
+    expect(preflight().stderr).toContain("TASK_PHASE_COVERAGE_MISMATCH");
+    expect(runTask(root, "phase", "accept", TASK, "--expected-route-revision", "1",
+      "--artifact-revision", revision, "--result-ref", "review.md", "--outcome-kind", "delivery_ready",
+      "--closeout-disposition", "delivery_ready", "--evidence-ref", "review.md").stderr).toContain("TASK_PHASE_COVERAGE_MISMATCH");
+    expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
+    fs.appendFileSync(file("review.md"), "| A2 | second result | review.md |\n");
+    setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT, "review.md");
+    expect(preflight().status).toBe(0);
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"], "review.md");
   });
 
   it("preserves a live wait when only a later part of the route changes", () => {
@@ -3032,6 +3084,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       accept(root, SOLUTION_DESIGN_AND_CONVERGENCE, "implementation_contract");
       runOk(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
         "--contract-ref", "prd.md", "--approval-ref", "user:fixture-approved");
+      fs.appendFileSync(path.join(taskDirectory(root), "prd.md"), "\nRequirements edited after approval.\n");
     }
     fs.writeFileSync(path.join(taskDirectory(root), "withdrawal.md"),
       "# User withdrew duplicate control\n\n## 验收覆盖\n\n"
@@ -3041,6 +3094,10 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
       "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--return-kind", "withdrawal",
       "--reason", "User withdrew this control task", "--evidence-ref", "withdrawal.md");
+    const revision = setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT, "withdrawal.md");
+    expect(runTask(root, "phase", "accept", TASK, "--expected-route-revision", "2", "--artifact-revision", revision,
+      "--result-ref", "withdrawal.md", "--outcome-kind", "delivery_ready", "--closeout-disposition", "delivery_ready",
+      "--evidence-ref", "withdrawal.md").stderr).toContain("withdrawal route permits only cancellation");
     accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "cancelled",
       ["--closeout-disposition", "cancelled"], "withdrawal.md");
     runOk(root, "cancel", TASK, "--reason", "User withdrew this control task",

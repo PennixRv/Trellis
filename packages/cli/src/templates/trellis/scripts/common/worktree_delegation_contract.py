@@ -281,19 +281,19 @@ def package_admission(root: Path, child_dir: Path, record: dict, path: Path, *, 
             fail("an explicitly exclusive resource is occupied")
 
 
-def checkout_claim(record: dict, path: Path, *, release=False):
+def checkout_claim(record: dict, path: Path, *, release=False, check=False, retirement_pending=False):
     """The actual git-dir provides exclusion even between different controller roots."""
     tree = Path(record.get("worktree_path") or record["binding"]["target_locator"])
     directory = (Path(record["checkout_git_dir"]) if record.get("checkout_git_dir")
                  else Path(git(tree, "rev-parse", "--absolute-git-dir")))
     if directory.resolve() != directory:
         fail("checkout git-dir ownership path was redirected")
-    if release and not directory.exists() and record.get("native_closure"):
+    if (release or check) and not directory.exists() and record.get("native_closure"):
         record["claim_missing_after_native_closure"] = True
         return
-    if not release and not directory.is_dir():
+    if not (release or check) and not directory.is_dir():
         fail("recorded checkout git-dir is unavailable; do not recreate it for a claim")
-    if not release:
+    if not (release or check):
         record["checkout_git_dir"] = str(directory)
     claim = directory / "trellis-delegation-owner.json"
     from .task_continuity import _record_lock
@@ -302,11 +302,14 @@ def checkout_claim(record: dict, path: Path, *, release=False):
     with _record_lock(claim):
         if claim.exists():
             if read(claim) != owner:
+                if release and retirement_pending:
+                    return
                 fail("another controller owns this checkout; death/idle does not release ownership")
             if release:
                 claim.unlink()
-        elif release:
-            fail("checkout ownership claim is missing; preserve resources")
+        elif release or check:
+            if not retirement_pending:
+                fail("checkout ownership claim is missing; preserve resources")
         else:
             save(claim, owner)
 

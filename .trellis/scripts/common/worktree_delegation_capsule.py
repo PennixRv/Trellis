@@ -1,11 +1,11 @@
-"""Bounded controller projection and explicit archive of a closed, accepted attempt."""
+"""Bounded controller projection for user-owned native session actions."""
 from __future__ import annotations
 
 from .active_task import resolve_active_task
 from .paths import get_repo_root
 from .task_move import layout_lock, require_settled_layout
-from .task_workflow import _assert_delegated_record_closed, _load, _task_dir
-from .worktree_delegation_contract import digest, fail, read, runtime_path, save
+from .task_workflow import TaskWorkflowError, _load, _task_dir
+from .worktree_delegation_contract import digest, fail, read, runtime_path
 from .worktree_delegation_messages import agent_payload, candidate
 from .worktree_delegation_transport import adapter
 
@@ -22,8 +22,9 @@ def _rows(root, parent_dir, parent, server_id):
             continue
         record = read(path)
         binding = record.get("binding", {})
-        if (binding.get("format_version") != 3
-                or binding.get("binding_revision") != digest({k: v for k, v in binding.items() if k != "binding_revision"})
+        if binding.get("format_version") != 3:
+            continue
+        if (binding.get("binding_revision") != digest({k: v for k, v in binding.items() if k != "binding_revision"})
                 or binding.get("parent_task_id") != parent["id"]
                 or binding.get("child_task_id") != child["id"]
                 or child.get("parent") not in {parent["id"], parent_dir.name}
@@ -31,11 +32,11 @@ def _rows(root, parent_dir, parent, server_id):
             fail("delegation record does not match the controller")
         native = record.get("daemon_identity") or {}
         if native.get("server_id") not in {None, server_id}:
-            fail("delegation record belongs to a different daemon")
-        yield child_dir, child, path, record
+            continue
+        yield child_dir, child, record
 
 
-def _can_archive(record):
+def _closed_accepted_attempt(record):
     outcome = record.get("owner_acceptance") or {}
     closure = (record.get("closure_evidence") or {}).get("native_closure", {})
     closed = (closure.get("observation") or {}).get("agent") or {}
@@ -53,16 +54,15 @@ def _can_archive(record):
             and closure.get("inputs_resolved") is True)
 
 
-def _project(root, child_dir, child, record):
+def _project(root, child_dir, child, record, server_id):
     attempt = record.get("attempt_id")
     status = record.get("status")
     inputs = record.get("inputs", [])
     latest = inputs[-1] if inputs else {}
-    archiveable = _can_archive(record)
     result = None
     blocked = None
     if status == "retired":
-        stage = "integrated" if archiveable or record.get("reused_by") and record.get("owner_acceptance") else "retained"
+        stage = "integrated" if _closed_accepted_attempt(record) or record.get("reused_by") and record.get("owner_acceptance") else "retained"
         result = record.get("result_evidence")
     elif record.get("quarantined") or record.get("cancel_requested") or record.get("safety_intent"):
         stage = "blocked"
@@ -78,20 +78,30 @@ def _project(root, child_dir, child, record):
     else:
         stage = "preparing"
     review = None
-    if result or blocked:
-        report = result or blocked
+    report = result if result is not None else blocked
+    if report is not None:
         head = report.get("head_commit")
         counts = {key: len(value) if isinstance(value := report.get(key), list) else 0
                   for key in ("checks", "limitations", "remaining")}
         review = {"headCommit": head if isinstance(head, str) and len(head) in {40, 64}
                   and all(c in "0123456789abcdef" for c in head) else None,
                   **counts}
+    agent_id = record.get("agent_id") if not record.get("reused_by") else None
+    archived = False
+    if record.get("archive_receipt") and agent_id and (record.get("daemon_identity") or {}).get("server_id") == server_id:
+        try:
+            native = adapter(record, "observe", agent_payload(record)).get("agent") or {}
+        except TaskWorkflowError:
+            native = {}
+        if native.get("id") == agent_id and native.get("workspaceId") == record.get("workspace_id"):
+            archived = bool(native.get("archivedAt"))
+        else:
+            agent_id = None
     return {"task": child_dir.name, "title": str(child.get("title") or child_dir.name)[:160],
             "attempt": attempt, "stage": stage, "evidence": str(child_dir.relative_to(root)),
             "review": review,
-            "agentId": record.get("agent_id") if not record.get("reused_by") else None,
-            "workspaceId": record.get("workspace_id"), "archiveable": archiveable and not record.get("archive_receipt"),
-            "archived": bool(record.get("archive_receipt"))}
+            "agentId": agent_id, "workspaceId": record.get("workspace_id"),
+            "archiveable": False, "archived": archived}
 
 
 def capsule(args):
@@ -109,29 +119,8 @@ def capsule(args):
             return {"version": 1, "rows": []}
         parent_dir = _task_dir(active.task_path)
         parent, _ = _load(parent_dir)
-        rows = list(_rows(root, parent_dir, parent, args.server_id))
-        if not args.archive:
-            return {"version": 1, "rows": [_project(root, child_dir, child, record)
-                                          for child_dir, child, _, record in rows]}
-        for child_dir, _, path, record in rows:
-            if child_dir.name != args.task or record.get("attempt_id") != args.archive:
-                continue
-            if not _can_archive(record) or record.get("daemon_identity", {}).get("server_id") != args.server_id:
-                fail("this attempt is no longer eligible for archive")
-            _assert_delegated_record_closed(child_dir.name, record)
-            if record.get("archive_receipt"):
-                return {"version": 1, "archived": True}
-            # Do not release the layout lock: reuse/bind uses the same lock, so it
-            # cannot move this native Agent to a new attempt during archive.
-            observed = adapter(record, "archive-agent", {
-                **agent_payload(record), "workspace_id": record["workspace_id"],
-                "labels": {"trellis.control": record["control_project_id"],
-                           "trellis.child": record["binding"]["child_task_id"],
-                           "trellis.attempt": record["attempt_id"]},
-            }).get("agent") or {}
-            if observed.get("id") != record["agent_id"] or not observed.get("archivedAt"):
-                fail("archive outcome not confirmed; refresh the native Agent before retry")
-            record["archive_receipt"] = {"archived_at": observed["archivedAt"]}
-            save(path, record)
-            return {"version": 1, "archived": True}
-        fail("attempt is not current in the selected controller")
+        if args.archive:
+            # The native public archive operation cannot atomically check for a newer turn.
+            fail("Use the native Paseo menu to archive the session; no archive was sent")
+        return {"version": 1, "rows": [_project(root, child_dir, child, record, args.server_id)
+                                      for child_dir, child, record in _rows(root, parent_dir, parent, args.server_id)]}

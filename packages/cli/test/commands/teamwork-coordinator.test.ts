@@ -21,6 +21,7 @@ import {
 import {
   writeBatchReservation,
   batchReservationPath,
+  readBatchReservations,
 } from "../../src/commands/teamwork/batch-reservation.js";
 import {
   recordForegroundWait,
@@ -172,10 +173,11 @@ function createPlan(
   assignmentIds: string[],
   maxRetries = 0,
   legacy = false,
+  contextFiles?: string[],
 ) {
   const cwd = path.resolve(taskRoot, "../../..");
   installTeammateAssets(cwd);
-  const execution = frozenExecution(cwd);
+  const execution = frozenExecution(cwd, "codex", contextFiles);
   if (legacy) {
     delete execution.launch.reportVersion;
     execution.launch.instructions = execution.profile.rolePrompt;
@@ -1008,6 +1010,22 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(fs.existsSync(path.join(env.taskRoot, artifactPath))).toBe(false);
   });
 
+  it("rejects a changed frozen reference during read-only batch preflight", async () => {
+    const reference = path.join(env.projectDir, "reference.md");
+    fs.writeFileSync(reference, "Approved context\n");
+    const raw = createPlan(env.taskRoot, ["work-a"], 0, false, ["reference.md"]);
+    raw.coordination_digest = readCoordinationConfig(env.projectDir).configDigest;
+    raw.plan_hash = computeTeamworkPlanHash(raw);
+    const file = path.join(env.taskRoot, "plan.json");
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const preview = () => teamworkBatch(file, { task: env.taskRoot, preflight: true });
+    await expect(preview()).resolves.toBeUndefined();
+    fs.writeFileSync(reference, "Changed after approval\n");
+    await expect(preview()).rejects.toThrow(/Frozen teammate context changed/);
+    const ref = resolveTeamworkSession({ sessionId: "parallel", cwd: env.projectDir });
+    expect(readBatchReservations(projectDir(ref.project))).toEqual([]);
+  });
+
   it("counts other durable batch reservations before starting a provider", async () => {
     const raw = createPlan(env.taskRoot, ["work-a"], 0);
     raw.coordination_digest = readCoordinationConfig(
@@ -1039,6 +1057,28 @@ describe("TeamworkSession teammate coordinator", () => {
         })
       ).attempts,
     ).toHaveLength(0);
+  });
+
+  it("only releases a reservation with no batch events after proving its coordinator has exited", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a"]);
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    const file = path.join(env.taskRoot, "unstarted.json");
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const ref = resolveTeamworkSession({ sessionId: plan.sessionId, cwd: env.projectDir });
+    const bucket = projectDir(ref.project);
+    const record = {
+      schemaVersion: 1 as const, sessionId: plan.sessionId, batchId: plan.batchId,
+      planHash: plan.planHash, capacity: 1, ownerPid: process.pid,
+    };
+    writeBatchReservation(bucket, record);
+    const options = { task: env.taskRoot, reason: "Original coordinator did not dispatch" };
+    await expect(teamworkReconcile(file, { ...options, execute: true })).rejects.toThrow(/still alive/);
+    writeBatchReservation(bucket, { ...record, ownerPid: 99999999 });
+    await teamworkReconcile(file, options);
+    expect(readBatchReservations(bucket)).toHaveLength(1);
+    await teamworkReconcile(file, { ...options, execute: true });
+    expect(readBatchReservations(bucket)).toEqual([]);
+    expect((await readCoordinationState({ sessionId: plan.sessionId, cwd: env.projectDir })).attempts).toEqual([]);
   });
 
   it("settles a launch preflight failure without dispatching or retaining leases", async () => {
@@ -2248,17 +2288,6 @@ describe("TeamworkSession teammate coordinator", () => {
 
   it("does not read a report before the host confirms terminal completion", async () => {
     const plan = createPlan(env.taskRoot, ["work-a"]);
-    const reportPath = path.join(
-      env.taskRoot,
-      "teammates",
-      "batch-1",
-      "work-a",
-      "attempts",
-      "work-a.attempt.0",
-      "report.json",
-    );
-    fs.mkdirSync(path.dirname(reportPath), { recursive: true });
-    fs.writeFileSync(reportPath, "not valid report json");
     const receipt = await runTeamworkCoordinator({
       plan,
       taskRoot: env.taskRoot,
@@ -2267,8 +2296,8 @@ describe("TeamworkSession teammate coordinator", () => {
       guard,
       config,
       runtime: {
-        async dispatch() {
-          return;
+        async dispatch(context) {
+          writeReport(env.taskRoot, context);
         },
         async wait() {
           return { kind: "report", terminal: false } as never;
@@ -2286,6 +2315,15 @@ describe("TeamworkSession teammate coordinator", () => {
       cwd: env.projectDir,
     });
     expect(state.attempts[0].terminal).not.toBe(true);
+    const result = await buildBatchResult(
+      validateTeamworkPlan(plan, env.taskRoot), receipt, env.taskRoot, env.projectDir,
+    );
+    expect(result.reports).toEqual([]);
+    expect(result.attempts?.[0]).toMatchObject({
+      association: { attemptId: "work-a.attempt.0" },
+      report: null,
+      validation: "not_run",
+    });
   });
 
   it.each(["directory", "malformed"] as const)(

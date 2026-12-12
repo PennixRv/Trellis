@@ -1255,6 +1255,12 @@ def cmd_set_branch(args: argparse.Namespace) -> int:
     if not _task_mutation_allowed(repo_root, target_dir, data):
         return 1
 
+    if branch != data.get("branch"):
+        from .worktree_delegation import resolve_record
+        delegated = resolve_record(repo_root, target_dir, data)
+        if delegated is not None and delegated.get("status") != "retired":
+            print(colored("Error: reconcile the current delegation before changing its branch", Colors.RED), file=sys.stderr)
+            return 1
     data["branch"] = branch
     if not write_json(task_json, data):
         _report_write_failure(task_json)

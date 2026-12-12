@@ -21,7 +21,7 @@ flowchart TD
   enough -->|"否，依赖阻断"| blocked["记录 blocked 与恢复条件"]
   blocked -->|"依赖恢复后"| evidence
   enough -->|"是"| output["形成 phase_output 并由 Trellis CLI 核验"]
-  output --> confirm["向用户展示当前基线并请求确认"]
+  output --> confirm["展示当前基线；按共同规则优先直接同步确认"]
   confirm --> decision{"用户是否明确确认当前版本？"}
   decision -->|"要求修订"| evidence
   decision -->|"尚未确认"| wait
@@ -30,6 +30,8 @@ flowchart TD
 ```
 
 首次确认前先用 `phase artifact` 绑定产物，再运行 `phase preflight --result-ref <需求产物>`；格式或编号错误自行修正后重新绑定，检查通过再展示和请求首次确认。明确补充未接受候选时直接落实，不制造第二次纳入确认。
+
+首次确认也按工作流的共同提问规则：宿主允许同步询问时直接问一次，不预写等待；只有符合正文回退条件且无独立工作可做时，才以实际问题结束回合。
 
 ### 离开阶段的条件
 

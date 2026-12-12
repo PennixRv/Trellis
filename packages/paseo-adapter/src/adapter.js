@@ -35,7 +35,12 @@ function keys(object, allowed) {
 export function validate(request) {
   keys(request, ['version', 'operation', 'attempt_id', 'binding_revision', 'daemon_selector', 'payload']);
   if (request.version !== 1 || !operations.has(request.operation)) refuse('unsupported');
-  keys(request.daemon_selector ?? {}, ['home', 'server_id']);
+  const selector = request.daemon_selector ?? {};
+  keys(selector, ['home', 'server_id', 'pid', 'started_at']);
+  if (selector.pid !== undefined || selector.started_at !== undefined) {
+    if (!Number.isSafeInteger(selector.pid) || selector.pid <= 0 || !selector.server_id) refuse('invalid_input');
+    text(selector.started_at);
+  }
   if (!['capability', 'inspect', 'resource-preview'].includes(request.operation) || request.attempt_id !== undefined && request.attempt_id !== null) {
     if (!/^[a-f0-9]{32}$/.test(request.attempt_id) || !/^[a-f0-9]{64}$/.test(request.binding_revision)) refuse('invalid_input');
   }
@@ -71,7 +76,7 @@ export function validate(request) {
     else if (key === 'labels') { keys(value, ['trellis.control', 'trellis.child', 'trellis.attempt']); Object.values(value).forEach(text); }
     else text(value);
   }
-  for (const value of Object.values(request.daemon_selector ?? {})) text(value);
+  for (const [key, value] of Object.entries(selector)) if (key !== 'pid') text(value);
   return request;
 }
 export async function backgroundInventory(ref, client) {
@@ -99,6 +104,8 @@ function workspace(w) {
   return Object.fromEntries(['id', 'projectId', 'projectRootPath', 'workspaceDirectory', 'workspaceKind', 'setupStatus', 'status', 'branch'].map(k => [k, w[k] ?? null]));
 }
 export async function perform(request, api, client, identity, tools = {}) {
+  if (request.daemon_selector?.pid !== undefined &&
+      (request.daemon_selector.pid !== identity.pid || request.daemon_selector.started_at !== identity.started_at)) refuse('identity_mismatch');
   const p = request.payload ?? {}, op = request.operation === 'resource-preview' ? 'inspect' : request.operation;
   const methods = {
     capability: [[api.providers, 'listModels'], [api.providers, 'listModes']],

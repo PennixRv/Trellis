@@ -22,6 +22,7 @@ import {
 import type { TeamworkResult } from "./result.js";
 
 import {
+  assertTeamworkReceiptDurable,
   loadTeamworkPlan,
   runTeamworkCoordinator,
   readPlanFile,
@@ -35,6 +36,7 @@ import {
   resolveTeammateRuntimeConfig,
 } from "./teammate-config.js";
 import { assertTeammateHostCapability } from "./teammate-adapters.js";
+import { assertTeammateContextCurrent } from "./teammate-launch.js";
 import { CLI_TEAMMATE_HOST, createCliCoordinatorRuntime } from "./runtime.js";
 import { acquireLock, releaseLock } from "./store/lock.js";
 import { projectDir } from "./store/paths.js";
@@ -137,6 +139,8 @@ export async function teamworkBatch(
       assignment.execution.profile.options,
     );
   if (options.preflight) {
+    for (const assignment of plan.assignments)
+      assertTeammateContextCurrent(assignment.execution.launch, cwd);
     console.log(
       JSON.stringify({
         status: "ready",
@@ -355,6 +359,47 @@ export async function teamworkReconcile(
         coordinatorExited = true;
       }
     }
+    const state = await readCoordinationState({
+      sessionId: plan.sessionId,
+      projectKey: ref.project,
+      cwd,
+    });
+    if (
+      coordinatorExited &&
+      !state.batches.some((batch) => batch.batchId === plan.batchId)
+    ) {
+      const events = await readTeamworkEvents(plan.sessionId, ref.project);
+      const hasBatchEvidence = events.some(
+        (event) =>
+          event.kind === "coordination" && event.batchId === plan.batchId,
+      );
+      if (hasBatchEvidence)
+        throw new Error(
+          "Unprojected batch evidence exists; preserve the original reservation",
+        );
+      if (!options.execute) {
+        console.log(
+          JSON.stringify({
+            status: "ready",
+            disposition: "release_unstarted_reservation",
+          }),
+        );
+        return;
+      }
+      if (!options.reason?.trim())
+        throw new Error(
+          "Releasing an unstarted reservation requires an explicit disposition reason",
+        );
+      clearForegroundWait(cwd, plan);
+      fs.unlinkSync(batchReservationPath(bucket, plan.sessionId, plan.batchId));
+      console.log(
+        JSON.stringify({
+          status: "released",
+          disposition: "unstarted_reservation",
+        }),
+      );
+      return;
+    }
     const result = await reconcileTeamworkBatch({
       plan,
       cwd,
@@ -365,9 +410,10 @@ export async function teamworkReconcile(
     });
     if (
       options.execute &&
-      result.status !== "blocked" &&
-      result.status !== "ready"
+      "schemaVersion" in result &&
+      result.status !== "RECONCILIATION_REQUIRED"
     ) {
+      await assertTeamworkReceiptDurable(plan, result, cwd);
       const reservationFile = batchReservationPath(
         bucket,
         plan.sessionId,
@@ -918,7 +964,7 @@ export async function buildBatchResult(
         validation: "not_run",
       };
       result.attempts?.push(item);
-      if (index === Math.max(0, attempts.length - 1)) result.reports.push(item);
+      const latest = index === Math.max(0, attempts.length - 1);
       const review = events
         .filter(
           (event) =>
@@ -967,6 +1013,7 @@ export async function buildBatchResult(
           item.validation = "failed";
           item.error = "Accepted report has no matching attempt identity";
         }
+        if (latest) result.reports.push(item);
         continue;
       }
       item.association.attemptId = attempt.attemptId;
@@ -979,6 +1026,18 @@ export async function buildBatchResult(
         "report.json",
       );
       item.worklogPath = path.join(path.dirname(file), "worklog.md");
+      const reviewable =
+        attempt.terminal &&
+        (review !== undefined ||
+          (projected?.attemptId === attempt.attemptId &&
+            projected.state === "AWAITING_REVIEW"));
+      if (!reviewable && fs.existsSync(file)) {
+        item.disposition = "execution_failed";
+        item.error ??=
+          "Report is not associated with a terminal, reviewable attempt";
+        continue;
+      }
+      if (latest) result.reports.push(item);
       try {
         if (
           projected?.state === "ACCEPTED" &&
