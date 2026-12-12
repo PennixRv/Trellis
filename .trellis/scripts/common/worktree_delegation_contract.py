@@ -98,8 +98,15 @@ def task_inputs(child_dir: Path, *, require_authorization: bool = True):
     guard = assert_task_mutation_allowed if require_authorization else assert_task_safety_allowed
     guard(get_repo_root(), parent_dir, parent)
     guard(get_repo_root(), child_dir, child)
-    if require_authorization and (parent.get("status") != "in_progress" or not implementation_start_ready(parent, parent_dir)):
-        raise TaskWorkflowError("TASK_DELEGATE_IMPLEMENTATION_NOT_AUTHORIZED", "current parent implementation authorization required")
+    if require_authorization:
+        try:
+            ready = parent.get("status") == "in_progress" and implementation_start_ready(parent, parent_dir)
+        except TaskWorkflowError as error:
+            if error.code == "TASK_PHASE_ADMISSION_REQUIRED":
+                raise TaskWorkflowError("TASK_DELEGATE_ADMISSION_REQUIRED", str(error)) from error
+            raise
+        if not ready:
+            raise TaskWorkflowError("TASK_DELEGATE_IMPLEMENTATION_NOT_AUTHORIZED", "current parent implementation authorization required")
     return child, parent, _state(meta), parent_dir
 
 

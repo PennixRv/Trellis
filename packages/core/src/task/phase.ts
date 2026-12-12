@@ -104,6 +104,8 @@ export interface TaskWorkflowState {
     dependencies: string[];
     admission_state: "ready" | "missing" | "stale" | "incompatible" | "blocked";
     evidence_refs: string[];
+    artifact_refs?: string[];
+    artifact_revision?: string;
   } | null;
   implementation_authorization: {
     contract_ref: string;
@@ -283,7 +285,14 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
       ) ||
       !isStringArray(admission.evidence_refs) ||
       admission.evidence_refs.some((ref) => !ref.trim()) ||
-      new Set(admission.evidence_refs).size !== admission.evidence_refs.length
+      new Set(admission.evidence_refs).size !== admission.evidence_refs.length ||
+      (("artifact_refs" in admission || "artifact_revision" in admission) &&
+        (!isStringArray(admission.artifact_refs) ||
+          admission.artifact_refs.length === 0 ||
+          admission.artifact_refs.some((ref) => !(admission.evidence_refs as string[]).includes(ref)) ||
+          new Set(admission.artifact_refs).size !== admission.artifact_refs.length ||
+          typeof admission.artifact_revision !== "string" ||
+          !/^[a-f0-9]{64}$/.test(admission.artifact_revision)))
     ) {
       throw new Error("task_workflow.route_dependency_admission is invalid");
     }

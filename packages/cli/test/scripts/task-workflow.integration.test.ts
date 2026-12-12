@@ -866,7 +866,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(readState(root).implementation_authorization).toBeNull();
   });
 
-  it.each(["requirements", "contract", "admission", "authorization", "target"])(
+  it.each(["requirements", "contract", "admission", "stale admission evidence", "authorization", "target"])(
     "rejects execution rework with invalid %s without changing state",
     (invalid) => {
       prepareImplementationContract(root);
@@ -896,6 +896,14 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
           "--evidence-ref",
           "check:blocked",
         );
+      if (invalid === "stale admission evidence") {
+        const evidence = path.join(taskDirectory(root), "dependency-review.md");
+        fs.writeFileSync(evidence, "Native dependency check is ready.\n");
+        runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1",
+          "--dependency", "paseo", "--admission-state", "ready",
+          "--evidence-ref", "dependency-review.md");
+        fs.appendFileSync(evidence, "The observed daemon was replaced.\n");
+      }
       if (invalid === "authorization") {
         const taskPath = path.join(taskDirectory(root), "task.json");
         const task = JSON.parse(fs.readFileSync(taskPath, "utf-8"));
@@ -922,6 +930,8 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
         "review:defect",
       );
       expect(result.status).toBe(1);
+      if (invalid === "stale admission evidence")
+        expect(result.stderr).toContain("dependency evidence changed");
       expect(readState(root)).toEqual(before);
     },
   );

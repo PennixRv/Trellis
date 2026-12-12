@@ -112,6 +112,13 @@ def _state(meta: dict) -> dict:
         or not isinstance(admission.get("evidence_refs"), list)
         or any(not isinstance(value, str) or not value.strip() for value in admission["evidence_refs"])
         or len(set(admission["evidence_refs"])) != len(admission["evidence_refs"])
+        or ("artifact_refs" in admission or "artifact_revision" in admission) and (
+            not isinstance(admission.get("artifact_refs"), list)
+            or not admission["artifact_refs"]
+            or any(not isinstance(value, str) or value not in admission["evidence_refs"] for value in admission["artifact_refs"])
+            or len(set(admission["artifact_refs"])) != len(admission["artifact_refs"])
+            or not re.fullmatch(r"[0-9a-f]{64}", str(admission.get("artifact_revision")))
+        )
     ):
         raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", "route dependency admission has an invalid shape")
     if state.get("current_phase_id") is not None and state["current_phase_id"] not in state["phase_ids"]:
@@ -164,6 +171,22 @@ def _state(meta: dict) -> dict:
     return state
 
 
+def require_current_route_admission(task_dir: Path, state: dict) -> None:
+    admission = state.get("route_dependency_admission")
+    if admission is None:
+        return
+    if (admission["admission_state"] != "ready" or admission["task_route_revision"] != state["task_route_revision"]):
+        raise TaskWorkflowError("TASK_PHASE_ADMISSION_REQUIRED", "current ready dependency admission is required")
+    refs = admission.get("artifact_refs")
+    if refs:
+        try:
+            current = _artifact_digest(task_dir, refs)
+        except TaskWorkflowError:
+            current = None
+        if current != admission["artifact_revision"]:
+            raise TaskWorkflowError("TASK_PHASE_ADMISSION_REQUIRED", "dependency evidence changed; rerun the affected native checks and record admission again")
+
+
 def implementation_start_ready(data: dict, task_dir: Path) -> bool:
     meta = data.get("meta")
     state = meta.get("task_workflow") if isinstance(meta, dict) else None
@@ -193,6 +216,7 @@ def implementation_start_ready(data: dict, task_dir: Path) -> bool:
     _require_current_requirements_confirmation(task_dir, state)
     _require_current_accepted_artifacts(task_dir, state)
     _require_current_omissions(task_dir, state)
+    require_current_route_admission(task_dir, state)
     return _matches_contract(state, contract_ref)
 
 
@@ -742,11 +766,16 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "route dependency admission is recorded at Task Implementation and Test Verification Phase")
         if args.admission_state is None:
             raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "--admission-state is required for dependency admission")
+        refs = _refs(args.evidence_ref, "--evidence-ref", required=True)
+        artifacts = []
+        if args.admission_state == "ready":
+            artifacts = [ref for ref in refs if ":" not in ref and (task_dir / ref).is_file()]
         state["route_dependency_admission"] = {
             "task_route_revision": state["task_route_revision"],
             "dependencies": _refs(args.dependency, "--dependency", required=True),
             "admission_state": args.admission_state,
-            "evidence_refs": _refs(args.evidence_ref, "--evidence-ref", required=True),
+            "evidence_refs": refs,
+            **({"artifact_refs": artifacts, "artifact_revision": _artifact_digest(task_dir, artifacts)} if artifacts else {}),
         }
     elif action == "resume":
         if record["status"] not in {"waiting_user", "blocked"}:
@@ -882,8 +911,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             candidate_state["phases"][PHASE_IDS[3]]["status"] = "active"
             if not implementation_start_ready(candidate, task_dir):
                 raise TaskWorkflowError("TASK_PHASE_IMPLEMENTATION_NOT_AUTHORIZED", "execution_rework requires the unchanged authorized implementation contract")
-            if admission is not None and (admission.get("admission_state") != "ready" or admission.get("task_route_revision") != state["task_route_revision"]):
-                raise TaskWorkflowError("TASK_PHASE_ADMISSION_REQUIRED", "execution_rework requires current ready dependency admission")
+            require_current_route_admission(task_dir, state)
         state["input_revision"] = _increment(state["input_revision"])
         _invalidate_from(state, target, keep_first=True)
         if execution_rework:
