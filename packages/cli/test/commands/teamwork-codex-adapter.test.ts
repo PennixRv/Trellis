@@ -287,7 +287,17 @@ describe("Codex sessionId adapter", () => {
       const params = buildCodexThreadStartParams("/tmp/proj");
       expect(params.sandbox).toBe("danger-full-access");
       expect(params.approvalPolicy).toBe("never");
-      expect(params.config).toEqual({});
+    });
+
+    it("disables native delegation in the shared start and resume config", () => {
+      const params = buildCodexThreadStartParams(
+        "/tmp/proj", undefined, "read-only", "model-id", "high",
+      );
+      expect(params.config).toEqual({
+        agents: { enabled: false },
+        features: { multi_agent: false, multi_agent_v2: false },
+        model_reasoning_effort: "high",
+      });
     });
 
     it("overrides the sandbox mode when provided", () => {

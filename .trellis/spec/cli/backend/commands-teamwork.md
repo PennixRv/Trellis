@@ -217,6 +217,8 @@ Tool permissions are automatically allowed. Codex defaults to no sandbox
 (`danger-full-access`, `approvalPolicy: never`); explicit user overrides remain
 available. Tool availability, AGENTS, Skills and ambient memory depend on the
 host. Prompt obligations do not prove technical read-only or memory isolation.
+The Codex adapter disables native agent delegation in the worker's `thread/start`
+and `thread/resume` configuration; it does not change the caller's configuration.
 
 The constructor validates before publication, including prepared brief size,
 secret checks, committee equivalence, symlink ancestors, current task revisions

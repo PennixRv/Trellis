@@ -22,7 +22,7 @@ import type { AdapterEvent, ParseResult } from "./types.js";
  *     item/completed agentMessage        → say(text, phase)
  *     item/agentMessage/delta            → progress(kind, stream_id, text_delta)
  *     item/completed commandExecution    → optional progress(status, exitCode)
- *     item/started   collabAgentToolCall → error(reason=collab_blocked, recommendation=set features.multi_agent=false)
+ *     item/started   collabAgentToolCall → error (unexpected native delegation)
  *     turn/completed                     → done
  *     turn/aborted                       → error(reason=aborted)
  *     warning                            → progress(kind=warning, message)
@@ -425,9 +425,9 @@ function handleItemStarted(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
             kind: "error",
             payload: {
               message:
-                "Worker tried to spawn codex sub-agent (collabAgentToolCall) — Teamwork blocks this",
+                "Teamwork worker received an unexpected Codex sub-agent action",
               recommendation:
-                "thread/start must set features.multi_agent=false to prevent recursion",
+                "Verify the worker thread's native delegation settings before continuing",
               receiver_thread_ids: item.receiverThreadIds,
             },
           },
@@ -701,20 +701,23 @@ export function buildCodexThreadStartParams(
   model?: string,
   reasoningEffort?: string,
 ): Record<string, unknown> {
+  const config: Record<string, unknown> = {
+    agents: { enabled: false },
+    features: { multi_agent: false, multi_agent_v2: false },
+  };
   const params: Record<string, unknown> = {
     cwd,
     // MVP: aggressive permissive defaults to avoid getting stuck mid-turn.
     approvalPolicy: "never",
     // Role boundaries are prompt obligations; the caller may explicitly override.
     sandbox: sandbox ?? "danger-full-access",
-    config: {},
+    config,
   };
   if (systemPrompt?.trim()) {
     params.developerInstructions = systemPrompt;
   }
   if (model) params.model = model;
   if (reasoningEffort) {
-    const config = params.config as Record<string, unknown>;
     config.model_reasoning_effort = reasoningEffort;
   }
   return params;
