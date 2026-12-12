@@ -767,6 +767,22 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(readState(root).implementation_authorization?.contract_ref).toBe("design.md");
   });
 
+  it("holds a short standard route when its separate omission evidence changes", () => {
+    const directory = taskDirectory(root);
+    const reasons = path.join(directory, "reasons.md");
+    fs.writeFileSync(path.join(directory, "design.md"), COVERAGE);
+    fs.writeFileSync(reasons, "Existing decision and evidence.\n");
+    runOk(root, "phase", "init", TASK, "--task-kind", "implementation",
+      "--complexity", "standard", "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--route-reason", "reuse a bounded contract", "--route-evidence-ref", "design.md", "--route-evidence-ref", "reasons.md");
+    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+    const preview = () => runTask(root, "phase", "preflight", TASK, "--contract-ref", "design.md");
+    expect(preview().status).toBe(0);
+    fs.appendFileSync(reasons, "Changed after the requirements were accepted.\n");
+    expect(preview().stderr).toContain("TASK_PHASE_STALE_OMISSION");
+  });
+
   it("binds complex omission to confirmed requirements but does not require reopening full design", () => {
     const file = (name: string) => path.join(taskDirectory(root), name);
     const p1 = GOAL_EXPLORATION_AND_REQUIREMENTS;

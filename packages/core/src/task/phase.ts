@@ -71,6 +71,7 @@ export interface TaskPhaseSkipRecord {
   input_revision: string;
   artifact_revision: string;
   basis?: WorkflowEvidenceBinding;
+  bound_evidence?: WorkflowEvidenceBinding;
   contract_ref?: string;
   contract_revision?: string;
 }
@@ -253,6 +254,9 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
       typeof skip.artifact_revision !== "string" ||
       !/^[a-f0-9]{64}$/.test(skip.artifact_revision) ||
       ("basis" in skip && !isWorkflowEvidenceBinding(skip.basis)) ||
+      ("bound_evidence" in skip &&
+        (phaseId !== TASK_PHASE_IDS[2] || !isWorkflowEvidenceBinding(skip.bound_evidence) ||
+          !skip.bound_evidence.refs.every((ref) => (skip.evidence_refs as string[]).includes(ref)))) ||
       (("contract_ref" in skip || "contract_revision" in skip) && (
         phaseId !== TASK_PHASE_IDS[2] ||
         typeof skip.contract_ref !== "string" || !skip.evidence_refs.includes(skip.contract_ref) ||

@@ -133,6 +133,10 @@ def _state(meta: dict) -> dict:
             or not isinstance(skip.get("artifact_revision"), str)
             or not re.fullmatch(r"[a-f0-9]{64}", skip["artifact_revision"])
             or ("basis" in skip and not _evidence_binding_shape(skip["basis"]))
+            or ("bound_evidence" in skip and (
+                phase_id != PHASE_IDS[2] or not _evidence_binding_shape(skip["bound_evidence"])
+                or not set(skip["bound_evidence"]["refs"]).issubset(skip["evidence_refs"])
+            ))
             or (("contract_ref" in skip or "contract_revision" in skip) and (
                 phase_id != PHASE_IDS[2] or skip.get("contract_ref") not in skip["evidence_refs"]
                 or not isinstance(skip.get("contract_revision"), str)
@@ -618,10 +622,21 @@ def _omission_basis(task_dir: Path, phase: str, refs: list[str], requirement: di
 
 
 def _check_requirements_candidate(task_dir: Path, state: dict, ref: str) -> None:
-    if not _coverage_enabled(state):
-        return
-    _requirements_ids(task_dir, ref)
-    _bind_omissions(task_dir, state)
+    if _coverage_enabled(state):
+        _requirements_ids(task_dir, ref)
+        _bind_omissions(task_dir, state)
+    skipped = state["skip_records"].get(PHASE_IDS[2])
+    if skipped and PHASE_IDS[3] in state["phase_ids"] and "bound_evidence" not in skipped:
+        _bind_design_omission(task_dir, state, skipped)
+
+
+def _bind_design_omission(task_dir: Path, state: dict, skipped: dict) -> None:
+    refs = [ref for ref in skipped["evidence_refs"] if (task_dir / ref).is_file()]
+    if refs:
+        skipped["bound_evidence"] = {
+            "refs": refs, "digest": _artifact_digest(task_dir, refs),
+            "requirements": state["phases"][PHASE_IDS[0]]["artifact_revision"],
+        }
 
 
 def _bind_omissions(task_dir: Path, state: dict) -> None:
@@ -641,9 +656,13 @@ def _require_current_omissions(task_dir: Path, state: dict) -> None:
     skipped = state.get("skip_records", {}).get(PHASE_IDS[2], {})
     if "contract_ref" in skipped and _artifact_digest(task_dir, [skipped["contract_ref"]]) != skipped.get("contract_revision"):
         raise TaskWorkflowError("TASK_PHASE_STALE_OMISSION", "the contract bound to design omission changed")
+    bound = skipped.get("bound_evidence")
+    requirement = state["phases"][PHASE_IDS[0]]
+    if bound is not None and (_artifact_digest(task_dir, bound["refs"]) != bound["digest"]
+                              or requirement["artifact_revision"] != bound["requirements"]):
+        raise TaskWorkflowError("TASK_PHASE_STALE_OMISSION", "design omission evidence changed; rebind the omitted phase before continuing")
     if not _coverage_enabled(state) and state.get("complexity_reduction") is None:
         return
-    requirement = state["phases"][PHASE_IDS[0]]
     current = state.get("current_phase_id")
     check = {}
     if _coverage_enabled(state):
@@ -755,6 +774,8 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             **contract_fields,
         }
         _bind_omissions(task_dir, state)
+        if contract_fields:
+            _bind_design_omission(task_dir, state, state["skip_records"][current])
         _require_current_omissions(task_dir, state)
         _advance(state, current)
     elif action == "accept":
@@ -988,6 +1009,9 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         }
         if not withdrawal_route and state["phases"][PHASE_IDS[0]]["status"] == "accepted":
             _bind_omissions(task_dir, state)
+            omitted_design = state["skip_records"].get(PHASE_IDS[2])
+            if omitted_design and PHASE_IDS[3] in state["phase_ids"] and "bound_evidence" not in omitted_design:
+                _bind_design_omission(task_dir, state, omitted_design)
             _require_current_omissions(task_dir, state)
     elif action == "authorize":
         if current not in {PHASE_IDS[2], PHASE_IDS[3]} or PHASE_IDS[3] not in state["phase_ids"]:
@@ -1002,6 +1026,11 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         _require_current_omissions(task_dir, state)
         _check_coverage(task_dir, state, PHASE_IDS[2], "implementation_contract", contract_ref)
         contract_revision = _artifact_digest(task_dir, [contract_ref])
+        omitted_design = state["skip_records"].get(PHASE_IDS[2])
+        if omitted_design is not None:
+            omitted_design.update(contract_ref=contract_ref, contract_revision=contract_revision)
+            if "bound_evidence" not in omitted_design:
+                _bind_design_omission(task_dir, state, omitted_design)
         if args.artifact_revision is not None:
             approved_revision = design_preflight(task_dir, state, "implementation_contract", contract_ref, None)["artifact_revision"]
             if args.artifact_revision != approved_revision:
