@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -X utf8 .codex/hooks/inject-spec-context.py",
+            "command": "python3 -I -X utf8 -c \"from pathlib import Path; import runpy, sys; cwd = Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd); script = root / sys.argv[1]; sys.argv = sys.argv[1:]; sys.path.insert(0, str(script.parent)); runpy.run_path(str(script), run_name='__main__')\" .codex/hooks/inject-spec-context.py",
             "timeout": 15
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -X utf8 .codex/hooks/turn-guard.py",
+            "command": "python3 -I -X utf8 -c \"from pathlib import Path; import runpy, sys; cwd = Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd); script = root / sys.argv[1]; sys.argv = sys.argv[1:]; sys.path.insert(0, str(script.parent)); runpy.run_path(str(script), run_name='__main__')\" .codex/hooks/turn-guard.py",
             "timeout": 15
           }
         ]
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -X utf8 .codex/hooks/inject-workflow-state.py",
+            "command": "python3 -I -X utf8 -c \"from pathlib import Path; import runpy, sys; cwd = Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd); script = root / sys.argv[1]; sys.argv = sys.argv[1:]; sys.path.insert(0, str(script.parent)); runpy.run_path(str(script), run_name='__main__')\" .codex/hooks/inject-workflow-state.py",
             "timeout": 15
           }
         ]
@@ -38,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -X utf8 .codex/hooks/turn-guard.py",
+            "command": "python3 -I -X utf8 -c \"from pathlib import Path; import runpy, sys; cwd = Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd); script = root / sys.argv[1]; sys.argv = sys.argv[1:]; sys.path.insert(0, str(script.parent)); runpy.run_path(str(script), run_name='__main__')\" .codex/hooks/turn-guard.py",
             "timeout": 15
           }
         ]
@@ -48,7 +48,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -X utf8 .codex/hooks/inject-shell-session-context.py",
+            "command": "python3 -I -X utf8 -c \"from pathlib import Path; import runpy, sys; cwd = Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd); script = root / sys.argv[1]; sys.argv = sys.argv[1:]; sys.path.insert(0, str(script.parent)); runpy.run_path(str(script), run_name='__main__')\" .codex/hooks/inject-shell-session-context.py",
             "timeout": 15
           }
         ]
@@ -58,7 +58,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -X utf8 .codex/hooks/guard-teamwork-wait.py",
+            "command": "python3 -I -X utf8 -c \"from pathlib import Path; import runpy, sys; cwd = Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd); script = root / sys.argv[1]; sys.argv = sys.argv[1:]; sys.path.insert(0, str(script.parent)); runpy.run_path(str(script), run_name='__main__')\" .codex/hooks/guard-teamwork-wait.py",
             "timeout": 15
           }
         ]
@@ -68,7 +68,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -X utf8 .codex/hooks/inject-spec-context.py",
+            "command": "python3 -I -X utf8 -c \"from pathlib import Path; import runpy, sys; cwd = Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd); script = root / sys.argv[1]; sys.argv = sys.argv[1:]; sys.path.insert(0, str(script.parent)); runpy.run_path(str(script), run_name='__main__')\" .codex/hooks/inject-spec-context.py",
             "timeout": 15,
             "additionalContextLimit": 0
           }
@@ -81,7 +81,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -X utf8 .codex/hooks/turn-guard.py",
+            "command": "python3 -I -X utf8 -c \"from pathlib import Path; import runpy, sys; cwd = Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd); script = root / sys.argv[1]; sys.argv = sys.argv[1:]; sys.path.insert(0, str(script.parent)); runpy.run_path(str(script), run_name='__main__')\" .codex/hooks/turn-guard.py",
             "timeout": 15
           }
         ]
@@ -92,7 +92,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -X utf8 .codex/hooks/turn-guard.py",
+            "command": "python3 -I -X utf8 -c \"from pathlib import Path; import runpy, sys; cwd = Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd); script = root / sys.argv[1]; sys.argv = sys.argv[1:]; sys.path.insert(0, str(script.parent)); runpy.run_path(str(script), run_name='__main__')\" .codex/hooks/turn-guard.py",
             "timeout": 15
           }
         ]
@@ -103,7 +103,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -X utf8 .codex/hooks/turn-guard.py",
+            "command": "python3 -I -X utf8 -c \"from pathlib import Path; import runpy, sys; cwd = Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), cwd); script = root / sys.argv[1]; sys.argv = sys.argv[1:]; sys.path.insert(0, str(script.parent)); runpy.run_path(str(script), run_name='__main__')\" .codex/hooks/turn-guard.py",
             "timeout": 3
           }
         ]
