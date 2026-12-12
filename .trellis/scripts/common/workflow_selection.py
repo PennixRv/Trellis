@@ -114,15 +114,17 @@ def _default_workflow_md(repo_root: Path) -> Path:
     return _global_workflow_md(repo_root)
 
 
-def _task_pin_variant(repo_root: Path, task_dir: Path | None) -> Path | None:
+def _task_pin_variant(repo_root: Path, task_dir: Path | None, *, task_record: dict | None = None) -> Path | None:
     """Return the selected path, or None only when no task pin is set."""
     if task_dir is None:
         return None
 
-    try:
-        raw = json.loads((task_dir / FILE_TASK_JSON).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    raw = task_record
+    if raw is None:
+        try:
+            raw = json.loads((task_dir / FILE_TASK_JSON).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
     if not isinstance(raw, dict):
         return None
     workflow_id = raw.get("workflow")
@@ -139,14 +141,14 @@ def _task_pin_variant(repo_root: Path, task_dir: Path | None) -> Path | None:
     return variant
 
 
-def workflow_md_for_task(repo_root: Path, task_dir: Path | None) -> Path:
+def workflow_md_for_task(repo_root: Path, task_dir: Path | None, *, task_record: dict | None = None) -> Path:
     """Return the workflow.md path for an already-resolved task dir (or None).
 
     Applies the full precedence documented in the module docstring:
     per-task pin -> personal (.developer) -> team (config.yaml) -> global.
     A present rejected source raises instead of loading a different policy.
     """
-    pin = _task_pin_variant(repo_root, task_dir)
+    pin = _task_pin_variant(repo_root, task_dir, task_record=task_record)
     if pin is not None:
         return pin
     return _default_workflow_md(repo_root)

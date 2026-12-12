@@ -160,9 +160,18 @@ def _resolve_active_task(root: Path, input_data: dict):
     return resolve_active_task(root, input_data, platform=_detect_platform(input_data))
 
 
-def get_active_task(
-    root: Path, input_data: dict
-) -> tuple[str, str, str, str | None, str | None] | None:
+def _task_record(root: Path, active) -> tuple[Path | None, dict | None]:
+    if not active.task_path or active.stale:
+        return None, None
+    task_dir = root / active.task_path
+    try:
+        data = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return task_dir, None
+    return task_dir, data if isinstance(data, dict) else None
+
+
+def _describe_active_task(active, data: dict | None) -> tuple[str, str, str, str | None, str | None] | None:
     """Return active task data, a task-record error, or no task pointer.
 
     ``(task_id, "task_error", source)`` is distinct from ``None``: a session
@@ -170,32 +179,21 @@ def get_active_task(
     that state needs a diagnostic breadcrumb rather than the normal ``no_task``
     prompt.
     """
-    active = _resolve_active_task(root, input_data)
     if active.error:
         return active.context_key or "session", "task_error", active.error["message"], None, None
     if not active.task_path:
         return None
 
-    task_dir = Path(active.task_path)
-    if not task_dir.is_absolute():
-        task_dir = root / task_dir
+    task_name = Path(active.task_path).name
     if active.stale:
-        return task_dir.name, f"stale_{active.source_type}", active.source, None, None
+        return task_name, f"stale_{active.source_type}", active.source, None, None
+    if data is None:
+        return task_name, "task_error", active.source, None, None
 
-    task_json = task_dir / "task.json"
-    if not task_json.is_file():
-        return task_dir.name, "task_error", active.source, None, None
-    try:
-        data = json.loads(task_json.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return task_dir.name, "task_error", active.source, None, None
-    if not isinstance(data, dict):
-        return task_dir.name, "task_error", active.source, None, None
-
-    task_id = data.get("id") or task_dir.name
+    task_id = data.get("id") or task_name
     status = data.get("status", "")
     if not isinstance(status, str) or not status:
-        return task_dir.name, "task_error", active.source, None, None
+        return task_name, "task_error", active.source, None, None
     if status in {"completed", "cancelled"}:
         return task_id, status, active.source, None, None
     meta = data.get("meta")
@@ -229,13 +227,13 @@ _TAG_RE = re.compile(
     re.DOTALL,
 )
 
-def _resolve_workflow_md(root: Path, input_data: dict) -> Path | None:
+def _resolve_workflow_md(root: Path, task_dir: Path | None, task_record: dict | None) -> Path | None:
     """Use the native selector; only projects predating it use legacy lookup."""
     try:
         scripts_dir = root / ".trellis" / "scripts"
         if str(scripts_dir) not in sys.path:
             sys.path.insert(0, str(scripts_dir))
-        from common.workflow_selection import resolve_workflow_md  # type: ignore[import-not-found]
+        from common.workflow_selection import workflow_md_for_task  # type: ignore[import-not-found]
 
     except ModuleNotFoundError as error:
         if error.name not in {"common", "common.workflow_selection"}:
@@ -250,12 +248,10 @@ def _resolve_workflow_md(root: Path, input_data: dict) -> Path | None:
         return candidate
     except ImportError:
         return None
-    return resolve_workflow_md(
-        root, input_data, platform=_detect_platform(input_data)
-    )
+    return workflow_md_for_task(root, task_dir, task_record=task_record or {})
 
 
-def load_breadcrumbs(root: Path, input_data: dict) -> dict[str, str]:
+def load_breadcrumbs(root: Path, task_dir: Path | None, task_record: dict | None) -> dict[str, str]:
     """Parse the resolved workflow file for [workflow-state:STATUS] blocks.
 
     Returns {status: body_text}. The workflow file is the single source of
@@ -268,7 +264,7 @@ def load_breadcrumbs(root: Path, input_data: dict) -> dict[str, str]:
     reads the global .trellis/workflow.md exactly as before.
     """
     try:
-        workflow = _resolve_workflow_md(root, input_data)
+        workflow = _resolve_workflow_md(root, task_dir, task_record)
     except (OSError, ValueError) as error:
         return {"__source__": f"Workflow source unavailable: {error}"}
     if workflow is None or not workflow.is_file():
@@ -460,9 +456,11 @@ def main() -> int:
     if prompt_has_skip_keyword(data.get("prompt", ""), _resolve_skip_keyword(config)):
         return 0  # user opted out of the per-turn breadcrumb for this turn
 
-    templates = load_breadcrumbs(root, data)
+    active = _resolve_active_task(root, data)
+    task_dir, task_record = _task_record(root, active)
+    templates = load_breadcrumbs(root, task_dir, task_record)
     platform = _detect_platform(data)
-    task = get_active_task(root, data)
+    task = _describe_active_task(active, task_record)
     if task is None:
         # No active task — still emit a breadcrumb for classifying new work.
         breadcrumb = build_breadcrumb(

@@ -118,7 +118,7 @@ describeFn("Kiro hook output branch", () => {
   it("reports malformed native workflow records instead of falling back to lifecycle", () => {
     const directory = path.join(tmp, ".trellis/tasks/in_progress/task");
     fs.mkdirSync(directory, { recursive: true });
-    const script = `import importlib.util,json,types\nfrom pathlib import Path\nspec=importlib.util.spec_from_file_location('workflow_hook',${JSON.stringify(path.join(SHARED_HOOKS, "inject-workflow-state.py"))})\nm=importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\nm._resolve_active_task=lambda *args:types.SimpleNamespace(task_path=${JSON.stringify(directory)},stale=False,source='fixture',error=None)\nprint(json.dumps(m.get_active_task(Path(${JSON.stringify(tmp)}),{})))`;
+    const script = `import importlib.util,json,types\nfrom pathlib import Path\nspec=importlib.util.spec_from_file_location('workflow_hook',${JSON.stringify(path.join(SHARED_HOOKS, "inject-workflow-state.py"))})\nm=importlib.util.module_from_spec(spec)\nspec.loader.exec_module(m)\nactive=types.SimpleNamespace(task_path=${JSON.stringify(directory)},stale=False,source='fixture',error=None)\n_,record=m._task_record(Path(${JSON.stringify(tmp)}),active)\nprint(json.dumps(m._describe_active_task(active,record)))`;
     for (const workflow of [
       null,
       {},
@@ -145,6 +145,44 @@ describeFn("Kiro hook output branch", () => {
         spawnSync("python3", ["-c", script], { encoding: "utf8" }).stdout,
       )[1],
     ).toBe("in_progress");
+  });
+
+  it("reads the same task once for its phase and workflow pin, and sees the next turn's change", () => {
+    const directory = path.join(tmp, ".trellis/tasks/in_progress/task");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.mkdirSync(path.join(tmp, ".trellis/workflows"));
+    fs.mkdirSync(path.join(tmp, ".trellis/.runtime/sessions"), { recursive: true });
+    const pointer = path.join(tmp, ".trellis/.runtime/sessions/kiro_test-session.json");
+    fs.writeFileSync(pointer, JSON.stringify({ current_task: ".trellis/tasks/in_progress/task" }));
+    const code = [
+      "import json, runpy, sys",
+      "from pathlib import Path",
+      "original = Path.read_text",
+      "def observe(path, *args, **kwargs):",
+      "    if path.name in {'task.json', 'kiro_test-session.json'}: print(path.name, file=sys.stderr)",
+      "    return original(path, *args, **kwargs)",
+      "Path.read_text = observe",
+      "runpy.run_path(sys.argv[1], run_name='__main__')",
+    ].join("\n");
+    for (const [pin, phase] of [
+      ["fixture-plan", "solution_design_and_convergence"],
+      ["fixture-work", "task_implementation"],
+    ]) {
+      fs.writeFileSync(path.join(tmp, `.trellis/workflows/${pin}.md`),
+        `[workflow-state:${phase}]\nGuidance from ${pin}.\n[/workflow-state:${phase}]\n`);
+      fs.writeFileSync(path.join(directory, "task.json"), JSON.stringify({
+        id: "task", status: "in_progress", workflow: pin,
+        meta: { task_workflow: { current_phase_id: phase, phases: { [phase]: { status: "active" } } } },
+      }));
+      const result = spawnSync("python3", ["-c", code, path.join(SHARED_HOOKS, "inject-workflow-state.py")], {
+        cwd: tmp, encoding: "utf-8",
+        env: { ...process.env, KIRO_PROJECT_DIR: tmp, TRELLIS_CONTEXT_ID: "" },
+        input: JSON.stringify({ hook_event_name: "userPromptSubmit", cwd: tmp, session_id: "test-session", prompt: "hi" }),
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain(`Guidance from ${pin}.`);
+      expect(result.stderr.trim().split("\n")).toEqual(["kiro_test-session.json", "task.json"]);
+    }
   });
 
   it("inject-workflow-state.py keeps JSON envelope for non-Kiro (isolation)", () => {
