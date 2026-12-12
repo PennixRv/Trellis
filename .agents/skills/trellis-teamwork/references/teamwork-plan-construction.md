@@ -103,9 +103,9 @@ Only a verified durable receipt exposes a settled result; reports still need
 main-agent review. Coordinator loss follows explicit reconciliation and never
 proves provider termination by itself.
 
-A valid `blocked` report with evidence ends only that assignment as
-`FINAL_FAILED`; the CLI continues with the remaining FIFO work and preserves
-the blocker report. Missing reports may use the assignment's declared retry
+A valid `blocked` report with evidence enters `AWAITING_REVIEW` after its
+attempt ends. The CLI continues the remaining FIFO work and preserves the
+report for the main agent's disposition. Missing reports may use the assignment's declared retry
 budget. A truncated report or report storage error is uncertain and requires
 reconciliation. Other incomplete or rejected reports may retry only within the
 declared attempt budget.

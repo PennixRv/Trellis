@@ -456,6 +456,8 @@ def _init(args: argparse.Namespace, task_dir: Path, data: dict, meta: dict) -> i
     elif route_reason or route_evidence:
         raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "route rationale is only used when a phase is omitted")
     _validate_classification(args.task_kind, args.complexity, args.project_context, phases)
+    if args.require_design_review and (args.complexity != "complex" or PHASE_IDS[2] not in phases):
+        raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "a detached design review requires a complex route with a design phase")
     input_revision = "1"
     meta["task_workflow"] = {
         "schema_version": 1,
@@ -482,6 +484,7 @@ def _init(args: argparse.Namespace, task_dir: Path, data: dict, meta: dict) -> i
             for phase in omitted
         },
         "return_record": None,
+        **({"require_design_review": True} if args.require_design_review else {}),
     }
     _save(task_dir / FILE_TASK_JSON, data)
     print(json.dumps(meta["task_workflow"], ensure_ascii=False))
@@ -574,6 +577,22 @@ def _check_coverage(task_dir: Path, state: dict, phase: str, outcome: str, ref: 
 def _needs_analysis_closeout_coverage(state: dict) -> bool:
     return (state["task_kind"] == "analysis" and not _is_withdrawal_route(state)
             and all(phase in state["skip_records"] for phase in _OPTIONAL_PHASES))
+
+
+DESIGN_REVIEW_REF = "design-review.json"
+
+
+def require_design_review(task_dir: Path, state: dict, candidate: dict) -> None:
+    if not state.get("require_design_review"):
+        return
+    if any(DESIGN_REVIEW_REF in phase["artifact_refs"] for phase in state["phases"].values()):
+        raise TaskWorkflowError("TASK_PHASE_DESIGN_REVIEW_REQUIRED", "design-review.json is detached; do not include it in phase artifact refs")
+    path = task_dir / DESIGN_REVIEW_REF
+    review, _ = read_json_checked(path) if not path.is_symlink() else (None, None)
+    if (not isinstance(review, dict) or review.get("candidate") != candidate
+            or not isinstance(review.get("blockers"), list) or review["blockers"]
+            or not isinstance(review.get("finding"), str) or not review["finding"].strip()):
+        raise TaskWorkflowError("TASK_PHASE_DESIGN_REVIEW_REQUIRED", "complete the detached review against the current preflight candidate before asking or accepting")
 
 
 def _omission_basis(task_dir: Path, phase: str, refs: list[str], requirement: dict) -> dict:
@@ -742,6 +761,9 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         _require_current_accepted_artifacts(task_dir, state)
         if current != PHASE_IDS[0]:
             _require_current_omissions(task_dir, state)
+        guarded_design = current == PHASE_IDS[2] and state.get("require_design_review")
+        if (args.expected_input_revision is not None or guarded_design) and args.expected_input_revision != state["input_revision"]:
+            raise TaskWorkflowError("TASK_PHASE_STALE_INPUT", "use the input revision of the candidate actually presented for acceptance")
         artifact_revision = _required_text(args.artifact_revision, "--artifact-revision")
         _check_candidate(task_dir, record["artifact_refs"], record["artifact_revision"], artifact_revision)
         evidence = _refs(args.evidence_ref, "--evidence-ref", required=True)
@@ -760,6 +782,8 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             _check_requirements_candidate(task_dir, state, result_ref)
         elif current in _OPTIONAL_PHASES:
             _check_coverage(task_dir, state, current, outcome, result_ref)
+            if guarded_design:
+                require_design_review(task_dir, state, design_preflight(task_dir, state, outcome, result_ref, artifact_revision))
         if current == PHASE_IDS[3]:
             if not implementation_start_ready(data, task_dir):
                 raise TaskWorkflowError("TASK_PHASE_IMPLEMENTATION_NOT_AUTHORIZED", "Task Implementation and Test Verification Phase requires a current implementation authorization")

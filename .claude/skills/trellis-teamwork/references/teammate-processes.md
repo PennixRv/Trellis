@@ -14,8 +14,9 @@ consume the full-attempt retry budget. The CLI keeps other active slots moving
 while that wait is pending. At the deadline it closes FIFO admission and
 cancels active attempts. A confirmed execution or acceptance failure may
 consume the assignment's explicit retry budget and create a new attempt
-identity. A `blocked` report with evidence ends only that assignment and does
-not stop later FIFO work. An uncertain command, changed host identity,
+identity. A `blocked` report with evidence stays available for the main
+agent's review after the attempt ends and does not stop later FIFO work.
+An uncertain command, changed host identity,
 incomplete report write, or unconfirmed cancellation enters reconciliation and
 is not automatically duplicated. Reconciliation is a runtime outcome; the
 task coordinator decides whether a later task phase needs a return.

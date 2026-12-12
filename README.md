@@ -54,8 +54,8 @@
 ## Quick Start
 
 ```bash
-# 1. Install Trellis
-npm install -g @pennixrv/trellis@latest
+# 1. Install a version from this fork's 0.7.2 beta line
+npm install -g @pennixrv/trellis@0.7.2-beta.43
 
 # 2. Initialize in your repo
 trellis init -u your-name
@@ -63,6 +63,10 @@ trellis init -u your-name
 # 3. Or initialize with the platforms you actually use
 trellis init --cursor --opencode --codex -u your-name
 ```
+
+The commands below use the native workflow bundled with the CLI. The `latest`
+npm tag is the older stable channel. For a managed rollout, pin the approved
+CLI version and use the same version for the optional Paseo adapter.
 
 See the [Quick Start](https://docs.trytrellis.app/start/install-and-first-task) and [Supported Platforms](https://docs.trytrellis.app/advanced/multi-platform) guides for setup details.
 

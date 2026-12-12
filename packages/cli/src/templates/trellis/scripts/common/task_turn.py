@@ -17,7 +17,10 @@ from .active_task import _context_path, _write_json, resolve_context_key
 from .io import JSON_READ_MISSING, read_json_checked, write_json
 from .task_move import layout_lock, require_settled_layout
 from .task_utils import resolve_task_dir
-from .task_workflow import PHASE_IDS, TaskWorkflowError, _artifact_digest, _state, design_preflight
+from .task_workflow import (
+    DESIGN_REVIEW_REF, PHASE_IDS, TaskWorkflowError, _artifact_digest, _state,
+    design_preflight, require_design_review,
+)
 
 KINDS = ("bounded_reply", "task_complete", "waiting_authorization",
          "waiting_input", "external_block", "user_stop")
@@ -25,6 +28,7 @@ SCOPES = ("explanation", "inspection", "handoff_admission", "maintenance")
 TICKET_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_CORRECTIONS = 2
 TICKET_SECONDS = 30
+DESIGN_QUESTION_ID = "trellis_design_accept"
 
 
 class TurnError(ValueError):
@@ -301,6 +305,8 @@ def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict |
             try:
                 state = _state(_read(task_dir / "task.json")["meta"])
                 candidate = design_preflight(task_dir, state, args.approval_outcome, ref, revision)
+                if snapshot["phase_status"] != "accepted":
+                    require_design_review(task_dir, state, candidate)
             except TaskWorkflowError as error:
                 raise TurnError(f"{error.code}: {error}") from error
             result["approval_candidate"] = {"digest": _digest(candidate), "result_ref": ref,
@@ -441,6 +447,25 @@ def question_started(root: Path, event: dict) -> None:
     with layout_lock(root):
         path, context = _session(root, key)
         turn = _turn(context, session, turn_id)
+        tool_input = event.get("tool_input")
+        questions = tool_input.get("questions") if isinstance(tool_input, dict) else None
+        if isinstance(questions, list) and any(
+                isinstance(q, dict) and q.get("id") == DESIGN_QUESTION_ID for q in questions):
+            if len(questions) != 1:
+                raise TurnError("TASK_TURN_WITHHELD: ask for formal design acceptance separately from ordinary choices")
+            snapshot = _snapshot(root, context, turn)
+            if not snapshot or snapshot["phase_id"] != PHASE_IDS[2] or snapshot["phase_status"] != "active":
+                raise TurnError("TASK_TURN_WITHHELD: no active design candidate to present for acceptance")
+            task_dir = root / snapshot["path"]
+            state = _state(_read(task_dir / "task.json")["meta"])
+            if state.get("require_design_review"):
+                review = _read(task_dir / DESIGN_REVIEW_REF)
+                expected = review.get("candidate")
+                if not isinstance(expected, dict):
+                    raise TurnError("TASK_TURN_WITHHELD: complete the detached review before asking")
+                actual = design_preflight(task_dir, state, expected.get("outcome_kind"),
+                                          expected.get("result_ref"), expected.get("artifact_revision"))
+                require_design_review(task_dir, state, actual)
         prior = turn["answers"].get(call_id)
         if prior is not None:
             if not isinstance(prior, dict) or prior.get("input_digest") != input_digest:
@@ -469,6 +494,8 @@ def stop(root: Path, event: dict) -> dict:
                 task_dir = root / snapshot["path"]
                 state = _state(_read(task_dir / "task.json")["meta"])
                 candidate = design_preflight(task_dir, state, expected["outcome"], expected["result_ref"], expected["artifact_revision"])
+                if snapshot["phase_status"] != "accepted":
+                    require_design_review(task_dir, state, candidate)
                 valid = expected["digest"] == _digest(candidate)
             except (TaskWorkflowError, KeyError, TypeError):
                 valid = False

@@ -13,6 +13,7 @@
 import type { ChildProcessByStdio } from "node:child_process";
 import fs from "node:fs";
 import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 
 import type { WorkerAdapter } from "../adapters/index.js";
 import type { ParseResult } from "../adapters/types.js";
@@ -22,6 +23,7 @@ import type { ShutdownController } from "./shutdown.js";
 import type { TurnOutcome, TurnTracker } from "./turns.js";
 
 type Child = ChildProcessByStdio<Writable, Readable, Readable>;
+export const MAX_STDOUT_RECORD_BYTES = 8 * 1024 * 1024;
 
 /**
  * Coordinate early stdout capture with the durable `spawned` event.
@@ -71,7 +73,10 @@ export function pumpStdout(
   onError?: (err: Error) => Promise<void> | void,
   signal?: AbortSignal,
 ): Promise<void> {
-  let buf = "";
+  const decoder = new StringDecoder("utf8");
+  const parts: string[] = [];
+  let bytes = 0;
+  let dropping = false;
   let queue: Promise<void> = Promise.resolve();
   let pending = 0;
   let paused = false;
@@ -107,12 +112,13 @@ export function pumpStdout(
    * @param line 已切分出的 stdout 单行文本
    * @returns 无返回值
    */
-  const enqueue = (line: string): void => {
+  const enqueue = (line: string | Error): void => {
     pending += 1;
     pauseForBackpressure();
     queue = queue
       .then(async () => {
         try {
+          if (line instanceof Error) throw line;
           await onLine(line);
         } catch (err) {
           if (onError) {
@@ -132,17 +138,38 @@ export function pumpStdout(
       .catch(() => undefined);
   };
 
-  const onData = (chunk: Buffer): void => {
-    buf += chunk.toString("utf-8");
-    let nl: number;
-    while ((nl = buf.indexOf("\n")) !== -1) {
-      const line = buf.slice(0, nl);
-      buf = buf.slice(nl + 1);
-      if (line.trim()) {
-        enqueue(line);
+  const consume = (text: string): void => {
+    let start = 0;
+    while (start < text.length) {
+      const newline = text.indexOf("\n", start);
+      const part = text.slice(start, newline === -1 ? undefined : newline);
+      if (!dropping) {
+        bytes += Buffer.byteLength(part);
+        if (bytes > MAX_STDOUT_RECORD_BYTES) {
+          parts.length = 0;
+          dropping = true;
+          enqueue(
+            new Error(`stdout record exceeds ${MAX_STDOUT_RECORD_BYTES} bytes`),
+          );
+        } else if (part) {
+          parts.push(part);
+        }
       }
+      if (newline === -1) return;
+      flush();
+      start = newline + 1;
     }
   };
+  const flush = (): void => {
+    if (!dropping) {
+      const line = parts.join("");
+      if (line.trim()) enqueue(line);
+    }
+    parts.length = 0;
+    bytes = 0;
+    dropping = false;
+  };
+  const onData = (chunk: Buffer): void => consume(decoder.write(chunk));
 
   let resolveFinished!: () => void;
   const streamFinished = new Promise<void>((resolve) => {
@@ -155,10 +182,8 @@ export function pumpStdout(
     stream.off("end", finish);
     stream.off("close", finish);
     signal?.removeEventListener("abort", finish);
-    if (buf.trim()) {
-      enqueue(buf);
-    }
-    buf = "";
+    consume(decoder.end());
+    flush();
     resolveFinished();
   };
 

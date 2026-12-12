@@ -266,6 +266,60 @@ describe("native Codex turn evidence", () => {
     expect(fs.readFileSync(session(), "utf8")).toBe(before);
   });
 
+  it("checks the same detached review at the formal question and direct acceptance boundaries", () => {
+    const goal = "goal_exploration_and_requirements";
+    const decisions = "decision_space_construction_and_merging";
+    const design = "solution_design_and_convergence";
+    const delivery = "delivery_review_and_closeout";
+    const dir = path.join(root, taskRef);
+    const file = (name: string) => path.join(dir, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file("task.json"), JSON.stringify({ id: "turn-fixture", status: "planning", meta: {} }));
+    fs.writeFileSync(file("prd.md"), "## 验收条件\n\n- [ ] A1: evidence\n");
+    fs.writeFileSync(file("decisions.md"), "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | decided | prd.md |\n");
+    fs.writeFileSync(file("design.md"), "## 验收覆盖\n\n| 接受条件 | 结论 | 证据 |\n| --- | --- | --- |\n| A1 | justified | prd.md |\n");
+    taskOk("phase", "init", taskRef, "--task-kind", "analysis", "--complexity", "complex",
+      "--project-context", "existing", "--phase-ids", [goal, decisions, design, delivery].join(","),
+      "--route-reason", "analysis without implementation", "--route-evidence-ref", "prd.md", "--require-design-review");
+    taskOk("start", taskRef);
+    start();
+    const bind = (ref: string) => JSON.parse(taskOk("phase", "artifact", taskRef,
+      "--expected-route-revision", "1", "--artifact-ref", ref));
+    const accept = (ref: string, outcome: string, value: {artifact_revision: string; input_revision: string}) =>
+      task("phase", "accept", taskRef, "--expected-route-revision", "1", "--expected-input-revision", value.input_revision,
+        "--artifact-revision", value.artifact_revision, "--result-ref", ref, "--outcome-kind", outcome, "--evidence-ref", "fixture:user");
+    expect(accept("prd.md", "accepted", bind("prd.md")).status).toBe(0);
+    expect(accept("decisions.md", "decision_space", bind("decisions.md")).status).toBe(0);
+    bind("design.md");
+    const preview = () => JSON.parse(taskOk("phase", "preflight", taskRef, "--result-ref", "design.md", "--outcome-kind", "analysis_conclusion"));
+    const candidate = preview();
+    const question = (id: string) => ({ id, question: "Review this result?" });
+    const ask = (questions: ReturnType<typeof question>[]) => hook("PreToolUse", {
+      tool_name: "request_user_input", tool_use_id: `ask-${++call}`, tool_input: { questions },
+    }).hookSpecificOutput?.permissionDecision;
+    const formal = question("trellis_design_accept");
+    expect(ask([question("ordinary")])).toBeUndefined();
+    expect(ask([formal])).toBe("deny");
+    expect(accept("design.md", "analysis_conclusion", candidate).stderr).toContain("TASK_PHASE_DESIGN_REVIEW_REQUIRED");
+    const review = (newCandidate: unknown, blockers: string[]) => fs.writeFileSync(file("design-review.json"),
+      JSON.stringify({ candidate: newCandidate, blockers, finding: "Replayed the missing evidence boundary." }));
+    review(candidate, ["Recovery rule is still open"]);
+    expect(ask([formal])).toBe("deny");
+    review(candidate, []);
+    expect(ask([formal, question("ordinary")])).toBe("deny");
+    expect(ask([formal])).toBeUndefined();
+    taskOk("phase", "return", taskRef, "--expected-route-revision", "1",
+      "--target-phase", decisions, "--reason", "Rework at same bytes", "--evidence-ref", "fixture:rework");
+    expect(accept("decisions.md", "decision_space", bind("decisions.md")).status).toBe(0);
+    const updated = preview();
+    expect(updated.artifact_revision).toBe(candidate.artifact_revision);
+    expect(ask([formal])).toBe("deny");
+    expect(accept("design.md", "analysis_conclusion", candidate).stderr).toContain("TASK_PHASE_STALE_INPUT");
+    review(updated, []);
+    expect(ask([formal])).toBeUndefined();
+    expect(accept("design.md", "analysis_conclusion", updated).status).toBe(0);
+  });
+
   it("deduplicates real answers, invalidates waits and never treats empty answers as complete", () => {
     start();
     expect(record().status).toBe(0);

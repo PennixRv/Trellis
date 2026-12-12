@@ -54,8 +54,8 @@
 ## 快速开始
 
 ```bash
-# 1. 安装 Trellis
-npm install -g @pennixrv/trellis@latest
+# 1. 安装此 fork 的 0.7.2 beta 发行版
+npm install -g @pennixrv/trellis@0.7.2-beta.43
 
 # 2. 在仓库中初始化
 trellis init -u your-name
@@ -63,6 +63,8 @@ trellis init -u your-name
 # 3. 或仅初始化你实际使用的平台
 trellis init --cursor --opencode --codex -u your-name
 ```
+
+初始化默认使用 CLI 内置的原生工作流。npm 的 `latest` 标签仍指向较早的稳定渠道。受管部署应固定已验收的 CLI 版本；选用 Paseo adapter 时，两者使用同一版本。
 
 查看 [快速开始](https://docs.trytrellis.app/zh/start/install-and-first-task) 与 [支持平台](https://docs.trytrellis.app/zh/advanced/multi-platform) 指南以了解详细配置步骤。
 

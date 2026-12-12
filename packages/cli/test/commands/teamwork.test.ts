@@ -21,6 +21,7 @@ import { runInboxWatcher } from "../../src/commands/teamwork/supervisor/inbox.js
 import {
   applyParseResult,
   createStdoutDrainControl,
+  MAX_STDOUT_RECORD_BYTES,
   pumpStdout,
   startStdoutPump,
 } from "../../src/commands/teamwork/supervisor/stdout.js";
@@ -1065,6 +1066,26 @@ describe("Teamwork teammate stdout pump", () => {
       "start:second",
       "finish:second",
     ]);
+  });
+
+  it("reports an oversized unterminated record once and preserves the next UTF-8 record", async () => {
+    const stream = new PassThrough();
+    const handled: string[] = [];
+    let sawLimit!: () => void;
+    const limit = new Promise<void>((resolve) => { sawLimit = resolve; });
+    const drained = pumpStdout(stream, (line) => { handled.push(line); }, (error) => {
+      handled.push(error.message);
+      sawLimit();
+    });
+    stream.write(Buffer.alloc(MAX_STDOUT_RECORD_BYTES, 120));
+    stream.write(Buffer.from("over"));
+    await limit;
+    expect(handled).toEqual([`stdout record exceeds ${MAX_STDOUT_RECORD_BYTES} bytes`]);
+    const next = Buffer.from("下条记录");
+    stream.write(Buffer.concat([Buffer.from("discard\n"), next.subarray(0, 1)]));
+    stream.end(next.subarray(1));
+    await drained;
+    expect(handled).toEqual([`stdout record exceeds ${MAX_STDOUT_RECORD_BYTES} bytes`, "下条记录"]);
   });
 
   it("awaits stdout handler errors before continuing to later lines", async () => {

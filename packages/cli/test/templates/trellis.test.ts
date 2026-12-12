@@ -139,8 +139,8 @@ describe("trellis template constants", () => {
   it("workflow taskless routing uses governance gates and creation approval", () => {
     expect(workflowMdTemplate).toContain("责任方单一、范围封闭、风险受控");
     expect(workflowMdTemplate).toContain("持久路线、协调、设计、审查、发布、安装、迁移");
-    expect(workflowMdTemplate).toContain("向用户申请后再调用 create");
-    expect(workflowMdTemplate).toContain("用户明确要求创建或恢复任务时复用该创建授权");
+    expect(workflowMdTemplate).toContain("不因当前会话没有活动任务而请求建档");
+    expect(workflowMdTemplate).toContain("获准后再调用 `create`");
     expect(workflowMdTemplate).toContain("用户授权不是唯一充分条件");
   });
 
