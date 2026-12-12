@@ -29,6 +29,7 @@ import {
   foregroundWaitFile,
 } from "../../src/commands/teamwork/foreground-wait.js";
 import { projectDir } from "../../src/commands/teamwork/store/paths.js";
+import { holdTaskRelocation } from "../../src/commands/teamwork/task-relocation.js";
 import {
   runTeamworkCoordinator,
   reconcileTeamworkBatch,
@@ -1071,13 +1072,18 @@ describe("TeamworkSession teammate coordinator", () => {
       planHash: plan.planHash, capacity: 1, ownerPid: process.pid,
     };
     writeBatchReservation(bucket, record);
+    holdTaskRelocation(env.taskRoot, plan);
+    const hold = path.join(env.projectDir, ".trellis", ".runtime", "teamwork-task-holds",
+      plan.sessionId, `${plan.batchId}.json`);
     const options = { task: env.taskRoot, reason: "Original coordinator did not dispatch" };
     await expect(teamworkReconcile(file, { ...options, execute: true })).rejects.toThrow(/still alive/);
     writeBatchReservation(bucket, { ...record, ownerPid: 99999999 });
     await teamworkReconcile(file, options);
     expect(readBatchReservations(bucket)).toHaveLength(1);
+    expect(fs.existsSync(hold)).toBe(true);
     await teamworkReconcile(file, { ...options, execute: true });
     expect(readBatchReservations(bucket)).toEqual([]);
+    expect(fs.existsSync(hold)).toBe(false);
     expect((await readCoordinationState({ sessionId: plan.sessionId, cwd: env.projectDir })).attempts).toEqual([]);
   });
 

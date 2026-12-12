@@ -344,7 +344,7 @@
     ".omp/skills/trellis-spec-bootstrap/references/spec-task-planning.md": "1ce638e1df942510548b7212d5f88f86d85b643820fc9fd8d5b219527f4d6386",
     ".omp/skills/trellis-spec-bootstrap/references/spec-writing.md": "bb947d83863d7b75a06471ac47b32f7a08a2292d6d17d1a3b59bda80bf89041f",
     ".trellis/scripts/common/task_layout.py": "51f4b5c2bccdf8ad0e39b633353d8b57aad8c9af746b2b7124abba908b6ae6cf",
-    ".trellis/scripts/common/task_move.py": "25509344064559a2474119da63ccdc7e39adb1417004488ab011af7030b0acca",
+    ".trellis/scripts/common/task_move.py": "419b3d6f23b48498850fafdd21e5d91dcbc9d108b658cdc9ad4307b0ebaf60b8",
     ".claude/skills/trellis-request-intake/SKILL.md": "4bdbab61c68db94041cb5961bb133752f846db6c0eb3048676f7a48cc26a5473",
     ".cursor/skills/trellis-request-intake/SKILL.md": "4bdbab61c68db94041cb5961bb133752f846db6c0eb3048676f7a48cc26a5473",
     ".opencode/skills/trellis-request-intake/SKILL.md": "4bdbab61c68db94041cb5961bb133752f846db6c0eb3048676f7a48cc26a5473",

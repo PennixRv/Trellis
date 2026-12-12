@@ -44,6 +44,28 @@ class TaskLayoutTest(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run([sys.executable, ".trellis/scripts/task.py", *args], cwd=self.root, capture_output=True, text=True)
 
+    def test_teamwork_hold_prevents_move_even_when_created_after_preview(self):
+        directory = self.task("planning/01-active")
+        other = self.task("planning/02-independent")
+        new = directory.parent / "01-revised"
+        hold = self.root / ".trellis/.runtime/teamwork-task-holds/session/batch.json"
+        hold.parent.mkdir(parents=True)
+        plan = _plan(self.root, [(directory, new)], {})
+        hold.write_text(json.dumps({
+            "schemaVersion": 1, "taskRoot": str(directory.resolve()), "planHash": "e" * 64,
+        }))
+        with self.assertRaisesRegex(ValueError, "batch prevents task relocation"):
+            apply_plan(self.root, plan)
+        self.assertFalse(journal_path(self.root).exists())
+        self.assertTrue(directory.is_dir())
+        self.assertFalse(new.exists())
+        result = self.run_cli("rename", directory.name, "renamed")
+        self.assertIn("batch prevents task relocation", result.stderr)
+        self.assertTrue(_plan(self.root, [(other, other.parent / "02-revised")], {})["moves"])
+        hold.unlink()
+        apply_plan(self.root, plan)
+        self.assertTrue(new.is_dir())
+
     def test_discovery_is_bounded_and_names_span_every_status(self):
         paths = [self.task("planning/01-a"), self.task("in_progress/02-b", "in_progress"),
                  self.task("completed/2026-01/03-c", "completed"), self.task("cancelled/04-d", "cancelled")]

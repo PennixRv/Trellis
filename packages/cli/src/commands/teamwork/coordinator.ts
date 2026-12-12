@@ -39,6 +39,8 @@ import type { resolveTeammateProfile } from "./profiles.js";
 import { type TeammateLaunchSpec } from "./teammate-launch.js";
 import { readProcessIdentity } from "./process-identity.js";
 import { withLock } from "./store/lock.js";
+import { releaseTaskRelocation } from "./task-relocation.js";
+import { isCleanupEligibleState } from "./cleanup-policy.js";
 
 export type AttemptWaitResult =
   | { kind: "report"; terminal: true; providerSessionId?: string }
@@ -2582,6 +2584,8 @@ export async function reviewTeamworkReport(input: {
         payload: { ...receipt },
       });
       await assertTeamworkReceiptDurable(plan, receipt, cwd);
+      if (isCleanupEligibleState(receipt.status))
+        releaseTaskRelocation(taskRoot, plan);
       return receipt;
     },
   );

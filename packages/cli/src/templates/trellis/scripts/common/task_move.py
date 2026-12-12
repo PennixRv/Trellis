@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -86,6 +87,42 @@ def _safe_path(root: Path, relative: str) -> Path:
     return path
 
 
+def _assert_teamwork_relocation_clear(root: Path, sources) -> None:
+    if not sources:
+        return
+    folders = {str((root / old).resolve()) for old in sources}
+    holds = _safe_path(root, ".trellis/.runtime/teamwork-task-holds")
+    for path in holds.glob("*/*.json"):
+        try:
+            _safe_path(root, path.relative_to(root).as_posix())
+            if not path.is_file() or path.stat().st_size > 4096:
+                raise ValueError("Invalid Teamwork task hold")
+            hold = _read(path)
+        except FileNotFoundError:
+            # The settlement writer may remove a hold during the scan.
+            continue
+        except ValueError:
+            if not path.exists() and not path.is_symlink():
+                continue
+            raise
+        if (hold.get("schemaVersion") != 1 or not isinstance(hold.get("taskRoot"), str)
+                or not Path(hold["taskRoot"]).is_absolute()
+                or not re.fullmatch(r"[0-9a-f]{64}", str(hold.get("planHash")))):
+            raise ValueError(f"Invalid Teamwork task hold: {path}")
+        if hold["taskRoot"] in folders:
+            raise ValueError(f"Teamwork batch {path.stem} prevents task relocation; settle or reconcile that batch first")
+    # Older interactive batches may have only their foreground locator.
+    waits = _safe_path(root, ".trellis/.runtime/teamwork-waits")
+    for path in waits.glob("*/*.json"):
+        if not re.fullmatch(r"[0-9a-f]{64}", path.parent.name) or not re.fullmatch(r"[0-9a-f]{64}", path.stem):
+            continue
+        _safe_path(root, path.relative_to(root).as_posix())
+        wait, _ = read_json_checked(path)
+        if wait and wait.get("state") == "waiting" and isinstance(wait.get("taskRoot"), str):
+            if str(Path(wait["taskRoot"]).resolve()) in folders:
+                raise ValueError("An existing Teamwork foreground wait prevents task relocation; reconcile that batch first")
+
+
 def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict], *,
           reopen: tuple[Path, Path] | None = None) -> dict:
     from .active_task import resolve_active_task
@@ -96,6 +133,7 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
     destinations = list(mapping.values())
     if len(set(destinations)) != len(destinations):
         raise ValueError("Two tasks have the same destination; nothing moved")
+    _assert_teamwork_relocation_clear(root, mapping)
     for old, new in mapping.items():
         source, target = _safe_path(root, old), _safe_path(root, new)
         if not source.is_dir() or target.exists():
@@ -284,6 +322,11 @@ def apply_plan(root: Path, plan: dict) -> None:
     transaction.parent.mkdir(parents=True, exist_ok=True)
     if not write_json(transaction, plan):
         raise OSError("Cannot save task relocation recovery record")
+    try:
+        _assert_teamwork_relocation_clear(root, plan["moves"])
+    except (OSError, ValueError):
+        transaction.unlink()
+        raise
     _APPLYING = True
     try:
         for relative, text in plan["after"].items():

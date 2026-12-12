@@ -23,6 +23,7 @@ import type { TeamworkResult } from "./result.js";
 
 import {
   assertTeamworkReceiptDurable,
+  assertTeamworkPlanCurrent,
   loadTeamworkPlan,
   runTeamworkCoordinator,
   readPlanFile,
@@ -52,6 +53,10 @@ import {
   writeBatchReservation,
 } from "./batch-reservation.js";
 import { isCleanupEligibleState } from "./cleanup-policy.js";
+import {
+  holdTaskRelocation,
+  releaseTaskRelocation,
+} from "./task-relocation.js";
 
 export async function teamworkBatch(
   planPath: string,
@@ -93,6 +98,8 @@ export async function teamworkBatch(
       );
       return;
     }
+    if (isCleanupEligibleState(settled.status))
+      releaseTaskRelocation(taskRoot, candidate);
     const result = options.json
       ? await buildBatchResult(candidate, settled, taskRoot, cwd)
       : undefined;
@@ -254,9 +261,14 @@ export async function teamworkBatch(
               ownerPid: process.pid,
             });
             try {
+              holdTaskRelocation(taskRoot, plan);
+              assertTeamworkPlanCurrent(plan, taskRoot);
               recordForegroundWait(cwd, plan, { planPath, taskRoot });
             } catch (error) {
-              fs.rmSync(reservationFile, { force: true });
+              if (!previous) {
+                fs.rmSync(reservationFile, { force: true });
+                releaseTaskRelocation(taskRoot, plan);
+              }
               throw error;
             }
           } finally {
@@ -274,6 +286,8 @@ export async function teamworkBatch(
         },
       },
     });
+    if (isCleanupEligibleState(receipt.status))
+      releaseTaskRelocation(taskRoot, plan);
     if (options.json) {
       const result = await buildBatchResult(plan, receipt, taskRoot, cwd);
       output = result;
@@ -392,6 +406,7 @@ export async function teamworkReconcile(
         );
       clearForegroundWait(cwd, plan);
       fs.unlinkSync(batchReservationPath(bucket, plan.sessionId, plan.batchId));
+      releaseTaskRelocation(path.resolve(options.task), plan);
       console.log(
         JSON.stringify({
           status: "released",
@@ -421,6 +436,8 @@ export async function teamworkReconcile(
       );
       if (fs.existsSync(reservationFile)) fs.unlinkSync(reservationFile);
       clearForegroundWait(cwd, plan);
+      if (isCleanupEligibleState(result.status))
+        releaseTaskRelocation(path.resolve(options.task), plan);
     }
     console.log(JSON.stringify(result));
   } finally {

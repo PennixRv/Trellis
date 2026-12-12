@@ -236,6 +236,10 @@ preserve unresolved reservations. Runtime signal shutdown confirms child exit;
 unconfirmed exit yields reconciliation. Codex and ACP interrupt replacements
 wait for the old turn's terminal response. Recovery may read an expired plan to
 return an existing receipt, but an expired new batch cannot dispatch.
+Task directory relocation retains a hold from batch admission through durable
+settlement and report review. Preview never releases it. Reconcile may release
+an unstarted hold only after proving that the coordinator is gone and that no
+batch evidence was written.
 
 ## Change and verification requirements
 
