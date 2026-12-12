@@ -85,6 +85,7 @@ export interface CoordinatorRuntime {
   prepare?(context: TeammateDispatchContext): void;
   dispatch(
     context: TeammateDispatchContext,
+    signal?: AbortSignal,
   ): Promise<undefined | { providerSessionId?: string }>;
   wait(context: TeammateDispatchContext): Promise<AttemptWaitResult>;
   continue(context: TeammateDispatchContext): Promise<AttemptWaitResult>;
@@ -555,9 +556,14 @@ interface ActiveAssignment {
   retryCount: number;
   continuations: number;
   leaseReleased?: boolean;
+  launch?: AbortController;
   providerSessionId?: string;
   context: TeammateDispatchContext;
 }
+
+type SlotEvent =
+  | { slot: number; result: AttemptWaitResult }
+  | { slot: number; launched: undefined | { providerSessionId?: string } };
 
 async function appendTransition(input: {
   sessionId: string;
@@ -872,15 +878,13 @@ export async function runTeamworkCoordinator(
 
   const pending = [...plan.assignments];
   const active = new Map<number, ActiveAssignment>();
-  const waits = new Map<
-    number,
-    Promise<{ slot: number; result: AttemptWaitResult }>
-  >();
+  const waits = new Map<number, Promise<SlotEvent>>();
   const final = new Map<string, "AWAITING_REVIEW" | "FINAL_FAILED">();
   const retryCounts: Record<string, number> = {};
   let admissionClosed = false;
 
   async function reconcile(reason: string): Promise<TeamworkReceipt> {
+    for (const work of active.values()) work.launch?.abort();
     await appendAction({
       sessionId: plan.sessionId,
       projectKey,
@@ -1060,9 +1064,42 @@ export async function runTeamworkCoordinator(
       attemptId,
       teammateId,
     });
-    const launchReceipt = await input.runtime.dispatch(context);
+    const launchAbort = new AbortController();
+    const activeWork: ActiveAssignment = {
+      slot,
+      assignment,
+      retryCount,
+      continuations: 0,
+      context,
+      launch: launchAbort,
+    };
+    active.set(slot, activeWork);
+    retryCounts[assignment.assignmentId] = retryCount;
+    waits.set(
+      slot,
+      Promise.resolve()
+        .then(() => input.runtime.dispatch(context, launchAbort.signal))
+        .then((launched) => ({ slot, launched }))
+        .catch((error: unknown) => ({
+          slot,
+          result: {
+            kind: "reconciliation" as const,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        })),
+    );
+  }
+
+  async function confirmLaunch(
+    activeWork: ActiveAssignment,
+    launchReceipt: undefined | { providerSessionId?: string },
+  ): Promise<void> {
+    const { slot, assignment, context, retryCount } = activeWork;
+    const { attemptId, teammateId } = context;
+    activeWork.launch = undefined;
     if (launchReceipt?.providerSessionId)
-      context.providerSessionId = launchReceipt.providerSessionId;
+      activeWork.providerSessionId = context.providerSessionId =
+        launchReceipt.providerSessionId;
     await appendTransition({
       sessionId: plan.sessionId,
       projectKey,
@@ -1114,17 +1151,6 @@ export async function runTeamworkCoordinator(
         ? { providerSessionId: context.providerSessionId }
         : {}),
     });
-    const activeWork: ActiveAssignment = {
-      slot,
-      assignment,
-      retryCount,
-      continuations: 0,
-      ...(context.providerSessionId
-        ? { providerSessionId: context.providerSessionId }
-        : {}),
-      context,
-    };
-    active.set(slot, activeWork);
     waits.set(
       slot,
       Promise.resolve()
@@ -1138,7 +1164,6 @@ export async function runTeamworkCoordinator(
           },
         })),
     );
-    retryCounts[assignment.assignmentId] = retryCount;
   }
 
   async function release(activeWork: ActiveAssignment): Promise<void> {
@@ -1247,6 +1272,7 @@ export async function runTeamworkCoordinator(
       });
     }
     const cancel = input.runtime.cancel;
+    for (const work of active.values()) work.launch?.abort();
     const outcomes = await Promise.all(
       [...active.values()].map(async (current) => {
         if (terminal?.current === current)
@@ -1296,6 +1322,10 @@ export async function runTeamworkCoordinator(
         current.context.providerSessionId = result.providerSessionId;
       }
       try {
+        if (current.launch && result.kind === "report") {
+          cancellationFailure ??= "a report arrived without a confirmed launch";
+          continue;
+        }
         await resumeFromWait(current);
         if (result.kind === "report") {
           await complete(current, false);
@@ -1681,9 +1711,7 @@ export async function runTeamworkCoordinator(
     return reconcile(error instanceof Error ? error.message : String(error));
   }
   while (active.size > 0) {
-    let next:
-      | { slot: number; result: AttemptWaitResult }
-      | { deadlineExpired: true };
+    let next: SlotEvent | { deadlineExpired: true };
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const remaining = Math.max(0, Date.parse(plan.deadline) - Date.now());
@@ -1709,6 +1737,18 @@ export async function runTeamworkCoordinator(
     const current = active.get(next.slot);
     if (!current) continue;
     waits.delete(next.slot);
+    if ("launched" in next) {
+      if (Date.now() >= Date.parse(plan.deadline))
+        return cancelAndDrain("batch deadline elapsed");
+      try {
+        await confirmLaunch(current, next.launched);
+      } catch (error) {
+        return reconcile(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      continue;
+    }
     if (
       (next.result.kind === "report" ||
         next.result.kind === "failed" ||

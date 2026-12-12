@@ -90,7 +90,8 @@ export function createCliCoordinatorRuntime(
         [...active.values()].map((process) => process.cancel(reason)),
       );
     },
-    async dispatch(context): Promise<undefined> {
+    async dispatch(context, signal): Promise<undefined> {
+      signal?.throwIfAborted();
       if (aborted) throw new Error("batch runtime has been cancelled");
       const failBeforeStart = (error: unknown): void => {
         active.set(context.attemptId, {
@@ -436,6 +437,7 @@ export function createCliCoordinatorRuntime(
                   : []),
               ].join("\n\n")
             : JSON.stringify(assignmentInput);
+        signal?.throwIfAborted();
         if (adapter.deliverMessage)
           await adapter.deliverMessage(input, ctx, false);
         else child.stdin.write(adapter.encodeUserMessage(input, ctx));

@@ -174,6 +174,7 @@ function createPlan(
   maxRetries = 0,
   legacy = false,
   contextFiles?: string[],
+  deadline = new Date(Date.now() + 60 * 60 * 1000).toISOString(),
 ) {
   const cwd = path.resolve(taskRoot, "../../..");
   installTeammateAssets(cwd);
@@ -184,7 +185,6 @@ function createPlan(
     execution.launch.prompt = execution.profile.rolePrompt;
   }
   const batchId = "batch-1";
-  const deadline = new Date(Date.now() + 60 * 60 * 1000).toISOString();
   const work = assignmentIds.map((assignmentId) => {
     const briefPath = path.join(
       "teammates",
@@ -1191,14 +1191,10 @@ describe("TeamworkSession teammate coordinator", () => {
       }) => void
     >();
     let resolveTwoStarted!: () => void;
-    let resolveTwoWaiting!: () => void;
     let resolveThreeStarted!: () => void;
     let resolveThreeWaiting!: () => void;
     const twoStarted = new Promise<void>(
       (resolve) => (resolveTwoStarted = resolve),
-    );
-    const twoWaiting = new Promise<void>(
-      (resolve) => (resolveTwoWaiting = resolve),
     );
     const threeStarted = new Promise<void>(
       (resolve) => (resolveThreeStarted = resolve),
@@ -1206,6 +1202,10 @@ describe("TeamworkSession teammate coordinator", () => {
     const threeWaiting = new Promise<void>(
       (resolve) => (resolveThreeWaiting = resolve),
     );
+    let finishFirstLaunch!: () => void;
+    const firstLaunch = new Promise<void>((resolve) => {
+      finishFirstLaunch = resolve;
+    });
 
     const run = runTeamworkCoordinator({
       plan,
@@ -1217,15 +1217,16 @@ describe("TeamworkSession teammate coordinator", () => {
       runtime: {
         async dispatch(context) {
           dispatched.push(context);
-          if (context.assignment.assignmentId === "work-a")
+          if (context.assignment.assignmentId === "work-a") {
+            await firstLaunch;
             return { providerSessionId: "session-a" };
+          }
           if (dispatched.length === 2) resolveTwoStarted();
           if (dispatched.length === 3) resolveThreeStarted();
         },
         wait(context) {
           return new Promise((resolve) => {
             waiters.set(context.assignment.assignmentId, resolve);
-            if (waiters.size === 2) resolveTwoWaiting();
             if (context.assignment.assignmentId === "work-c")
               resolveThreeWaiting();
           });
@@ -1237,7 +1238,8 @@ describe("TeamworkSession teammate coordinator", () => {
     });
 
     await twoStarted;
-    await twoWaiting;
+    await vi.waitUntil(() => waiters.has("work-b"));
+    expect(waiters.has("work-a")).toBe(false);
     expect(dispatched.map((item) => item.assignment.assignmentId)).toEqual([
       "work-a",
       "work-b",
@@ -1257,6 +1259,8 @@ describe("TeamworkSession teammate coordinator", () => {
       "work-b",
       "work-c",
     ]);
+    finishFirstLaunch();
+    await vi.waitUntil(() => waiters.has("work-a"));
     for (const assignmentId of ["work-c", "work-a"]) {
       const context = dispatched.find(
         (item) => item.assignment.assignmentId === assignmentId,
@@ -2284,6 +2288,55 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(
       state.assignments.find((item) => item.assignmentId === "work-b")?.state,
     ).toBe("EXECUTING");
+  });
+
+  it("does not await a hung launch before cancelling all admitted slots at the deadline", async () => {
+    const plan = createPlan(
+      env.taskRoot,
+      ["work-a", "work-b", "work-c"],
+      0,
+      false,
+      undefined,
+      new Date(Date.now() + 800).toISOString(),
+    );
+    const cancelled: string[] = [];
+    const aborted: string[] = [];
+    const report = await runTeamworkCoordinator({
+      plan,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        dispatch(context, signal) {
+          const id = context.assignment.assignmentId;
+          if (id !== "work-a") return Promise.resolve(undefined);
+          signal?.addEventListener("abort", () => {
+            aborted.push(id);
+          });
+          return new Promise(() => undefined);
+        },
+        wait: () => new Promise(() => undefined),
+        continue: () => new Promise(() => undefined),
+        async cancel(context) {
+          const id = context.assignment.assignmentId;
+          cancelled.push(id);
+          return id === "work-a"
+            ? { kind: "reconciliation", reason: "launch outcome unknown" }
+            : { kind: "cancelled", terminal: true };
+        },
+      },
+    });
+    expect(aborted).toEqual(["work-a"]);
+    expect(cancelled).toEqual(["work-a", "work-b"]);
+    expect(report.status).toBe("RECONCILIATION_REQUIRED");
+    const state = await readCoordinationState({
+      sessionId: "parallel",
+      cwd: env.projectDir,
+    });
+    expect(state.leases).toHaveLength(1);
+    expect(state.leases[0]?.leaseId).toContain("work-a");
   });
 
   it("does not read a report before the host confirms terminal completion", async () => {
