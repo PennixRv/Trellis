@@ -142,6 +142,10 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
         data = updates.get(directory, _read(directory / "task.json"))
         preserve_history = directory in terminal_moves
         replacement = data if preserve_history else _rewrite(data, rewrites)
+        meta = data.get("meta")
+        if not preserve_history and isinstance(meta, dict) and isinstance(meta.get("task_workflow"), dict):
+            # Phase bindings describe evidence already shown to the user.
+            replacement["meta"]["task_workflow"] = meta["task_workflow"]
         if directory in updates or replacement != data:
             change(directory / "task.json", _json(replacement))
         if preserve_history:

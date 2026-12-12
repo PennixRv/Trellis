@@ -97,6 +97,18 @@ test('native inspection includes background and archived agents for reconciliati
   assert.equal(options.includeArchived, true);
   assert.equal(result.agents[0].id, 'background-agent');
 });
+test('inspection does not erase known or unknown background work on closed agents', async () => {
+  const closed = { status: 'closed', archivedAt: null };
+  const api = { agents: { list: async () => ({ entries: [
+    { ...closed, id: 'known-empty' },
+    { ...closed, id: 'background', backgroundWork: { count: 1, runningCount: 1 } },
+    { ...closed, id: 'archived', archivedAt: 'archived' },
+  ], pageInfo: { nextCursor: null } }) }, config: { get: async () => ({}) },
+    projects: { list: async () => ({ projects: [] }) } };
+  const client = { getLastServerInfoMessage: () => ({ version: '0.21.1', features: { agentBackgroundWork: true } }) };
+  const result = await perform(request('inspect', {}), api, client, {});
+  assert.deepEqual(result.agents.map(agent => agent.backgroundWork), [[], { count: 1, runningCount: 1 }, null]);
+});
 test('inspection pages more than 1000 historical agents without hiding the last writer', async () => {
   let calls = 0;
   const api = { agents: { list: async ({cursor,limit}) => {
@@ -261,7 +273,7 @@ test('busy sends use the public messageId and queue receipt without interrupt or
   try {
     let delivered;
     const ref = { id: 'agent', refresh: async () => {},
-      current: () => ({ id: 'agent', cwd, labels: nativeLabels, status: 'running', activeTurn: { id: 'previous' } }) };
+      current: () => ({ id: 'agent', workspaceId: 'bound-workspace', cwd, labels: nativeLabels, status: 'running', activeTurn: { id: 'previous' } }) };
     const api = { agents: { ref: () => ref } };
     const client = {
       getLastServerInfoMessage: () => ({ features: { nonAgentMessageQueue: true } }),
@@ -273,6 +285,9 @@ test('busy sends use the public messageId and queue receipt without interrupt or
     assert.equal(result.delivery_proven, false);
     assert.equal(result.receipt.deliveryStatus, 'queued');
     delivered = null;
+    const wrongWorkspace = { ...input, payload: { ...input.payload, workspace_id: 'different', labels: nativeLabels } };
+    await assert.rejects(perform(validate(wrongWorkspace), api, client, {}), { category: 'identity_mismatch' });
+    assert.equal(delivered, null);
     client.getLastServerInfoMessage = () => ({ features: {} });
     await assert.rejects(perform(input, api, client, {}), { category: 'unsupported' });
     assert.equal(delivered, null);

@@ -18,7 +18,9 @@ agent_id = creations[-1]["payload"]["agent_id"] if creations else "agent-test-id
 runtime_events = [call["operation"] for call in calls if call["operation"] in {"archive-agent", "close-agent", "prepare-agent", "reuse-agent"}]
 closed = bool(runtime_events and runtime_events[-1] in {"archive-agent", "close-agent"})
 identity = {"server_id": "fixture-local", "home": "/fixture", "pid": 1, "started_at": "fixture"}
-agent = {"id": agent_id, "workspaceId": "workspace-test-id", "cwd": str(tree), "provider": "codex", "status": "closed" if closed else "idle", "activeTurn": None, "runtimeInfo": {"model": "fixture-model", "modeId": "full-access", "thinkingOptionId": "high"}, "labels": {"trellis.attempt": request.get("attempt_id"), "trellis.control": __import__("hashlib").sha256(str(root).encode()).hexdigest()}}
+agent = {"id": agent_id, "workspaceId": "workspace-test-id", "cwd": str(tree), "provider": "codex", "status": "closed" if closed else "idle", "activeTurn": None,
+         "backgroundWork": [], "runtimeInfo": {"model": "fixture-model", "modeId": "full-access", "thinkingOptionId": "high"},
+         "labels": creations[-1]["payload"]["labels"] if creations else {}}
 workspace = {"id": "workspace-test-id", "workspaceDirectory": str(tree)}
 observed = {"identity": identity}
 if op == "capability":

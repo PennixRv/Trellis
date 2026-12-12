@@ -92,6 +92,12 @@ class Delegation(unittest.TestCase):
                        "execution_permission": "preparation", "inputs": []})
         return record
 
+    def agent_binding(self, record, *, agent_id=None):
+        return {"id": agent_id or record["agent_id"], "workspaceId": record["workspace_id"],
+                "cwd": record["worktree_path"], "labels": {
+                    "trellis.attempt": record["attempt_id"], "trellis.control": record["control_project_id"],
+                    "trellis.child": record["binding"]["child_task_id"]}}
+
     def modern_report(self, record, item, kind, batch=None):
         value = {"version": 2, "kind": kind, "attempt_id": record["attempt_id"],
                  "binding_revision": record["binding"]["binding_revision"],
@@ -555,9 +561,7 @@ class Delegation(unittest.TestCase):
             if operation in {"queue", "timeline"}:
                 return delivery(_record, operation, payload)
             if operation == "inspect":
-                return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [{
-                    "id": record["agent_id"], "labels": {"trellis.attempt": record["attempt_id"],
-                                                       "trellis.control": record["control_project_id"]}}]}
+                return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [self.agent_binding(record)]}
             if operation == "observe":
                 return {"agent": {"id": record["agent_id"], "activeTurn": None,
                                   "status": "closed" if closed else "idle"}}
@@ -616,9 +620,7 @@ class Delegation(unittest.TestCase):
                     for item in record["inputs"]], "reset": False, "stale_cursor": False,
                     "gap": False, "has_older": False, "has_newer": False}
             if operation == "inspect":
-                return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [{
-                    "id": record["agent_id"], "labels": {"trellis.attempt": record["attempt_id"],
-                                                       "trellis.control": record["control_project_id"]}}]}
+                return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [self.agent_binding(record)]}
             if operation == "observe":
                 return {"agent": {"id": record["agent_id"], "activeTurn": None,
                                   "status": "closed" if closed else "idle"}}
@@ -739,9 +741,8 @@ class Delegation(unittest.TestCase):
                 self.assertEqual(context["agent_id"], saved["agent_id"])
                 return {"agent": {"id": saved["agent_id"], "workspaceId": "workspace"}}
             if operation == "inspect":
-                return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [{
-                    "id": saved["agent_id"], "labels": {"trellis.attempt": record["attempt_id"],
-                                                        "trellis.control": record["control_project_id"]}}]}
+                return {"lifecycle": {"autoArchiveAfterMerge": False},
+                        "agents": [self.agent_binding(record, agent_id=saved["agent_id"])]}
             self.assertEqual(saved["inputs"][0]["id"], payload["client_message_id"])
             return {"receipt": {"messageId": payload["client_message_id"], "activeTurnBehavior": "queue"}}
 
@@ -822,15 +823,17 @@ class Delegation(unittest.TestCase):
 
     def test_business_input_rechecks_native_archive_policy_and_current_package_labels(self):
         record = self.modern_record()
-        observed = {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [{
-            "id": record["agent_id"], "labels": {"trellis.attempt": record["attempt_id"],
-                                                 "trellis.control": record["control_project_id"]}}]}
+        observed = {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [self.agent_binding(record)]}
         native = lambda *_: observed
         d.native_lifecycle(record, rpc=native)
         observed["lifecycle"]["autoArchiveAfterMerge"] = True
         with self.assertRaisesRegex(TaskWorkflowError, "autoArchiveAfterMerge"):
             d.native_lifecycle(record, rpc=native)
         observed["lifecycle"]["autoArchiveAfterMerge"] = False
+        observed["agents"][0]["workspaceId"] = "other-workspace"
+        with self.assertRaisesRegex(TaskWorkflowError, "workspace/checkout does not match"):
+            d.native_lifecycle(record, rpc=native)
+        observed["agents"][0]["workspaceId"] = record["workspace_id"]
         observed["agents"][0]["labels"]["trellis.attempt"] = "another-package"
         with self.assertRaisesRegex(TaskWorkflowError, "labels changed"):
             d.native_lifecycle(record, rpc=native)
@@ -995,11 +998,9 @@ print('second safety finished before first RPC returned')
                 return self.native_delivery(current)(current, operation, payload)
             if operation == "inspect":
                 return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [{
-                    "id": current["agent_id"], "provider": "codex", "status": "running",
+                    **self.agent_binding(current), "provider": "codex", "status": "running",
                     "runtimeInfo": {"model": current["settings"]["model"], "modeId": "full-access",
-                                    "thinkingOptionId": "high"},
-                    "labels": {"trellis.attempt": current["attempt_id"],
-                               "trellis.control": current["control_project_id"]}}]}
+                                    "thinkingOptionId": "high"}}]}
             self.assertEqual(operation, "execute")
             saved = d.read(path)
             item = saved["inputs"][-1]

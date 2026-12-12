@@ -377,19 +377,39 @@ def run(args):
                 options = selected.get("thinkingOptions", [])
                 if not any(o.get("id") == record["settings"]["effort"] for o in options):
                     fail("requested effort is not supported by the selected model")
+                known_closed = {}
+                for other in (root / ".trellis/.runtime/delegation").glob("*/record.json"):
+                    if other == path:
+                        continue
+                    item = read(other)
+                    if item.get("target_identity") != record["target_identity"] or item.get("binding", {}).get("execution_branch") != b["execution_branch"]:
+                        continue
+                    if item.get("status") not in {"bound", "retired"}:
+                        fail("another controller record owns this target branch")
+                    closure = item.get("native_closure", {})
+                    if (item.get("status") == "retired" and item.get("daemon_identity") == record["daemon_identity"]
+                            and closure.get("background", {}).get("items") == []
+                            and closure.get("queue", {}).get("items") == []
+                            and closure.get("inputs_resolved") is True):
+                        known_closed[item.get("agent_id")] = item
                 for existing in inspection_pages(record, {"target": b["target_locator"]}, rpc=rpc):
                     if existing.get("lifecycle", {}).get("autoArchiveAfterMerge") is not False:
                         fail("native autoArchiveAfterMerge must be explicitly disabled before delegation; preserve worktrees until owner closeout")
                     for agent in existing["agents"]:
-                        if agent and agent.get("status") != "closed" and agent.get("cwd") and Path(agent["cwd"]).exists() and identity(Path(agent["cwd"]))["common_dir"] == record["target_identity"]["common_dir"] and git(Path(agent["cwd"]), "branch", "--show-current") == b["execution_branch"]:
-                            fail("another target writer is active; reconcile before starting")
+                        if not (agent and agent.get("cwd") and Path(agent["cwd"]).is_dir()
+                                and identity(Path(agent["cwd"]))["common_dir"] == record["target_identity"]["common_dir"]
+                                and git(Path(agent["cwd"]), "branch", "--show-current") == b["execution_branch"]):
+                            continue
+                        previous = known_closed.get(agent.get("id"))
+                        archived_verified = (agent.get("archivedAt") and previous is not None
+                                             and agent.get("workspaceId") == previous.get("workspace_id")
+                                             and (agent.get("labels") or {}).get("trellis.attempt") == previous.get("attempt_id")
+                                             and agent.get("backgroundWork") is None)
+                        if (agent.get("status") != "closed" or agent.get("activeTurn")
+                                or (agent.get("backgroundWork") != [] and not archived_verified)):
+                            fail("another target writer is active or its background work is unverified; reconcile before starting")
                 if b.get("target_mode") != "directory" and not record.get("reuse_source") and subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{b['execution_branch']}"], cwd=b["target_locator"]).returncode != 1:
                     fail("execution branch already exists; do not create or reset it")
-                for other in (root / ".trellis/.runtime/delegation").glob("*/record.json"):
-                    if other != path:
-                        item = read(other)
-                        if item.get("target_identity") == record["target_identity"] and item.get("binding", {}).get("execution_branch") == b["execution_branch"] and item.get("status") not in {"bound", "retired"}:
-                            fail("another controller record owns this target branch")
                 record.update({"attempt_id": uuid.uuid4().hex, "status": "starting", "intent": "prepare-workspace"})
                 if record.get("reuse_source"):
                     reference = record["reuse_source"]

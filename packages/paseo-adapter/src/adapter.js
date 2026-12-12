@@ -49,7 +49,8 @@ export function validate(request) {
     capability: ['cwd'], inspect: ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size'], 'resource-preview': ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size'],
     'prepare-workspace': ['target', 'branch', 'base_commit', 'title', 'target_mode'],
     'prepare-agent': ['workspace_id', 'cwd', 'agent_id', 'model', 'effort', 'role', 'context', 'prompt', 'codegraph', 'codegraph_command', 'labels'],
-    execute: ['agent_id', 'cwd', 'prompt', 'client_message_id'], followup: ['agent_id', 'cwd', 'prompt', 'client_message_id'],
+    execute: ['agent_id', 'cwd', 'prompt', 'client_message_id', 'workspace_id', 'labels'],
+    followup: ['agent_id', 'cwd', 'prompt', 'client_message_id', 'workspace_id', 'labels'],
     observe: ['agent_id', 'cwd'], wait: ['agent_id', 'cwd', 'timeout_ms'], interrupt: ['agent_id', 'cwd'],
     queue: ['agent_id', 'cwd'], withdraw: ['agent_id', 'cwd', 'client_message_id'],
     timeline: ['agent_id', 'cwd', 'cursor', 'direction', 'limit'],
@@ -83,18 +84,23 @@ export async function backgroundInventory(ref, client) {
   const snapshot = ref.current(), info = client.getLastServerInfoMessage?.();
   // On these verified releases, close clears the provider's inventory.
   // A nonarchived snapshot still includes every daemon-owned item's summary.
-  if (['0.19.1', '0.20.3', '0.21.1'].includes(info?.version) && info.features?.agentBackgroundWork === true
-      && snapshot?.status === 'closed' && !snapshot.activeTurn && snapshot.archivedAt === null
-      && snapshot.backgroundWork === undefined) {
+  if (hasClosedEmptyInventory(snapshot, info)) {
     return { items: [], evidence: `closed_nonarchived_snapshot_v${info.version}` };
   }
   const items = await client.listAgentBackgroundWork(ref.id);
   if (!Array.isArray(items)) refuse('invalid_response');
   return { items, evidence: 'native_inventory' };
 }
-function projectAgent(agent) {
+function hasClosedEmptyInventory(snapshot, info) {
+  return ['0.19.1', '0.20.3', '0.21.1'].includes(info?.version) && info.features?.agentBackgroundWork === true
+    && snapshot?.status === 'closed' && !snapshot.activeTurn && snapshot.archivedAt === null
+    && snapshot.backgroundWork === undefined;
+}
+
+function projectAgent(agent, info) {
   if (!agent) return null;
   const result = Object.fromEntries(['id', 'workspaceId', 'cwd', 'provider', 'model', 'status', 'archivedAt', 'backgroundWork', 'currentModeId', 'thinkingOptionId', 'effectiveThinkingOptionId', 'labels'].map(k => [k, agent[k] ?? null]));
+  if (hasClosedEmptyInventory(agent, info)) result.backgroundWork = [];
   result.activeTurn = agent.activeTurn ? { id: agent.activeTurn.turnId ?? null } : null;
   result.runtimeInfo = agent.runtimeInfo ? Object.fromEntries(['provider', 'model', 'modeId', 'thinkingOptionId'].map(k => [k, agent.runtimeInfo[k] ?? null])) : null;
   return result;
@@ -132,6 +138,10 @@ export async function perform(request, api, client, identity, tools = {}) {
     if (!current || current.id !== p.agent_id) refuse('identity_mismatch');
     const attempt = op === 'reuse-agent' ? text(p.previous_attempt_id) : request.attempt_id;
     if (current.labels?.['trellis.attempt'] !== attempt) refuse('identity_mismatch');
+    if (['execute', 'followup'].includes(op) && (p.workspace_id !== undefined || p.labels !== undefined)) {
+      if (current.workspaceId !== p.workspace_id || ['trellis.control', 'trellis.child', 'trellis.attempt']
+        .some(key => !p.labels?.[key] || current.labels?.[key] !== p.labels[key])) refuse('identity_mismatch');
+    }
     if (admissionOperations.has(op)) {
       if (realpathSync(current.cwd) !== realpathSync(expectedCwd)) refuse('identity_mismatch');
     } else if (current.cwd !== expectedCwd || !isAbsolute(expectedCwd)) refuse('identity_mismatch');
@@ -289,6 +299,7 @@ export async function perform(request, api, client, identity, tools = {}) {
     return { identity, agent: projectAgent(ref.current()), wait_status: waitStatus, writer_stop_proven: false };
   }
   const agents = [], workspaces = [];
+  const serverInfo = client.getLastServerInfoMessage?.();
   let cursor = p.cursor, bytes = 4096;
   if (p.cursor && !p.page_size || p.agent_id && (p.cursor || p.page_size)) refuse('invalid_input');
   if (p.agent_id) {
@@ -296,7 +307,7 @@ export async function perform(request, api, client, identity, tools = {}) {
     await ref.refresh();
     const current = ref.current();
     if (current && current.id !== p.agent_id) refuse('identity_mismatch');
-    if (current) agents.push(projectAgent(current));
+    if (current) agents.push(projectAgent(current, serverInfo));
   } else {
     const cursors = new Set(p.cursor ? [p.cursor] : []);
     do {
@@ -305,7 +316,7 @@ export async function perform(request, api, client, identity, tools = {}) {
       for (const entry of page.entries) {
         const current = entry.agent ?? entry;
         if (p.workspace_id && current.workspaceId !== p.workspace_id) continue;
-        const projected = projectAgent(current);
+        const projected = projectAgent(current, serverInfo);
         bytes += Buffer.byteLength(JSON.stringify(projected));
         if (bytes > MAX_BYTES) refuse('response_limit');
         agents.push(projected);

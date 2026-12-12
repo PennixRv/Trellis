@@ -53,6 +53,13 @@ def agent_payload(record: dict):
     return {"agent_id": record["agent_id"], "cwd": record["worktree_path"]}
 
 
+def business_target(record: dict) -> dict:
+    return {"workspace_id": record["workspace_id"], "labels": {
+        "trellis.attempt": record["attempt_id"], "trellis.control": record["control_project_id"],
+        "trellis.child": record["binding"]["child_task_id"],
+    }}
+
+
 def native_lifecycle(record: dict, *, rpc=None):
     rpc = rpc or adapter
     observed = rpc(record, "inspect", {"target": record["binding"]["target_locator"],
@@ -60,10 +67,13 @@ def native_lifecycle(record: dict, *, rpc=None):
     if observed.get("lifecycle", {}).get("autoArchiveAfterMerge") is not False:
         fail("native autoArchiveAfterMerge must remain explicitly disabled before business input or acceptance")
     agents = observed.get("agents", [])
+    target = business_target(record)
     if (len(agents) != 1 or agents[0].get("id") != record["agent_id"]
-            or agents[0].get("labels", {}).get("trellis.attempt") != record["attempt_id"]
-            or agents[0].get("labels", {}).get("trellis.control") != record["control_project_id"]):
-        fail("native agent labels changed; do not send or accept against another package")
+            or agents[0].get("workspaceId") != target["workspace_id"]
+            or (not isinstance(agents[0].get("cwd"), str)
+                or Path(agents[0]["cwd"]).resolve() != Path(record["worktree_path"]).resolve())
+            or any((agents[0].get("labels") or {}).get(key) != value for key, value in target["labels"].items())):
+        fail("native agent labels changed or workspace/checkout does not match; do not send or accept against another package")
     return observed
 
 
@@ -198,7 +208,7 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
     record.update({"intent": "send_pending", "send_pending": {"client_message_id": key, "stage": stage}})
     save(path, record)
     receipt = rpc(record, "followup" if stage == "followup" else "execute",
-                  {**agent_payload(record), "prompt": prompt, "client_message_id": key})
+                  {**agent_payload(record), **business_target(record), "prompt": prompt, "client_message_id": key})
     native = receipt.get("receipt", {})
     if not isinstance(native, dict) or (native.get("messageId") not in {None, key}
                                        or native.get("activeTurnBehavior") not in {None, "queue"}):

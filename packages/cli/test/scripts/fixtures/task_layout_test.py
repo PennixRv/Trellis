@@ -95,7 +95,9 @@ class TaskLayoutTest(unittest.TestCase):
 
     def test_migration_preserves_month_content_and_updates_current_references(self):
         old = self.task("archive/2026-01/01-old", "completed", completedAt="2026-02-03")
-        active = self.task("02-current", "in_progress", children=["01-old"])
+        approval = {"approval_ref": ".trellis/tasks/02-current/confirmation.md"}
+        active = self.task("02-current", "in_progress", children=["01-old"],
+                           meta={"task_workflow": {"implementation_authorization": approval}})
         content = b"\x00\xfforiginal task data\n"
         (old / "payload.bin").write_bytes(content)
         context = {"file": ".trellis/tasks/02-current/prd.md", "reason": "current task"}
@@ -110,7 +112,9 @@ class TaskLayoutTest(unittest.TestCase):
         applied = self.run_cli("migrate-layout", "--apply")
         self.assertEqual(applied.returncode, 0, applied.stderr)
         self.assertEqual((self.tasks / "completed/2026-01/01-old/payload.bin").read_bytes(), content)
-        self.assertEqual(json.loads((self.tasks / "in_progress/02-current/task.json").read_text())["children"], ["01-old"])
+        moved = json.loads((self.tasks / "in_progress/02-current/task.json").read_text())
+        self.assertEqual(moved["children"], ["01-old"])
+        self.assertEqual(moved["meta"]["task_workflow"]["implementation_authorization"], approval)
         self.assertEqual(json.loads(session.read_text())["current_task"], ".trellis/tasks/in_progress/02-current")
         self.assertEqual(json.loads((self.tasks / "in_progress/02-current/implement.jsonl").read_text())["file"], ".trellis/tasks/in_progress/02-current/prd.md")
         self.assertFalse((self.tasks / "archive").exists())
