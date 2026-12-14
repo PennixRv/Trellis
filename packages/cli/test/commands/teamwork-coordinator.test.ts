@@ -605,10 +605,11 @@ describe("TeamworkSession teammate coordinator", () => {
         );
         await teamworkReconcile(file, { task: env.taskRoot, wait: "1" });
         expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toMatchObject({
-          outcome: "reconciliation_required",
-          receipt: { status: "AWAITING_REVIEW" },
+          outcome: "pending",
+          state: "AWAITING_REVIEW",
+          blockers: [expect.stringContaining("original coordinator")],
         });
-        expect(process.exitCode).toBe(1);
+        expect(process.exitCode).toBe(oldExitCode);
         expect(fs.existsSync(reservation)).toBe(true);
         await expect(
           teamworkReconcile(file, {

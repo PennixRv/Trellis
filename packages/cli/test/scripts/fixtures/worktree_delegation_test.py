@@ -139,6 +139,22 @@ class Delegation(unittest.TestCase):
             self.assertNotIn("private", json.dumps(out))
             self.assertEqual(out["rows"][0]["review"], {"headCommit": "a" * 40, "checks": 1,
                                                          "limitations": 0, "remaining": 0})
+            activity = capsule.capsule(SimpleNamespace(**vars(view), view_version=2))
+            self.assertEqual((activity["version"], activity["owner"], activity["controller"], activity["coverage"]),
+                             (2, "controller", "parent", "complete"))
+            projected = activity["rows"][0]
+            self.assertEqual((projected["childId"], projected["binding"], projected["serverId"]),
+                             ("child", record["binding"]["binding_revision"], "same-host"))
+            self.assertFalse(projected["reconciling"])
+            old_id = "b" * 32
+            old_closure = {**closure, "observation": {"agent": {"id": "old-agent", "status": "closed"}}}
+            d.save(path.with_name(f"retired-{old_id}.json"), {
+                **record, "attempt_id": old_id, "agent_id": "old-agent",
+                "closure_evidence": {"native_closure": old_closure},
+                "owner_acceptance": {**record["owner_acceptance"], "attempt_id": old_id},
+            })
+            history = capsule.capsule(SimpleNamespace(**vars(view), view_version=2))["rows"][1]
+            self.assertEqual((history["attempt"], history["stage"], history["agentId"]), (old_id, "integrated", None))
             resolve.assert_called_with(self.root, {"session_id": "controller"}, "codex", allow_environment_context=False)
             archive = SimpleNamespace(**{**vars(view), "task": self.child.name, "archive": "b" * 32})
             with self.assertRaises(TaskWorkflowError):
@@ -214,6 +230,12 @@ class Delegation(unittest.TestCase):
         record = self.modern_record()
         path = d.runtime_path(self.root, self.child.name)
         d.checkout_claim(record, path)
+        original_git_dir = record["checkout_git_dir"]
+        record["worktree_path"] = str(self.root)
+        with self.assertRaises(TaskWorkflowError):
+            d.checkout_claim(record, path, check=True)
+        record["worktree_path"] = str(self.target)
+        self.assertEqual(record["checkout_git_dir"], original_git_dir)
         foreign = copy.deepcopy(record)
         foreign["control_project_id"] = "another-controller"
         foreign["status"] = "idle"
@@ -283,12 +305,37 @@ class Delegation(unittest.TestCase):
         d.refresh_delivery(record, path, rpc=self.native_delivery(record))
         self.modern_report(record, second, "result", ["first", "second"])
         # Two conflicting reports cannot claim the same native batch.
-        with self.assertRaisesRegex(TaskWorkflowError, "exactly the consumed"):
+        with self.assertRaisesRegex(TaskWorkflowError, "conflicting candidates"):
             d.candidate(record, "result", input_id="first")
+        with self.assertRaisesRegex(TaskWorkflowError, "conflicting candidates"):
+            d.candidate(record, "result", input_id="second")
         (self.target / ".trellis-delegation" / record["attempt_id"] / "first/result.json").unlink()
         self.assertEqual(d.candidate(record, "result", input_id="first")["input_ids"], ["first", "second"])
         d.refresh_delivery(record, path, rpc=self.native_delivery(record, foreign=True))
         with self.assertRaisesRegex(TaskWorkflowError, "consumption evidence"):
+            d.candidate(record, "result")
+
+    def test_delivery_does_not_reuse_stale_turn_or_accept_mixed_input(self):
+        record = self.modern_record()
+        first = {"id": "first", "stage": "execute", "delivery": "consumed", "turn_id": "turn"}
+        second = {"id": "second", "stage": "followup", "delivery": "unknown"}
+        record["inputs"] = [first, second]
+        path = d.runtime_path(self.root, self.child.name)
+        delivery = self.native_delivery({**record, "inputs": [second]})
+
+        def native(current, operation, payload):
+            result = delivery(current, operation, payload)
+            if operation == "timeline":
+                result["entries"][0]["message_ids"].append("unrelated-input")
+            return result
+
+        d.refresh_delivery(record, path, rpc=native)
+        self.assertEqual(first["delivery"], "unknown")
+        self.assertNotIn("turn_id", first)
+        self.assertEqual(second["turn_id"], "turn")
+        self.assertTrue(second["foreign_input"])
+        self.modern_report(record, second, "result")
+        with self.assertRaisesRegex(TaskWorkflowError, "uncontaminated native consumption"):
             d.candidate(record, "result")
 
     def test_empty_queue_does_not_resolve_an_unknown_send_and_gap_never_becomes_delivery(self):
@@ -393,7 +440,8 @@ class Delegation(unittest.TestCase):
                 return {"identity": {"pid": 1}, "agents": [], "lifecycle": {"autoArchiveAfterMerge": False},
                         "page_info": {"next_cursor": None, "complete": True}}
             if operation == "reuse-agent":
-                return {"agent": {"id": previous["agent_id"], "workspaceId": previous["workspace_id"]}}
+                return {"agent": {"id": previous["agent_id"], "workspaceId": previous["workspace_id"],
+                                  "labels": payload["labels"]}}
             raise AssertionError(operation)
 
         with patch.object(d, "get_repo_root", return_value=self.root), \
@@ -1154,6 +1202,57 @@ print('second safety finished before first RPC returned')
         self.assertEqual(calls, ["observe"])
         self.assertNotIn("cancel_requested", record)
 
+    def test_normal_closure_preserves_authority_when_preflight_is_blocked(self):
+        for blocker in ("background", "late-turn"):
+            with self.subTest(blocker=blocker):
+                record = self.modern_record()
+                record["execution_permission"] = "implementation"
+                path = d.runtime_path(self.root, self.child.name)
+                delivery = self.native_delivery(record)
+                observations = 0
+
+                def native(current, operation, payload):
+                    nonlocal observations
+                    if operation == "observe":
+                        observations += 1
+                        running = blocker == "late-turn" and observations > 1
+                        return {"agent": {"id": current["agent_id"],
+                                          "status": "running" if running else "idle",
+                                          "activeTurn": {"id": "late"} if running else None}}
+                    if operation == "background":
+                        return {"items": [{"id": "background-writer"}] if blocker == "background" else []}
+                    return delivery(current, operation, payload)
+
+                match = "background writer remains" if blocker == "background" else "changed during normal closure"
+                with self.assertRaisesRegex(TaskWorkflowError, match):
+                    d.close_native(record, path, cancel=False, rpc=native)
+                self.assertEqual(d.read(path)["execution_permission"], "implementation")
+                self.assertNotIn("safety_intent", d.read(path))
+                self.assertNotIn("cancel_requested", d.read(path))
+
+    def test_first_execution_rechecks_clean_source_after_native_preflight(self):
+        record = self.modern_record()
+        prep = {"id": "prep", "stage": "prepare", "delivery": "consumed", "turn_id": "prepare-turn"}
+        record["inputs"] = [prep]
+        self.modern_report(record, prep, "ready")
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+        agent = {"provider": "codex", "status": "idle",
+                 "runtimeInfo": {"model": record["settings"]["model"], "modeId": "full-access",
+                                 "thinkingOptionId": "high"}}
+
+        def inspection(*_, **__):
+            (self.target / "source.py").write_text("outside_change = True\n")
+            return {"agents": [agent]}
+
+        with patch.object(messages, "package_admission"), \
+             patch.object(messages, "native_lifecycle", side_effect=inspection), \
+             patch.object(messages, "adapter") as native, self.assertRaisesRegex(TaskWorkflowError, "unpreserved"):
+            d.send_input(self.root, self.child, record, path, "execute")
+        native.assert_not_called()
+        self.assertEqual(d.read(path)["inputs"], [prep])
+        self.assertEqual(d.read(path)["execution_permission"], "preparation")
+
     def test_legacy_idle_retirement_cannot_satisfy_the_new_phase_closure_gate(self):
         record = self.record()
         record.update(status="retired", closure_evidence={"observation": {"agent": {"status": "idle"}}})
@@ -1170,6 +1269,12 @@ print('second safety finished before first RPC returned')
         self.assertEqual(record["binding"]["format_version"], 3)
         self.assertEqual(record["binding"]["base_commit"], self.git("rev-parse", "HEAD"))
         self.assertEqual(record["binding"]["execution_ref"], "refs/heads/main")
+        same = d.freeze(self.root, self.child, self.target, "refs/heads/main", "refs/heads/main",
+                        "settings.json", "requirements.json", target_mode="directory")
+        self.assertEqual(same["binding"], record["binding"])
+        with self.assertRaisesRegex(TaskWorkflowError, "literal local branch"):
+            d.freeze(self.root, self.child, self.target, "refs/tags/main", "main",
+                     "settings.json", "requirements.json", target_mode="directory")
         self.assertEqual(d.assert_worktree(record), self.target)
         self.assertEqual(self.git("worktree", "list", "--porcelain"), before)
         self.assertFalse((self.target / ".trellis").exists())

@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { inspectEvidenceReferences } from "../../src/commands/teamwork/evidence-references.js";
+
+vi.mock("node:child_process", { spy: true });
 
 let root: string;
 let task: string;
@@ -211,34 +213,78 @@ it("preserves a matching malformed dependency and reports redirected evidence sc
   expect(checked.issues.join(" ")).toMatch(/Redirected|symlink/);
 });
 
-it("protects evidence referenced by an archived handoff and preserves an unreadable archive", () => {
+it("protects references from the handoff owner and fails closed on missing, mismatched or damaged input", () => {
   const directory = path.join(root, ".trellis/session-handoffs");
   fs.mkdirSync(directory, { recursive: true });
   const identifier = "20261112T034906500836Z";
   const archive = path.join(directory, `${identifier}.zip`);
-  execFileSync("python3", [
-    "-c",
-    `import hashlib,json,sys,zipfile
-raw=json.dumps({"references":[sys.argv[3]]}).encode()
-manifest={"storage_version":1,"handoff_id":sys.argv[2],"members":{"session-handoff.json":{"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}}}
-with zipfile.ZipFile(sys.argv[1],"w") as archive:
-    archive.writestr("session-handoff.json",raw)
-    archive.writestr("storage-manifest.json",json.dumps(manifest))
-`,
-    archive,
+  fs.writeFileSync(archive, "");
+  const handoff = path.join(
+    path.relative(root, directory),
     identifier,
-    report,
-  ]);
-  const checked = inspectEvidenceReferences(root, [report]);
-  expect(checked.complete).toBe(true);
-  expect(checked.protected).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        target: report,
-        source: path.relative(root, archive),
-      }),
-    ]),
+    "session-handoff.json",
   );
-  fs.writeFileSync(archive, "damaged archive");
-  expect(inspectEvidenceReferences(root, [report]).complete).toBe(false);
+  const receipt = {
+    operation: "references",
+    status: "ready",
+    handoff_id: identifier,
+    projection_version: 1,
+    core: {
+      handoff_id: identifier,
+      kind: "pennix-session-handoff",
+      project: { name: path.basename(root) },
+      references: [report],
+    },
+  };
+  const read = vi.mocked(spawnSync);
+  try {
+    const output = {
+      status: 0,
+      pid: 1,
+      signal: null,
+      output: [],
+      stderr: Buffer.alloc(0),
+      stdout: JSON.stringify(receipt),
+    };
+    read.mockReturnValueOnce(output);
+    const checked = inspectEvidenceReferences(root, [report]);
+    expect(checked.complete).toBe(true);
+    expect(read).toHaveBeenCalledWith(
+      "python3",
+      [
+        expect.stringMatching(/pennix-session-handoff\/scripts\/handoff\.py$/),
+        "--project-root",
+        root,
+        "references",
+        "--handoff",
+        handoff,
+      ],
+      expect.any(Object),
+    );
+    expect(checked.protected).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          target: report,
+          source: path.relative(root, archive),
+        }),
+      ]),
+    );
+    for (const invalid of [
+      { ...output, status: 2 },
+      { ...output, stdout: "not a receipt" },
+      {
+        ...output,
+        stdout: JSON.stringify({ ...receipt, handoff_id: "different" }),
+      },
+      {
+        ...output,
+        stdout: JSON.stringify({ ...receipt, projection_version: 2 }),
+      },
+    ]) {
+      read.mockReturnValueOnce(invalid);
+      expect(inspectEvidenceReferences(root, [report]).complete).toBe(false);
+    }
+  } finally {
+    read.mockRestore();
+  }
 });

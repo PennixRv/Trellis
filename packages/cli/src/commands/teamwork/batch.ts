@@ -24,7 +24,6 @@ import type { TeamworkResult } from "./result.js";
 import {
   assertTeamworkReceiptDurable,
   assertTeamworkPlanCurrent,
-  loadTeamworkPlan,
   runTeamworkCoordinator,
   readPlanFile,
   reconcileTeamworkBatch,
@@ -68,12 +67,11 @@ export async function teamworkBatch(
 ): Promise<void> {
   const cwd = process.cwd();
   const taskRoot = path.resolve(options.task);
-  const candidate = validateTeamworkPlan(
-    readPlanFile(path.resolve(planPath)),
-    taskRoot,
-    undefined,
-    { allowExpired: true, historical: true },
-  );
+  const frozenInput = readPlanFile(path.resolve(planPath));
+  const candidate = validateTeamworkPlan(frozenInput, taskRoot, undefined, {
+    allowExpired: true,
+    historical: true,
+  });
   const settled = await readSettledTeamworkReceipt(candidate, cwd);
   if (settled && !options.preflight) {
     const ref = await resolveTeamworkBatchSession({
@@ -110,7 +108,10 @@ export async function teamworkBatch(
       process.exitCode = 1;
     return;
   }
-  const plan = loadTeamworkPlan(path.resolve(planPath), taskRoot);
+  const plan = validateTeamworkPlan(frozenInput, taskRoot, undefined, {
+    allowExpired: true,
+  });
+  assertTeamworkPlanCurrent(plan, taskRoot);
   assertFrozenCoordination(
     cwd,
     plan.coordinationDigest,
@@ -194,7 +195,7 @@ export async function teamworkBatch(
   let output: TeamworkResult | TeamworkReceipt;
   try {
     const receipt = await runTeamworkCoordinator({
-      plan: readPlanFile(path.resolve(planPath)),
+      plan: frozenInput,
       taskRoot,
       cwd,
       config,
@@ -506,6 +507,28 @@ async function observeTeamworkBatch(
       deadline: plan.deadline,
       state: batch?.state ?? null,
     };
+    let ownerExited = false;
+    let ownerAlive = false;
+    if (reservation) {
+      try {
+        process.kill(reservation.ownerPid, 0);
+        ownerAlive = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH")
+          ownerExited = true;
+        else {
+          console.log(
+            JSON.stringify({
+              ...snapshot,
+              outcome: "blocked",
+              blockers: ["Cannot verify the original coordinator process"],
+            }),
+          );
+          return;
+        }
+      }
+    }
+    let awaitingCleanup = false;
     const events = await readTeamworkEvents(plan.sessionId, projectKey);
     // A terminal transition can precede its receipt append; never repair it here.
     const recorded = events.some(
@@ -520,7 +543,7 @@ async function observeTeamworkBatch(
       const receipt = await readSettledTeamworkReceipt(plan, cwd);
       if (receipt) {
         const blockers = pendingBatchCleanup(cwd, bucket, plan);
-        if (blockers.length > 0) {
+        if (blockers.length > 0 && !ownerAlive) {
           process.exitCode = 1;
           console.log(
             JSON.stringify({
@@ -532,37 +555,21 @@ async function observeTeamworkBatch(
           );
           return;
         }
-        const result = await buildBatchResult(plan, receipt, taskRoot, cwd);
-        if (result.reports.some((item) => item.validation === "failed"))
-          process.exitCode = 1;
-        console.log(
-          JSON.stringify({
-            ...snapshot,
-            outcome: "settled",
-            receipt,
-            result,
-          }),
-        );
-        return;
-      }
-    }
-    let ownerExited = false;
-    if (reservation) {
-      try {
-        process.kill(reservation.ownerPid, 0);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ESRCH")
-          ownerExited = true;
-        else {
+        if (!blockers.length) {
+          const result = await buildBatchResult(plan, receipt, taskRoot, cwd);
+          if (result.reports.some((item) => item.validation === "failed"))
+            process.exitCode = 1;
           console.log(
             JSON.stringify({
               ...snapshot,
-              outcome: "blocked",
-              blockers: ["Cannot verify the original coordinator process"],
+              outcome: "settled",
+              receipt,
+              result,
             }),
           );
           return;
         }
+        awaitingCleanup = true;
       }
     }
     if (ownerExited || batch?.state === "RECONCILIATION_REQUIRED") {
@@ -593,16 +600,24 @@ async function observeTeamworkBatch(
         JSON.stringify({
           ...snapshot,
           outcome: "pending",
-          ...(batch &&
-          ["AWAITING_REVIEW", "ALL_ACCEPTED", "SETTLED_WITH_FAILURE"].includes(
-            batch.state,
-          )
+          ...(awaitingCleanup
             ? {
                 blockers: [
-                  "Awaiting matching durable receipt; observation does not release capacity",
+                  "The original coordinator is releasing its capacity",
                 ],
               }
-            : {}),
+            : batch &&
+                [
+                  "AWAITING_REVIEW",
+                  "ALL_ACCEPTED",
+                  "SETTLED_WITH_FAILURE",
+                ].includes(batch.state)
+              ? {
+                  blockers: [
+                    "Awaiting matching durable receipt; observation does not release capacity",
+                  ],
+                }
+              : {}),
         }),
       );
       return;

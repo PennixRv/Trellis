@@ -226,10 +226,15 @@ export async function applyParseResult(
     if (ev.kind === "done" || ev.kind === "error") {
       shutdown.markTerminalEmitted();
     }
+    const reply =
+      ev.kind === "message" || ev.kind === "error"
+        ? turnTracker?.first()
+        : undefined;
     await appendEvent(sessionId, {
       kind: ev.kind,
       by: workerName,
       ...(ev.payload ?? {}),
+      ...(reply ? { turnId: reply.turnId, inputSeq: reply.inputSeq } : {}),
     });
     if (ev.kind === "done" || ev.kind === "error") {
       const turn = turnTracker?.finish();

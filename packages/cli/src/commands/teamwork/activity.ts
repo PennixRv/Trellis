@@ -1,0 +1,291 @@
+import fs from "node:fs";
+import { createHash } from "node:crypto";
+
+import {
+  GLOBAL_PROJECT_KEY,
+  eventsPath,
+  isCreateEvent,
+  isSafeName,
+  listProjects,
+  projectDir,
+  projectKey,
+  reduceCoordinationState,
+  reduceWorkerRegistry,
+  type TeamworkEvent,
+} from "@pennixrv/trellis-core/teamwork";
+
+const assignmentStatus = {
+  QUEUED: "queued",
+  ASSIGNED: "queued",
+  EXECUTING: "running",
+  REPORT_PENDING: "awaiting_review",
+  VALIDATING: "awaiting_review",
+  AWAITING_REVIEW: "awaiting_review",
+  WAITING_FOR_MAIN_COMMAND: "needs_reconciliation",
+  ACCEPTED: "settled",
+  FINAL_FAILED: "settled_failed",
+} as const;
+
+type Status = (typeof assignmentStatus)[keyof typeof assignmentStatus] | "idle";
+interface Row {
+  scope: "project" | "global";
+  project: string;
+  channel: string;
+  revision: number;
+  generation: string;
+  batch: string | null;
+  member: string | null;
+  assignment: string | null;
+  state: Status;
+}
+
+interface Activity {
+  version: 1;
+  owner: string;
+  observedAt: number;
+  coverage: "complete" | "partial";
+  counts: Record<Status, number>;
+  rows: Row[];
+  more: boolean;
+}
+
+const maxChannelBytes = 2 * 1024 * 1024;
+const maxTotalBytes = 8 * 1024 * 1024;
+const maxChannels = 512;
+const maxRows = 128;
+const isFinished = (state: Status): boolean =>
+  state === "settled" || state === "settled_failed";
+
+function identity(value: string | null): boolean {
+  return value === null || (value.length > 0 && value.length <= 128);
+}
+
+function physical(cwd: string): string {
+  try {
+    return fs.realpathSync(cwd);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    return cwd;
+  }
+}
+
+export function readTeamworkActivity(cwd: string, owner: string): Activity {
+  if (!identity(owner)) throw new Error("Teamwork owner identity is invalid");
+  const rows: Row[] = [];
+  let coverage: "complete" | "partial" = "complete";
+  const project = projectKey(cwd);
+  const buckets = [
+    ...new Set([project, GLOBAL_PROJECT_KEY, ...listProjects()]),
+  ];
+  const counts = {
+    queued: 0,
+    running: 0,
+    idle: 0,
+    awaiting_review: 0,
+    needs_reconciliation: 0,
+    settled: 0,
+    settled_failed: 0,
+  };
+  let channels = 0;
+  let bytes = 0;
+  const root = physical(cwd);
+  scan: for (const bucket of buckets) {
+    if (!isSafeName(bucket) || bucket.length > 512) {
+      coverage = "partial";
+      continue;
+    }
+    const scope = bucket === GLOBAL_PROJECT_KEY ? "global" : "project";
+    const directory = projectDir(bucket);
+    try {
+      const info = fs.lstatSync(directory, { throwIfNoEntry: false });
+      if (info === undefined) continue;
+      if (!info.isDirectory()) throw new Error("Unverified Teamwork bucket");
+      const entries = fs.opendirSync(directory);
+      try {
+        for (
+          let entry = entries.readSync();
+          entry;
+          entry = entries.readSync()
+        ) {
+          const name = entry.name;
+          if (name.startsWith(".") || !isSafeName(name)) continue;
+          if (entry.isSymbolicLink()) {
+            coverage = "partial";
+            continue;
+          }
+          if (!entry.isDirectory()) continue;
+          if (++channels > maxChannels || bytes >= maxTotalBytes) {
+            coverage = "partial";
+            break scan;
+          }
+          try {
+            const file = eventsPath(name, bucket);
+            const fd = fs.openSync(
+              file,
+              fs.constants.O_RDONLY |
+                fs.constants.O_NOFOLLOW |
+                fs.constants.O_NONBLOCK,
+            );
+            try {
+              const before = fs.fstatSync(fd);
+              if (!before.isFile() || before.size === 0)
+                throw new Error("Unverified Teamwork log");
+              const head = Buffer.alloc(Math.min(64 * 1024, before.size));
+              const headerBytes = fs.readSync(fd, head, 0, head.length, 0);
+              bytes += headerBytes;
+              const end = head.indexOf(10);
+              if (end < 0 || end >= headerBytes)
+                throw new Error("Missing Teamwork create event");
+              const first = JSON.parse(
+                head.subarray(0, end).toString("utf8"),
+              ) as TeamworkEvent;
+              if (!isCreateEvent(first) || first.seq !== 1)
+                throw new Error("Invalid Teamwork create event");
+              if (first.ownerSessionId !== owner) continue;
+              if (!Number.isFinite(Date.parse(first.ts)))
+                throw new Error("Invalid Teamwork creation time");
+              if (
+                scope === "project" &&
+                (first.cwd ? physical(first.cwd) !== root : bucket !== project)
+              )
+                continue;
+              if (
+                name.length > 128 ||
+                before.size > maxChannelBytes ||
+                before.size - headerBytes > maxTotalBytes - bytes
+              )
+                throw new Error("Teamwork observation budget exceeded");
+              const content = Buffer.alloc(before.size);
+              head.copy(content, 0, 0, headerBytes);
+              const remaining = before.size - headerBytes;
+              if (
+                remaining &&
+                fs.readSync(
+                  fd,
+                  content,
+                  headerBytes,
+                  remaining,
+                  headerBytes,
+                ) !== remaining
+              )
+                throw new Error("Incomplete Teamwork observation");
+              bytes += remaining;
+              const after = fs.lstatSync(file);
+              if (
+                !after.isFile() ||
+                after.ino !== before.ino ||
+                after.dev !== before.dev ||
+                after.size !== before.size ||
+                after.mtimeMs !== before.mtimeMs ||
+                after.ctimeMs !== before.ctimeMs ||
+                content.at(-1) !== 10
+              )
+                throw new Error("Teamwork observation changed");
+              const lines = content.toString("utf8").trimEnd().split("\n");
+              const events = lines.map((line, i) => {
+                const event = JSON.parse(line) as TeamworkEvent;
+                if (event?.seq !== i + 1 || typeof event.kind !== "string")
+                  throw new Error("Invalid Teamwork event sequence");
+                return event;
+              });
+              const coordination = reduceCoordinationState(events);
+              if (coordination.issues.length)
+                throw new Error("Invalid Teamwork coordination");
+              const base = {
+                scope,
+                project: bucket,
+                channel: name,
+                revision: events.length,
+                generation: createHash("sha256")
+                  .update(
+                    `${bucket}/${name}/${first.ts}/${before.dev}/${before.ino}`,
+                  )
+                  .digest("hex"),
+              } as const;
+              const found: Row[] = [];
+              const batches = new Map(
+                coordination.batches.map((batch) => [
+                  batch.batchId,
+                  batch.state,
+                ]),
+              );
+              for (const item of coordination.assignments) {
+                const { batchId, assignmentId, teammateId } = item;
+                const batchState = batches.get(batchId);
+                const state = assignmentStatus[item.state];
+                found.push({
+                  ...base,
+                  batch: batchId,
+                  assignment: assignmentId,
+                  member: teammateId ?? null,
+                  state:
+                    !isFinished(state) &&
+                    (batchState === "RECONCILIATION_REQUIRED" ||
+                      batchState === "SUSPENDED" ||
+                      batchState === "CANCEL_PENDING")
+                      ? "needs_reconciliation"
+                      : state,
+                });
+              }
+              for (const worker of reduceWorkerRegistry(events).workers) {
+                found.push({
+                  ...base,
+                  batch: null,
+                  assignment: null,
+                  member: worker.workerId,
+                  state:
+                    worker.lifecycle === "starting"
+                      ? "queued"
+                      : worker.lifecycle === "running"
+                        ? worker.activity === "mid-turn"
+                          ? "running"
+                          : "idle"
+                        : worker.lifecycle === "done" ||
+                            worker.lifecycle === "killed"
+                          ? "settled"
+                          : "settled_failed",
+                });
+              }
+              if (
+                found.some(
+                  (row) =>
+                    !row.state ||
+                    !identity(row.batch) ||
+                    !identity(row.member) ||
+                    !identity(row.assignment),
+                )
+              )
+                throw new Error("Malformed Teamwork activity row");
+              rows.push(...found);
+            } finally {
+              fs.closeSync(fd);
+            }
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+              coverage = "partial";
+          }
+        }
+      } finally {
+        entries.closeSync();
+      }
+    } catch {
+      coverage = "partial";
+    }
+  }
+  rows.sort(
+    (left, right) =>
+      Number(isFinished(left.state)) - Number(isFinished(right.state)) ||
+      right.revision - left.revision,
+  );
+  for (const row of rows) counts[row.state]++;
+  return {
+    version: 1 as const,
+    owner,
+    observedAt: Date.now(),
+    coverage,
+    counts,
+    rows: rows.slice(0, maxRows),
+    more: rows.length > maxRows,
+  };
+}

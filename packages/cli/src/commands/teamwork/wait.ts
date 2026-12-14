@@ -19,6 +19,7 @@ export interface WaitOptions {
   thread?: string;
   action?: string;
   includeProgress?: boolean;
+  inputSeq?: number;
   /** Wait until every agent in --from has produced a matching event. */
   all?: boolean;
   /** One normalized final result, including content validation and input identity. */
@@ -36,6 +37,13 @@ export async function teamworkSessionWait(
   });
   const fromList = parseCsv(opts.from);
   const resultWorker = fromList?.[0];
+  if (
+    opts.inputSeq !== undefined &&
+    (!opts.json || opts.inputSeq < 1 || !Number.isSafeInteger(opts.inputSeq))
+  )
+    throw new Error(
+      "--input-seq requires --json and an exact positive input sequence",
+    );
   if (
     opts.json &&
     (fromList?.length !== 1 ||
@@ -78,11 +86,23 @@ export async function teamworkSessionWait(
     for await (const ev of watchEvents(sessionId, filter, {
       signal: abort.signal,
       project: ref.project,
+      ...(opts.inputSeq !== undefined ? { sinceSeq: opts.inputSeq } : {}),
     })) {
       if (opts.json) {
         if (!resultWorker) throw new Error("Missing result worker");
         const worker = resultWorker;
-        if (ev.by !== worker && ev.by !== `supervisor:${worker}`) continue;
+        if (
+          ev.by !== worker &&
+          ev.by !== `supervisor:${worker}` &&
+          ev.worker !== worker
+        )
+          continue;
+        if (
+          opts.inputSeq !== undefined &&
+          ev.kind !== "killed" &&
+          ev.inputSeq !== opts.inputSeq
+        )
+          continue;
         const result = buildInteractiveResult(
           sessionId,
           worker,
@@ -119,7 +139,11 @@ export async function teamworkSessionWait(
           schemaVersion: 1,
           kind: "trellis_result",
           mode: "interactive",
-          association: { sessionId, worker: resultWorker },
+          association: {
+            sessionId,
+            worker: resultWorker,
+            ...(opts.inputSeq !== undefined ? { inputSeq: opts.inputSeq } : {}),
+          },
           execution: {
             status: "timeout",
             stopped: false,

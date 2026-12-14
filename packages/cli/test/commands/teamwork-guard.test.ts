@@ -367,7 +367,7 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
     expect(live[0].state.lifecycle).toBe("starting");
   });
 
-  it("ignores terminal workers", async () => {
+  it("charges terminal workers for capacity until the native process exits", async () => {
     await createTeamworkSession("c2", { by: "main" });
     await appendEvent(
       "c2",
@@ -384,15 +384,14 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
       },
       env.projectKey,
     );
-    // Even with a pid file (e.g. cleanup hasn't run), the terminal
-    // projection wins.
     writeLivePid(env.teamworkRoot, env.projectKey, "c2", "w1");
 
     const live = scanLiveWorkers({
       projectKey: env.projectKey,
       isSupervisorProcess: verifySupervisor,
     });
-    expect(live).toHaveLength(0);
+    expect(live).toHaveLength(1);
+    expect(live[0].state.terminal).toBe(true);
   });
 
   it("cleanupExpiredIdleWorkers writes shutdown-reason sidecar and signals SIGTERM", async () => {
@@ -445,7 +444,7 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
     expect(events.some((e) => e.kind === "killed")).toBe(false);
   });
 
-  it("enforceSpawnBudget cleans expired idle workers, then permits a spawn", async () => {
+  it("enforceSpawnBudget requests idle shutdown without spending its slot before exit", async () => {
     await createTeamworkSession("c4", { by: "main" });
     await appendEvent(
       "c4",
@@ -467,7 +466,7 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
       isSupervisorProcess: verifySupervisor,
     });
     expect(result.cleaned).toHaveLength(1);
-    expect(result.allowed).toBe(true);
+    expect(result.allowed).toBe(false);
   });
 
   it("cleanupExpiredIdleWorkers removes shutdown-reason sidecar when SIGTERM fails", async () => {

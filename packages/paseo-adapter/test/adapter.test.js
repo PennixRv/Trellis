@@ -105,7 +105,7 @@ test('inspection does not erase known or unknown background work on closed agent
     { ...closed, id: 'archived', archivedAt: 'archived' },
   ], pageInfo: { nextCursor: null } }) }, config: { get: async () => ({}) },
     projects: { list: async () => ({ projects: [] }) } };
-  const client = { getLastServerInfoMessage: () => ({ version: '0.21.1', features: { agentBackgroundWork: true } }) };
+  const client = { getLastServerInfoMessage: () => ({ version: '0.21.3', features: { agentBackgroundWork: true } }) };
   const result = await perform(request('inspect', {}), api, client, {});
   assert.deepEqual(result.agents.map(agent => agent.backgroundWork), [[], { count: 1, runningCount: 1 }, null]);
 });
@@ -224,7 +224,7 @@ test('verified closed nonarchived snapshots distinguish empty state from hidden 
   assert.deepEqual(await backgroundInventory(ref, client),
     { items: [], evidence: 'closed_nonarchived_snapshot_v0.19.1' });
   assert.equal(calls, 0);
-  for (const verifiedVersion of ['0.20.3', '0.21.1']) {
+  for (const verifiedVersion of ['0.20.3', '0.21.1', '0.21.3']) {
     version = verifiedVersion;
     assert.deepEqual(await backgroundInventory(ref, client),
       { items: [], evidence: `closed_nonarchived_snapshot_v${version}` });
@@ -238,6 +238,10 @@ test('verified closed nonarchived snapshots distinguish empty state from hidden 
     current = { status: 'closed', archivedAt: null, ...change };
     await assert.rejects(backgroundInventory(ref, client), /native inventory unavailable/);
   }
+  client.listAgentBackgroundWork = async () => [{ id: 'daemon-service' }];
+  assert.deepEqual(await backgroundInventory(ref, client),
+    { items: [{ id: 'daemon-service' }], evidence: 'native_inventory' });
+  client.listAgentBackgroundWork = async () => { throw new Error('native inventory unavailable'); };
   current = { status: 'closed', archivedAt: null };
   version = '0.21.2';
   await assert.rejects(backgroundInventory(ref, client), /native inventory unavailable/);

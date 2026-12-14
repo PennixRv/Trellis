@@ -139,6 +139,23 @@ def prepare_agent(root: Path, child_dir: Path, record: dict, path: Path, *, rpc=
             send_input(root, child_dir, record, path, "prepare", rpc=rpc)
 
 
+def _complete_reuse(root: Path, child_dir: Path, record: dict, path: Path) -> None:
+    reference = record["reuse_source"]
+    source_path = Path(reference["record_ref"])
+    source = read(source_path)
+    transferred = {"record_ref": str(path), "attempt_id": record["attempt_id"],
+                   "binding_revision": record["binding"]["binding_revision"]}
+    if (source.get("status") != "retired" or source.get("attempt_id") != reference["attempt_id"]
+            or (source.get("binding") or {}).get("binding_revision") != reference["binding_revision"]
+            or source.get("control_project_id") != record["control_project_id"]
+            or source.get("agent_id") != record["agent_id"] or source.get("workspace_id") != record["workspace_id"]
+            or source.get("reused_by") not in (None, transferred)):
+        fail("prior reuse source no longer matches the directly observed native transfer")
+    projection(root, child_dir, record, path)
+    if source.get("reused_by") != transferred:
+        save(source_path, {**source, "reused_by": transferred})
+
+
 def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=None):
     rpc = rpc or adapter
     modern = record["binding"].get("format_version") == 3
@@ -212,6 +229,8 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
                 fail("unknown send remains unproven; do not replay or erase the intent")
         elif record.get("intent") not in {None, "prepare-agent", "prepare-workspace", "reuse-agent"}:
             fail("native stopping intent requires queue/background closure, not delivery assertions")
+        if record.get("intent") == "reuse-agent":
+            _complete_reuse(root, child_dir, adopted, path)
         adopted["intent"] = None
         adopted.pop("send_pending", None)
         save(path, adopted)
@@ -386,19 +405,34 @@ def run(args):
                         continue
                     if item.get("status") not in {"bound", "retired"}:
                         fail("another controller record owns this target branch")
-                    closure = item.get("native_closure", {})
+                    closure = item.get("native_closure") or (item.get("closure_evidence") or {}).get("native_closure") or {}
                     if (item.get("status") == "retired" and item.get("daemon_identity") == record["daemon_identity"]
                             and closure.get("background", {}).get("items") == []
                             and closure.get("queue", {}).get("items") == []
                             and closure.get("inputs_resolved") is True):
                         known_closed[item.get("agent_id")] = item
+                checkouts = {}
                 for existing in inspection_pages(record, {"target": b["target_locator"]}, rpc=rpc):
                     if existing.get("lifecycle", {}).get("autoArchiveAfterMerge") is not False:
                         fail("native autoArchiveAfterMerge must be explicitly disabled before delegation; preserve worktrees until owner closeout")
                     for agent in existing["agents"]:
-                        if not (agent and agent.get("cwd") and Path(agent["cwd"]).is_dir()
-                                and identity(Path(agent["cwd"]))["common_dir"] == record["target_identity"]["common_dir"]
-                                and git(Path(agent["cwd"]), "branch", "--show-current") == b["execution_branch"]):
+                        if not (agent and isinstance(agent.get("cwd"), str)):
+                            continue
+                        checkout = Path(agent["cwd"]).resolve()
+                        if checkout not in checkouts:
+                            candidate_root = b["target_locator"] == str(checkout)
+                            probe = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=checkout,
+                                                   capture_output=True, text=True, timeout=30) if checkout.is_dir() else None
+                            if probe is None or probe.returncode != 0:
+                                if candidate_root or (checkout / ".git").exists():
+                                    fail("cannot verify a potential target checkout; preserve native resources")
+                                checkouts[checkout] = False
+                            else:
+                                git_root = Path(probe.stdout.strip()).resolve()
+                                checkouts[checkout] = (
+                                    identity(git_root)["common_dir"] == record["target_identity"]["common_dir"]
+                                    and git(git_root, "branch", "--show-current") == b["execution_branch"])
+                        if not checkouts[checkout]:
                             continue
                         previous = known_closed.get(agent.get("id"))
                         archived_verified = (agent.get("archivedAt") and previous is not None
@@ -410,6 +444,9 @@ def run(args):
                             fail("another target writer is active or its background work is unverified; reconcile before starting")
                 if b.get("target_mode") != "directory" and not record.get("reuse_source") and subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{b['execution_branch']}"], cwd=b["target_locator"]).returncode != 1:
                     fail("execution branch already exists; do not create or reset it")
+                # Capability and writer inspection release the layout lock. Reserve
+                # capacity against the latest sibling state before any new RPC.
+                package_admission(root, child_dir, record, path, allocate=True)
                 record.update({"attempt_id": uuid.uuid4().hex, "status": "starting", "intent": "prepare-workspace"})
                 if record.get("reuse_source"):
                     reference = record["reuse_source"]
@@ -422,19 +459,21 @@ def run(args):
                     if git(Path(record["worktree_path"]), "rev-parse", "HEAD") != b["base_commit"]:
                         fail("reused checkout is not at the new approved starting HEAD")
                     source_clean(record, path)
+                    record["checkout_git_dir"] = git(Path(record["worktree_path"]), "rev-parse", "--absolute-git-dir")
+                    save(path, record)
                     checkout_claim(record, path)
                     save(path, record)
-                    source["reused_by"] = {"record_ref": str(path), "attempt_id": record["attempt_id"],
-                                           "binding_revision": b["binding_revision"]}
-                    save(source_path, source)
-                    projection(root, child_dir, record, path)
                     agent = rpc(record, "reuse-agent", {**agent_payload(record), "workspace_id": record["workspace_id"],
                         "previous_attempt_id": reference["attempt_id"],
                         "model": record["settings"]["model"], "effort": record["settings"]["effort"],
                         "labels": {"trellis.control": record["control_project_id"], "trellis.child": b["child_task_id"],
                                    "trellis.attempt": record["attempt_id"]}})["agent"]
-                    if agent.get("id") != record["agent_id"] or agent.get("workspaceId") != record["workspace_id"]:
+                    if (agent.get("id") != record["agent_id"] or agent.get("workspaceId") != record["workspace_id"]
+                            or any((agent.get("labels") or {}).get(key) != value for key, value in {
+                                "trellis.control": record["control_project_id"], "trellis.child": b["child_task_id"],
+                                "trellis.attempt": record["attempt_id"]}.items())):
                         fail("native reuse outcome is unknown; preserve the new binding and intent")
+                    _complete_reuse(root, child_dir, record, path)
                     record.update({"status": "running", "intent": None})
                     save(path, record)
                     send_input(root, child_dir, record, path, "prepare", rpc=rpc)
@@ -445,6 +484,8 @@ def run(args):
                     if git(tree, "rev-parse", "HEAD") != b["base_commit"]:
                         fail("directory entry requires the exact approved HEAD")
                     source_clean(record, path)
+                    record["checkout_git_dir"] = git(tree, "rev-parse", "--absolute-git-dir")
+                    save(path, record)
                     checkout_claim(record, path)
                 save(path, record)
                 workspace = rpc(record, "prepare-workspace", {"target": b["target_locator"], "target_mode": b.get("target_mode", "worktree"), "branch": b["execution_branch"], "base_commit": b["base_commit"], "title": f"trellis-{record['attempt_id']}"})["workspace"]
@@ -515,10 +556,6 @@ def run(args):
                     fail("prior creation/send outcome unresolved; inspect and reconcile first")
                 if b.get("format_version") == 3:
                     refresh_delivery(record, path, rpc=rpc)
-                    if operation == "execute":
-                        if any(item["stage"] != "prepare" for item in record.get("inputs", [])):
-                            fail("initial execution input already exists; use a new authorized followup")
-                        source_clean(record, path)
                     instructions = file_ref(child_dir, args.instructions_ref).read_text(encoding="utf8") if operation == "followup" else ""
                     stage = operation
                     if operation == "followup" and not any(item["stage"] != "prepare" for item in record.get("inputs", [])):

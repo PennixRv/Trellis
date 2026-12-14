@@ -45,6 +45,7 @@ import { teamworkSessionSend } from "./send.js";
 import { teamworkSessionRun } from "./run.js";
 import { teamworkSessionSpawn } from "./spawn.js";
 import { teamworkWorkers } from "./workers.js";
+import { readTeamworkActivity } from "./activity.js";
 import {
   teamworkSessionThreadPost,
   teamworkSessionThreadRename,
@@ -276,6 +277,11 @@ export function registerTeamworkCommand(program: Command): void {
     .option("--include-progress", "also wake on progress events")
     .option("--json", "return one normalized result for a single --from worker")
     .option(
+      "--input-seq <seq>",
+      "wait for the exact input sequence returned by send",
+      parseNonNegativeInteger,
+    )
+    .option(
       "--all",
       "wait until each agent in --from has produced a matching event (default: first match wins)",
     )
@@ -290,6 +296,7 @@ export function registerTeamworkCommand(program: Command): void {
         action?: string;
         to?: string;
         includeProgress?: boolean;
+        inputSeq?: number;
         all?: boolean;
         json?: boolean;
       };
@@ -304,6 +311,7 @@ export function registerTeamworkCommand(program: Command): void {
           action: opts.action,
           to: opts.to,
           includeProgress: opts.includeProgress,
+          inputSeq: opts.inputSeq,
           all: opts.all,
           json: opts.json,
         });
@@ -915,6 +923,16 @@ export function registerTeamworkCommand(program: Command): void {
         );
         process.exit(1);
       }
+    });
+
+  teamwork
+    .command("activity")
+    .description("Read bounded activity for an exact main session")
+    .requiredOption("--owner-session <id>", "main session identity")
+    .action((opts: { ownerSession: string }) => {
+      console.log(
+        JSON.stringify(readTeamworkActivity(process.cwd(), opts.ownerSession)),
+      );
     });
 
   teamwork

@@ -132,20 +132,39 @@ export function registerTaskProgressCommand(program: Command): void {
     )
     .requiredOption("--thread <thread>", "Codex controller thread")
     .requiredOption("--server-id <id>", "Paseo daemon identity")
+    .option("--activity", "read the version 2 controller activity projection")
     .option("--task <id>", "Exact child task for archive")
     .option("--archive <attempt>", "Exact accepted attempt to archive")
     .action(
       (opts: {
         thread: string;
         serverId: string;
+        activity?: boolean;
         task?: string;
         archive?: string;
       }) => {
         if (Boolean(opts.task) !== Boolean(opts.archive))
           throw new Error("--task and --archive must be supplied together");
+        if (opts.activity && opts.archive)
+          throw new Error("--activity is read-only");
         if (!fs.existsSync(path.join(process.cwd(), ".trellis", "tasks"))) {
           if (opts.archive) throw new Error("No Trellis controller");
-          console.log(JSON.stringify({ version: 1, rows: [] }));
+          console.log(
+            JSON.stringify(
+              opts.activity
+                ? {
+                    version: 2,
+                    owner: opts.thread,
+                    serverId: opts.serverId,
+                    controller: null,
+                    observedAt: Date.now(),
+                    coverage: "complete",
+                    more: false,
+                    rows: [],
+                  }
+                : { version: 1, rows: [] },
+            ),
+          );
           return;
         }
         const entry = fileURLToPath(
@@ -161,6 +180,7 @@ export function registerTaskProgressCommand(program: Command): void {
               opts.thread,
               "--server-id",
               opts.serverId,
+              ...(opts.activity ? ["--view-version", "2"] : []),
               ...(opts.archive && opts.task
                 ? ["--task", opts.task, "--archive", opts.archive]
                 : []),

@@ -17,7 +17,6 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
-  isTerminalLifecycle,
   reduceWorkerRegistry,
   type TeamworkEvent,
   type WorkerState,
@@ -293,7 +292,7 @@ export interface ScanLiveWorkersOptions {
 }
 
 /**
- * Enumerate live (non-terminal + supervisor-pid alive) workers across
+ * Enumerate workers whose supervisor or child still occupies capacity across
  * every Teamwork Session in the given project bucket.
  */
 export function scanLiveWorkers(
@@ -305,12 +304,7 @@ export function scanLiveWorkers(
     : projectDir(project);
   if (!fs.existsSync(bucket)) return [];
 
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(bucket);
-  } catch {
-    return [];
-  }
+  const entries = fs.readdirSync(bucket);
 
   const out: LiveWorker[] = readBatchReservations(bucket).flatMap(
     (reservation) =>
@@ -343,35 +337,28 @@ export function scanLiveWorkers(
     }
     const events = path.join(dir, "events.jsonl");
     if (!fs.existsSync(events)) continue;
-    let workers: WorkerState[];
-    try {
-      const all = readFileEventsSync(events);
-      workers = reduceWorkerRegistry(all).workers;
-    } catch {
-      continue;
-    }
+    const workers = reduceWorkerRegistry(readFileEventsSync(events)).workers;
     for (const state of workers) {
-      if (state.terminal || isTerminalLifecycle(state.lifecycle)) continue;
       const supervisorPid = readPid(
         workerFile(entry, state.workerId, "pid", project),
       );
-      if (supervisorPid === undefined || !pidAlive(supervisorPid)) {
-        // Supervisor pid file missing or dead → not a live OS process,
-        // even if durable state still shows running. Reconciler / future
-        // CLI cleanup will catch up; the guard ignores it.
-        continue;
-      }
-      const supervisorVerified = opts.isSupervisorProcess
-        ? opts.isSupervisorProcess(supervisorPid, entry, state.workerId)
-        : isSupervisorProcess(supervisorPid, entry, state.workerId);
       const workerPid = readPid(
         workerFile(entry, state.workerId, "worker-pid", project),
       );
+      const supervisorAlive =
+        supervisorPid !== undefined && pidAlive(supervisorPid);
+      const workerAlive = workerPid !== undefined && pidAlive(workerPid);
+      if (!supervisorAlive && !workerAlive) continue;
+      const supervisorVerified =
+        supervisorAlive &&
+        (opts.isSupervisorProcess
+          ? opts.isSupervisorProcess(supervisorPid, entry, state.workerId)
+          : isSupervisorProcess(supervisorPid, entry, state.workerId));
       out.push({
         sessionId: entry,
         workerId: state.workerId,
         state,
-        supervisorPid,
+        ...(supervisorAlive ? { supervisorPid } : {}),
         supervisorVerified,
         ...(workerPid !== undefined ? { workerPid } : {}),
       });
@@ -621,17 +608,8 @@ export async function enforceSpawnBudget(
     { project, ...(input.now !== undefined ? { now: input.now } : {}) },
   );
 
-  // Re-probe after cleanup so we don't double-count workers that have
-  // been signalled but haven't actually torn down their pid files yet.
-  // Wait briefly for the SIGTERM to translate into pid-file removal; if
-  // a worker is taking its grace period, just exclude killed workers
-  // from the count.
-  const killedIds = new Set(
-    cleanup.killed.map((w) => `${w.sessionId}::${w.workerId}`),
-  );
-  const remaining = scanLiveWorkers(scanOpts).filter(
-    (w) => !killedIds.has(`${w.sessionId}::${w.workerId}`),
-  );
+  // Sending SIGTERM does not release capacity; only a native exit does.
+  const remaining = cleanup.killed.length ? scanLiveWorkers(scanOpts) : initial;
 
   const allowed =
     input.policy.maxLiveWorkers <= 0 ||

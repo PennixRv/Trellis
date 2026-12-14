@@ -1,0 +1,112 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  GLOBAL_PROJECT_KEY,
+  projectKey,
+} from "@pennixrv/trellis-core/teamwork";
+import { readTeamworkActivity } from "../../src/commands/teamwork/activity.js";
+
+let directory: string;
+let cwd: string;
+beforeEach(() => {
+  directory = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-activity-"));
+  cwd = path.join(directory, "project");
+  fs.mkdirSync(cwd);
+  vi.stubEnv("TRELLIS_TEAMWORK_ROOT", path.join(directory, "teamwork"));
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+function log(
+  bucket: string,
+  channel: string,
+  ownerSessionId: string,
+  events: object[],
+  createdCwd = cwd,
+) {
+  const projectDir = path.join(directory, "teamwork", bucket);
+  const folder = path.join(projectDir, channel);
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(projectDir, ".bucket"), "");
+  const file = path.join(folder, "events.jsonl");
+  fs.writeFileSync(
+    file,
+    [{ kind: "create", ownerSessionId, cwd: createdCwd }, ...events]
+      .map((event, i) =>
+        JSON.stringify({
+          seq: i + 1,
+          ts: "2026-12-14T02:00:00Z",
+          by: "owner",
+          ...event,
+        }),
+      )
+      .join("\n") + "\n",
+  );
+  return file;
+}
+
+const assignment = (state: string) => ({
+  kind: "coordination",
+  action: "state_transition",
+  entity: "assignment",
+  batchId: "batch",
+  assignmentId: "work",
+  attemptId: "attempt",
+  teammateId: "reviewer",
+  state,
+});
+
+it("shows submitted work as awaiting review until native acceptance; preserves separate channel identity", () => {
+  const events = [
+    "QUEUED",
+    "ASSIGNED",
+    "EXECUTING",
+    "REPORT_PENDING",
+    "VALIDATING",
+    "AWAITING_REVIEW",
+  ].map(assignment);
+  log(projectKey(cwd), "same-name", "thread", events);
+  log(GLOBAL_PROJECT_KEY, "same-name", "thread", events);
+  log(projectKey(cwd), "other-owner", "other", events);
+  log(
+    "old-project",
+    "other-project",
+    "thread",
+    events,
+    path.join(directory, "other"),
+  );
+  const ready = readTeamworkActivity(cwd, "thread");
+  expect(ready.coverage).toBe("complete");
+  expect(ready.counts).toMatchObject({ awaiting_review: 2, settled: 0 });
+  expect(ready.rows.map((row) => row.scope).sort()).toEqual([
+    "global",
+    "project",
+  ]);
+  expect(
+    ready.rows.every(
+      (row) => row.assignment === "work" && row.member === "reviewer",
+    ),
+  ).toBe(true);
+  log(projectKey(cwd), "same-name", "thread", [
+    ...events,
+    assignment("ACCEPTED"),
+  ]);
+  expect(readTeamworkActivity(cwd, "thread").counts).toMatchObject({
+    awaiting_review: 1,
+    settled: 1,
+  });
+});
+
+it("reports incomplete coverage without dropping an independent, owned channel", () => {
+  const bad = log(projectKey(cwd), "incomplete", "thread", []);
+  fs.appendFileSync(bad, '{"seq":2');
+  log(GLOBAL_PROJECT_KEY, "good", "thread", [assignment("QUEUED")]);
+  const result = readTeamworkActivity(cwd, "thread");
+  expect(result.coverage).toBe("partial");
+  expect(result.rows).toHaveLength(1);
+  expect(result.rows[0]).toMatchObject({ channel: "good", state: "queued" });
+});

@@ -46,13 +46,11 @@ describe("one-shot Teamwork startup barrier", () => {
     vi.spyOn(process.stdout, "write").mockReturnValue(true);
     mocks.spawn.mockReset();
     mocks.send.mockReset().mockResolvedValue(undefined);
-    mocks.rm
-      .mockReset()
-      .mockResolvedValue({
-        eligible: true,
-        digest: "verified-preview",
-        blockers: [],
-      });
+    mocks.rm.mockReset().mockResolvedValue({
+      eligible: true,
+      digest: "verified-preview",
+      blockers: [],
+    });
     mocks.kill.mockReset().mockResolvedValue(undefined);
   });
   afterEach(() => {
@@ -131,7 +129,11 @@ describe("one-shot Teamwork startup barrier", () => {
   });
   it("observes supervisor killed events and ignores other workers", async () => {
     mocks.spawn.mockImplementation(async (name: string) => {
-      await appendEvent(name, { kind: "done", by: "other" });
+      await appendEvent(name, {
+        kind: "done",
+        by: "other",
+        worker: "unrelated",
+      });
       await appendEvent(name, {
         kind: "killed",
         by: "supervisor:teammate",
@@ -259,5 +261,45 @@ describe("one-shot Teamwork startup barrier", () => {
     });
     expect(mocks.spawn).not.toHaveBeenCalled();
     expect(fs.existsSync(sessionDir("no-input"))).toBe(false);
+  });
+
+  it("keeps a valid report separate from unconfirmed process exit", async () => {
+    mocks.spawn.mockImplementation(async (name: string) => {
+      fs.writeFileSync(workerFile(name, "teammate", "pid"), "1234");
+      await appendEvent(name, {
+        kind: "message",
+        by: "teammate",
+        text: JSON.stringify({
+          schema_version: 2,
+          status: "complete",
+          answer: "ready",
+          evidence: [{ id: "test", locator: "input", summary: "test" }],
+          limitations: [],
+          unresolved: [],
+          deviations: [],
+        }),
+      });
+      await appendEvent(name, { kind: "done", by: "teammate" });
+      return { worker: "teammate", pid: 1234, log: "teammate.log" };
+    });
+    mocks.rm.mockResolvedValue({
+      eligible: false,
+      blockers: ["worker still active"],
+    });
+    await teamworkSessionRun({
+      name: "live-after-report",
+      message: "run",
+      json: true,
+      timeoutMs: 100,
+    });
+    const result = JSON.parse(
+      String(vi.mocked(console.log).mock.calls[0]?.[0]),
+    );
+    expect(result.execution).toMatchObject({
+      status: "completed",
+      stopped: false,
+    });
+    expect(result.reports[0].validation).toBe("passed");
+    expect(mocks.rm).toHaveBeenCalledTimes(1);
   });
 });

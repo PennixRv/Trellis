@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.50",
+  "description": "Verify delegation closure and separate collaboration activity from settlement",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Collaboration:** Confirm the Paseo 0.21.3 closed inventory, keep capacity occupied until process exit, bind Teamwork replies to an exact input, and expose read-only delegation and Teamwork activity.",
+  "migrations": [],
+  "notes": "Update the CLI, core and installed Paseo adapter together, then run trellis update. Archived handoff inspection requires the compatible pennix-session-handoff reference reader."
+}

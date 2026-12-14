@@ -53,7 +53,10 @@ async function waitForWarning(
 ): Promise<TeamworkEvent | undefined> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const events = await readTeamworkEvents(sessionId, projectKey(env.projectDir));
+    const events = await readTeamworkEvents(
+      sessionId,
+      projectKey(env.projectDir),
+    );
     const warning = events.find((e) => e.kind === "supervisor_warning");
     if (warning) return warning;
     await new Promise((r) => setTimeout(r, 10));
@@ -132,6 +135,63 @@ describe("teamworkSessionWait kind union (CLI)", () => {
 
     await waiter;
     expect(process.exitCode).not.toBe(124);
+  });
+
+  it("replays an exact already-completed input without selecting the next report", async () => {
+    const session = "wait-exact-input";
+    await createTeamworkSession(session, { by: "main" });
+    const input = await appendEvent(session, {
+      kind: "message",
+      by: "main",
+      to: "worker",
+      text: "first",
+    });
+    const reply = {
+      schema_version: 2,
+      status: "complete",
+      answer: "first result",
+      evidence: [{ id: "task", locator: "input", summary: "first" }],
+      limitations: [],
+      unresolved: [],
+      deviations: [],
+    };
+    await appendEvent(session, {
+      kind: "message",
+      by: "worker",
+      text: JSON.stringify(reply),
+      turnId: "first-turn",
+      inputSeq: input.seq,
+    });
+    await appendEvent(session, {
+      kind: "turn_finished",
+      by: "worker",
+      worker: "worker",
+      turnId: "first-turn",
+      inputSeq: input.seq,
+      outcome: "done",
+    });
+    await appendEvent(session, {
+      kind: "turn_finished",
+      by: "worker",
+      worker: "worker",
+      turnId: "next-turn",
+      inputSeq: input.seq + 1,
+      outcome: "aborted",
+    });
+    await teamworkSessionWait(session, {
+      as: "main",
+      from: "worker",
+      json: true,
+      inputSeq: input.seq,
+      timeoutMs: 1000,
+    });
+    const result = JSON.parse(
+      String(vi.mocked(console.log).mock.calls.at(-1)?.[0]),
+    );
+    expect(result).toMatchObject({
+      association: { inputSeq: input.seq, turnId: "first-turn" },
+      reports: [{ report: reply }],
+    });
   });
 
   it("invalid CSV member surfaces the existing invalid-kind error", async () => {

@@ -92,7 +92,7 @@ export async function backgroundInventory(ref, client) {
   return { items, evidence: 'native_inventory' };
 }
 function hasClosedEmptyInventory(snapshot, info) {
-  return ['0.19.1', '0.20.3', '0.21.1'].includes(info?.version) && info.features?.agentBackgroundWork === true
+  return ['0.19.1', '0.20.3', '0.21.1', '0.21.3'].includes(info?.version) && info.features?.agentBackgroundWork === true
     && snapshot?.status === 'closed' && !snapshot.activeTurn && snapshot.archivedAt === null
     && snapshot.backgroundWork === undefined;
 }

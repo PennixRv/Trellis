@@ -58,7 +58,22 @@ describe("normalized teammate results", () => {
         text: JSON.stringify({ ...report, answer: "old" }),
       }),
       event({ kind: "message", by: "other", seq: 6, text: "unrelated" }),
-      event({ kind: "message", by: "w", seq: 7, text: JSON.stringify(report) }),
+      event({
+        kind: "message",
+        by: "w",
+        seq: 6,
+        turnId: "t2",
+        inputSeq: 5,
+        text: JSON.stringify(report),
+      }),
+      event({
+        kind: "message",
+        by: "w",
+        seq: 7,
+        turnId: "t3",
+        inputSeq: 6,
+        text: "another turn",
+      }),
       end,
       event({ kind: "message", by: "w", seq: 10, text: "next turn" }),
     ];

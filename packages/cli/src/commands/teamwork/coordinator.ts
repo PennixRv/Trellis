@@ -1619,6 +1619,23 @@ export async function runTeamworkCoordinator(
       (assignment) => final.get(assignment.assignmentId) === "AWAITING_REVIEW",
     );
     const status = pendingReview ? "AWAITING_REVIEW" : "SETTLED_WITH_FAILURE";
+    const settling = await readCoordinationState({
+      sessionId: plan.sessionId,
+      projectKey,
+      cwd,
+    });
+    try {
+      terminalReceiptFromProjection(plan, {
+        ...settling,
+        batches: settling.batches.map((batch) =>
+          batch.batchId === plan.batchId ? { ...batch, state: status } : batch,
+        ),
+      });
+    } catch (error) {
+      return reconcile(
+        `Cannot prove the batch is ready to settle: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     await appendTransition({
       sessionId: plan.sessionId,
       projectKey,

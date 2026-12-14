@@ -60,6 +60,8 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
     await appendEvent(sessionId, {
       kind: "error",
       by: `supervisor:${workerName}`,
+      worker: workerName,
+      inputSeq: unresolved.inputSeq,
       message: `inbox delivery outcome is unknown for input ${unresolved.inputSeq}; reconcile before replay`,
     });
     return;
@@ -108,6 +110,8 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
         await appendEvent(sessionId, {
           kind: "error",
           by: `supervisor:${workerName}`,
+          worker: workerName,
+          inputSeq: ev.seq,
           message:
             "task delivery failed: provider did not become ready before the delivery deadline",
         });
@@ -139,7 +143,7 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
             worker: workerName,
             inputSeq: finished.inputSeq,
             turnId: finished.turnId,
-            outcome: outcome === "interrupted" ? "aborted" : "done",
+            outcome: "aborted",
           });
         }
         await appendEvent(sessionId, {
@@ -186,6 +190,8 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
       await appendEvent(sessionId, {
         kind: "error",
         by: `supervisor:${workerName}`,
+        worker: workerName,
+        inputSeq: ev.seq,
         message: `task delivery failed: ${error instanceof Error ? error.message : String(error)}`,
       }).catch(() => undefined);
       if (turn) {
@@ -209,6 +215,8 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
       await appendEvent(sessionId, {
         kind: "error",
         by: `supervisor:${workerName}`,
+        worker: workerName,
+        inputSeq: ev.seq,
         message: `inbox cursor persistence failed after delivery; preserve the input for reconciliation: ${error instanceof Error ? error.message : String(error)}`,
       });
       return;

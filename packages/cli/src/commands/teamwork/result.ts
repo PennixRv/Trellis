@@ -121,13 +121,37 @@ export function buildInteractiveResult(
     validation: "failed",
   };
   result.reports.push(item);
+  const start = events.find(
+    (event) =>
+      event.kind === "turn_started" &&
+      event.by === worker &&
+      event.inputSeq === inputSeq &&
+      event.turnId === turnId &&
+      event.seq > inputSeq &&
+      event.seq < terminal.seq,
+  );
+  const legacyStart =
+    start &&
+    !events.some(
+      (other) =>
+        other.kind === "turn_started" &&
+        other.by === worker &&
+        other.seq > start.seq &&
+        other.seq < terminal.seq,
+    )
+      ? start.seq
+      : undefined;
   const message = events
     .filter(
       (event) =>
         event.kind === "message" &&
         event.by === worker &&
         event.seq > inputSeq &&
-        event.seq < terminal.seq,
+        event.seq < terminal.seq &&
+        ((event.turnId === turnId && event.inputSeq === inputSeq) ||
+          (event.turnId === undefined &&
+            legacyStart !== undefined &&
+            event.seq > legacyStart)),
     )
     .pop();
   try {

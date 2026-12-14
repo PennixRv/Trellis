@@ -508,7 +508,7 @@ describe("Teamwork Session storage and forums", () => {
   });
 
   it.each(["interrupted", "no-active-turn"] as const)(
-    "records provider %s only after terminal confirmation",
+    "records provider %s without fabricating a completed turn",
     async (outcome) => {
       await createTeamworkSession("confirmed-interrupt", { by: "main" });
       const tracker = new TurnTracker();
@@ -557,7 +557,7 @@ describe("Teamwork Session storage and forums", () => {
       expect(
         events.find((event) => event.kind === "turn_finished"),
       ).toMatchObject({
-        outcome: outcome === "interrupted" ? "aborted" : "done",
+        outcome: "aborted",
       });
       expect(
         events.find((event) => event.kind === "interrupted"),

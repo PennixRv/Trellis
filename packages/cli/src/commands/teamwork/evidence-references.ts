@@ -1,24 +1,46 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { safePath } from "./artifact.js";
 
-// Read only the semantic core; storage validation and mutation remain with its owner.
-const ZIP_CORE = `import hashlib,json,sys,zipfile
-with zipfile.ZipFile(sys.argv[1]) as archive:
-    entries=archive.infolist()
-    names=[entry.filename for entry in entries]
-    if len(entries)>128 or len(set(names))!=len(names): raise ValueError("member set")
-    core=archive.getinfo("session-handoff.json")
-    manifest=archive.getinfo("storage-manifest.json")
-    if core.file_size>8*1024*1024 or manifest.file_size>256*1024: raise ValueError("byte budget")
-    raw=archive.read(core)
-    evidence=json.loads(archive.read(manifest))
-    record=evidence["members"][core.filename]
-    if evidence["storage_version"]!=1 or evidence["handoff_id"]!=sys.argv[2] or record["bytes"]!=len(raw) or record["sha256"]!=hashlib.sha256(raw).hexdigest(): raise ValueError("core integrity")
-    sys.stdout.buffer.write(raw)
-`;
+function archivedHandoff(cwd: string, file: string): string | undefined {
+  const id = path.basename(file, ".zip");
+  const script = path.join(
+    os.homedir(),
+    ".agents/skills/pennix-skills/pennix-session-handoff/scripts/handoff.py",
+  );
+  const requested = path.join(
+    ".trellis/session-handoffs",
+    id,
+    "session-handoff.json",
+  );
+  if (path.join(cwd, path.dirname(requested) + ".zip") !== file)
+    return undefined;
+  const read = spawnSync(
+    "python3",
+    [script, "--project-root", cwd, "references", "--handoff", requested],
+    { encoding: "utf8", timeout: 20000, maxBuffer: 8 * 1024 * 1024 },
+  );
+  if (read.error || read.status !== 0) return undefined;
+  try {
+    const result = JSON.parse(read.stdout);
+    if (
+      result?.operation !== "references" ||
+      result.status !== "ready" ||
+      result.handoff_id !== id ||
+      result.projection_version !== 1 ||
+      result.core?.handoff_id !== id ||
+      result.core.kind !== "pennix-session-handoff" ||
+      result.core.project?.name !== path.basename(cwd)
+    )
+      return undefined;
+    return JSON.stringify(result.core);
+  } catch {
+    return undefined;
+  }
+}
 
 export interface EvidenceReferenceCheck {
   scope: string[];
@@ -123,18 +145,14 @@ export function inspectEvidenceReferences(
       }
       let text: string;
       if (file.endsWith(".zip")) {
-        const read = spawnSync(
-          "python3",
-          ["-c", ZIP_CORE, file, path.basename(file, ".zip")],
-          { encoding: "utf8", timeout: 20000, maxBuffer: 8 * 1024 * 1024 },
-        );
-        if (read.error || read.status !== 0) {
+        const projected = archivedHandoff(cwd, file);
+        if (projected === undefined) {
           addIssue(
-            `Cannot inspect archived handoff core: ${path.relative(cwd, file)}`,
+            `Cannot verify archived handoff references with pennix-session-handoff: ${path.relative(cwd, file)}`,
           );
           continue;
         }
-        text = read.stdout;
+        text = projected;
       } else text = fs.readFileSync(file, "utf8");
       bytes += Buffer.byteLength(text);
       if (
@@ -322,6 +340,7 @@ export function inspectEvidenceReferences(
           for (const value of values) visit(value);
         } catch {
           const affected =
+            file.endsWith(".zip") ||
             [...candidates].some(
               (target) =>
                 text.includes(target) ||

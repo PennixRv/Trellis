@@ -48,6 +48,10 @@ export class TurnTracker {
     return turn;
   }
 
+  first(): ActiveTurn | undefined {
+    return this.#turns[0];
+  }
+
   abortCurrent(): ActiveTurn | undefined {
     const turn = this.#turns.pop();
     if (turn && this.#turns.length === 0) this.#hooks.onIdleEnter?.();

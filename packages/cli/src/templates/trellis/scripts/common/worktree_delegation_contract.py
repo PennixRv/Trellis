@@ -76,6 +76,14 @@ def integration_branch_ref(binding: dict) -> str:
     return ref if ref.startswith("refs/heads/") else f"refs/heads/{ref}"
 
 
+def branch_name(root: Path, value: str) -> str:
+    name = value.removeprefix("refs/heads/")
+    if name.startswith("refs/") or git(root, "check-ref-format", "--branch", name) != name:
+        fail("branch must be a literal local branch name or refs/heads/ reference")
+    return name
+
+
+
 def identity(root: Path) -> dict:
     root = root.resolve(strict=True)
     if Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root:
@@ -148,8 +156,12 @@ def freeze(root: Path, child_dir: Path, target: Path, branch: str | None, integr
         fail("child execution branch must be set through the native task interface")
     for ref in [settings_ref, requirements_ref, "prd.md"]:
         file_ref(child_dir, ref)
-    git(target, "check-ref-format", "--branch", branch)
-    git(target, "check-ref-format", "--branch", integration)
+    clean_branch = branch_name(target, branch) if target_mode else branch
+    clean_integration = branch_name(target, integration)
+    if not target_mode:
+        git(target, "check-ref-format", "--branch", branch)
+    if target_mode:
+        branch, integration = clean_branch, clean_integration
     if target_mode not in {None, "worktree", "directory"}:
         fail("target mode must be worktree or directory")
     if branch == integration and target_mode != "directory":
@@ -241,7 +253,8 @@ def attach_package(child_dir: Path, frozen: dict, package_ref: str, package_id: 
     item = matches[0]
     expected = {"target_repo": binding["target_locator"], **{key: binding[key] for key in (
         "target_mode", "execution_branch", "integration_branch", "contract_sha256", "requirements_sha256")}}
-    if any(item[key] != value for key, value in expected.items()):
+    if any((branch_name(Path(binding["target_locator"]), item[key]) if key in {"execution_branch", "integration_branch"}
+            else item[key]) != value for key, value in expected.items()):
         fail("approved package target, branch or child revisions do not match")
     binding.update({"package_ref": package_ref, "package_id": item["id"],
                     "package_sha256": digest(attachment.read_bytes())})
@@ -297,6 +310,9 @@ def checkout_claim(record: dict, path: Path, *, release=False, check=False, reti
     tree = Path(record.get("worktree_path") or record["binding"]["target_locator"])
     directory = (Path(record["checkout_git_dir"]) if record.get("checkout_git_dir")
                  else Path(git(tree, "rev-parse", "--absolute-git-dir")))
+    if record.get("checkout_git_dir") and not release and not retirement_pending and tree.is_dir() \
+            and git(tree, "rev-parse", "--absolute-git-dir") != str(directory):
+        fail("active checkout git-dir differs from its recorded ownership claim")
     if directory.resolve() != directory:
         fail("checkout git-dir ownership path was redirected")
     if (release or check) and not directory.exists() and record.get("native_closure"):

@@ -46,6 +46,17 @@ export interface RunOptions {
   timeoutMs?: number;
 }
 
+function hasRuntimeFiles(session: string, worker: string): boolean {
+  return [
+    "pid",
+    "worker-pid",
+    "worker-identity",
+    "spawnlock",
+    "reservation",
+    "config",
+  ].some((suffix) => fs.existsSync(workerFile(session, worker, suffix)));
+}
+
 export async function teamworkSessionRun(opts: RunOptions): Promise<void> {
   const name = opts.name ?? `run-${crypto.randomBytes(4).toString("hex")}`;
   const timeoutMs = opts.timeoutMs ?? 5 * 60 * 1000;
@@ -104,6 +115,7 @@ export async function teamworkSessionRun(opts: RunOptions): Promise<void> {
       quiet: true,
     });
     workerName = spawned.worker;
+    result.execution.stopped = false;
     result.association.worker = workerName;
     result.execution.provider = spawned.provider ?? opts.provider;
     result.execution.requestedModel = spawned.model ?? opts.model;
@@ -145,12 +157,15 @@ export async function teamworkSessionRun(opts: RunOptions): Promise<void> {
       // Clean removal — the Teamwork Session served its purpose.
       try {
         const preview = await teamworkSessionRm(name, { force: true });
-        if (preview.eligible)
+        if (preview.eligible) {
           await teamworkSessionRm(name, {
             force: true,
             confirm: preview.digest,
           });
-        else {
+          result.execution.stopped = true;
+        } else {
+          result.execution.stopped =
+            workerName !== null && !hasRuntimeFiles(name, workerName);
           result.diagnosticsPath = sessionDir(name);
           process.stderr.write(
             `Teamwork Session retained: ${preview.blockers.join("; ")}\n`,
@@ -173,6 +188,7 @@ export async function teamworkSessionRun(opts: RunOptions): Promise<void> {
       ) {
         try {
           await teamworkSessionKill(name, { as: workerName });
+          result.execution.stopped = true;
         } catch (error) {
           result.execution.stopped = false;
           process.stderr.write(
@@ -180,6 +196,8 @@ export async function teamworkSessionRun(opts: RunOptions): Promise<void> {
           );
         }
       }
+      if (workerName)
+        result.execution.stopped = !hasRuntimeFiles(name, workerName);
       // Failure path: keep the Teamwork Session so the user can inspect events.jsonl,
       // logs, pid state etc. The ephemeral flag remains, so a later
       // `teamwork prune --ephemeral` will still clean it.
@@ -225,7 +243,7 @@ async function waitForDone(
       if (
         ev.by !== workerName &&
         ev.by !== `supervisor:${workerName}` &&
-        !("worker" in ev && ev.worker === workerName)
+        ev.worker !== workerName
       )
         continue;
       if (ev.kind === "done") return;

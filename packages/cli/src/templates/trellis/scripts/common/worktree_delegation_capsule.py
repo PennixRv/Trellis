@@ -1,6 +1,9 @@
 """Bounded controller projection for user-owned native session actions."""
 from __future__ import annotations
 
+import itertools
+import time
+
 from .active_task import resolve_active_task
 from .paths import get_repo_root
 from .task_move import layout_lock, require_settled_layout
@@ -107,6 +110,12 @@ def _project(root, child_dir, child, record, server_id):
 def capsule(args):
     root = get_repo_root().resolve()
     active_input = {"session_id": args.thread}
+    version = getattr(args, "view_version", 1)
+    def projected(controller, rows, coverage, more=False):
+        return {"version": 2, "owner": args.thread, "serverId": args.server_id,
+                "controller": controller, "observedAt": time.time_ns() // 1_000_000,
+                "coverage": coverage, "rows": rows, "more": more}
+
     # An explicit, server-resolved thread never borrows another window's active task.
     with layout_lock(root):
         require_settled_layout(root)
@@ -116,11 +125,60 @@ def capsule(args):
         if not active.task_path:
             if args.archive:
                 fail("no active controller for this thread")
-            return {"version": 1, "rows": []}
+            return projected(None, [], "complete") if version == 2 else {"version": 1, "rows": []}
         parent_dir = _task_dir(active.task_path)
         parent, _ = _load(parent_dir)
         if args.archive:
             # The native public archive operation cannot atomically check for a newer turn.
             fail("Use the native Paseo menu to archive the session; no archive was sent")
-        return {"version": 1, "rows": [_project(root, child_dir, child, record, args.server_id)
-                                      for child_dir, child, record in _rows(root, parent_dir, parent, args.server_id)]}
+        if version == 1:
+            return {"version": 1, "rows": [_project(root, child_dir, child, record, args.server_id)
+                                          for child_dir, child, record in _rows(root, parent_dir, parent, args.server_id)]}
+        rows, current, coverage, more = [], [], "complete", False
+        try:
+            for child_dir, child, record in _rows(root, parent_dir, parent, args.server_id):
+                current.append((child_dir, child, record))
+                try:
+                    row = _project(root, child_dir, child, record, args.server_id)
+                    native = record.get("daemon_identity") or {}
+                    rows.append({**row, "childId": child["id"], "control": record["control_project_id"],
+                                 "binding": record["binding"]["binding_revision"],
+                                 "serverId": native.get("server_id"),
+                                 "reconciling": bool(record.get("closure_recheck_pending") or
+                                                     record.get("intent") or record.get("safety_intent"))})
+                except (TaskWorkflowError, OSError):
+                    coverage = "partial"
+        except (TaskWorkflowError, OSError):
+            coverage = "partial"
+        # Old attempts remain distinguishable without reusing the current row's Agent address.
+        try:
+            seen_history = 0
+            for child_dir, child, record in current:
+                path = runtime_path(root, child_dir.name)
+                for historical in itertools.islice(path.parent.glob("retired-*.json"), 129 - seen_history):
+                    seen_history += 1
+                    if len(rows) >= 128 or seen_history > 128:
+                        more = True
+                        break
+                    try:
+                        previous = read(historical)
+                        binding = previous.get("binding") or {}
+                        if (binding.get("format_version") != 3 or previous.get("status") != "retired"
+                                or not previous.get("attempt_id")):
+                            continue
+                        if (binding.get("child_task_id") != child["id"] or binding.get("parent_task_id") != parent["id"]
+                                or previous.get("control_project_id") != record["control_project_id"]
+                                or binding.get("binding_revision") != digest({k: v for k, v in binding.items() if k != "binding_revision"})):
+                            fail("retired attempt does not match the controller")
+                        row = _project(root, child_dir, child, {**previous, "agent_id": None}, args.server_id)
+                        if _closed_accepted_attempt(previous):
+                            row["stage"] = "integrated"
+                        rows.append({**row, "childId": child["id"], "control": previous["control_project_id"],
+                                     "binding": binding["binding_revision"], "serverId": None, "reconciling": False})
+                    except (TaskWorkflowError, OSError):
+                        coverage = "partial"
+                if more:
+                    break
+        except (TaskWorkflowError, OSError):
+            coverage = "partial"
+        return projected(parent["id"], rows, coverage, more)
