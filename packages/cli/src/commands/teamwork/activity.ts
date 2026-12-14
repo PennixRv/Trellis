@@ -11,6 +11,7 @@ import {
   projectKey,
   reduceCoordinationState,
   reduceWorkerRegistry,
+  type CoordinationBatchState,
   type TeamworkEvent,
 } from "@pennixrv/trellis-core/teamwork";
 
@@ -26,7 +27,22 @@ const assignmentStatus = {
   FINAL_FAILED: "settled_failed",
 } as const;
 
-type Status = (typeof assignmentStatus)[keyof typeof assignmentStatus] | "idle";
+type Status =
+  | (typeof assignmentStatus)[keyof typeof assignmentStatus]
+  | "idle"
+  | "settling";
+const batchActivity = {
+  PREPARED: "queued",
+  VALIDATING_PLAN: "queued",
+  RUNNING: "running",
+  SETTLING: "settling",
+  AWAITING_REVIEW: "awaiting_review",
+  ALL_ACCEPTED: "settled",
+  SETTLED_WITH_FAILURE: "settled_failed",
+  SUSPENDED: "needs_reconciliation",
+  CANCEL_PENDING: "needs_reconciliation",
+  RECONCILIATION_REQUIRED: "needs_reconciliation",
+} as const satisfies Record<CoordinationBatchState, Status>;
 interface Row {
   scope: "project" | "global";
   project: string;
@@ -40,11 +56,11 @@ interface Row {
 }
 
 interface Activity {
-  version: 1;
+  version: 1 | 2;
   owner: string;
   observedAt: number;
   coverage: "complete" | "partial";
-  counts: Record<Status, number>;
+  counts: Record<Exclude<Status, "settling">, number> & { settling?: number };
   rows: Row[];
   more: boolean;
 }
@@ -70,7 +86,11 @@ function physical(cwd: string): string {
   }
 }
 
-export function readTeamworkActivity(cwd: string, owner: string): Activity {
+export function readTeamworkActivity(
+  cwd: string,
+  owner: string,
+  version: 1 | 2 = 1,
+): Activity {
   if (!identity(owner)) throw new Error("Teamwork owner identity is invalid");
   const rows: Row[] = [];
   let coverage: "complete" | "partial" = "complete";
@@ -78,11 +98,12 @@ export function readTeamworkActivity(cwd: string, owner: string): Activity {
   const buckets = [
     ...new Set([project, GLOBAL_PROJECT_KEY, ...listProjects()]),
   ];
-  const counts = {
+  const counts: Activity["counts"] = {
     queued: 0,
     running: 0,
     idle: 0,
     awaiting_review: 0,
+    ...(version === 2 ? { settling: 0 } : {}),
     needs_reconciliation: 0,
     settled: 0,
     settled_failed: 0,
@@ -228,6 +249,28 @@ export function readTeamworkActivity(cwd: string, owner: string): Activity {
                       : state,
                 });
               }
+              if (version === 2) {
+                // Member dispositions can all be terminal before its batch finishes,
+                // or while the coordinator still needs recovery. Show one batch
+                // marker only when the member rows no longer account for it.
+                const activeBatches = new Set(
+                  found
+                    .filter((row) => !isFinished(row.state))
+                    .map((row) => row.batch),
+                );
+                for (const batch of coordination.batches) {
+                  const state = batchActivity[batch.state];
+                  if (!isFinished(state) && !activeBatches.has(batch.batchId)) {
+                    found.push({
+                      ...base,
+                      batch: batch.batchId,
+                      member: null,
+                      assignment: null,
+                      state,
+                    });
+                  }
+                }
+              }
               for (const worker of reduceWorkerRegistry(events).workers) {
                 found.push({
                   ...base,
@@ -278,9 +321,9 @@ export function readTeamworkActivity(cwd: string, owner: string): Activity {
       Number(isFinished(left.state)) - Number(isFinished(right.state)) ||
       right.revision - left.revision,
   );
-  for (const row of rows) counts[row.state]++;
+  for (const row of rows) counts[row.state] = (counts[row.state] ?? 0) + 1;
   return {
-    version: 1 as const,
+    version,
     owner,
     observedAt: Date.now(),
     coverage,

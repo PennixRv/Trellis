@@ -1,7 +1,7 @@
 import chalk from "chalk";
 import fs from "node:fs";
 import path from "node:path";
-import { InvalidArgumentError, type Command } from "commander";
+import { InvalidArgumentError, Option, type Command } from "commander";
 
 import { isProvider, listProviders, type Provider } from "./adapters/index.js";
 import { parseCodexSandboxMode } from "./adapters/codex.js";
@@ -929,9 +929,20 @@ export function registerTeamworkCommand(program: Command): void {
     .command("activity")
     .description("Read bounded activity for an exact main session")
     .requiredOption("--owner-session <id>", "main session identity")
-    .action((opts: { ownerSession: string }) => {
+    .addOption(
+      new Option("--view-version <version>", "activity output contract")
+        .choices(["1", "2"])
+        .default("1"),
+    )
+    .action((opts: { ownerSession: string; viewVersion: "1" | "2" }) => {
       console.log(
-        JSON.stringify(readTeamworkActivity(process.cwd(), opts.ownerSession)),
+        JSON.stringify(
+          readTeamworkActivity(
+            process.cwd(),
+            opts.ownerSession,
+            opts.viewVersion === "2" ? 2 : 1,
+          ),
+        ),
       );
     });
 

@@ -110,3 +110,52 @@ it("reports incomplete coverage without dropping an independent, owned channel",
   expect(result.rows).toHaveLength(1);
   expect(result.rows[0]).toMatchObject({ channel: "good", state: "queued" });
 });
+
+it("v2 keeps a settling or blocked batch visible after all individual rows become terminal", () => {
+  const batch = (state: string) => ({
+    kind: "coordination",
+    action: "state_transition",
+    entity: "batch",
+    batchId: "batch",
+    state,
+  });
+  const start = ["PREPARED", "VALIDATING_PLAN", "RUNNING"].map(batch);
+  const failed = ["QUEUED", "FINAL_FAILED"].map(assignment);
+  const bucket = projectKey(cwd);
+  log(bucket, "batch-lifecycle", "thread", [
+    ...start,
+    ...failed,
+    batch("SETTLING"),
+  ]);
+  const original = readTeamworkActivity(cwd, "thread");
+  expect(original.version).toBe(1);
+  expect(original.counts).not.toHaveProperty("settling");
+  expect(original.rows.map((row) => row.state)).toEqual(["settled_failed"]);
+  const settling = readTeamworkActivity(cwd, "thread", 2);
+  expect(settling.coverage).toBe("complete");
+  expect(settling.rows[0]).toMatchObject({
+    batch: "batch",
+    assignment: null,
+    member: null,
+    state: "settling",
+  });
+  log(bucket, "batch-lifecycle", "thread", [
+    ...start,
+    ...failed,
+    batch("SETTLING"),
+    batch("RECONCILIATION_REQUIRED"),
+  ]);
+  expect(readTeamworkActivity(cwd, "thread", 2).counts).toMatchObject({
+    needs_reconciliation: 1,
+    settled_failed: 1,
+  });
+  log(bucket, "batch-lifecycle", "thread", [
+    ...start,
+    ...failed,
+    batch("SETTLING"),
+    batch("SETTLED_WITH_FAILURE"),
+  ]);
+  expect(
+    readTeamworkActivity(cwd, "thread", 2).rows.map((row) => row.state),
+  ).toEqual(["settled_failed"]);
+});
