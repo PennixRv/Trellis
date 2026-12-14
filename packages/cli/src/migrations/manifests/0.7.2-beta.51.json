@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.51",
+  "description": "Keep unsettled Teamwork batches visible",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Teamwork:** Activity view v2 keeps settling or recoverable batches visible after individual members finish. The default v1 view is unchanged.",
+  "migrations": [],
+  "notes": "Install the matching CLI, Core and Paseo adapter from beta, then run trellis update in managed projects."
+}
