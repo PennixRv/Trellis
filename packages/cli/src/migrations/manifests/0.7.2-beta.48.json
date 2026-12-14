@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.48",
+  "description": "Ask ready workflow questions and bind combined design approval",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Workflow:** Resolve foreseeable decisions before implementation, keep partial ordinary answers, and support explicit synchronous approval of the same reviewed implementation contract.",
+  "migrations": [],
+  "notes": "Update the CLI, core and any installed Paseo adapter together. Run trellis update to refresh managed project assets."
+}

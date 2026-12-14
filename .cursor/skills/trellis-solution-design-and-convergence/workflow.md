@@ -4,7 +4,7 @@
 
 已启用覆盖校验的复杂路线，验收覆盖表逐项使用目标探索与需求核对阶段已接受的编号。`analysis_conclusion` 或 `no_go` 仍使用 `## 验收覆盖`，但只写 `接受条件 | 结论 | 证据`，证据指向任务内文件，不造实施工作包。整体请批前运行 `task.py phase preflight <task> --outcome-kind <结果> --result-ref <当前产物>`。该检查只读，不是接受或批准；另从未用于支持方案的实际失败或边界反查验证对象、预期、失败动作及关键子约束。区分当前论据和实施后才会有的回执，不要求提前执行。
 
-新建含整体验收的复杂路线，可在 `phase init` 启用 `--require-design-review`。冻结方案后，将 `phase preflight` 的完整输出作为候选，使用同一任务目录的 `design-review.json` 记录 `candidate`、具体复核发现 `finding` 及未处置的 `blockers`。不要把复核文件加入候选产物。仍有阻断时继续查证，不请批。同步请批允许时，用 `trellis_design_accept` 单独提问，选项依次为 `Accept this candidate` 和 `Keep reviewing`，在描述中说明本次决定的影响。只有第一项的实际单选能通过 `phase accept`；接受时传入所展示候选的 `--expected-input-revision`，不引用后来读取的修订。方案接受不批准实施。
+新建含整体验收的复杂路线，可在 `phase init` 启用 `--require-design-review`。冻结方案后，将 `phase preflight` 的完整输出作为候选，使用同一任务目录的 `design-review.json` 记录 `candidate`、具体复核发现 `finding` 及未处置的 `blockers`。不要把复核文件加入候选产物。仍有阻断时继续查证，不请批。同步请批前还要用 `task.py current --json` 核对当前会话绑定同一任务且设计阶段为 `active`；产物预检通过不代表会话已绑定。用 `trellis_design_accept` 单独提问，保留 `Accept this candidate` 和 `Keep reviewing` 两项；若同时征求同一实施合同的明确授权，在两项之前加上 `Accept and authorize implementation (Recommended)`，并说明授权范围。只有明确单选可进入对应路径：`Accept this candidate` 仅接受方案；合并选项可基于同一答复先 `phase accept` 再 `phase authorize`，不另问。接受时传入所展示候选的 `--expected-input-revision`。候选变化后旧答复失效。
 
 必须用正文请批并结束当前轮次时，以候选的结果引用、产物修订和结果类型登记 `waiting_authorization`，正文提出同一问题。收到明确同意后，使用 `--approval-text` 传入该次实际答复；遇到拒绝、疑问或仅表示了解时继续核对，不运行接受或授权命令。用户在同一条正文中明确接受并批准同一实施合同时，可在 `phase accept` 加上 `--includes-implementation-approval`，再用同一答复执行 `phase authorize`。否则需要单独绑定实施批准。CLI 核对话轮、候选和答复原文，授权语义仍由主控判断。
 
@@ -33,6 +33,8 @@
 草案可以用于讨论，但不能作为完整方案请求批准。候选不足或比较标准失效时，回决策空间构造与归并阶段；可查事实由代理补齐；仍有影响方案或验收的用户取舍时，留在本阶段按宿主允许的方式逐项提问，并依据回答更新方案。
 
 请求整体批准前，用已确认需求、真实用户取舍、任务范围内的审查项及未查清事实反查当前候选；会改变行为、范围、责任、验收或发布的缺口必须有明确处置。沿一条实际失败或边界路径核对责任人、可用资源、步骤、证据和停止条件。涉及发布安装时，核对本地验证、发布产物和实际运行身份的关系。充分的整体接受和实施授权不重复索取；没有新发现时不追加轮次。
+
+逐项区分实施停点：目前就能决定的业务取舍、到现场只需核验的条件，以及原生入口确实要求对实际对象取得的确认。推送范围、维护分支、发行渠道、版本策略、放行条件等可预见决定在移交实施前收敛；候选稍后生成，不成为推迟已就绪决定的理由。已有明确授权仍须核验实际对象，并履行不能前移的原生确认，不在实施时重问同一业务决定。
 
 ```mermaid
 flowchart TD

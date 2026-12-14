@@ -31,6 +31,7 @@ TICKET_SECONDS = 30
 DESIGN_QUESTION_ID = "trellis_design_accept"
 DESIGN_ACCEPT_CHOICE = "Accept this candidate"
 DESIGN_CONTINUE_CHOICE = "Keep reviewing"
+DESIGN_ACCEPT_AND_AUTHORIZE_CHOICE = "Accept and authorize implementation (Recommended)"
 
 
 class TurnError(ValueError):
@@ -443,24 +444,42 @@ def observe(root: Path, event: dict) -> dict:
         questions = questions if isinstance(questions, list) else []
         answers = response.get("answers") if isinstance(response, dict) else None
         ids = [q.get("id") if isinstance(q, dict) else None for q in questions]
-        complete = (0 < len(ids) <= 3 and all(isinstance(i, str) and i for i in ids)
-                    and len(set(ids)) == len(ids) and isinstance(answers, dict) and set(ids) == set(answers)
-                    and all(isinstance(q, dict) and isinstance(q.get("question"), str) and q["question"].strip()
-                            for q in questions)
-                    and all(isinstance(answers[i], dict) and isinstance(answers[i].get("answers"), list)
-                            and answers[i]["answers"] and all(isinstance(v, str) and v.strip() for v in answers[i]["answers"]) for i in ids))
+        valid_batch = (0 < len(ids) <= 3 and all(isinstance(i, str) and i for i in ids)
+                       and len(set(ids)) == len(ids) and isinstance(answers, dict)
+                       and set(answers) <= set(ids)
+                       and all(isinstance(q, dict) and isinstance(q.get("question"), str) and q["question"].strip()
+                               for q in questions))
+        answered = []
+        if valid_batch and isinstance(answers, dict):
+            for index, question_id in enumerate(ids, start=1):
+                values = answers.get(question_id)
+                values = values.get("answers") if isinstance(values, dict) else None
+                if isinstance(values, list) and values and all(isinstance(v, str) and v.strip() for v in values):
+                    answered.append(index)
+        complete = valid_batch and len(answered) == len(ids)
         turn["answers"][call_id] = {"input_digest": input_digest, "response_digest": response_digest,
                                    "status": "complete" if complete else "incomplete"}
         requested = context.get("design_acceptance")
         if isinstance(requested, dict) and requested.get("call_id") == call_id:
-            if (complete and ids == [DESIGN_QUESTION_ID]
-                    and answers[DESIGN_QUESTION_ID]["answers"] == [DESIGN_ACCEPT_CHOICE]
+            choice = (answers[DESIGN_QUESTION_ID]["answers"]
+                      if complete and ids == [DESIGN_QUESTION_ID] and isinstance(answers, dict) else [])
+            combined = (requested.get("offers_implementation_authorization") is True
+                        and choice == [DESIGN_ACCEPT_AND_AUTHORIZE_CHOICE])
+            if (ids == [DESIGN_QUESTION_ID] and (choice == [DESIGN_ACCEPT_CHOICE] or combined)
                     and snapshot and requested.get("snapshot_digest") == _digest(snapshot)):
                 requested["response_digest"] = response_digest
+                if combined:
+                    requested["implementation_authorized"] = True
             else:
                 context.pop("design_acceptance", None)
         turn["evidence"] = None
         _save(path, context)
+        if answered and not complete and DESIGN_QUESTION_ID not in ids:
+            positions = ", ".join(str(index) for index in answered)
+            return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext":
+                    f"Ordinary question batch incomplete; answer present at position(s) {positions}. "
+                    "Record only the actual decisions from the tool response. Do not repeat answered items; "
+                    "ask only what remains necessary. This receipt is not formal approval."}}
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext":
                 "A real answer returned. Record its meaning and continue authorized work. "
                 "Resume only an existing phase wait that the answer actually resolves."
@@ -480,17 +499,23 @@ def question_started(root: Path, event: dict) -> None:
                 isinstance(q, dict) and q.get("id") == DESIGN_QUESTION_ID for q in questions):
             if len(questions) != 1:
                 raise TurnError("TASK_TURN_WITHHELD: ask for formal design acceptance separately from ordinary choices")
+            if not context.get("current_task"):
+                raise TurnError("TASK_TURN_WITHHELD: no task bound to this session; check task.py current --json "
+                                "and bind the intended planning task before asking")
             snapshot = _snapshot(root, context, turn)
             if not snapshot or snapshot["phase_id"] != PHASE_IDS[2] or snapshot["phase_status"] != "active":
-                raise TurnError("TASK_TURN_WITHHELD: no active design candidate to present for acceptance")
+                raise TurnError("TASK_TURN_WITHHELD: the bound task is not in active solution design; "
+                                "check task.py current --json before asking")
             task_dir = root / snapshot["path"]
             state = _state(_read(task_dir / "task.json")["meta"])
             if state.get("require_design_review"):
                 options = questions[0].get("options")
-                if (not isinstance(options, list) or len(options) != 2 or
-                        [option.get("label") if isinstance(option, dict) else None for option in options] !=
-                        [DESIGN_ACCEPT_CHOICE, DESIGN_CONTINUE_CHOICE]):
-                    raise TurnError("TASK_TURN_WITHHELD: use the two declared formal design choices")
+                labels = [option.get("label") if isinstance(option, dict) else None
+                          for option in options] if isinstance(options, list) else []
+                offers_authorization = labels == [
+                    DESIGN_ACCEPT_AND_AUTHORIZE_CHOICE, DESIGN_ACCEPT_CHOICE, DESIGN_CONTINUE_CHOICE]
+                if not offers_authorization and labels != [DESIGN_ACCEPT_CHOICE, DESIGN_CONTINUE_CHOICE]:
+                    raise TurnError("TASK_TURN_WITHHELD: use the declared formal design choices")
                 review = _read(task_dir / DESIGN_REVIEW_REF)
                 expected = review.get("candidate")
                 if not isinstance(expected, dict):
@@ -498,10 +523,13 @@ def question_started(root: Path, event: dict) -> None:
                 actual = design_preflight(task_dir, state, expected.get("outcome_kind"),
                                           expected.get("result_ref"), expected.get("artifact_revision"))
                 require_design_review(task_dir, state, actual)
+                if offers_authorization and actual["outcome_kind"] != "implementation_contract":
+                    raise TurnError("TASK_TURN_WITHHELD: only an implementation contract can offer implementation authorization")
                 if call_id not in turn["answers"]:
                     context["design_acceptance"] = {
                         "call_id": call_id, "turn_id": turn_id, "session_id": session,
                         "snapshot_digest": _digest(snapshot), "candidate_digest": _digest(actual),
+                        "task_path": snapshot["path"], "offers_implementation_authorization": offers_authorization,
                     }
         prior = turn["answers"].get(call_id)
         if prior is not None:
@@ -525,6 +553,7 @@ def stop(root: Path, event: dict) -> dict:
         evidence = turn.get("evidence")
         snapshot = _snapshot(root, context, turn)
         valid = _valid_exit(evidence, snapshot, turn)
+        guarded_approval = None
         if valid and snapshot is not None and isinstance(evidence, dict) and "approval_candidate" in evidence:
             expected = evidence["approval_candidate"]
             try:
@@ -534,6 +563,12 @@ def stop(root: Path, event: dict) -> dict:
                 if snapshot["phase_status"] != "accepted":
                     require_design_review(task_dir, state, candidate)
                 valid = expected["digest"] == _digest(candidate)
+                if valid and state.get("require_design_review"):
+                    guarded_approval = {
+                        "session_id": session, "task_id": snapshot["id"], "task_path": snapshot["path"],
+                        "snapshot_digest": _digest(snapshot), "candidate_digest": expected["digest"],
+                        "purpose": "authorize" if snapshot["accepted_contract"] else "accept",
+                    }
             except (TaskWorkflowError, KeyError, TypeError):
                 valid = False
         if valid and isinstance(evidence, dict) and evidence.get("kind") in {"waiting_authorization", "waiting_input", "external_block"}:
@@ -543,14 +578,9 @@ def stop(root: Path, event: dict) -> dict:
                      and 0 < length <= 512 and any(_digest(message[i:i + length]) == evidence["final_text_digest"]
                                                   for i in range(len(message) - length + 1)))
         if valid:
-            if isinstance(evidence, dict) and "approval_candidate" in evidence:
-                if state.get("require_design_review"):
-                    context["approval_wait"] = {
-                        "session_id": session, "task_id": snapshot["id"], "task_path": snapshot["path"],
-                        "snapshot_digest": _digest(snapshot), "candidate_digest": evidence["approval_candidate"]["digest"],
-                        "purpose": "authorize" if snapshot["accepted_contract"] else "accept",
-                    }
-                    _save(path, context)
+            if guarded_approval is not None:
+                context["approval_wait"] = guarded_approval
+                _save(path, context)
             return {}
         if turn["corrections"] >= MAX_CORRECTIONS:
             return {"continue": False, "systemMessage": "TASK_TURN_PROTECTION_FAILED: correction limit reached; task remains unfinished. Inspect turn evidence before continuing manually."}
@@ -578,7 +608,7 @@ def interrupt(root: Path, event: dict) -> None:
 
 
 def require_phase_answer(root: Path, task_dir: Path, candidate: dict, purpose: str, answer: str | None,
-                         *, text_only: bool = False) -> None:
+                         *, text_only: bool = False, accepted_candidate: dict | None = None) -> None:
     # Phase holds the same layout lock. A successful transition invalidates
     # the candidate without a second transactional write.
     key = resolve_context_key()
@@ -601,13 +631,18 @@ def require_phase_answer(root: Path, task_dir: Path, candidate: dict, purpose: s
                         and observed.get("candidate_digest") == _digest(candidate)):
                     return
                 native = context.get("design_acceptance")
-                if (not text_only and purpose == "accept" and isinstance(native, dict)
-                        and native.get("session_id") == turn["session_id"] and native.get("turn_id") == turn["turn_id"]
-                        and native.get("snapshot_digest") == _digest(snapshot)
-                        and native.get("candidate_digest") == _digest(candidate)):
-                    response = turn["answers"].get(native.get("call_id"), {})
-                    if response.get("status") == "complete" and response.get("response_digest") == native.get("response_digest"):
-                        return
+                if (not text_only and isinstance(native, dict)
+                        and native.get("session_id") == turn["session_id"] and native.get("turn_id") == turn["turn_id"]):
+                    accepting = (purpose == "accept" and native.get("snapshot_digest") == _digest(snapshot)
+                                 and native.get("candidate_digest") == _digest(candidate))
+                    authorizing = (purpose == "authorize" and accepted_candidate is not None
+                                   and snapshot["accepted_contract"] and native.get("task_path") == snapshot["path"]
+                                   and native.get("implementation_authorized") is True
+                                   and native.get("candidate_digest") == _digest(accepted_candidate))
+                    if accepting or authorizing:
+                        response = turn["answers"].get(native.get("call_id"), {})
+                        if response.get("status") == "complete" and response.get("response_digest") == native.get("response_digest"):
+                            return
         except TurnError:
             pass
     raise TaskWorkflowError("TASK_PHASE_APPROVAL_ANSWER_REQUIRED",

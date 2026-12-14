@@ -181,9 +181,11 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
         preserve_history = directory in terminal_moves
         replacement = data if preserve_history else _rewrite(data, rewrites)
         meta = data.get("meta")
-        if not preserve_history and isinstance(meta, dict) and isinstance(meta.get("task_workflow"), dict):
+        rewritten_meta = replacement.get("meta") if isinstance(replacement, dict) else None
+        if (not preserve_history and isinstance(meta, dict) and isinstance(meta.get("task_workflow"), dict)
+                and isinstance(rewritten_meta, dict)):
             # Phase bindings describe evidence already shown to the user.
-            replacement["meta"]["task_workflow"] = meta["task_workflow"]
+            rewritten_meta["task_workflow"] = meta["task_workflow"]
         if directory in updates or replacement != data:
             change(directory / "task.json", _json(replacement))
         if preserve_history:

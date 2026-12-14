@@ -357,7 +357,7 @@ describe("native Codex turn evidence", () => {
     expect(accept("design.md", "analysis_conclusion", updated).status).toBe(0);
   });
 
-  it.each([false, true])("binds explicit text implementation approval (combined=%s)", (combined) => {
+  it.each(["separate", "text", "native"])("binds explicit implementation approval (%s)", (mode) => {
     const dir = path.join(root, taskRef);
     const file = (name: string) => path.join(dir, name);
     fs.mkdirSync(dir, { recursive: true });
@@ -383,9 +383,9 @@ describe("native Codex turn evidence", () => {
     const preview = () => JSON.parse(taskOk("phase", "preflight", taskRef, "--result-ref", "design.md",
       "--outcome-kind", "implementation_contract"));
     const candidate = preview();
-    const authorize = (text: string) => task("phase", "authorize", taskRef,
+    const authorize = (text?: string) => task("phase", "authorize", taskRef,
       "--expected-route-revision", "1", "--contract-ref", "design.md", "--approval-ref", "fixture:user",
-      "--approval-text", text);
+      ...(text ? ["--approval-text", text] : []));
     fs.writeFileSync(file("design-review.json"), JSON.stringify({ candidate, blockers: [], finding: "Ready." }));
     const askInText = () => {
       const question = "Do you approve this exact proposal for implementation?";
@@ -395,7 +395,25 @@ describe("native Codex turn evidence", () => {
       expect(hook("Stop", { last_assistant_message: question })).toEqual({});
     };
     const approval = "I accept this candidate and authorize its implementation.";
-    if (combined) {
+    if (mode === "native") {
+      const label = "Accept and authorize implementation (Recommended)";
+      const tool = { tool_name: "request_user_input", tool_use_id: "combined", tool_input: {
+        questions: [{ id: "trellis_design_accept", question: "Accept and authorize?",
+          options: [{ label }, { label: "Accept this candidate" }, { label: "Keep reviewing" }] }],
+      } };
+      expect(hook("PreToolUse", tool).hookSpecificOutput?.permissionDecision).toBeUndefined();
+      expect(authorize().stderr).toContain("TASK_PHASE_CONTRACT_NOT_ACCEPTED");
+      hook("PostToolUse", { ...tool, tool_response: { answers: {
+        trellis_design_accept: { answers: [label] },
+      } } });
+      const result = accept("design.md", "implementation_contract", candidate);
+      expect(result.status, result.stderr).toBe(0);
+      const approved = authorize();
+      expect(approved.status, approved.stderr).toBe(0);
+      expect(authorize().stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+      return;
+    }
+    if (mode === "text") {
       taskOk("phase", "wait", taskRef, "--expected-route-revision", "1", "--reason", "Only text can be used here.");
       askInText();
       start({ prompt: approval, turn_id: "turn-2" });
@@ -460,17 +478,25 @@ describe("native Codex turn evidence", () => {
   });
 
   it.each([
-    { answers: {} },
-    { answers: { first: { answers: ["First"] } } },
-    { answers: { first: { answers: [""] }, second: { answers: ["Second"] } } },
-    { answers: { first: { answers: ["First"] }, other: { answers: ["Second"] } } },
-  ])("does not consume partial, empty or mismatched native answers", (response) => {
+    { response: { answers: {} }, position: null },
+    { response: { answers: { first: { answers: ["First"] } } }, position: 1 },
+    { response: { answers: { first: { answers: [""] }, second: { answers: ["Second"] } } }, position: 2 },
+    { response: { answers: { first: { answers: ["First"] }, other: { answers: ["Second"] } } }, position: null },
+  ])("keeps an incomplete batch non-authorizing while identifying valid positions", ({ response, position }) => {
     start();
     const event = { tool_name: "request_user_input", tool_use_id: "questions",
       tool_input: { questions: [{ id: "first", question: "First?" }, { id: "second", question: "Second?" }] },
       tool_response: response };
     hook("PreToolUse", event);
-    hook("PostToolUse", event);
+    const output = hook("PostToolUse", event).hookSpecificOutput?.additionalContext;
+    if (position !== null) {
+      expect(output).toContain(`answer present at position(s) ${position}`);
+      expect(output).toContain("Do not repeat answered items");
+    } else {
+      expect(output).toContain("No complete answer");
+    }
+    expect(output).not.toContain("First");
+    expect(output).not.toContain("Second");
     expect(JSON.parse(fs.readFileSync(session(), "utf-8")).turn.answers.questions.status).toBe("incomplete");
   });
 

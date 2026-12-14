@@ -89,4 +89,4 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 
 dirty 或半成品使用 `--disposition retained` 保全实际 HEAD/status，不要求合格 result；retained 不是成果接受。owner 后续接手完成源码时，可在有效授权内以 owner-result-ref 登记 version 1、kind=owner_result 的独立结果，包含准确 attempt、binding、base、head、changed_paths、source_commits、checks 和空 remaining，再显式请求 integrated；它不冒充旧 Agent 的消费／自检证据。
 
-记录位于 ignored `.trellis/.runtime/delegation/<child>/`，冻结输入和稳定 Agent locator 也在 runtime；PRD、设计和 owner 接受证据仍在原生任务中。旧 binding/candidate 与 meta 记录保留原合同读取、核验和安全收尾，不用于新创建或猜造投递证明。完成、取消、转移、解绑、移动及重命名前收口资源；未知状态保留现场。第五阶段需要实施返工时，主控先返回有效授权的第四阶段。
+记录位于 ignored `.trellis/.runtime/delegation/<child>/`，冻结输入和稳定 Agent locator 也在 runtime；PRD、设计和 owner 接受证据仍在原生任务中。旧 binding/candidate 与 meta 记录保留原合同读取、核验和安全收尾，不用于新创建或猜造投递证明。完成、取消、转移、解绑、移动及重命名前收口资源；未知状态保留现场。「交付审查与现场收尾阶段」需要实施返工时，主控先返回授权仍有效的「任务实施与测试验证阶段」。

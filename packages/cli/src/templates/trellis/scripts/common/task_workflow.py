@@ -1078,16 +1078,23 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
                 from .task_turn import require_phase_answer
 
                 design = state["phases"][PHASE_IDS[2]]
-                combined = (design.get("acceptance") or {}).get("combined_text_input_revision")
+                acceptance = design.get("acceptance") or {}
+                combined = acceptance.get("combined_text_input_revision")
+                accepted_input = acceptance.get("input_revision")
+                accepted_candidate = ({**candidate, "input_revision": accepted_input}
+                                      if current == PHASE_IDS[2] and accepted_input
+                                      and _increment(accepted_input) == state["input_revision"] else None)
                 if (current == PHASE_IDS[2] and combined and
                         _increment(combined) == state["input_revision"]):
                     try:
                         require_phase_answer(get_repo_root(), task_dir, {**candidate, "input_revision": combined},
                                              "accept", args.approval_text, text_only=True)
                     except TaskWorkflowError:
-                        require_phase_answer(get_repo_root(), task_dir, candidate, "authorize", args.approval_text)
+                        require_phase_answer(get_repo_root(), task_dir, candidate, "authorize", args.approval_text,
+                                             accepted_candidate=accepted_candidate)
                 else:
-                    require_phase_answer(get_repo_root(), task_dir, candidate, "authorize", args.approval_text)
+                    require_phase_answer(get_repo_root(), task_dir, candidate, "authorize", args.approval_text,
+                                         accepted_candidate=accepted_candidate)
         state["implementation_authorization"] = {"contract_ref": contract_ref, "contract_revision": contract_revision, "approval_ref": approval_ref, "task_route_revision": state["task_route_revision"]}
         if current == PHASE_IDS[2]:
             _advance(state, current)
