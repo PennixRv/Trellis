@@ -55,12 +55,12 @@ export function validate(request) {
     queue: ['agent_id', 'cwd'], withdraw: ['agent_id', 'cwd', 'client_message_id'],
     timeline: ['agent_id', 'cwd', 'cursor', 'direction', 'limit'],
     background: ['agent_id', 'cwd'], 'stop-background': ['agent_id', 'cwd', 'item_id', 'stop_token'],
-    'archive-agent': ['agent_id', 'cwd', 'workspace_id', 'labels'], 'close-agent': ['agent_id', 'cwd'],
+    'archive-agent': ['agent_id', 'cwd', 'workspace_id', 'labels'], 'close-agent': ['agent_id', 'cwd', 'require_idle'],
     'reuse-agent': ['agent_id', 'cwd', 'workspace_id', 'previous_attempt_id', 'model', 'effort', 'labels'],
   };
   keys(request.payload ?? {}, fields[request.operation]);
   for (const [key, value] of Object.entries(request.payload ?? {})) {
-    if (key === 'codegraph') { if (typeof value !== 'boolean') refuse('invalid_input'); }
+    if (key === 'codegraph' || key === 'require_idle') { if (typeof value !== 'boolean') refuse('invalid_input'); }
     else if (key === 'timeout_ms') { if (!Number.isInteger(value) || value < 1 || value > 3600000) refuse('invalid_input'); }
     else if (key === 'page_size') { if (!Number.isInteger(value) || value < 1 || value > 100) refuse('invalid_input'); }
     else if (key === 'limit') { if (!Number.isInteger(value) || value < 1 || value > 100) refuse('invalid_input'); }
@@ -283,6 +283,8 @@ export async function perform(request, api, client, identity, tools = {}) {
   }
   if (op === 'close-agent') {
     const ref = await agent();
+    const snapshot = ref.current();
+    if (p.require_idle && (snapshot?.status !== 'idle' || snapshot.activeTurn)) refuse('identity_mismatch');
     await tools.close(ref.id);
     await ref.refresh();
     return { identity, agent: projectAgent(ref.current()), writer_stop_proven: false };

@@ -14,6 +14,7 @@ import {
   type CoordinationBatchState,
   type TeamworkEvent,
 } from "@pennixrv/trellis-core/teamwork";
+import { batchReservationPath } from "./batch-reservation.js";
 
 const assignmentStatus = {
   QUEUED: "queued",
@@ -211,7 +212,12 @@ export function readTeamworkActivity(
                 return event;
               });
               const coordination = reduceCoordinationState(events);
-              if (coordination.issues.length)
+              if (
+                (version === 2
+                  ? coordination.invalidHistory
+                  : coordination.issues
+                ).length
+              )
                 throw new Error("Invalid Teamwork coordination");
               const base = {
                 scope,
@@ -225,10 +231,15 @@ export function readTeamworkActivity(
                   .digest("hex"),
               } as const;
               const found: Row[] = [];
+              const unresolved = new Set(
+                version === 2 ? coordination.unresolvedBatchIds : [],
+              );
               const batches = new Map(
                 coordination.batches.map((batch) => [
                   batch.batchId,
-                  batch.state,
+                  unresolved.has(batch.batchId)
+                    ? "RECONCILIATION_REQUIRED"
+                    : batch.state,
                 ]),
               );
               for (const item of coordination.assignments) {
@@ -259,7 +270,24 @@ export function readTeamworkActivity(
                     .map((row) => row.batch),
                 );
                 for (const batch of coordination.batches) {
-                  const state = batchActivity[batch.state];
+                  let state: Status = unresolved.has(batch.batchId)
+                    ? "needs_reconciliation"
+                    : batchActivity[batch.state];
+                  if (
+                    isFinished(state) &&
+                    (!coordination.receipts.includes(
+                      `${batch.batchId}:${batch.state}`,
+                    ) ||
+                      fs.existsSync(
+                        batchReservationPath(
+                          projectDir(bucket),
+                          name,
+                          batch.batchId,
+                        ),
+                      ))
+                  ) {
+                    state = "settling";
+                  }
                   if (!isFinished(state) && !activeBatches.has(batch.batchId)) {
                     found.push({
                       ...base,

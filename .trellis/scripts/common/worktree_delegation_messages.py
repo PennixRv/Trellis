@@ -337,7 +337,11 @@ def close_native(record: dict, path: Path, *, cancel: bool, rpc=None):
         save(path, record)
         rpc(record, "stop-background", {**agent_payload(record), "item_id": item["id"], "stop_token": item["stop_token"]})
     if not cancel:
-        if any(item.get("delivery") != "consumed" or item.get("foreign_input")
+        if any((item.get("delivery") != "consumed" and not (
+                    already_closed and record.get("cancel_requested")
+                    and item.get("delivery") == "withdrawn"
+                    and record.get("withdrawals", {}).get(item["id"], {}).get("withdrawn") is True
+                )) or item.get("foreign_input")
                for item in record.get("inputs", [])):
             fail("normal closure requires uncontaminated, consumed inputs")
         observed = rpc(record, "observe", agent_payload(record)).get("agent") or {}
@@ -349,7 +353,7 @@ def close_native(record: dict, path: Path, *, cancel: bool, rpc=None):
     if not already_closed:
         record["safety_intent"] = {"operation": "close-agent"}
         save(path, record)
-        rpc(record, "close-agent", agent_payload(record))
+        rpc(record, "close-agent", {**agent_payload(record), **({"require_idle": True} if not cancel else {})})
     refresh_delivery(record, path, rpc=rpc)
     work = rpc(record, "background", agent_payload(record))
     observation = rpc(record, "observe", agent_payload(record))

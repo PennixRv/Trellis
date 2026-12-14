@@ -208,6 +208,12 @@ test('runtime-only close uses the exact native tool and never archives history',
   assert.equal(closed, 'agent');
   assert.equal(result.agent.status, 'closed');
   assert.equal(result.writer_stop_proven, false);
+  current.status = 'running';
+  closed = undefined;
+  await assert.rejects(perform(validate(request('close-agent', {
+    agent_id: 'agent', cwd: '/exact', require_idle: true,
+  })), api, {}, {}, tools), { category: 'identity_mismatch' });
+  assert.equal(closed, undefined);
   current.labels = { 'trellis.attempt': 'another-owner' };
   closed = undefined;
   await assert.rejects(perform(request('close-agent', { agent_id: 'agent', cwd: '/exact' }), api, {}, {}, tools),

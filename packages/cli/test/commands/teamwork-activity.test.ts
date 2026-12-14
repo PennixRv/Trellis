@@ -144,8 +144,11 @@ it("v2 keeps a settling or blocked batch visible after all individual rows becom
     ...failed,
     batch("SETTLING"),
     batch("RECONCILIATION_REQUIRED"),
+    { kind: "coordination", action: "reconciliation_required", entity: "batch", batchId: "batch", reason: "provider exit unknown" },
   ]);
-  expect(readTeamworkActivity(cwd, "thread", 2).counts).toMatchObject({
+  const recovery = readTeamworkActivity(cwd, "thread", 2);
+  expect(recovery.coverage).toBe("complete");
+  expect(recovery.counts).toMatchObject({
     needs_reconciliation: 1,
     settled_failed: 1,
   });
@@ -154,6 +157,12 @@ it("v2 keeps a settling or blocked batch visible after all individual rows becom
     ...failed,
     batch("SETTLING"),
     batch("SETTLED_WITH_FAILURE"),
+  ]);
+  expect(readTeamworkActivity(cwd, "thread", 2).counts.settling).toBe(1);
+  const receipt = { kind: "coordination", action: "receipt_recorded", entity: "batch",
+    batchId: "batch", receiptId: "batch:SETTLED_WITH_FAILURE" };
+  log(bucket, "batch-lifecycle", "thread", [
+    ...start, ...failed, batch("SETTLING"), batch("SETTLED_WITH_FAILURE"), receipt,
   ]);
   expect(
     readTeamworkActivity(cwd, "thread", 2).rows.map((row) => row.state),

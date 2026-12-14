@@ -71,6 +71,8 @@ export interface CoordinationProjection {
   claims: string[];
   commands: string[];
   receipts: string[];
+  invalidHistory: string[];
+  unresolvedBatchIds: string[];
   issues: string[];
   lastSeq: number;
 }
@@ -455,6 +457,8 @@ export function reduceCoordinationState(
     claims,
     commands,
     receipts,
+    invalidHistory: issues,
+    unresolvedBatchIds: [...reconciliations.keys()],
     issues: [...issues, ...reconciliations.values()],
     lastSeq: events.reduce((max, event) => Math.max(max, event.seq), 0),
   };
