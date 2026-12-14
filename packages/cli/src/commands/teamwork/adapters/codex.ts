@@ -23,7 +23,7 @@ import type { AdapterEvent, ParseResult } from "./types.js";
  *     item/agentMessage/delta            → progress(kind, stream_id, text_delta)
  *     item/completed commandExecution    → optional progress(status, exitCode)
  *     item/started   collabAgentToolCall → error (unexpected native delegation)
- *     turn/completed                     → done
+ *     turn/completed                     → done only for status=completed
  *     turn/aborted                       → error(reason=aborted)
  *     warning                            → progress(kind=warning, message)
  *     mcpServer/elicitation/request      → reply { action: accept, content: {} }  (auto-allow)
@@ -246,17 +246,21 @@ function handleNotification(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
       return handleAgentMessageDelta(msg, ctx);
     case "turn/completed": {
       const turn = isObject(msg.params?.turn) ? msg.params.turn : undefined;
-      if (turn?.status === "failed") {
+      if (turn?.status !== "completed") {
         ctx.pendingDone = false;
         if (ctx.terminalErrorSeen) return { events: [] };
         ctx.terminalErrorSeen = true;
+        const message =
+          turn?.status === "failed"
+            ? errorMessage(turn.error, "Codex turn failed")
+            : turn?.status === "interrupted"
+              ? "Codex turn interrupted"
+              : "Codex turn completion did not confirm success";
         return {
           events: [
             {
               kind: "error",
-              payload: {
-                message: errorMessage(turn.error, "Codex turn failed"),
-              },
+              payload: { message },
             },
           ],
         };
@@ -288,6 +292,9 @@ function handleNotification(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
       return { events: [{ kind: "error", payload: { message } }] };
     }
     case "turn/aborted":
+      ctx.pendingDone = false;
+      if (ctx.terminalErrorSeen) return { events: [] };
+      ctx.terminalErrorSeen = true;
       return {
         events: [{ kind: "error", payload: { message: "turn aborted" } }],
       };

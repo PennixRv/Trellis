@@ -144,8 +144,10 @@ def capsule(args):
                     rows.append({**row, "childId": child["id"], "control": record["control_project_id"],
                                  "binding": record["binding"]["binding_revision"],
                                  "serverId": native.get("server_id"),
-                                 "reconciling": bool(record.get("closure_recheck_pending") or
-                                                     record.get("intent") or record.get("safety_intent"))})
+                                 "reconciling": bool(record.get("pending_retirement")
+                                                     or record.get("closure_recheck_pending")
+                                                     or record.get("safety_intent")
+                                                     or record.get("intent") == "interrupt_pending")})
                 except (TaskWorkflowError, OSError):
                     coverage = "partial"
         except (TaskWorkflowError, OSError):

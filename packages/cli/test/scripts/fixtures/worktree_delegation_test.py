@@ -146,6 +146,16 @@ class Delegation(unittest.TestCase):
             self.assertEqual((projected["childId"], projected["binding"], projected["serverId"]),
                              ("child", record["binding"]["binding_revision"], "same-host"))
             self.assertFalse(projected["reconciling"])
+            for fields, stage, reconciling in (
+                ({"intent": "prepare-workspace"}, "preparing", False),
+                ({"intent": "send_pending", "inputs": [{"id": "first", "delivery": "queued"}]}, "pending", False),
+                ({"cancel_requested": True, "pending_retirement": {"disposition": "integrated"}}, "blocked", True),
+            ):
+                d.save(path, {**record, "status": "starting", **fields})
+                activity = capsule.capsule(SimpleNamespace(**vars(view), view_version=2))
+                row = activity["rows"][0]
+                self.assertEqual((row["stage"], row["reconciling"]), (stage, reconciling))
+            d.save(path, record)
             old_id = "b" * 32
             old_closure = {**closure, "observation": {"agent": {"id": "old-agent", "status": "closed"}}}
             d.save(path.with_name(f"retired-{old_id}.json"), {

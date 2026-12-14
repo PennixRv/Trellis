@@ -154,7 +154,10 @@ describe("Codex sessionId adapter", () => {
 
   it("emits done after the final answer when turn/completed arrives first", () => {
     const ctx = createCodexCtx();
-    const completed = parse({ method: "turn/completed", params: {} }, ctx);
+    const completed = parse(
+      { method: "turn/completed", params: { turn: { status: "completed" } } },
+      ctx,
+    );
     expect(completed.events).toEqual([]);
 
     const final = parse(
@@ -198,9 +201,42 @@ describe("Codex sessionId adapter", () => {
       ctx,
     );
 
-    const completed = parse({ method: "turn/completed", params: {} }, ctx);
+    const completed = parse(
+      { method: "turn/completed", params: { turn: { status: "completed" } } },
+      ctx,
+    );
     expect(completed.events).toEqual([{ kind: "done", payload: {} }]);
   });
+
+  it.each(["interrupted", "inProgress", undefined])(
+    "does not report a result for completion status %s, even with a final answer",
+    (status) => {
+      const completion = {
+        method: "turn/completed",
+        params: { turn: { status } },
+      };
+      const answer = {
+        method: "item/completed",
+        params: { item: { type: "agentMessage", text: "partial output" } },
+      };
+      for (const events of [[completion, answer], [answer, completion]]) {
+        const ctx = createCodexCtx();
+        const projected = events.flatMap((event) => parse(event, ctx).events);
+        expect(projected.filter((event) => event.kind !== "message")).toEqual([
+          {
+            kind: "error",
+            payload: {
+              message:
+                status === "interrupted"
+                  ? "Codex turn interrupted"
+                  : "Codex turn completion did not confirm success",
+            },
+          },
+        ]);
+        expect(parse(completion, ctx).events).toEqual([]);
+      }
+    },
+  );
 
   it("emits an error when a turn fails without a final answer", () => {
     const result = parse({
