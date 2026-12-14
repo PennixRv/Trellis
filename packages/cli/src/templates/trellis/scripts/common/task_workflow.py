@@ -1505,6 +1505,29 @@ def _assert_delegated_record_closed(task_id: str, record) -> None:
             raise TaskWorkflowError("TASK_DELEGATE_TASK_FACTS_CHANGED", "delegated worktree changed protected task facts; preserve evidence and exclude those changes before integration")
 
 
+def _retire_pennix_scratch(task_dir: Path, repo_root: Path) -> None:
+    home = Path.home()
+    launcher = home / ".local/bin/pennix"
+    if not launcher.exists():
+        return
+    try:
+        # Only the installed owner, never a project executable or an inherited PATH.
+        release = launcher.resolve(strict=True)
+        releases = home / ".local/share/pennix-lifecycle/releases"
+        if release.name != "pennix" or release.parent.parent != releases:
+            raise RuntimeError("unrecognized Lifecycle installation")
+        if tuple(int(part) for part in release.parent.name.split(".")) < (0, 3, 93):
+            return
+        result = subprocess.run(
+            [str(release), "scratch", "trellis-complete", str(task_dir)],
+            cwd=repo_root, text=True, capture_output=True, timeout=10, check=False,
+        )
+        if result.returncode:
+            print(f"[WARN] Pennix scratch retained entries: {(result.stdout or result.stderr).strip()[:1600]}", file=sys.stderr)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"[WARN] Pennix scratch cleanup was not verified: {error}", file=sys.stderr)
+
+
 def cmd_complete_task(args: argparse.Namespace) -> int:
     try:
         task_dir = _task_dir(args.task_dir)
@@ -1538,8 +1561,10 @@ def cmd_complete_task(args: argparse.Namespace) -> int:
             clear_task_from_sessions(str(task_dir), repo_root)
             records_cleared = clear_task_runtime_records(repo_root, task_dir.relative_to(repo_root).as_posix())
             run_task_hooks("after_complete", task_dir / FILE_TASK_JSON, repo_root)
-            print(json.dumps({"status": data["status"], "completedAt": data["completedAt"], "runtime_records_cleared": records_cleared}, ensure_ascii=False))
-            return 0
+        if disposition == "delivery_ready" and records_cleared:
+            _retire_pennix_scratch(task_dir, repo_root)
+        print(json.dumps({"status": data["status"], "completedAt": data["completedAt"], "runtime_records_cleared": records_cleared}, ensure_ascii=False))
+        return 0
     except TaskWorkflowError as error:
         print(f"{error.code}: {error}", file=sys.stderr)
         return 1

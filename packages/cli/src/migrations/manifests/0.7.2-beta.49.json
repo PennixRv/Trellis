@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.49",
+  "description": "Retire registered Pennix scratch after successful Trellis delivery",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Workflow:** Call the optional Pennix scratch owner after a task reaches delivery-ready closeout and is archived. Other outcomes retain scratch.",
+  "migrations": [],
+  "notes": "Update the CLI, core and any installed Paseo adapter together. Run trellis update to refresh managed project assets. The scratch integration requires Pennix Lifecycle 0.3.93 or later."
+}

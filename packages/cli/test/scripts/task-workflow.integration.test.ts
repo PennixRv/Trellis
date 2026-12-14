@@ -580,6 +580,34 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(JSON.parse(runOk(root, "complete", TASK)).status).toBe("completed");
   });
 
+  it("calls the installed scratch owner only after successful task archival", () => {
+    const home = path.join(root, "home");
+    const bin = path.join(home, ".local/bin");
+    const release = path.join(home, ".local/share/pennix-lifecycle/releases/0.3.93");
+    const receipt = path.join(home, "scratch-call");
+    const launcher = path.join(release, "pennix");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.mkdirSync(release, { recursive: true });
+    fs.writeFileSync(launcher, '#!/bin/sh\n[ -f "$3/task.json" ] || exit 1\nprintf "%s\\n" "$@" > "$HOME/scratch-call"\n', { mode: 0o755 });
+    fs.symlinkSync(launcher, path.join(bin, "pennix"));
+    const complete = () => runTaskWithEnv(root, { HOME: home }, "complete", TASK);
+
+    runOk(root, "phase", "init", TASK, "--task-kind", "analysis",
+      "--complexity", "simple", "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--route-reason", "analysis needs only closeout", "--route-evidence-ref", "prd.md");
+    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+    expect(complete().stderr).toContain("TASK_PHASE_CLOSEOUT_REQUIRED");
+    expect(fs.existsSync(receipt)).toBe(false);
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"]);
+    const result = complete();
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: "completed", runtime_records_cleared: true });
+    expect(fs.readFileSync(receipt, "utf8").trim().split("\n"))
+      .toEqual(["scratch", "trellis-complete", taskDirectory(root)]);
+    expect(taskDirectory(root)).toContain(path.join("tasks", "completed"));
+  });
+
   it("does not accept implementation before the lifecycle starts", () => {
     const file = planFixture(root);
     fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), status: "planning" }));
