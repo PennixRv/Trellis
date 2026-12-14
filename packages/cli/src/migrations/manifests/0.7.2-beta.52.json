@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.52",
+  "description": "Keep recovery and settlement visible and protect delegated closure",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Teamwork:** Activity view v2 distinguishes recovery from malformed history and waits for the final receipt and capacity release. **Delegation:** Normal closure guards against a newly active turn; recorded withdrawals remain valid during retention.",
+  "migrations": [],
+  "notes": "Install the matching CLI, Core and Paseo adapter from beta, then run trellis update in managed projects."
+}
