@@ -441,7 +441,7 @@ class Delegation(unittest.TestCase):
                         "page_info": {"next_cursor": None, "complete": True}}
             if operation == "reuse-agent":
                 return {"agent": {"id": previous["agent_id"], "workspaceId": previous["workspace_id"],
-                                  "labels": payload["labels"]}}
+                                  "cwd": str(self.target), "labels": payload["labels"]}}
             raise AssertionError(operation)
 
         with patch.object(d, "get_repo_root", return_value=self.root), \
@@ -485,6 +485,27 @@ class Delegation(unittest.TestCase):
             self.assertEqual(d.read(archive)["reused_by"]["attempt_id"], current["attempt_id"])
             self.assertEqual(calls, ["capability", "inspect", "reuse-agent"])
             send.assert_called_once()
+
+    def test_reuse_recovery_requires_exact_child_before_transferring_the_locator(self):
+        record = self.modern_record()
+        record["intent"] = "reuse-agent"
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+        args = argparse.Namespace(workspace_id=None, agent_id=None, execute=False)
+        agent = self.agent_binding(record)
+
+        def inspect(_record, operation, _payload):
+            self.assertEqual(operation, "inspect")
+            return {"workspaces": [{"id": "workspace", "workspaceDirectory": str(self.target)}],
+                    "agents": [agent]}
+
+        agent["labels"]["trellis.child"] = "unrelated-child"
+        with self.assertRaisesRegex(TaskWorkflowError, "native reuse outcome is unknown"):
+            d.recover(self.root, self.child, record, path, args, rpc=inspect)
+        self.assertEqual(d.read(path), record)
+        agent = self.agent_binding(record)
+        self.assertEqual(d.recover(self.root, self.child, record, path, args, rpc=inspect)["status"], "ready")
+        self.assertEqual(d.read(path), record)
 
     def test_historical_recovery_never_resurrects_permission_and_transferred_agents_cannot_be_interrupted(self):
         record = self.modern_record()
@@ -663,11 +684,16 @@ class Delegation(unittest.TestCase):
                                   acceptance_ref="accept.json", reason="reviewed recovery",
                                   approval_ref="approved", writer_evidence_ref="writer.md")
         closed = False
+        reopened = False
+        remapped = False
+        queued = []
+        background = []
+        closes = []
 
         def native(_record, operation, payload):
             nonlocal closed
             if operation == "queue":
-                return {"held": False, "items": []}
+                return {"held": False, "items": queued}
             if operation == "timeline":
                 return {"epoch": "epoch", "entries": [
                     {"kind": "user_message", "message_ids": [item["id"]], "turn_id": item["id"]}
@@ -676,11 +702,15 @@ class Delegation(unittest.TestCase):
             if operation == "inspect":
                 return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [self.agent_binding(record)]}
             if operation == "observe":
-                return {"agent": {"id": record["agent_id"], "activeTurn": None,
-                                  "status": "closed" if closed else "idle"}}
+                agent = self.agent_binding(record)
+                if remapped:
+                    agent["labels"]["trellis.child"] = "different-child"
+                return {"agent": {**agent, "activeTurn": None,
+                                  "status": "idle" if reopened or not closed else "closed"}}
             if operation == "background":
-                return {"items": []}
+                return {"items": background}
             self.assertEqual(operation, "close-agent")
+            closes.append(operation)
             closed = True
             return {}
 
@@ -719,6 +749,38 @@ class Delegation(unittest.TestCase):
             args.execute = True
             finish = d._finish_retirement
 
+            with patch.object(d, "_finish_retirement", side_effect=RuntimeError("before claim release")), \
+                 self.assertRaisesRegex(RuntimeError, "before claim release"):
+                d.run(args)
+            pending = d.read(path)
+            claim = Path(pending["checkout_git_dir"]) / "trellis-delegation-owner.json"
+            self.assertTrue(claim.exists())
+
+            reopened = True
+            with self.assertRaisesRegex(TaskWorkflowError, "writer reopened"):
+                d.run(args)
+            reopened = False
+            remapped = True
+            with self.assertRaisesRegex(TaskWorkflowError, "writer reopened"):
+                d.run(args)
+            remapped = False
+            queued.append({"id": "late-input"})
+            with self.assertRaisesRegex(TaskWorkflowError, "background work changed"):
+                d.run(args)
+            queued.clear()
+            background.append({"id": "late-writer"})
+            with self.assertRaisesRegex(TaskWorkflowError, "background work changed"):
+                d.run(args)
+            background.clear()
+            source = self.target / "source.py"
+            original = source.read_bytes()
+            source.write_bytes(original + b"# external change\n")
+            with self.assertRaisesRegex(TaskWorkflowError, "source changed"):
+                d.run(args)
+            source.write_bytes(original)
+            self.assertEqual(d.read(path)["pending_retirement"], pending["pending_retirement"])
+            self.assertTrue(claim.exists())
+
             def after_release(record, path):
                 d.checkout_claim(record, path, release=True, retirement_pending=True)
                 raise RuntimeError("interrupted after claim release")
@@ -726,6 +788,7 @@ class Delegation(unittest.TestCase):
             with patch.object(d, "_finish_retirement", side_effect=after_release), \
                  self.assertRaisesRegex(RuntimeError, "after claim release"):
                 d.run(args)
+            self.assertEqual(closes, ["close-agent"])
             pending = d.read(path)
             self.assertEqual(pending["pending_retirement"]["disposition"], "integrated")
             claim = Path(pending["checkout_git_dir"]) / "trellis-delegation-owner.json"

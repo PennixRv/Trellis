@@ -316,8 +316,12 @@ def checkout_claim(record: dict, path: Path, *, release=False, check=False, reti
     if directory.resolve() != directory:
         fail("checkout git-dir ownership path was redirected")
     if (release or check) and not directory.exists() and record.get("native_closure"):
+        if retirement_pending and tree.exists():
+            fail("checkout changed while retirement was pending; preserve the native mapping")
         record["claim_missing_after_native_closure"] = True
-        return
+        return False
+    if retirement_pending and not directory.is_dir():
+        fail("recorded checkout git-dir is unavailable; do not recreate it during retirement")
     if not (release or check) and not directory.is_dir():
         fail("recorded checkout git-dir is unavailable; do not recreate it for a claim")
     if not (release or check):
@@ -329,16 +333,19 @@ def checkout_claim(record: dict, path: Path, *, release=False, check=False, reti
     with _record_lock(claim):
         if claim.exists():
             if read(claim) != owner:
-                if release and retirement_pending:
-                    return
+                if retirement_pending:
+                    return False
                 fail("another controller owns this checkout; death/idle does not release ownership")
             if release:
                 claim.unlink()
+            return True
         elif release or check:
             if not retirement_pending:
                 fail("checkout ownership claim is missing; preserve resources")
+            return False
         else:
             save(claim, owner)
+            return True
 
 
 def reuse_source(root: Path, task_ref: str, record: dict) -> tuple[dict, Path]:
