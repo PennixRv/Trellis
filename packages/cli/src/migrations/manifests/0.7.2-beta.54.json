@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.54",
+  "description": "Revalidate delegation retirement and distinguish Teamwork interruptions",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Delegation:** Retry checks the exact writer and checkout again before releasing an outstanding claim. Reuse also checks the complete binding, and activity distinguishes pending retirement from preparation. **Teamwork:** An interrupted Codex turn cannot produce a successful report signal.",
+  "migrations": [],
+  "notes": "Install matching CLI, Core and Paseo adapter from beta, then update project assets."
+}
