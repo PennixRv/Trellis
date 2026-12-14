@@ -42,7 +42,8 @@ export class TurnTracker {
     return turn;
   }
 
-  finish(): ActiveTurn | undefined {
+  finish(expected?: ActiveTurn): ActiveTurn | undefined {
+    if (expected && this.#turns[0] !== expected) return undefined;
     const turn = this.#turns.shift();
     if (turn && this.#turns.length === 0) this.#hooks.onIdleEnter?.();
     return turn;

@@ -237,7 +237,7 @@ export async function applyParseResult(
       ...(reply ? { turnId: reply.turnId, inputSeq: reply.inputSeq } : {}),
     });
     if (ev.kind === "done" || ev.kind === "error") {
-      const turn = turnTracker?.finish();
+      const turn = turnTracker?.first();
       if (turn) {
         const outcome: TurnOutcome = ev.kind === "done" ? "done" : "error";
         await appendEvent(sessionId, {
@@ -248,6 +248,7 @@ export async function applyParseResult(
           turnId: turn.turnId,
           outcome,
         });
+        turnTracker?.finish(turn);
       }
     }
   }
