@@ -160,7 +160,7 @@ it("v2 keeps a settling or blocked batch visible after all individual rows becom
   ]);
   expect(readTeamworkActivity(cwd, "thread", 2).counts.settling).toBe(1);
   const receipt = { kind: "coordination", action: "receipt_recorded", entity: "batch",
-    batchId: "batch", receiptId: "batch:SETTLED_WITH_FAILURE" };
+    batchId: "batch", receiptId: "batch:review:opaque", payload: { status: "SETTLED_WITH_FAILURE" } };
   log(bucket, "batch-lifecycle", "thread", [
     ...start, ...failed, batch("SETTLING"), batch("SETTLED_WITH_FAILURE"), receipt,
   ]);

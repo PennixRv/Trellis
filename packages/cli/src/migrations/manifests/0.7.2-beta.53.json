@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.53",
+  "description": "Recognize terminal Teamwork review receipts",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Teamwork:** Activity view v2 recognizes the final review receipt by its batch and terminal status, so completed reviews no longer keep the capsule visible.",
+  "migrations": [],
+  "notes": "Install matching CLI, Core and Paseo adapter from beta."
+}

@@ -269,15 +269,29 @@ export function readTeamworkActivity(
                     .filter((row) => !isFinished(row.state))
                     .map((row) => row.batch),
                 );
+                const receipts = new Map<
+                  string,
+                  { seq: number; status: unknown }
+                >();
+                for (const event of events) {
+                  if (
+                    event.kind === "coordination" &&
+                    event.action === "receipt_recorded"
+                  )
+                    receipts.set(event.batchId, {
+                      seq: event.seq,
+                      status: event.payload?.status,
+                    });
+                }
                 for (const batch of coordination.batches) {
                   let state: Status = unresolved.has(batch.batchId)
                     ? "needs_reconciliation"
                     : batchActivity[batch.state];
+                  const receipt = receipts.get(batch.batchId);
                   if (
                     isFinished(state) &&
-                    (!coordination.receipts.includes(
-                      `${batch.batchId}:${batch.state}`,
-                    ) ||
+                    (receipt?.status !== batch.state ||
+                      receipt.seq <= batch.lastSeq ||
                       fs.existsSync(
                         batchReservationPath(
                           projectDir(bucket),
