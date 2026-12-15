@@ -124,7 +124,7 @@ def decision(payload: dict) -> dict | None:
         except (OSError, ValueError, TypeError):
             continue
     tool = str(payload.get("tool_name", "")).rsplit(".", 1)[-1]
-    if tool in {"write_stdin", "wait"}:
+    if tool in {"write_stdin", "wait", "request_user_input"}:
         return None
     tool_input = payload.get("tool_input")
     tool_input = tool_input if isinstance(tool_input, dict) else {}
@@ -144,8 +144,8 @@ def decision(payload: dict) -> dict | None:
                     if isinstance(session_id, str) and session_id and isinstance(batch_id, str) and batch_id:
                         expected = hashlib.sha256(f"{session_id}:{batch_id}".encode()).hexdigest() + ".json"
                         if any(record.name == expected for record in records):
-                            # Native reconcile independently validates frozen inputs; a corrupt
-                            # projection must not prevent read-only diagnosis of that same batch.
+                            # Native reconcile validates the frozen inputs. A damaged
+                            # locator must not prevent read-only diagnosis of that batch.
                             return None
                 matches = [state for state in states if state["sessionId"] == plan.get("session_id") and state["batchId"] == plan.get("batch_id") and state["planHash"] == plan.get("plan_hash")]
                 if len(matches) == 1:

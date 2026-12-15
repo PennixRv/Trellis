@@ -6,9 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   batchReservationPath,
+  batchOwnerState,
   readBatchReservations,
   writeBatchReservation,
 } from "../../src/commands/teamwork/batch-reservation.js";
+import { readProcessIdentity } from "../../src/commands/teamwork/process-identity.js";
 import {
   cleanupExpiredIdleWorkers,
   scanLiveWorkers,
@@ -74,5 +76,20 @@ describe("durable batch capacity", () => {
     expect(() => batchReservationPath(root, "../escape", "b")).toThrow(
       /Invalid/,
     );
+  });
+
+  it("distinguishes a reused PID from the original coordinator without releasing its slots", () => {
+    const identity = readProcessIdentity(process.pid);
+    if (!identity) return;
+    const original = {
+      schemaVersion: 1 as const, sessionId: "s", batchId: "b", planHash: "a".repeat(64),
+      capacity: 2, ownerPid: process.pid, ownerIdentity: identity,
+    };
+    expect(batchOwnerState(original)).toBe("alive");
+    expect(batchOwnerState({ ...original, ownerIdentity: undefined })).toBe("unknown");
+    const reused = { ...original, ownerIdentity: identity.replace(/:\d+$/, ":0") };
+    writeBatchReservation(root, reused);
+    expect(batchOwnerState(reused)).toBe("exited");
+    expect(readBatchReservations(root)).toEqual([reused]);
   });
 });

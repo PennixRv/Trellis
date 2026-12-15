@@ -9,6 +9,18 @@ const ATTEMPT = 'a'.repeat(32);
 const nativeLabels = { 'trellis.attempt': ATTEMPT };
 const request = (operation, payload) => ({ version: 1, operation, attempt_id: ATTEMPT, binding_revision: 'b'.repeat(64), daemon_selector: {}, payload });
 
+test('distinguishes invalid local preparation from an unknown workspace creation outcome', async () => {
+  let sent = 0;
+  const api = { workspaces: { async create() { sent++; throw new Error('connection lost'); } } };
+  const payload = { target: process.cwd(), target_mode: 'directory' };
+  await assert.rejects(perform(validate(request('prepare-workspace', payload)), api, {}, {}),
+    { category: 'workspace_not_submitted' });
+  assert.equal(sent, 0);
+  await assert.rejects(perform(validate(request('prepare-workspace', { ...payload, title: 'approved' })), api, {}, {}),
+    /connection lost/);
+  assert.equal(sent, 1);
+});
+
 test('refuses a stale daemon incarnation before creating a workspace', async () => {
   const input = validate({ ...request('prepare-workspace', { target: process.cwd(), target_mode: 'directory', title: 'bound' }),
     daemon_selector: { server_id: 'home', pid: 100, started_at: 'old' } });
@@ -212,13 +224,50 @@ test('runtime-only close uses the exact native tool and never archives history',
   closed = undefined;
   await assert.rejects(perform(validate(request('close-agent', {
     agent_id: 'agent', cwd: '/exact', require_idle: true,
-  })), api, {}, {}, tools), { category: 'identity_mismatch' });
+  })), api, {}, {}, tools), { category: 'unsupported' });
   assert.equal(closed, undefined);
   current.labels = { 'trellis.attempt': 'another-owner' };
   closed = undefined;
   await assert.rejects(perform(request('close-agent', { agent_id: 'agent', cwd: '/exact' }), api, {}, {}, tools),
     { category: 'identity_mismatch' });
   assert.equal(closed, undefined);
+});
+
+test('workspace setup projection uses native detail and omits setup logs', async () => {
+  const api = {
+    agents: { list: async () => ({ entries: [], pageInfo: { nextCursor: null } }) },
+    config: { get: async () => ({}) },
+    projects: { list: async () => ({}) },
+    workspaces: { ref: () => ({ refresh: async () => {}, current: () => ({ id: 'workspace' }) }) },
+  };
+  const action = validate(request('inspect', { workspace_id: 'workspace', workspace_setup: true }));
+  for (const [snapshot, expected] of [
+    [null, null],
+    [{ status: 'running', error: null }, 'running'],
+    [{ status: 'completed', detail: { log: 'private' }, error: null }, 'completed'],
+    [{ status: 'completed', error: 'private' }, 'failed'],
+  ]) {
+    const result = await perform(action, api,
+      { fetchWorkspaceSetupStatus: async () => ({ workspaceId: 'workspace', snapshot }) }, {});
+    assert.equal(result.workspace_setup, expected);
+    assert.ok(!JSON.stringify(result).includes('private'));
+  }
+});
+
+test('writer queue inspection rechecks that the exact prior writer remains closed', async () => {
+  const current = { id: 'old', cwd: '/exact', workspaceId: 'workspace', status: 'closed',
+    labels: { 'trellis.attempt': 'prior-attempt' }, backgroundWork: [] };
+  const api = { agents: { ref: () => ({ id: 'old', refresh: async () => {}, current: () => current }) } };
+  const item = { id: 'pending', seq: 1, state: 'queued', held: false };
+  const client = { getLastServerInfoMessage: () => ({ features: { agentMessageQueue: true } }),
+    listAgentQueue: async () => ({ held: false, items: [item] }) };
+  const action = validate(request('writer-queue', { agent_id: 'old', cwd: '/exact', workspace_id: 'workspace' }));
+  assert.deepEqual((await perform(action, api, client, {})).items, [item]);
+  client.listAgentQueue = async () => {
+    current.activeTurn = { turnId: 'current' };
+    return { held: false, items: [] };
+  };
+  await assert.rejects(perform(action, api, client, {}), { category: 'identity_mismatch' });
 });
 
 test('verified closed nonarchived snapshots distinguish empty state from hidden or unknown inventory', async () => {

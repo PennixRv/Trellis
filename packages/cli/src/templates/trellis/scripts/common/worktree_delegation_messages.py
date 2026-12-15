@@ -10,7 +10,7 @@ from .worktree_delegation_contract import (
     MAX_BYTES, SAFE_ID, assert_worktree, clean_result, digest, fail, file_ref, git,
     package_admission, read, save,
 )
-from .worktree_delegation_transport import adapter
+from .worktree_delegation_transport import adapter, inspection_pages
 
 
 def projection(root: Path, child_dir: Path, record: dict, path: Path):
@@ -60,10 +60,13 @@ def business_target(record: dict) -> dict:
     }}
 
 
-def native_lifecycle(record: dict, *, rpc=None):
+def native_lifecycle(record: dict, *, require_setup: bool = False, rpc=None):
     rpc = rpc or adapter
-    observed = rpc(record, "inspect", {"target": record["binding"]["target_locator"],
-                                      "workspace_id": record["workspace_id"], "agent_id": record["agent_id"]})
+    payload = {"target": record["binding"]["target_locator"],
+               "workspace_id": record["workspace_id"], "agent_id": record["agent_id"]}
+    if require_setup and record["binding"].get("target_mode") == "worktree":
+        payload["workspace_setup"] = True
+    observed = rpc(record, "inspect", payload)
     if observed.get("lifecycle", {}).get("autoArchiveAfterMerge") is not False:
         fail("native autoArchiveAfterMerge must remain explicitly disabled before business input or acceptance")
     agents = observed.get("agents", [])
@@ -74,6 +77,9 @@ def native_lifecycle(record: dict, *, rpc=None):
                 or Path(agents[0]["cwd"]).resolve() != Path(record["worktree_path"]).resolve())
             or any((agents[0].get("labels") or {}).get(key) != value for key, value in target["labels"].items())):
         fail("native agent labels changed or workspace/checkout does not match; do not send or accept against another package")
+    if payload.get("workspace_setup") and observed.get("workspace_setup") != "completed":
+        status = observed.get("workspace_setup") or "unknown"
+        fail(f"native workspace setup is {status}; wait for confirmed successful setup before first implementation input")
     return observed
 
 
@@ -86,6 +92,7 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
     queued = {item["id"] for item in queue["items"]}
     inputs = {item["id"]: item for item in record.get("inputs", [])}
     seen, turns, foreign_turns = set(), {}, set()
+    foreign_positions, controlled_positions = {}, {}
     cursor, epoch = None, None
     while True:
         page = rpc(record, "timeline", {**agent_payload(record), "direction": "before" if cursor else "tail",
@@ -106,6 +113,14 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
             controlled = [key for key in ids if key in inputs]
             if not controlled or len(controlled) != len(ids):
                 foreign_turns.add(turn)
+                position = entry.get("seq_start")
+                previous_position = foreign_positions.get(turn)
+                foreign_positions[turn] = max(position, previous_position) if (
+                    type(position) is int and type(previous_position) is int) else (
+                    position if type(position) is int and turn not in foreign_positions else None)
+            position = entry.get("seq_start")
+            if controlled and type(position) is int:
+                controlled_positions[turn] = min(position, controlled_positions.get(turn, position))
             for key in controlled:
                 previous = turns.get(key)
                 if previous and previous != turn:
@@ -143,6 +158,11 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
             elif item.get("delivery") != "withdrawn":
                 item["delivery"] = "unknown"
     record["timeline_epoch"] = epoch
+    first_controlled = min(controlled_positions.values(), default=None)
+    controlled_turns = set(turns.values())
+    record["independent_foreign_turns"] = sorted(turn for turn, position in foreign_positions.items()
+        if turn not in controlled_turns and (position is None or first_controlled is None or position >= first_controlled))
+    record["timeline_pages"] = len(seen) + 1
     record["queue_evidence"] = queue
     save(path, record)
     return queue
@@ -156,7 +176,7 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
     if stage == "prepare" and record.get("inputs") and not instructions.strip():
         fail("preparation input already exists; use an explicit authorized clarification")
     tree = assert_worktree(record)
-    observed = native_lifecycle(record, rpc=rpc)["agents"][0]
+    observed = native_lifecycle(record, require_setup=stage == "execute", rpc=rpc)["agents"][0]
     if stage != "prepare" or record.get("inputs"):
         runtime = observed.get("runtimeInfo") or {}
         model = runtime.get("model") or observed.get("model")
@@ -263,6 +283,8 @@ def candidate(record: dict, name: str, *, current_head=True, input_id: str | Non
             value = found
     if value is None:
         return None
+    if modern and name == "result" and record.get("independent_foreign_turns"):
+        fail("a separate foreign turn occurred during this binding; retain for owner review instead of accepting the candidate")
     b = record["binding"]
     expected = {"version": 1, "kind": name, "attempt_id": record["attempt_id"], "binding_revision": b["binding_revision"], "base_commit": b["base_commit"], "workspace_id": record["workspace_id"], "agent_id": record["agent_id"]}
     if input_item is not None:
@@ -291,13 +313,16 @@ def candidate(record: dict, name: str, *, current_head=True, input_id: str | Non
     return value
 
 
-def close_native(record: dict, path: Path, *, cancel: bool, rpc=None):
+def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False,
+                 verify_only: bool = False, rpc=None):
     rpc = rpc or adapter
     pending = record.get("safety_intent", {})
     observed = rpc(record, "observe", agent_payload(record)).get("agent") or {}
+    if observed.get("id") != record["agent_id"]:
+        fail("native writer identity is unknown")
     already_closed = observed.get("status") == "closed" and not observed.get("activeTurn")
-    if not cancel and (observed.get("activeTurn") or observed.get("status") not in {"idle", "closed"}):
-        fail("normal closure requires an idle or closed native writer; do not cancel active input implicitly")
+    if not cancel and not already_closed:
+        fail("reconciliation cannot stop a native writer; confirm closure or explicitly approve delegate-interrupt")
     if pending.get("operation") in {"interrupt", "archive-agent", "close-agent"} and not already_closed:
         fail("previous stop/archive outcome remains unknown; observe native closure without replaying it")
     if cancel:
@@ -336,65 +361,92 @@ def close_native(record: dict, path: Path, *, cancel: bool, rpc=None):
         record["safety_intent"] = {"operation": "stop-background", "item_id": item["id"]}
         save(path, record)
         rpc(record, "stop-background", {**agent_payload(record), "item_id": item["id"], "stop_token": item["stop_token"]})
-    if not cancel:
-        if any((item.get("delivery") != "consumed" and not (
-                    already_closed and record.get("cancel_requested")
-                    and item.get("delivery") == "withdrawn"
-                    and record.get("withdrawals", {}).get(item["id"], {}).get("withdrawn") is True
-                )) or item.get("foreign_input")
-               for item in record.get("inputs", [])):
-            fail("normal closure requires uncontaminated, consumed inputs")
-        observed = rpc(record, "observe", agent_payload(record)).get("agent") or {}
-        if (observed.get("id") != record["agent_id"] or observed.get("activeTurn")
-                or observed.get("status") != ("closed" if already_closed else "idle")):
-            fail("native writer changed during normal closure preflight")
-        record.update({"cancel_requested": True, "execution_permission": "none"})
-        save(path, record)
-    if not already_closed:
+    if cancel and not already_closed:
         record["safety_intent"] = {"operation": "close-agent"}
         save(path, record)
-        rpc(record, "close-agent", {**agent_payload(record), **({"require_idle": True} if not cancel else {})})
-    refresh_delivery(record, path, rpc=rpc)
-    work = rpc(record, "background", agent_payload(record))
+        rpc(record, "close-agent", agent_payload(record))
+    if cancel:
+        refresh_delivery(record, path, rpc=rpc)
+        work = rpc(record, "background", agent_payload(record))
     observation = rpc(record, "observe", agent_payload(record))
     agent = observation.get("agent") or {}
     if (agent.get("id") != record["agent_id"] or agent.get("status") != "closed" or agent.get("activeTurn")
             or record["queue_evidence"]["items"] or work.get("items") != []):
         fail("native runtime, queue or background writers are not confirmed closed")
-    if any(item.get("delivery") not in {"consumed", "withdrawn"} or (not cancel and item.get("foreign_input"))
-           for item in record.get("inputs", [])):
+    if not closure_inputs_resolved(record, allow_retained=cancel or retain):
         fail("unknown input delivery remains; empty queue is not withdrawal evidence")
-    record["native_closure"] = {"observation": observation, "queue": record["queue_evidence"],
-                                "background": work, "inputs_resolved": True}
+    evidence = {"observation": observation, "queue": record["queue_evidence"],
+                "background": work, "inputs_resolved": True}
+    if verify_only:
+        return evidence
+    record.update(execution_permission="none", native_closure=evidence)
     record.pop("safety_intent", None)
     if record.get("intent") in {"interrupt_pending", "send_pending"}:
         record["intent"] = None
         record.pop("send_pending", None)
     save(path, record)
-    return record["native_closure"]
+    return evidence
 
 
-def owner_takeover(record: dict, path: Path, child_dir: Path, args, *, rpc=None):
+def closure_inputs_resolved(record: dict, *, allow_retained: bool) -> bool:
+    return all(
+        (item.get("delivery") == "consumed" and (allow_retained or not item.get("foreign_input")))
+        or (allow_retained and item.get("delivery") == "withdrawn"
+            and record.get("withdrawals", {}).get(item["id"], {}).get("withdrawn") is True)
+        for item in record.get("inputs", [])
+    )
+
+
+def workspace_absence(record: dict, *, rpc=None) -> dict:
+    if not record.get("workspace_id") or record.get("agent_id"):
+        fail("workspace-only reconciliation requires an exact workspace and no mapped Agent")
+    observed_identity, pages = None, 0
+    for page in inspection_pages(record, {"target": record["binding"]["target_locator"],
+                                         "workspace_id": record["workspace_id"]}, rpc=rpc):
+        observed_identity = page.get("identity")
+        spaces = page.get("workspaces", [])
+        if (not isinstance(observed_identity, dict) or observed_identity != record.get("daemon_identity")
+                or len(spaces) != 1 or not isinstance(spaces[0], dict)
+                or spaces[0].get("id") != record["workspace_id"]
+                or spaces[0].get("workspaceDirectory") != record["worktree_path"]):
+            fail("native workspace identity changed or is unverified")
+        if page["agents"] or not any(observed_identity.get(key) for key in ("server_id", "pid")):
+            fail("workspace still contains an Agent; preserve the checkout claim")
+        pages += 1
+    return {"complete": True, "pages": pages, "identity": observed_identity}
+
+
+def owner_takeover(root: Path, record: dict, path: Path, child_dir: Path, args, *, rpc=None):
     rpc = rpc or adapter
     contract.task_inputs(child_dir)
     if args.disposition != "integrated":
         fail("owner takeover must explicitly request integrated acceptance")
     from .task_workflow import _assert_delegated_record_closed
     _assert_delegated_record_closed(child_dir.name, record)
-    if record["closure_evidence"].get("disposition") != "retained":
-        fail("owner takeover is only for preserved source, not already accepted deliveries")
     source = read(file_ref(child_dir, args.owner_result_ref))
     expected = {"version": 1, "kind": "owner_result", "attempt_id": record["attempt_id"],
                 "binding_revision": record["binding"]["binding_revision"], "base_commit": record["binding"]["base_commit"]}
     if any(source.get(key) != value for key, value in expected.items()) or source.get("remaining") != []:
         fail("owner result must identify the preserved binding and resolve its remaining work")
-    observation = rpc(record, "observe", agent_payload(record))
-    agent = observation.get("agent") or {}
-    queue = rpc(record, "queue", agent_payload(record))
-    background = rpc(record, "background", agent_payload(record))
-    if (agent.get("id") != record["agent_id"] or agent.get("status") != "closed" or agent.get("activeTurn")
-            or queue.get("items") != [] or background.get("items") != []):
-        fail("preserved native resources are no longer closed")
+    closure = record["closure_evidence"]
+    if closure.get("disposition") != "retained":
+        if (record.get("owner_acceptance", {}).get("origin") == "owner_takeover"
+                and closure.get("owner_result") == source and closure.get("reason") == args.reason
+                and closure.get("approval_ref") == args.approval_ref
+                and record["owner_acceptance"].get("acceptance_ref") == args.owner_result_ref
+                and closure.get("writer_evidence") == file_ref(child_dir, args.writer_evidence_ref).read_text(encoding="utf8")):
+            return record
+        fail("owner takeover is only for preserved source, not already accepted deliveries")
+    if record.get("agent_id"):
+        close_native(record, path, cancel=False, retain=True, rpc=rpc, verify_only=True)
+    elif closure.get("native_agent_absent") is True:
+        if workspace_absence(record, rpc=rpc)["identity"] != closure["agent_scan"]["identity"]:
+            fail("preserved workspace is no longer on the recorded daemon")
+    else:
+        fail("owner takeover requires either a closed Agent or verified workspace-only retention")
+    contract.current(root, child_dir)
+    if read(file_ref(child_dir, args.owner_result_ref)) != source:
+        fail("owner result changed during native observation")
     from .task_continuity import _record_lock
     claim = Path(git(Path(record["worktree_path"]), "rev-parse", "--absolute-git-dir")) / "trellis-delegation-owner.json"
     with _record_lock(claim):

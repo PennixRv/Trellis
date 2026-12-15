@@ -24,9 +24,13 @@ export function matchesInboxPolicy(
   ev: TeamworkEvent,
   workerId: string,
   policy: InboxPolicy,
+  spawnSeq?: number,
 ): ev is MessageTeamworkEvent {
   if (ev.kind !== "message") return false;
   if (ev.by === workerId) return false;
+  if (ev.workerGenerations !== undefined &&
+      !ev.workerGenerations.some(target => target.workerId === workerId && target.spawnSeq === spawnSeq))
+    return false;
   const targets = toList(ev.to);
   if (targets.length > 0) return targets.includes(workerId);
   // Broadcast (no `to`).

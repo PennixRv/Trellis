@@ -52,7 +52,7 @@ export async function resolveTeamworkBatchSession(input: {
       sessionId: input.sessionId,
       projectKey: matches[0],
     });
-  return resolveTeamworkSession({ sessionId: input.sessionId, cwd: input.cwd });
+  return resolveTeamworkSession({ sessionId: input.sessionId, cwd: input.cwd, forCreate: true });
 }
 
 export interface RecordCoordinationEventInput {

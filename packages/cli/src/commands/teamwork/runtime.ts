@@ -21,6 +21,11 @@ import {
   redactDiagnostic,
 } from "@pennixrv/trellis-core/teamwork";
 import { readProcessIdentity } from "./process-identity.js";
+import {
+  providerScopeForHost,
+  providerScopeState,
+  stopProviderScope,
+} from "./process-scope.js";
 import { assertFrozenCoordination } from "./coordination.js";
 import { resolveTeammateRuntimeConfig } from "./teammate-config.js";
 import { attemptArtifactPath } from "./artifact.js";
@@ -38,7 +43,6 @@ export const CLI_TEAMMATE_HOST: TeammateHostCapabilities = {
 interface ActiveProcess {
   child?: WorkerChild;
   result: Promise<AttemptWaitResult>;
-  stop: () => Promise<boolean>;
   cancel: (reason: string) => Promise<void>;
 }
 
@@ -50,8 +54,10 @@ export function createCliCoordinatorRuntime(
   cwd: string,
   taskRoot: string,
   expectedConfigDigest?: string,
+  projectKey?: string,
 ): CliCoordinatorRuntime {
   const active = new Map<string, ActiveProcess>();
+  let scopeForHost: ReturnType<typeof providerScopeForHost> | null = null;
   let aborted = false;
   const runtime: CliCoordinatorRuntime = {
     prepare(context): void {
@@ -100,7 +106,6 @@ export function createCliCoordinatorRuntime(
             terminal: true,
             reason: `provider not started: ${error instanceof Error ? error.message : String(error)}`,
           }),
-          stop: async () => true,
           cancel: async () => undefined,
         });
       };
@@ -113,6 +118,7 @@ export function createCliCoordinatorRuntime(
       let adapter: ReturnType<typeof getAdapter>;
       let ctx: ReturnType<typeof adapter.createCtx>;
       let child: WorkerChild;
+      let scope: ReturnType<NonNullable<typeof scopeForHost>> | undefined;
       const view = {
         cwd,
         model: context.profile.model,
@@ -124,9 +130,26 @@ export function createCliCoordinatorRuntime(
         adapter = getAdapter(context.profile.provider);
         ctx = adapter.createCtx();
         const executable = resolveProviderPath(adapter.provider, cwd);
+        if (scopeForHost === null) scopeForHost = providerScopeForHost();
+        scope = scopeForHost?.();
+        const args = [...executable.prefixArgs, ...adapter.buildArgs(view)];
         child = spawn(
-          executable.command,
-          [...executable.prefixArgs, ...adapter.buildArgs(view)],
+          scope ? "systemd-run" : executable.command,
+          scope
+            ? [
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--slice=app.slice",
+                `--unit=${scope.unit}`,
+                "--property=KillMode=control-group",
+                "--property=TimeoutStopSec=3s",
+                "--",
+                executable.command,
+                ...args,
+              ]
+            : args,
           {
             cwd,
             stdio: ["pipe", "pipe", "pipe"],
@@ -150,15 +173,25 @@ export function createCliCoordinatorRuntime(
       let stopPromise: Promise<boolean> | undefined;
       const stop = (): Promise<boolean> =>
         (stopPromise ??= (async () => {
-          if (closed) return true;
+          if (!child.pid && closed) return true;
           child.stdin.end();
-          child.kill("SIGTERM");
-          const timer = setTimeout(() => child.kill("SIGKILL"), 3000);
-          const hardTimeout = setTimeout(resolveClosed, 6000);
-          await close;
+          if (scope) await stopProviderScope(scope.unit);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let hardTimeout: ReturnType<typeof setTimeout> | undefined;
+          if (!closed) {
+            child.kill("SIGTERM");
+            timer = setTimeout(() => child.kill("SIGKILL"), 3000);
+            hardTimeout = setTimeout(resolveClosed, 6000);
+            await close;
+          }
           clearTimeout(timer);
           clearTimeout(hardTimeout);
-          return closed;
+          if (!closed) return false;
+          if (!child.pid) return true;
+          return (
+            !!scope &&
+            (await providerScopeState(scope.unit, scope.boot)) === "exited"
+          );
         })());
       let settle: (result: AttemptWaitResult) => void = () => undefined;
       let settled = false;
@@ -178,6 +211,7 @@ export function createCliCoordinatorRuntime(
             await recordCoordinationEvent({
               sessionId: context.plan.sessionId,
               cwd,
+              projectKey,
               by: "main",
               batchId: context.plan.batchId,
               entity: "attempt",
@@ -284,14 +318,18 @@ export function createCliCoordinatorRuntime(
           const parsed = adapter.parseLine(line, ctx);
           if (parsed.side?.persistSessionId) {
             providerSessionId = parsed.side.persistSessionId;
-            await appendEvent(context.plan.sessionId, {
-              kind: "session_bound",
-              by: context.teammateId,
-              worker: context.teammateId,
-              sessionId: providerSessionId,
-              batchId: context.plan.batchId,
-              idempotencyKey: `session:${context.plan.batchId}:${context.teammateId}:${providerSessionId}`,
-            });
+            await appendEvent(
+              context.plan.sessionId,
+              {
+                kind: "session_bound",
+                by: context.teammateId,
+                worker: context.teammateId,
+                sessionId: providerSessionId,
+                batchId: context.plan.batchId,
+                idempotencyKey: `session:${context.plan.batchId}:${context.teammateId}:${providerSessionId}`,
+              },
+              projectKey,
+            );
           }
           for (const reply of parsed.side?.reply ?? [])
             child.stdin.write(reply);
@@ -301,18 +339,25 @@ export function createCliCoordinatorRuntime(
               event.kind === "error" ||
               event.kind === "progress"
             )
-              await appendEvent(context.plan.sessionId, {
-                kind: event.kind,
-                by: context.teammateId,
-                ...(event.payload ?? {}),
-              });
+              await appendEvent(
+                context.plan.sessionId,
+                {
+                  kind: event.kind,
+                  by: context.teammateId,
+                  ...(event.payload ?? {}),
+                },
+                projectKey,
+              );
             if (event.kind === "done")
               void finish({ kind: "report", terminal: true });
             if (event.kind === "error")
               void finish({
                 kind: "failed",
                 terminal: true,
-                reason: String(event.payload?.message ?? "provider failed"),
+                reason: event.failure
+                  ? `provider failure: ${event.failure.category}`
+                  : String(event.payload?.message ?? "provider failed"),
+                ...(event.failure ? { failure: event.failure } : {}),
               });
           }
         },
@@ -335,7 +380,6 @@ export function createCliCoordinatorRuntime(
       active.set(context.attemptId, {
         child,
         result,
-        stop,
         cancel: (reason) =>
           finish({ kind: "cancelled", terminal: true, reason }),
       });
@@ -344,6 +388,7 @@ export function createCliCoordinatorRuntime(
           await recordCoordinationEvent({
             sessionId: context.plan.sessionId,
             cwd,
+            projectKey,
             by: "main",
             batchId: context.plan.batchId,
             entity: "attempt",
@@ -354,6 +399,9 @@ export function createCliCoordinatorRuntime(
             payload: {
               pid: child.pid,
               processIdentity: readProcessIdentity(child.pid),
+              ...(scope
+                ? { processScope: scope.unit, processScopeBoot: scope.boot }
+                : {}),
             },
             idempotencyKey: `${context.plan.batchId}:process:${context.attemptId}`,
           });
@@ -483,13 +531,8 @@ export function createCliCoordinatorRuntime(
           kind: "reconciliation",
           reason: "cannot confirm cancellation without the process handle",
         };
-      return (await process.stop())
-        ? {
-            kind: "cancelled",
-            terminal: true,
-            reason: "provider process exit confirmed",
-          }
-        : { kind: "reconciliation", reason: "provider process did not exit" };
+      await process.cancel("provider cancelled by coordinator");
+      return process.result;
     },
   };
   return runtime;

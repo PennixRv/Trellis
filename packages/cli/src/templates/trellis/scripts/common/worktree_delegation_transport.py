@@ -13,7 +13,8 @@ def adapter(record: dict, operation: str, payload: dict):
         request["daemon_selector"]["home"] = record["daemon_identity"]["home"]
     if record.get("daemon_identity") and operation != "inspect":
         request["daemon_selector"]["server_id"] = record["daemon_identity"]["server_id"]
-        if operation in {"prepare-workspace", "prepare-agent", "execute", "followup", "reuse-agent"}:
+        if operation in {"prepare-workspace", "prepare-agent", "execute", "followup", "reuse-agent",
+                         "interrupt", "withdraw", "stop-background", "close-agent", "archive-agent"}:
             request["daemon_selector"]["pid"] = record["daemon_identity"]["pid"]
             request["daemon_selector"]["started_at"] = record["daemon_identity"]["started_at"]
     try:
@@ -30,7 +31,12 @@ def adapter(record: dict, operation: str, payload: dict):
     if not isinstance(value, dict) or value.get("version") != 1 or value.get("operation") != operation or value.get("attempt_id") != request["attempt_id"] or value.get("binding_revision") != request["binding_revision"]:
         fail("adapter response identity/shape unknown; preserve intent and reconcile")
     if result.returncode or value.get("ok") is not True or not isinstance(value.get("observations"), dict):
-        fail(f"adapter {value.get('error', {}).get('category', 'outcome_unknown')}; inspect native resources before retry")
+        category = value.get("error", {}).get("category", "outcome_unknown")
+        if (operation == "prepare-workspace" and result.returncode == 1 and value.get("ok") is False
+                and category == "workspace_not_submitted"):
+            from .task_workflow import TaskWorkflowError
+            raise TaskWorkflowError("TASK_DELEGATE_WORKSPACE_NOT_SUBMITTED", "Paseo did not receive a workspace creation request")
+        fail(f"adapter {category}; inspect native resources before retry")
     observed = value["observations"]
     if record.get("daemon_identity") and observed.get("identity") != record["daemon_identity"] and (
             operation != "inspect" or observed.get("identity", {}).get("home") != record["daemon_identity"]["home"]):

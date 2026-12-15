@@ -65,8 +65,12 @@ and native labels before business input and acceptance.
 
 Cancellation with unconsumed or unknown inputs quarantines the old Agent.
 Withdraw only owned message IDs and respect already_dispatching/not_found.
-Close provider background work by exact item/token, close the native runtime,
-and verify closed/no turn/empty queue/empty background work before releasing
+Only explicit interruption may stop provider background work by exact item/token
+and close the native runtime. Reconciliation observes an already-closed Agent
+and never sends a stop or close request, even when the Agent appears idle.
+Before ordinary acceptance, recheck current task authority after native reads;
+retention may preserve contaminated but resolved inputs without accepting them.
+Verify closed/no turn/empty queue/empty background work before releasing
 the checkout claim. Unknown external writers need actual controller evidence.
 
 Normal closed, owner-accepted agents may be explicitly reused for a separately

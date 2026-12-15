@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.55",
+  "description": "Reconcile collaboration safely and share Teamwork capacity",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Paseo Collaboration:** Routine reconciliation observes closure and verifies current acceptance; stopping remains explicit. **Trellis Teamwork:** Return proven free capacity, keep unknown exits protected, and retry only a verified transient failure within the original batch. Bundled guidance uses consistent bilingual names.",
+  "migrations": [],
+  "notes": "Install matching CLI, Core and Paseo adapter from beta, then update project assets. Review customizations through native update before applying."
+}

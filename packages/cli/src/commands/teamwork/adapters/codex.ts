@@ -58,6 +58,8 @@ export interface CodexCtx {
   pendingDone: boolean;
   /** Prevent duplicate terminal errors when Codex reports one failure twice. */
   terminalErrorSeen: boolean;
+  upstreamRetried: boolean;
+  turnProducedItems: boolean;
   /** Last-known thread id (used to scope future requests). */
   threadId?: string;
   /** Monotonic outbound id allocator. */
@@ -71,6 +73,8 @@ export function createCodexCtx(): CodexCtx {
     finalMessageSeen: false,
     pendingDone: false,
     terminalErrorSeen: false,
+    upstreamRetried: false,
+    turnProducedItems: false,
     nextId: 1,
   };
 }
@@ -239,8 +243,10 @@ function handleNotification(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
 
   switch (method) {
     case "item/started":
+      ctx.turnProducedItems = true;
       return handleItemStarted(msg, ctx);
     case "item/completed":
+      ctx.turnProducedItems = true;
       return handleItemCompleted(msg, ctx);
     case "item/agentMessage/delta":
       return handleAgentMessageDelta(msg, ctx);
@@ -261,6 +267,7 @@ function handleNotification(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
             {
               kind: "error",
               payload: { message },
+              failure: classifyCodexFailure(turn?.error, ctx),
             },
           ],
         };
@@ -277,6 +284,7 @@ function handleNotification(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
       const params = msg.params ?? {};
       const message = errorMessage(params.error, "Codex app-server error");
       if (params.willRetry === true) {
+        ctx.upstreamRetried = true;
         return {
           events: [
             {
@@ -289,7 +297,15 @@ function handleNotification(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
       if (ctx.terminalErrorSeen) return { events: [] };
       ctx.terminalErrorSeen = true;
       ctx.pendingDone = false;
-      return { events: [{ kind: "error", payload: { message } }] };
+      return {
+        events: [
+          {
+            kind: "error",
+            payload: { message },
+            failure: classifyCodexFailure(params.error, ctx),
+          },
+        ],
+      };
     }
     case "turn/aborted":
       ctx.pendingDone = false;
@@ -601,6 +617,44 @@ function isObject(x: unknown): x is Record<string, unknown> {
   return typeof x === "object" && x !== null && !Array.isArray(x);
 }
 
+function classifyCodexFailure(
+  error: unknown,
+  ctx: CodexCtx,
+): NonNullable<AdapterEvent["failure"]> {
+  const info = isObject(error) ? error.codexErrorInfo : undefined;
+  if (
+    info === "cyberPolicy" ||
+    info === "bioPolicy" ||
+    info === "misalignmentPolicyViolation" ||
+    info === "inferenceHookDenied"
+  )
+    return { category: "policy" };
+  if (info === "unauthorized" || info === "sandboxError")
+    return { category: "permission" };
+  const failure = isObject(info) ? info.httpConnectionFailed : undefined;
+  const status = isObject(failure) ? failure.httpStatusCode : undefined;
+  const category =
+    status === 429 || info === "rateLimitExceeded"
+      ? "rate_limit"
+      : status === 503 || info === "serverOverloaded"
+        ? "unavailable"
+        : isObject(info) &&
+            ("httpConnectionFailed" in info ||
+              "responseStreamConnectionFailed" in info ||
+              "responseStreamDisconnected" in info ||
+              "responseTooManyFailedAttempts" in info)
+          ? "transport"
+          : "unknown";
+  // Only an explicit initial refusal to connect, before any provider retry or
+  // turn item, proves it is safe to send the same work again.
+  return {
+    category,
+    ...(status === 503 && !ctx.upstreamRetried && !ctx.turnProducedItems
+      ? { retryAfterMs: 1_000 }
+      : {}),
+  };
+}
+
 function errorMessage(error: unknown, fallback: string): string {
   if (typeof error === "string" && error.trim()) return error;
   if (
@@ -639,6 +693,8 @@ export function encodeCodexUserMessage(
   ctx.finalMessageSeen = false;
   ctx.pendingDone = false;
   ctx.terminalErrorSeen = false;
+  ctx.upstreamRetried = false;
+  ctx.turnProducedItems = false;
   return encodeCodexRequest(
     ctx,
     "turn/start",

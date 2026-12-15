@@ -105,10 +105,12 @@ proves provider termination by itself.
 
 A valid `blocked` report with evidence enters `AWAITING_REVIEW` after its
 attempt ends. The CLI continues the remaining FIFO work and preserves the
-report for the main agent's disposition. Missing reports may use the assignment's declared retry
-budget. A truncated report or report storage error is uncertain and requires
-reconciliation. Other incomplete or rejected reports may retry only within the
-declared attempt budget.
+report for the main agent's disposition. An absent report alone does not
+trigger a retry. The original coordinator may retry once after a verified
+transient provider failure, provided no report was written and the frozen
+retry allowance and deadline permit it. Content refusal, invalid reports and
+unverified exit do not trigger an automatic retry. First attempts take
+priority over retry admission to the shared budget.
 
 `run` and `spawn` operate interactive sessions and do not bypass batch
 reconciliation. A restart returns a durable terminal receipt or

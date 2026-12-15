@@ -47,6 +47,7 @@ export interface TeamworkPlan {
   phaseId: string;
   taskRouteRevision: string;
   inputRevision: string;
+  ownerGeneration?: number;
   planSummary: string;
   coordinationMode: CoordinationMode;
   coordinationDigest: string;
@@ -328,6 +329,14 @@ export function validateTeamworkPlan(
   );
   const inputRevision = boundedText(value.input_revision, "input_revision");
   const planSummary = boundedText(value.plan_summary, "plan_summary");
+  const ownerGeneration = value.owner_generation;
+  if (
+    ownerGeneration !== undefined &&
+    (typeof ownerGeneration !== "number" ||
+      !Number.isSafeInteger(ownerGeneration) ||
+      ownerGeneration < 0)
+  )
+    throw new Error("owner_generation must be a non-negative integer");
   const coordinationDigest = digest(
     value.coordination_digest,
     "coordination_digest",
@@ -734,6 +743,7 @@ export function validateTeamworkPlan(
     throw new Error("requested_capacity must be a positive integer");
   const plan: TeamworkPlan = {
     schemaVersion: 2,
+    ...(typeof ownerGeneration === "number" ? { ownerGeneration } : {}),
     taskId,
     batchId,
     sessionId,

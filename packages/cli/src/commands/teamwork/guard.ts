@@ -308,20 +308,23 @@ export function scanLiveWorkers(
 
   const out: LiveWorker[] = readBatchReservations(bucket).flatMap(
     (reservation) =>
-      Array.from({ length: reservation.capacity }, (_, slot) => ({
-        sessionId: reservation.sessionId,
-        workerId: `batch:${reservation.batchId}:${slot}`,
-        state: {
+      Array.from(
+        { length: reservation.remaining ?? reservation.capacity },
+        (_, slot) => ({
+          sessionId: reservation.sessionId,
           workerId: `batch:${reservation.batchId}:${slot}`,
-          lifecycle: "starting" as const,
-          terminal: false,
-          activity: "idle" as const,
-          pendingMessageCount: 0,
-          inboxPolicy: "explicitOnly" as const,
-          updatedAt: new Date(0).toISOString(),
-          lastSeq: 0,
-        },
-      })),
+          state: {
+            workerId: `batch:${reservation.batchId}:${slot}`,
+            lifecycle: "starting" as const,
+            terminal: false,
+            activity: "idle" as const,
+            pendingMessageCount: 0,
+            inboxPolicy: "explicitOnly" as const,
+            updatedAt: new Date(0).toISOString(),
+            lastSeq: 0,
+          },
+        }),
+      ),
   );
   for (const entry of entries) {
     if (entry.startsWith(".")) continue;

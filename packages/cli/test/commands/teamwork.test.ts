@@ -433,6 +433,12 @@ describe("Teamwork Session storage and forums", () => {
     });
     const tracker = new TurnTracker();
     tracker.begin(2);
+    await appendEvent("interrupt-turns", {
+      kind: "spawned", by: "main", as: "worker", provider: "claude",
+    });
+    await appendEvent("interrupt-turns", {
+      kind: "turn_started", by: "worker", worker: "worker", inputSeq: 2, turnId: "msg:2",
+    });
     fs.writeFileSync(
       workerFile("interrupt-turns", "worker", "inbox-cursor"),
       "2",
@@ -495,13 +501,13 @@ describe("Teamwork Session storage and forums", () => {
       {
         kind: "turn_started",
         worker: "worker",
-        inputSeq: 3,
-        turnId: "msg:3",
+        inputSeq: 5,
+        turnId: "msg:5",
       },
     ]);
     expect(events.some((event) => event.kind === "turn_finished")).toBe(false);
     expect(tracker.finish()?.inputSeq).toBe(2);
-    expect(tracker.finish()?.inputSeq).toBe(3);
+    expect(tracker.finish()?.inputSeq).toBe(5);
     expect(stdinWrite).toHaveBeenCalledWith(
       JSON.stringify({ interrupt: "stop" }),
     );
@@ -513,6 +519,12 @@ describe("Teamwork Session storage and forums", () => {
       await createTeamworkSession("confirmed-interrupt", { by: "main" });
       const tracker = new TurnTracker();
       tracker.begin(1);
+      await appendEvent("confirmed-interrupt", {
+        kind: "spawned", by: "main", as: "worker", provider: "codex",
+      });
+      await appendEvent("confirmed-interrupt", {
+        kind: "turn_started", by: "worker", worker: "worker", inputSeq: 1, turnId: "msg:1",
+      });
       let confirm!: (value: typeof outcome) => void;
       const interrupt = vi.fn(
         () =>
@@ -550,19 +562,21 @@ describe("Teamwork Session storage and forums", () => {
       ).toBe(false);
       expect(deliver).not.toHaveBeenCalled();
       confirm(outcome);
-      await vi.waitUntil(() => deliver.mock.calls.length === 1);
+      await vi.waitUntil(async () => (await readTeamworkEvents("confirmed-interrupt"))
+        .some(event => event.kind === "interrupted"));
+      if (outcome === "interrupted")
+        await vi.waitUntil(() => deliver.mock.calls.length === 1);
       abort.abort();
       await watcher;
       const events = await readTeamworkEvents("confirmed-interrupt");
-      expect(
-        events.find((event) => event.kind === "turn_finished"),
-      ).toMatchObject({
-        outcome: "aborted",
-      });
+      const finished = events.find((event) => event.kind === "turn_finished");
+      if (outcome === "interrupted") expect(finished).toMatchObject({ outcome: "aborted" });
+      else expect(finished).toBeUndefined();
       expect(
         events.find((event) => event.kind === "interrupted"),
       ).toMatchObject({ method: "provider", outcome });
-      expect(deliver).toHaveBeenCalledWith("redirect", undefined, false);
+      if (outcome === "interrupted") expect(deliver).toHaveBeenCalledWith("redirect", undefined, false);
+      else expect(deliver).not.toHaveBeenCalled();
     },
   );
 

@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import metadata from '../package.json' with { type: 'json' };
 
 export const MAX_BYTES = 256 * 1024;
-const operations = new Set(['capability', 'inspect', 'prepare-workspace', 'prepare-agent', 'execute', 'followup', 'observe', 'wait', 'interrupt', 'resource-preview', 'queue', 'withdraw', 'timeline', 'background', 'stop-background', 'archive-agent', 'close-agent', 'reuse-agent']);
+const operations = new Set(['capability', 'inspect', 'prepare-workspace', 'prepare-agent', 'execute', 'followup', 'observe', 'wait', 'interrupt', 'resource-preview', 'queue', 'writer-queue', 'withdraw', 'timeline', 'background', 'stop-background', 'archive-agent', 'close-agent', 'reuse-agent']);
 const admissionOperations = new Set(['capability', 'prepare-workspace', 'prepare-agent', 'execute', 'followup', 'reuse-agent']);
 export function refuse(category) { throw Object.assign(new Error(category), { category }); }
 export function verifyLifecyclePolicy(home, policy) {
@@ -46,13 +46,14 @@ export function validate(request) {
   }
   if (request.binding_revision != null && !/^[a-f0-9]{64}$/.test(request.binding_revision)) refuse('invalid_input');
   const fields = {
-    capability: ['cwd'], inspect: ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size'], 'resource-preview': ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size'],
+    capability: ['cwd'], inspect: ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size', 'workspace_setup'], 'resource-preview': ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size'],
     'prepare-workspace': ['target', 'branch', 'base_commit', 'title', 'target_mode'],
     'prepare-agent': ['workspace_id', 'cwd', 'agent_id', 'model', 'effort', 'role', 'context', 'prompt', 'codegraph', 'codegraph_command', 'labels'],
     execute: ['agent_id', 'cwd', 'prompt', 'client_message_id', 'workspace_id', 'labels'],
     followup: ['agent_id', 'cwd', 'prompt', 'client_message_id', 'workspace_id', 'labels'],
     observe: ['agent_id', 'cwd'], wait: ['agent_id', 'cwd', 'timeout_ms'], interrupt: ['agent_id', 'cwd'],
     queue: ['agent_id', 'cwd'], withdraw: ['agent_id', 'cwd', 'client_message_id'],
+    'writer-queue': ['agent_id', 'cwd', 'workspace_id'],
     timeline: ['agent_id', 'cwd', 'cursor', 'direction', 'limit'],
     background: ['agent_id', 'cwd'], 'stop-background': ['agent_id', 'cwd', 'item_id', 'stop_token'],
     'archive-agent': ['agent_id', 'cwd', 'workspace_id', 'labels'], 'close-agent': ['agent_id', 'cwd', 'require_idle'],
@@ -60,7 +61,7 @@ export function validate(request) {
   };
   keys(request.payload ?? {}, fields[request.operation]);
   for (const [key, value] of Object.entries(request.payload ?? {})) {
-    if (key === 'codegraph' || key === 'require_idle') { if (typeof value !== 'boolean') refuse('invalid_input'); }
+    if (key === 'codegraph' || key === 'require_idle' || key === 'workspace_setup') { if (typeof value !== 'boolean') refuse('invalid_input'); }
     else if (key === 'timeout_ms') { if (!Number.isInteger(value) || value < 1 || value > 3600000) refuse('invalid_input'); }
     else if (key === 'page_size') { if (!Number.isInteger(value) || value < 1 || value > 100) refuse('invalid_input'); }
     else if (key === 'limit') { if (!Number.isInteger(value) || value < 1 || value > 100) refuse('invalid_input'); }
@@ -121,6 +122,7 @@ export async function perform(request, api, client, identity, tools = {}) {
     observe: [[api.agents, 'ref']], wait: [[api.agents, 'ref']], interrupt: [[api.agents, 'ref'], [client, 'cancelAgent']],
     inspect: [[api.agents, p.agent_id ? 'ref' : 'list'], [api.config, 'get'], [api.projects, 'list']],
     queue: [[api.agents, 'ref'], [client, 'listAgentQueue']],
+    'writer-queue': [[api.agents, 'ref'], [client, 'listAgentQueue']],
     withdraw: [[api.agents, 'ref'], [client, 'withdrawAgentQueueItem']],
     timeline: [[api.agents, 'ref'], [client, 'fetchAgentTimeline']],
     background: [[api.agents, 'ref'], [client, 'listAgentBackgroundWork']],
@@ -137,7 +139,11 @@ export async function perform(request, api, client, identity, tools = {}) {
     const expectedCwd = text(p.cwd);
     if (!current || current.id !== p.agent_id) refuse('identity_mismatch');
     const attempt = op === 'reuse-agent' ? text(p.previous_attempt_id) : request.attempt_id;
-    if (current.labels?.['trellis.attempt'] !== attempt) refuse('identity_mismatch');
+    if (op === 'writer-queue') {
+      if (current.workspaceId !== text(p.workspace_id) || current.status !== 'closed' || current.activeTurn
+          || current.archivedAt || projectAgent(current, client.getLastServerInfoMessage?.()).backgroundWork?.length !== 0)
+        refuse('identity_mismatch');
+    } else if (current.labels?.['trellis.attempt'] !== attempt) refuse('identity_mismatch');
     if (['execute', 'followup'].includes(op) && (p.workspace_id !== undefined || p.labels !== undefined)) {
       if (current.workspaceId !== p.workspace_id || ['trellis.control', 'trellis.child', 'trellis.attempt']
         .some(key => !p.labels?.[key] || current.labels?.[key] !== p.labels[key])) refuse('identity_mismatch');
@@ -156,10 +162,16 @@ export async function perform(request, api, client, identity, tools = {}) {
       models: await api.providers.listModels('codex', { cwd }), modes: await api.providers.listModes('codex', { cwd }) };
   }
   if (op === 'prepare-workspace') {
-    const target = realpathSync(text(p.target));
-    const source = p.target_mode === 'directory' ? { kind: 'directory', path: target }
-      : { kind: 'worktree', cwd: target, action: 'branch-off', baseBranch: text(p.base_commit), branchName: text(p.branch) };
-    const ref = await api.workspaces.create({ source, title: text(p.title), background: true,
+    let source, title;
+    try {
+      const target = realpathSync(text(p.target));
+      source = p.target_mode === 'directory' ? { kind: 'directory', path: target }
+        : { kind: 'worktree', cwd: target, action: 'branch-off', baseBranch: text(p.base_commit), branchName: text(p.branch) };
+      title = text(p.title);
+    } catch {
+      refuse('workspace_not_submitted');
+    }
+    const ref = await api.workspaces.create({ source, title, background: true,
       idempotencyKey: createHash('sha256').update(JSON.stringify([request.attempt_id, request.binding_revision, source])).digest('hex') });
     await ref.refresh();
     return { identity, workspace: workspace(ref.current()) };
@@ -189,7 +201,7 @@ export async function perform(request, api, client, identity, tools = {}) {
     if (receipt?.messageId && receipt.messageId !== messageId) refuse('invalid_response');
     return { identity, send_returned: true, delivery_proven: false, agent_id: ref.id, message_id: messageId, receipt };
   }
-  if (['queue', 'withdraw', 'reuse-agent'].includes(op)) {
+  if (['queue', 'writer-queue', 'withdraw', 'reuse-agent'].includes(op)) {
     const ref = await agent();
     if (client.getLastServerInfoMessage()?.features?.agentMessageQueue !== true) refuse('unsupported');
     if (op === 'withdraw') {
@@ -206,6 +218,10 @@ export async function perform(request, api, client, identity, tools = {}) {
       return { id: item.id, seq: item.seq, state: item.state, held: item.held };
     });
     if (new Set(items.map(item => item.id)).size !== items.length) refuse('invalid_response');
+    if (op === 'writer-queue') {
+      await agent();
+      return { identity, held: queue.held, items };
+    }
     if (op === 'queue') return { identity, held: queue.held, items };
     const current = ref.current();
     if (current.status !== 'closed' || current.activeTurn || current.workspaceId !== p.workspace_id
@@ -282,9 +298,9 @@ export async function perform(request, api, client, identity, tools = {}) {
     return { identity, agent: projectAgent(ref.current()), writer_stop_proven: false };
   }
   if (op === 'close-agent') {
+    // An observation cannot make the ID-only native close conditional.
+    if (p.require_idle) refuse('unsupported');
     const ref = await agent();
-    const snapshot = ref.current();
-    if (p.require_idle && (snapshot?.status !== 'idle' || snapshot.activeTurn)) refuse('identity_mismatch');
     await tools.close(ref.id);
     await ref.refresh();
     return { identity, agent: projectAgent(ref.current()), writer_stop_proven: false };
@@ -334,10 +350,21 @@ export async function perform(request, api, client, identity, tools = {}) {
     await ref.refresh();
     workspaces.push(workspace(ref.current()));
   }
+  let workspace_setup;
+  if (p.workspace_setup) {
+    if (!p.workspace_id || workspaces[0]?.id !== p.workspace_id) refuse('identity_mismatch');
+    if (typeof client.fetchWorkspaceSetupStatus !== 'function') refuse('unsupported');
+    const result = await client.fetchWorkspaceSetupStatus(p.workspace_id);
+    if (result?.workspaceId !== p.workspace_id) refuse('identity_mismatch');
+    const status = result.snapshot?.status;
+    workspace_setup = ['running', 'completed', 'failed', 'blocked'].includes(status) ? status : null;
+    if (workspace_setup === 'completed' && result.snapshot.error !== null) workspace_setup = 'failed';
+  }
   const config = await api.config.get();
   // Only project lifecycle settings are projected. Provider env/keys never leave the client.
   const projects = await api.projects.list();
   const result = { identity, agents, workspaces, projects: projects.projects?.map(x => ({ id: x.projectId, path: x.projectRootPath })), lifecycle: { autoArchiveAfterMerge: config.config?.autoArchiveAfterMerge ?? null },
+    ...(p.workspace_setup ? { workspace_setup } : {}),
     ...(p.page_size ? { page_info: {next_cursor:cursor ?? null,complete:cursor == null} } : {}) };
   if (Buffer.byteLength(JSON.stringify(result)) > MAX_BYTES - 4096) refuse('response_limit');
   return result;

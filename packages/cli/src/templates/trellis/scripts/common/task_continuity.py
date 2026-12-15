@@ -458,6 +458,8 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
             if record and (record["task_id"] != task_id or record["task_path"] != task_path):
                 raise ContinuityError("TASK_TRANSFER_WITHHELD", "ownership record does not match the requested task")
             if operation == "status":
+                if getattr(args, "require_current_owner", False):
+                    assert_task_mutation_allowed(root, task_dir, data)
                 if record and package_bound and (record["package_id"] != args.package_id or record["package_digest"] != args.package_digest):
                     raise ContinuityError("TASK_TRANSFER_STALE_PACKAGE", "session package identity or digest changed")
                 result = record or {"status": "absent", "generation": 0, "task_id": task_id}
@@ -475,6 +477,11 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                 context_key, current_path = _direct_pointer(root, task_path)
                 if current_path is None:
                     raise ContinuityError("TASK_TRANSFER_WITHHELD", "source session has no current task")
+                from .task_move import _assert_teamwork_relocation_clear
+                try:
+                    _assert_teamwork_relocation_clear(root, [task_path])
+                except ValueError as error:
+                    raise ContinuityError("TASK_TRANSFER_WITHHELD", str(error)) from error
                 continuity_digest = _current_projection_digest(root, task_dir, data, task_id)
                 if args.expected_continuity_digest is not None:
                     if not PACKAGE_DIGEST_RE.fullmatch(args.expected_continuity_digest):
@@ -541,9 +548,11 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                         _assert_delegated_resources_closed(task_dir, data)
                     except TaskWorkflowError as error:
                         raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", str(error)) from error
-                    teammates_dir = task_dir / "teammates"
-                    if any(teammates_dir.rglob("queue.json")) or any(teammates_dir.rglob("claim.json")):
-                        raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "managed teamwork runtime artifacts remain; reconcile the original batch first")
+                    from .task_move import _assert_teamwork_relocation_clear
+                    try:
+                        _assert_teamwork_relocation_clear(root, [task_path])
+                    except ValueError as error:
+                        raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", str(error)) from error
                     record.setdefault("recovery_history", []).append({"generation": record["generation"], "status": record["status"], "target_session_id": record["target_session_id"], "requested_by": context_key, "reason": args.reason})
                     record.update({"status": "recovery_required", "generation": record["generation"] + 1, "target_continuity_digest": current_digest})
                     if not _write_owner(path, record):
@@ -661,6 +670,7 @@ def add_continuity_commands(subparsers) -> None:
     transfer.add_argument("--expected-continuity-digest", help="Expected live projection for sealed-source claim recovery")
     transfer.add_argument("--expected-generation", type=int)
     transfer.add_argument("--include-current", action="store_true", help="Include the live task projection and its digest in transfer status")
+    transfer.add_argument("--require-current-owner", action="store_true", help="With status, require the current session to own task mutations")
     transfer.add_argument("--explicit-user-request", action="store_true")
 
 

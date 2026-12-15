@@ -366,6 +366,9 @@ def reuse_source(root: Path, task_ref: str, record: dict) -> tuple[dict, Path]:
     if (binding.get("format_version") != 3 or previous.get("quarantined") or previous.get("reused_by")
             or previous.get("archive_receipt")
             or not previous.get("owner_acceptance")
+            or previous["owner_acceptance"].get("origin") == "owner_takeover"
+            or previous.get("independent_foreign_turns")
+            or any(item.get("foreign_input") for item in previous.get("inputs", []))
             or any(item.get("delivery") != "consumed" for item in previous.get("inputs", []))
             or previous.get("settings") != record["settings"]
             or binding.get("role_sha256") != record["binding"]["role_sha256"]

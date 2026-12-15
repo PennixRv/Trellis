@@ -66,6 +66,7 @@ it("guards the owner session until native settlement, preserving original contin
   expect(invoke("owner", "Edit")).toBe("deny");
   expect(invoke("other", "Bash")).toBeUndefined();
   expect(invoke("owner", "write_stdin")).toBeUndefined();
+  expect(invoke("owner", "request_user_input")).toBeUndefined();
   expect(
     invoke(
       "owner",

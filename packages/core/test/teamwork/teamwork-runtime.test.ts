@@ -6,6 +6,7 @@ import {
   interruptWorker,
   listWorkers,
   readTeamworkEvents,
+  readWorkerInbox,
   requestInterrupt,
   sendMessage,
   spawnWorker,
@@ -195,6 +196,22 @@ describe("sendMessage delivery modes", () => {
     expect(events.some((e) => e.kind === "undeliverable")).toBe(false);
   });
 
+  it("never delivers a strict message to a later same-named worker", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    await sendMessage({ sessionId: "c", by: "main", text: "strict", to: "w",
+      deliveryMode: "requireRunningWorker" });
+    await sendMessage({ sessionId: "c", by: "main", text: "pre-delivery", to: "w" });
+    await appendEvent("c", { kind: "spawned", by: "main", as: "w" });
+    await sendMessage({ sessionId: "c", by: "main", text: "first generation", to: "w",
+      deliveryMode: "requireRunningWorker" });
+    expect((await readWorkerInbox({ sessionId: "c", workerId: "w" })).map(row => row.event.text))
+      .toEqual(["pre-delivery", "first generation"]);
+    await appendEvent("c", { kind: "killed", by: "main", worker: "w" });
+    await appendEvent("c", { kind: "spawned", by: "main", as: "w" });
+    expect((await readWorkerInbox({ sessionId: "c", workerId: "w" })).map(row => row.event.text))
+      .toEqual(["pre-delivery"]);
+  });
+
   it("requireRunningWorker still accepts a worker after a completed turn", async () => {
     await createTeamworkSession({ sessionId: "c", by: "main" });
     await spawnWorker(
@@ -286,7 +303,7 @@ describe("spawnWorker / interrupt APIs", () => {
     expect(events.filter((e) => e.kind === "interrupted")).toHaveLength(0);
   });
 
-  it("interruptWorker orchestrates runtime interrupt and records outcome", async () => {
+  it("interruptWorker does not send a stop or record an interrupt for an idle worker", async () => {
     await createTeamworkSession({ sessionId: "c", by: "main" });
     await spawnWorker(
       { sessionId: "c", cwd: env.projectDir, by: "main", workerId: "w", systemPrompt: "x" },
@@ -296,16 +313,11 @@ describe("spawnWorker / interrupt APIs", () => {
       { sessionId: "c", by: "main", workerId: "w", reason: "user" },
       fakeRuntime,
     );
-    expect(result.interrupted).toBe(true);
+    expect(result.interrupted).toBe(false);
     expect(result.delivery).toBe("no-active-turn");
     const events = await readTeamworkEvents({ sessionId: "c" });
     expect(events.some((e) => e.kind === "interrupt_requested")).toBe(true);
-    const interrupted = events.find((e) => e.kind === "interrupted");
-    expect(interrupted).toMatchObject({
-      worker: "w",
-      method: "provider",
-      outcome: "interrupted",
-    });
+    expect(events.some((e) => e.kind === "interrupted")).toBe(false);
   });
 
   it("interruptWorker reports worker-unknown and skips the runtime", async () => {

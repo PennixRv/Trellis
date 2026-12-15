@@ -435,6 +435,7 @@ export async function runSupervisor(
     return;
   }
 
+  let workerSpawnSeq: number;
   try {
     fs.writeFileSync(
       workerFile(sessionId, workerName, "worker-pid", project),
@@ -450,7 +451,7 @@ export async function runSupervisor(
         { mode: 0o600 },
       );
 
-    await appendEvent(
+    const spawned = await appendEvent(
       sessionId,
       {
         kind: "spawned",
@@ -469,6 +470,7 @@ export async function runSupervisor(
       },
       project,
     );
+    workerSpawnSeq = spawned.seq;
   } catch (err) {
     stdoutDrain.discard();
     throw err;
@@ -527,6 +529,7 @@ export async function runSupervisor(
     child,
     signal: abort.signal,
     inboxPolicy: config.inboxPolicy ?? DEFAULT_INBOX_POLICY,
+    workerSpawnSeq,
     turnTracker,
     context: config.context,
   });

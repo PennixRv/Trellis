@@ -11,12 +11,12 @@
 
 | 机制英文名 | 机制中文名 | 执行者英文名 | 执行者中文名 |
 | --- | --- | --- | --- |
-| Trellis Teamwork | Trellis 团队协作 | Trellis teammate；复数 Trellis teammates | Trellis 团队成员 |
-| Paseo-based-parallelism | Paseo 并行协作 | Paseo delegated-agent；复数 Paseo delegated-agents | Paseo 委派 Agent |
+| "Trellis Teamwork" | 「Trellis 团队协作」 | "Trellis teammate"；复数 "Trellis teammates" | 「Trellis 团队成员」 |
+| "Paseo Collaboration" | 「Paseo 协作」 | "Paseo Collaborator"；复数 "Paseo Collaborators" | 「Paseo 协作者」 |
 
-首次出现或跨机制比较时使用全称，语境唯一时可简称“团队协作／团队成员”“并行协作／委派 Agent”。机制、执行者、session、工作树、节点、attempt 和工作包分别指其实际对象；provider 表示执行宿主，不替代机制名称。Paseo 并行协作允许只有一个执行者。命令、Skill 名称、路径、配置键和协议字段保留原生字面，例如 `trellis teamwork` 与 `trellis-worktree-delegation`。
+首次出现或跨机制比较时使用全称。「Paseo 协作」允许只有一个协作者。机制、角色、会话、工作树、尝试与工作包分别指其实际对象；应用宿主和代理提供方是不同角色。其他用词按需查阅 `trellis-meta` 下的 `references/local-architecture/terminology.md`。命令、Skill 名称、路径、配置键和协议字段保留原生字面，例如 `trellis teamwork` 与 `trellis-worktree-delegation`。
 
-Trellis 团队成员接收主 Agent 已明确的只读工作包；Paseo 委派 Agent 接收「任务实施与测试验证阶段」已授权的实施工作包，不接管主 Agent 的前期规划，也不主持「交付审查与现场收尾阶段」的最终接受。两类执行者不直接询问用户，不以用户提问工具作为必需能力；缺项、限制、范围外选择或阻塞通过各自原生报告返回主 Agent，由主 Agent 先补证、调整分工，确有用户取舍时再提问。
+「Trellis 团队成员」接收主 Agent 已明确的只读工作包；「Paseo 协作者」接收「任务实施与测试验证阶段」已授权的实施工作包，不接管主 Agent 的前期规划，也不主持「交付审查与现场收尾阶段」的最终接受。两类执行者不直接询问用户，不以用户提问工具作为必需能力；缺项、限制、范围外选择或阻塞通过各自原生报告返回主 Agent，由主 Agent 先补证、调整分工，确有用户取舍时再提问。
 
 ## Trellis 项目上下文
 
@@ -145,7 +145,7 @@ flowchart LR
 
 
 [workflow-state:in_progress]
-任务生命周期状态为 `in_progress`。读取下方当前阶段提示。任务实施与测试验证阶段按已接受合同和目标包适用规范推进，并运行与改动相称的验证。代码修改前或切换目标包时，可使用 `trellis-before-dev` 辅助定位规范；需要完整质量核验时，可使用 `trellis-check`。协作仅通过已授权的 trellis teamwork 或 paseo-based-parallelism；已有历史记录不授予派发权限。实施变更不得超出授权范围。
+任务生命周期状态为 `in_progress`。读取下方当前阶段提示。「任务实施与测试验证阶段」按已接受合同和目标仓规范推进，并运行与改动相称的验证。代码修改前或切换目标仓时，可使用 `trellis-before-dev` 辅助定位规范；需要完整质量核验时，可使用 `trellis-check`。按实际工作及授权选择「Trellis 团队协作」或「Paseo 协作」；已有历史记录不授予派发权限。实施变更不得超出授权范围。
 [/workflow-state:in_progress]
 
 

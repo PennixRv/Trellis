@@ -83,7 +83,7 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 
 预览的 evidence.acceptance_candidate 已给出这些准确字段；审查当前源码与候选后再保存为接受文件，不自行重算或把预览当作接受。
 
-`delegate-reconcile --disposition integrated` 先预览，再用 `--execute --reason ... --approval-ref ... --writer-evidence-ref <当前外部 writer 证据> --acceptance-ref <准确接受文件>` 核销。所有应完成输入都须消费并有对应候选；队列、原生运行和后台 writer 必须关闭。执行核销通过原生 `kill_agent` 关闭运行态，保留未归档的历史和 checkout，不 delete。实施阶段接受前必须完成资源核销，idle 不足。
+`delegate-reconcile --disposition integrated` 先预览，再用 `--execute --reason ... --approval-ref ... --writer-evidence-ref <当前外部 writer 证据> --acceptance-ref <准确接受文件>` 核销。所有应完成的输入均须确证已消费并有对应候选。普通核销只观察已关闭的 Agent，确认无活动回合、排队输入或后台写入；空闲不足以放行。确需主动停止时，先确认准确目标和可能中止的工作，再使用明确获准的 `delegate-interrupt`。停止不代表成果已接受，普通核销不会发出停止请求。
 
 已恢复的历史输入可以保留其真实 blocked，不能为了核销补写 ready 或 result。每个历史批次仍核准确身份和消费，最新准备必须 ready／missing=[]，当前业务输入必须交合格 result／remaining=[]；未恢复的当前阻断不能作为接受结果。
 

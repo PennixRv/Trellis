@@ -77,14 +77,18 @@ export function recordForegroundWait(
   );
 }
 
-export function clearForegroundWait(cwd: string, plan: TeamworkPlan): void {
+export function clearForegroundWait(
+  cwd: string,
+  plan: TeamworkPlan,
+  allowDamagedLocator = false,
+): void {
   const root = waitRoot(cwd);
   if (!fs.existsSync(root) || fs.lstatSync(root).isSymbolicLink()) return;
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory() || !/^[a-f0-9]{64}$/.test(entry.name)) continue;
     const directory = path.join(root, entry.name);
     for (const name of fs.readdirSync(directory)) {
-      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      if (name !== waitName(plan)) continue;
       const file = path.join(directory, name);
       const stat = fs.lstatSync(file);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) continue;
@@ -95,6 +99,7 @@ export function clearForegroundWait(cwd: string, plan: TeamworkPlan): void {
           unknown
         >;
       } catch {
+        if (allowDamagedLocator) fs.unlinkSync(file);
         continue;
       }
       if (

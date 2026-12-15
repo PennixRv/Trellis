@@ -1586,6 +1586,17 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     );
     expect(run("delegate-reconcile", childId).status).toBe(1);
     execFileSync("git", ["merge", "--ff-only", head], { cwd: root });
+    const idle = run("delegate-reconcile", childId);
+    expect(idle.status).toBe(1);
+    expect(idle.stderr).toContain("reconciliation does not stop it");
+    expect(fs.readFileSync(callsFile, "utf8")).not.toContain('"operation": "close-agent"');
+    const delivered = run("delegate-observe", childId);
+    expect(delivered.status, delivered.stderr).toBe(0);
+    expect(JSON.parse(delivered.stdout).record.inputs.every((input: { delivery: string }) =>
+      input.delivery === "consumed")).toBe(true);
+    const stopped = run("delegate-interrupt", childId);
+    expect(stopped.status, stopped.stderr).toBe(0);
+    expect(JSON.parse(stopped.stdout).native_closure.observation.agent.status).toBe("closed");
     const preview = run("delegate-reconcile", childId);
     expect(preview.status, preview.stderr).toBe(0);
     fs.writeFileSync(
@@ -1630,6 +1641,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(
       calls.filter((call) => call.operation === "prepare-agent"),
     ).toHaveLength(1);
+    expect(calls.filter((call) => call.operation === "close-agent")).toHaveLength(1);
     expect(calls.filter((call) => call.operation === "execute")).toHaveLength(
       2,
     );

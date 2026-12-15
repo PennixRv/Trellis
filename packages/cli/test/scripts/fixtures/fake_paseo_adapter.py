@@ -28,6 +28,8 @@ if op == "capability":
                     features={"queue": True, "queue_management": True, "background_work": True, "runtime_close": True})
 elif op in {"inspect", "resource-preview"}:
     observed.update(agents=[agent] if tree.exists() else [], workspaces=[workspace] if p.get("workspace_id") else [], lifecycle={"autoArchiveAfterMerge": False})
+    if p.get("workspace_setup"):
+        observed["workspace_setup"] = "completed"
     if p.get("page_size"):
         observed["page_info"] = {"next_cursor": None, "complete": True}
 elif op == "prepare-workspace":

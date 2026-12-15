@@ -88,7 +88,7 @@ async function previewSession(
     const info = fs.lstatSync(file);
     if (
       !info.isFile() ||
-      !/^(events\.jsonl|\.seq|[A-Za-z0-9._-]+\.(log|pid|worker-pid|worker-identity|inbox-cursor|session-id|thread-id|shutdown-reason|system-prompt\.md))$/.test(
+      !/^(events\.jsonl|\.seq|[A-Za-z0-9._-]+\.(log|pid|worker-pid|worker-identity|inbox-cursor|interrupt-cursor|session-id|thread-id|shutdown-reason|system-prompt\.md))$/.test(
         entry,
       )
     ) {

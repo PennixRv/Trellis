@@ -14,7 +14,11 @@ import {
   type CoordinationBatchState,
   type TeamworkEvent,
 } from "@pennixrv/trellis-core/teamwork";
-import { batchReservationPath } from "./batch-reservation.js";
+import {
+  batchOwnerState,
+  batchReservationPath,
+  readBatchReservations,
+} from "./batch-reservation.js";
 
 const assignmentStatus = {
   QUEUED: "queued",
@@ -54,6 +58,9 @@ interface Row {
   member: string | null;
   assignment: string | null;
   state: Status;
+  attempt?: string;
+  report?: "missing" | "invalid" | "awaiting_review" | "accepted" | "unknown";
+  failure?: string;
 }
 
 interface Activity {
@@ -63,6 +70,7 @@ interface Activity {
   coverage: "complete" | "partial";
   counts: Record<Exclude<Status, "settling">, number> & { settling?: number };
   rows: Row[];
+  history?: Row[];
   more: boolean;
 }
 
@@ -119,6 +127,7 @@ export function readTeamworkActivity(
     }
     const scope = bucket === GLOBAL_PROJECT_KEY ? "global" : "project";
     const directory = projectDir(bucket);
+    let reservations: ReturnType<typeof readBatchReservations> | undefined;
     try {
       const info = fs.lstatSync(directory, { throwIfNoEntry: false });
       if (info === undefined) continue;
@@ -172,24 +181,25 @@ export function readTeamworkActivity(
                 (first.cwd ? physical(first.cwd) !== root : bucket !== project)
               )
                 continue;
-              if (
-                name.length > 128 ||
-                before.size > maxChannelBytes ||
-                before.size - headerBytes > maxTotalBytes - bytes
-              )
+              if (name.length > 128)
                 throw new Error("Teamwork observation budget exceeded");
-              const content = Buffer.alloc(before.size);
-              head.copy(content, 0, 0, headerBytes);
-              const remaining = before.size - headerBytes;
+              const budget = maxTotalBytes - bytes;
+              const limit = Math.min(maxChannelBytes, budget);
+              const tail =
+                before.size > maxChannelBytes ||
+                before.size - headerBytes > budget;
+              if (tail && (version === 1 || limit <= 0))
+                throw new Error("Teamwork observation budget exceeded");
+              if (tail) coverage = "partial";
+              const start = tail ? before.size - limit : 0;
+              const content = Buffer.alloc(before.size - start);
+              if (!tail) head.copy(content, 0, 0, headerBytes);
+              const offset = tail ? 0 : headerBytes;
+              const remaining = content.length - offset;
               if (
                 remaining &&
-                fs.readSync(
-                  fd,
-                  content,
-                  headerBytes,
-                  remaining,
-                  headerBytes,
-                ) !== remaining
+                fs.readSync(fd, content, offset, remaining, start + offset) !==
+                  remaining
               )
                 throw new Error("Incomplete Teamwork observation");
               bytes += remaining;
@@ -204,13 +214,40 @@ export function readTeamworkActivity(
                 content.at(-1) !== 10
               )
                 throw new Error("Teamwork observation changed");
-              const lines = content.toString("utf8").trimEnd().split("\n");
-              const events = lines.map((line, i) => {
+              const lines = content
+                .subarray(tail ? content.indexOf(10) + 1 : 0)
+                .toString("utf8")
+                .trimEnd()
+                .split("\n");
+              let lastSeq: number | undefined = tail ? undefined : 0;
+              let events = lines.map((line) => {
                 const event = JSON.parse(line) as TeamworkEvent;
-                if (event?.seq !== i + 1 || typeof event.kind !== "string")
+                if (
+                  !Number.isSafeInteger(event?.seq) ||
+                  (lastSeq !== undefined && event.seq !== lastSeq + 1) ||
+                  typeof event.kind !== "string"
+                )
                   throw new Error("Invalid Teamwork event sequence");
+                lastSeq = event.seq;
                 return event;
               });
+              if (tail) {
+                // Partial history can establish a batch only from its own first event.
+                const starts = new Map<string, number>();
+                for (const event of events)
+                  if (
+                    event.kind === "coordination" &&
+                    event.entity === "batch" &&
+                    event.action === "state_transition" &&
+                    event.state === "PREPARED"
+                  )
+                    starts.set(event.batchId, event.seq);
+                events = events.filter(
+                  (event) =>
+                    event.kind === "coordination" &&
+                    (starts.get(event.batchId) ?? Infinity) <= event.seq,
+                );
+              }
               const coordination = reduceCoordinationState(events);
               if (
                 (version === 2
@@ -223,7 +260,7 @@ export function readTeamworkActivity(
                 scope,
                 project: bucket,
                 channel: name,
-                revision: events.length,
+                revision: lastSeq ?? 0,
                 generation: createHash("sha256")
                   .update(
                     `${bucket}/${name}/${first.ts}/${before.dev}/${before.ino}`,
@@ -242,15 +279,61 @@ export function readTeamworkActivity(
                     : batch.state,
                 ]),
               );
+              const dispositions = new Map<string, Record<string, unknown>>();
+              if (version === 2)
+                for (const event of events) {
+                  if (
+                    event.kind === "coordination" &&
+                    event.entity === "assignment" &&
+                    event.action === "state_transition" &&
+                    event.state === "FINAL_FAILED" &&
+                    event.assignmentId
+                  )
+                    dispositions.set(
+                      JSON.stringify([event.batchId, event.assignmentId]),
+                      event.payload ?? {},
+                    );
+                }
               for (const item of coordination.assignments) {
                 const { batchId, assignmentId, teammateId } = item;
                 const batchState = batches.get(batchId);
                 const state = assignmentStatus[item.state];
+                const detail = dispositions.get(
+                  JSON.stringify([batchId, assignmentId]),
+                );
+                const failure = detail?.failureCategory;
+                const report = detail?.reportState;
                 found.push({
                   ...base,
                   batch: batchId,
                   assignment: assignmentId,
                   member: teammateId ?? null,
+                  ...(version === 2 && item.attemptId
+                    ? { attempt: item.attemptId }
+                    : {}),
+                  ...(version === 2 && item.state === "ACCEPTED"
+                    ? { report: "accepted" as const }
+                    : {}),
+                  ...(version === 2 && item.state === "AWAITING_REVIEW"
+                    ? { report: "awaiting_review" as const }
+                    : {}),
+                  ...(report === "missing" ||
+                  report === "invalid" ||
+                  report === "unknown"
+                    ? { report }
+                    : {}),
+                  ...(typeof failure === "string" &&
+                  [
+                    "capacity",
+                    "transport",
+                    "rate_limit",
+                    "unavailable",
+                    "policy",
+                    "permission",
+                    "unknown",
+                  ].includes(failure)
+                    ? { failure }
+                    : {}),
                   state:
                     !isFinished(state) &&
                     (batchState === "RECONCILIATION_REQUIRED" ||
@@ -309,6 +392,28 @@ export function readTeamworkActivity(
                       member: null,
                       assignment: null,
                       state,
+                    });
+                  }
+                }
+                if (tail) {
+                  // An old live batch can start before the bounded tail, but its
+                  // reservation still proves unresolved activity for this channel.
+                  reservations ??= readBatchReservations(directory);
+                  for (const reservation of reservations) {
+                    if (
+                      reservation.sessionId !== name ||
+                      batches.has(reservation.batchId)
+                    )
+                      continue;
+                    found.push({
+                      ...base,
+                      batch: reservation.batchId,
+                      member: null,
+                      assignment: null,
+                      state:
+                        batchOwnerState(reservation) === "alive"
+                          ? "running"
+                          : "needs_reconciliation",
                     });
                   }
                 }
@@ -371,6 +476,13 @@ export function readTeamworkActivity(
     coverage,
     counts,
     rows: rows.slice(0, maxRows),
+    ...(version === 2
+      ? {
+          history: rows
+            .filter((row) => isFinished(row.state))
+            .slice(0, maxRows),
+        }
+      : {}),
     more: rows.length > maxRows,
   };
 }

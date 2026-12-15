@@ -67,7 +67,8 @@ def _project(root, child_dir, child, record, server_id):
     if status == "retired":
         stage = "integrated" if _closed_accepted_attempt(record) or record.get("reused_by") and record.get("owner_acceptance") else "retained"
         result = record.get("result_evidence")
-    elif record.get("quarantined") or record.get("cancel_requested") or record.get("safety_intent"):
+    elif (record.get("quarantined") or record.get("cancel_requested") or record.get("safety_intent")
+          or record.get("independent_foreign_turns")):
         stage = "blocked"
     elif attempt and latest:
         if latest.get("delivery") != "consumed":

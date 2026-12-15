@@ -17,6 +17,7 @@ import {
 } from "@pennixrv/trellis-core/teamwork";
 
 import {
+  attemptArtifactPath,
   type TeamworkPlan,
   TeammateReportReadError,
   readTeammateReport,
@@ -25,6 +26,7 @@ import {
   writeTeammateDisposition,
   validateTeamworkPlan,
 } from "./artifact.js";
+import type { AdapterEvent } from "./adapters/types.js";
 import {
   assertTeammateAdapterContract,
   assertTeammateHostCapability,
@@ -37,9 +39,14 @@ import {
 } from "./teammate-config.js";
 import type { resolveTeammateProfile } from "./profiles.js";
 import { type TeammateLaunchSpec } from "./teammate-launch.js";
-import { readProcessIdentity } from "./process-identity.js";
+import { processBirthGone, readProcessIdentity } from "./process-identity.js";
+import { providerScopeState } from "./process-scope.js";
 import { withLock } from "./store/lock.js";
-import { releaseTaskRelocation } from "./task-relocation.js";
+import {
+  releaseTaskRelocation,
+  teamworkOwnerGeneration,
+  teamworkTaskProject,
+} from "./task-relocation.js";
 import { isCleanupEligibleState } from "./cleanup-policy.js";
 
 export type AttemptWaitResult =
@@ -50,6 +57,7 @@ export type AttemptWaitResult =
       reason: string;
       terminal: true;
       providerSessionId?: string;
+      failure?: NonNullable<AdapterEvent["failure"]>;
     }
   | {
       kind: "cancelled";
@@ -81,6 +89,8 @@ export interface TeammateGuard {
     planHash: string;
     capacity: number;
   }): Promise<void>;
+  shrink?(remaining: number): Promise<void>;
+  resize?(remaining: number): Promise<boolean>;
 }
 
 export interface CoordinatorRuntime {
@@ -102,6 +112,7 @@ export interface TeamworkCoordinatorInput {
   host: TeammateHostCapabilities;
   runtime: CoordinatorRuntime;
   guard: TeammateGuard;
+  signal?: AbortSignal;
   config?: TeammateRuntimeConfig;
 }
 
@@ -130,7 +141,11 @@ export interface TeamworkReceipt {
 export function assertTeamworkPlanCurrent(
   plan: Pick<
     TeamworkPlan,
-    "taskId" | "phaseId" | "taskRouteRevision" | "inputRevision"
+    | "taskId"
+    | "phaseId"
+    | "taskRouteRevision"
+    | "inputRevision"
+    | "ownerGeneration"
   >,
   taskRoot: string,
 ): void {
@@ -153,6 +168,13 @@ export function assertTeamworkPlanCurrent(
     throw new Error("Teamwork plan task_id does not match task.json");
   }
   const meta = record.meta as Record<string, unknown>;
+  if (
+    teamworkOwnerGeneration(taskRoot, plan.taskId) !==
+    (plan.ownerGeneration ?? 0)
+  )
+    throw new Error(
+      "Teamwork plan belongs to another native task owner generation",
+    );
   const workflow = parseTaskWorkflowState(meta.task_workflow);
   if (!isTaskPhaseId(plan.phaseId)) {
     throw new Error("Teamwork plan phase_id is not a declared task phase");
@@ -177,7 +199,10 @@ function terminalReceiptFromProjection(
   const mismatch = (reason: string): never => {
     throw new Error(`batch '${plan.batchId}' ${reason}`);
   };
-  if (projection.issues.length > 0)
+  if (
+    projection.invalidHistory.length > 0 ||
+    projection.unresolvedBatchIds.includes(plan.batchId)
+  )
     mismatch("has coordination projection issues");
   const batch = projection.batches.find(
     (entry) => entry.batchId === plan.batchId,
@@ -497,6 +522,39 @@ async function recoverExistingBatch(input: {
     existing.state === "ALL_ACCEPTED" ||
     existing.state === "SETTLED_WITH_FAILURE"
   ) {
+    if (existing.state === "AWAITING_REVIEW") {
+      const members = projection.assignments.filter(
+        (item) => item.batchId === input.plan.batchId,
+      );
+      if (
+        !members.some((item) => item.state === "AWAITING_REVIEW") &&
+        members.some(
+          (item) => item.state === "ACCEPTED" || item.state === "FINAL_FAILED",
+        )
+      ) {
+        const next = members.every((item) => item.state === "ACCEPTED")
+          ? "ALL_ACCEPTED"
+          : "SETTLED_WITH_FAILURE";
+        // Validate terminal facts before replaying the batch-only suffix.
+        terminalReceiptFromProjection(input.plan, {
+          ...projection,
+          batches: projection.batches.map((item) =>
+            item === existing ? { ...item, state: next } : item,
+          ),
+        });
+        await appendTransition({
+          sessionId: input.plan.sessionId,
+          projectKey,
+          by: input.by,
+          batchId: input.plan.batchId,
+          entity: "batch",
+          id: input.plan.batchId,
+          state: next,
+          states: new Map([[input.plan.batchId, existing.state]]),
+        });
+        return recoverExistingBatch(input);
+      }
+    }
     let receipt: TeamworkReceipt;
     try {
       receipt = terminalReceiptFromProjection(input.plan, projection);
@@ -698,7 +756,8 @@ export async function runTeamworkCoordinator(
     allowExpired: true,
   });
   assertTeamworkPlanCurrent(plan, input.taskRoot);
-  const cwd = input.cwd ?? input.taskRoot;
+  const cwd =
+    teamworkTaskProject(input.taskRoot) ?? input.cwd ?? input.taskRoot;
   const { project: projectKey } = await resolveTeamworkBatchSession({
     sessionId: plan.sessionId,
     batchId: plan.batchId,
@@ -883,7 +942,23 @@ export async function runTeamworkCoordinator(
   const waits = new Map<number, Promise<SlotEvent>>();
   const final = new Map<string, "AWAITING_REVIEW" | "FINAL_FAILED">();
   const retryCounts: Record<string, number> = {};
+  const retryAt = new Map<string, number>();
   let admissionClosed = false;
+  let reservedCapacity = capacity;
+  let retryBudgetCheckAt = 0;
+
+  async function releaseIdleCapacity(): Promise<void> {
+    const demand =
+      active.size + pending.length - (input.guard.resize ? retryAt.size : 0);
+    const required = Math.min(reservedCapacity, demand);
+    if (required >= reservedCapacity) return;
+    if (input.guard.resize) {
+      if (await input.guard.resize(required)) reservedCapacity = required;
+    } else if (input.guard.shrink) {
+      await input.guard.shrink(required);
+      reservedCapacity = required;
+    }
+  }
 
   async function reconcile(reason: string): Promise<TeamworkReceipt> {
     for (const work of active.values()) work.launch?.abort();
@@ -937,6 +1012,7 @@ export async function runTeamworkCoordinator(
     while (pending.length > 0) {
       const assignment = pending.shift();
       if (!assignment) continue;
+      retryAt.delete(assignment.assignmentId);
       await appendTransition({
         sessionId: plan.sessionId,
         projectKey,
@@ -1275,25 +1351,27 @@ export async function runTeamworkCoordinator(
     }
     const cancel = input.runtime.cancel;
     for (const work of active.values()) work.launch?.abort();
-    const outcomes = await Promise.all(
-      [...active.values()].map(async (current) => {
-        if (terminal?.current === current)
-          return { current, result: terminal.result };
-        if (!cancel)
-          return {
-            current,
-            error: new Error(`host cannot cancel active attempt: ${reason}`),
-          };
-        try {
-          return { current, result: await cancel(current.context) };
-        } catch (error) {
-          return { current, error };
-        }
-      }),
+    const outcomes = new Map(
+      [...active.values()].map((current) => [
+        current.slot,
+        Promise.resolve().then(async () => {
+          try {
+            if (terminal?.current === current)
+              return { current, result: terminal.result };
+            if (!cancel)
+              throw new Error(`host cannot cancel active attempt: ${reason}`);
+            return { current, result: await cancel(current.context) };
+          } catch (error) {
+            return { current, error };
+          }
+        }),
+      ]),
     );
     let cancellationFailure: string | undefined;
-    for (const outcome of outcomes) {
+    while (outcomes.size) {
+      const outcome = await Promise.race(outcomes.values());
       const { current } = outcome;
+      outcomes.delete(current.slot);
       if ("error" in outcome) {
         cancellationFailure ??=
           outcome.error instanceof Error
@@ -1330,13 +1408,8 @@ export async function runTeamworkCoordinator(
         }
         await resumeFromWait(current);
         if (result.kind === "report") {
-          await complete(current, false);
-        } else
-          await fail(
-            current,
-            result.reason ?? "cancelled by coordinator",
-            false,
-          );
+          await complete(current);
+        } else await fail(current, result.reason ?? "cancelled by coordinator");
       } catch (error) {
         cancellationFailure ??=
           error instanceof Error ? error.message : String(error);
@@ -1344,6 +1417,7 @@ export async function runTeamworkCoordinator(
       }
       active.delete(current.slot);
       waits.delete(current.slot);
+      await releaseIdleCapacity();
     }
     if (cancellationFailure) return reconcile(cancellationFailure);
     return settle();
@@ -1352,7 +1426,8 @@ export async function runTeamworkCoordinator(
   async function fail(
     activeWork: ActiveAssignment,
     reason: string,
-    allowRetry = true,
+    failure?: NonNullable<AdapterEvent["failure"]>,
+    report?: "missing" | "invalid" | "unknown",
   ): Promise<void> {
     const { assignment, context, retryCount } = activeWork;
     await appendTransition({
@@ -1389,10 +1464,29 @@ export async function runTeamworkCoordinator(
         : {}),
       terminal: true,
     });
-    if (allowRetry && !admissionClosed && retryCount < assignment.maxRetries) {
+    const delay = failure?.retryAfterMs;
+    const retryTime = Date.now() + Math.max(delay ?? 0, 1_000);
+    const reportPath = attemptArtifactPath(
+      input.taskRoot,
+      assignment.briefPath,
+      context.attemptId,
+      "report.json",
+    );
+    const reportState =
+      report ?? (fs.existsSync(reportPath) ? "unknown" : "missing");
+    if (
+      delay !== undefined &&
+      Number.isFinite(delay) &&
+      delay >= 0 &&
+      !admissionClosed &&
+      retryTime < Date.parse(plan.deadline) &&
+      retryCount < Math.min(1, assignment.maxRetries) &&
+      reportState === "missing"
+    ) {
       await release(activeWork);
       retryCounts[assignment.assignmentId] = retryCount + 1;
-      pending.unshift(assignment);
+      retryAt.set(assignment.assignmentId, retryTime);
+      pending.push(assignment);
       return;
     }
     writeTeammateDisposition({
@@ -1422,7 +1516,11 @@ export async function runTeamworkCoordinator(
       attemptId: context.attemptId,
       teammateId: context.teammateId,
       retryCount,
-      payload: { reason },
+      payload: {
+        reason,
+        reportState,
+        ...(failure ? { failureCategory: failure.category } : {}),
+      },
     });
     await appendTransition({
       sessionId: plan.sessionId,
@@ -1434,8 +1532,13 @@ export async function runTeamworkCoordinator(
       state: "FINAL_FAILED",
       states: assignmentStates,
       assignmentId: assignment.assignmentId,
+      attemptId: context.attemptId,
       retryCount,
-      payload: { reason },
+      payload: {
+        reason,
+        reportState,
+        ...(failure ? { failureCategory: failure.category } : {}),
+      },
     });
     await release(activeWork);
     final.set(assignment.assignmentId, "FINAL_FAILED");
@@ -1449,7 +1552,6 @@ export async function runTeamworkCoordinator(
       await fail(
         activeWork,
         `task phase changed before report acceptance: ${error instanceof Error ? error.message : String(error)}`,
-        false,
       );
       return;
     }
@@ -1471,10 +1573,7 @@ export async function runTeamworkCoordinator(
     final.set(assignment.assignmentId, "AWAITING_REVIEW");
   }
 
-  async function complete(
-    activeWork: ActiveAssignment,
-    allowRetry = true,
-  ): Promise<void> {
+  async function complete(activeWork: ActiveAssignment): Promise<void> {
     const { assignment, context, retryCount } = activeWork;
     await recordCoordinationEvent({
       sessionId: plan.sessionId,
@@ -1514,9 +1613,10 @@ export async function runTeamworkCoordinator(
       await fail(
         activeWork,
         error instanceof Error ? error.message : String(error),
+        undefined,
         error instanceof TeammateReportReadError && error.kind === "missing"
-          ? allowRetry
-          : false,
+          ? "missing"
+          : "invalid",
       );
       return;
     }
@@ -1524,7 +1624,8 @@ export async function runTeamworkCoordinator(
       await fail(
         activeWork,
         "report schema_version must match the frozen result contract (2)",
-        allowRetry,
+        undefined,
+        "invalid",
       );
       return;
     }
@@ -1534,7 +1635,6 @@ export async function runTeamworkCoordinator(
       await fail(
         activeWork,
         `task phase changed before report acceptance: ${error instanceof Error ? error.message : String(error)}`,
-        false,
       );
       return;
     }
@@ -1670,8 +1770,9 @@ export async function runTeamworkCoordinator(
   }
 
   async function fill(): Promise<void> {
-    if (admissionClosed) return;
+    if (admissionClosed || input.signal?.aborted) return;
     while (active.size < capacity && pending.length > 0) {
+      if (input.signal?.aborted) return;
       if (Date.parse(plan.deadline) <= Date.now()) {
         await failPending("batch deadline elapsed before dispatch");
         return;
@@ -1684,14 +1785,29 @@ export async function runTeamworkCoordinator(
         );
         return;
       }
-      const assignment = pending[0];
-      if (!assignment) return;
+      const index = pending.findIndex(
+        (entry) => (retryAt.get(entry.assignmentId) ?? 0) <= Date.now(),
+      );
+      if (index === -1) return;
+      const assignment = pending[index];
       const retryCount = retryCounts[assignment.assignmentId] ?? 0;
+      if (active.size >= reservedCapacity) {
+        if (!retryAt.has(assignment.assignmentId) || !input.guard.resize)
+          return;
+        if (Date.now() < retryBudgetCheckAt) return;
+        if (!(await input.guard.resize(reservedCapacity + 1))) {
+          retryBudgetCheckAt = Date.now() + 1_000;
+          return;
+        }
+        reservedCapacity += 1;
+        retryBudgetCheckAt = 0;
+      }
       let slot = 0;
       while (active.has(slot)) slot += 1;
       try {
         await dispatch(slot, assignment, retryCount);
-        pending.shift();
+        pending.splice(index, 1);
+        retryAt.delete(assignment.assignmentId);
       } catch (error) {
         if (
           !assignmentStates.has(assignment.assignmentId) ||
@@ -1702,7 +1818,8 @@ export async function runTeamworkCoordinator(
             await failPending(reason);
             return;
           }
-          pending.shift();
+          pending.splice(index, 1);
+          retryAt.delete(assignment.assignmentId);
           await appendTransition({
             sessionId: plan.sessionId,
             projectKey,
@@ -1717,6 +1834,7 @@ export async function runTeamworkCoordinator(
             payload: { reason, dispatched: false },
           });
           final.set(assignment.assignmentId, "FINAL_FAILED");
+          await releaseIdleCapacity();
           continue;
         }
         throw error;
@@ -1729,28 +1847,48 @@ export async function runTeamworkCoordinator(
   } catch (error) {
     return reconcile(error instanceof Error ? error.message : String(error));
   }
-  while (active.size > 0) {
-    let next: SlotEvent | { deadlineExpired: true };
+  while (active.size > 0 || (!admissionClosed && pending.length > 0)) {
+    if (input.signal?.aborted)
+      return cancelAndDrain("batch coordinator interrupted");
+    let next: SlotEvent | { wake: true };
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let wakeOnAbort: (() => void) | undefined;
     try {
-      const remaining = Math.max(0, Date.parse(plan.deadline) - Date.now());
+      const retry =
+        active.size < (input.guard.resize ? capacity : reservedCapacity) &&
+        retryAt.size > 0
+          ? Math.max(retryBudgetCheckAt, Math.min(...retryAt.values()))
+          : Infinity;
+      const remaining = Math.max(
+        0,
+        Math.min(Date.parse(plan.deadline), retry) - Date.now(),
+      );
       next = await Promise.race([
         ...waits.values(),
-        new Promise<{ deadlineExpired: true }>((resolve) => {
-          timer = setTimeout(
-            () => resolve({ deadlineExpired: true }),
-            Math.min(remaining, 2_147_483_647),
-          );
+        new Promise<{ wake: true }>((resolve) => {
+          wakeOnAbort = (): void => resolve({ wake: true });
+          input.signal?.addEventListener("abort", wakeOnAbort, { once: true });
+          timer = setTimeout(wakeOnAbort, Math.min(remaining, 2_147_483_647));
         }),
       ]);
     } catch (error) {
       return reconcile(error instanceof Error ? error.message : String(error));
     } finally {
       if (timer) clearTimeout(timer);
+      if (wakeOnAbort) input.signal?.removeEventListener("abort", wakeOnAbort);
     }
-    if ("deadlineExpired" in next) {
+    if (input.signal?.aborted)
+      return cancelAndDrain("batch coordinator interrupted");
+    if ("wake" in next) {
       if (Date.now() >= Date.parse(plan.deadline))
         return cancelAndDrain("batch deadline elapsed");
+      try {
+        await fill();
+      } catch (error) {
+        return reconcile(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
       continue;
     }
     const current = active.get(next.slot);
@@ -1923,7 +2061,7 @@ export async function runTeamworkCoordinator(
       }
     } else {
       try {
-        await fail(current, next.result.reason);
+        await fail(current, next.result.reason, next.result.failure);
       } catch (error) {
         return reconcile(
           error instanceof Error ? error.message : String(error),
@@ -1934,6 +2072,7 @@ export async function runTeamworkCoordinator(
       active.delete(next.slot);
       waits.delete(next.slot);
       try {
+        await releaseIdleCapacity();
         await fill();
       } catch (error) {
         return reconcile(
@@ -2041,19 +2180,37 @@ export async function reconcileTeamworkBatch(input: {
       batch.state,
     )
   ) {
-    const receipt = terminalReceiptFromProjection(plan, projection);
     if (input.execute) {
       const recovered = await recoverExistingBatch({
         plan,
         cwd,
         by: "main",
-        capacity: receipt.capacity,
+        capacity: batch.effectiveCapacity ?? 1,
       });
       if (!recovered)
         throw new Error("Settled batch disappeared during reconciliation");
       return recovered;
     }
-    return receipt;
+    const members = projection.assignments.filter(
+      (item) => item.batchId === plan.batchId,
+    );
+    if (
+      batch.state === "AWAITING_REVIEW" &&
+      members.length &&
+      !members.some((item) => item.state === "AWAITING_REVIEW")
+    ) {
+      const state = members.every((item) => item.state === "ACCEPTED")
+        ? "ALL_ACCEPTED"
+        : "SETTLED_WITH_FAILURE";
+      terminalReceiptFromProjection(plan, {
+        ...projection,
+        batches: projection.batches.map((item) =>
+          item === batch ? { ...item, state } : item,
+        ),
+      });
+      return { status: "ready", blockers: [] };
+    }
+    return terminalReceiptFromProjection(plan, projection);
   }
   const needsRecovery =
     batch.state !== "RECONCILIATION_REQUIRED" &&
@@ -2065,9 +2222,7 @@ export async function reconcileTeamworkBatch(input: {
   const attempts = projection.attempts.filter(
     (entry) => entry.batchId === plan.batchId,
   );
-  const blockers = projection.issues.filter(
-    (issue) => !issue.includes(": reconciliation required"),
-  );
+  const blockers = [...projection.invalidHistory];
   for (const attempt of attempts) {
     if (attempt.terminal) continue;
     const facts = events.filter(
@@ -2084,6 +2239,18 @@ export async function reconcileTeamworkBatch(input: {
       )
     )
       continue;
+    if (
+      attempt.state === "ASSIGNED" &&
+      !events.some(
+        (event) =>
+          event.kind === "coordination" &&
+          event.batchId === plan.batchId &&
+          event.attemptId === attempt.attemptId &&
+          (event.action === "command_issued" ||
+            event.action === "process_started"),
+      )
+    )
+      continue;
     const started = facts
       .filter(
         (event) =>
@@ -2096,9 +2263,27 @@ export async function reconcileTeamworkBatch(input: {
       started?.kind === "coordination"
         ? started.payload?.processIdentity
         : undefined;
+    const scope =
+      started?.kind === "coordination"
+        ? started.payload?.processScope
+        : undefined;
+    const boot =
+      started?.kind === "coordination"
+        ? started.payload?.processScopeBoot
+        : undefined;
     let exited = false;
     let identityUnknown = true;
-    if (
+    if (typeof scope === "string" && typeof boot === "string") {
+      const state = await providerScopeState(scope, boot);
+      // A still-running systemd-run child may not have registered the scope yet.
+      const launcherGone =
+        typeof pid === "number" &&
+        typeof birth === "string" &&
+        birth.startsWith(`${pid}:`) &&
+        processBirthGone(pid, birth);
+      exited = state === "exited" && launcherGone;
+      identityUnknown = state === "unknown";
+    } else if (
       typeof pid === "number" &&
       Number.isSafeInteger(pid) &&
       pid > 0 &&
@@ -2106,18 +2291,7 @@ export async function reconcileTeamworkBatch(input: {
       birth.startsWith(`${pid}:`)
     ) {
       const current = readProcessIdentity(pid);
-      if (current) {
-        exited = current !== birth;
-        identityUnknown = false;
-      } else {
-        try {
-          process.kill(pid, 0);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          exited = code === "ESRCH";
-          identityUnknown = code !== "ESRCH";
-        }
-      }
+      if (current === birth) identityUnknown = false;
     }
     if (
       !exited &&
@@ -2410,7 +2584,8 @@ export async function reviewTeamworkReport(input: {
   reason: string;
   by?: string;
 }): Promise<TeamworkReceipt> {
-  const { plan, taskRoot, cwd } = input;
+  const { plan, taskRoot } = input;
+  const cwd = teamworkTaskProject(taskRoot) ?? input.cwd;
   const { project: projectKey } = await resolveTeamworkBatchSession({
     sessionId: plan.sessionId,
     batchId: plan.batchId,
@@ -2427,6 +2602,13 @@ export async function reviewTeamworkReport(input: {
   return withLock(
     path.join(taskRoot, "teammates", `${plan.batchId}.review.lock`),
     async () => {
+      if (
+        teamworkOwnerGeneration(taskRoot, plan.taskId) !==
+        (plan.ownerGeneration ?? 0)
+      )
+        throw new Error(
+          "Teamwork review belongs to another native task owner generation",
+        );
       if (input.decision === "accepted") {
         assertTeamworkPlanCurrent(plan, taskRoot);
         if (Date.parse(plan.deadline) <= Date.now())
@@ -2512,6 +2694,11 @@ export async function reviewTeamworkReport(input: {
       if (work.state !== "AWAITING_REVIEW" && work.state !== state)
         throw new Error("Report already has a different final disposition");
       const by = input.by ?? "main";
+      if (
+        teamworkOwnerGeneration(taskRoot, plan.taskId) !==
+        (plan.ownerGeneration ?? 0)
+      )
+        throw new Error("Native task ownership changed during Teamwork review");
       writeTeammateDisposition({
         taskRoot,
         briefPath: assignment.briefPath,

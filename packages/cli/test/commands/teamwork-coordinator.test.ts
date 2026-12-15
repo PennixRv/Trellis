@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { readProcessIdentity } from "../../src/commands/teamwork/process-identity.js";
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -412,6 +413,7 @@ describe("TeamworkSession teammate coordinator", () => {
       planHash: plan.planHash,
       capacity: 1,
       ownerPid: process.pid,
+      ownerIdentity: readProcessIdentity(process.pid),
     });
     const localBin = path.join(env.tmpDir, "bin");
     fs.mkdirSync(localBin);
@@ -597,6 +599,7 @@ describe("TeamworkSession teammate coordinator", () => {
           planHash: plan.planHash,
           capacity: 1,
           ownerPid: process.pid,
+          ownerIdentity: readProcessIdentity(process.pid),
         });
         const reservation = batchReservationPath(
           bucket,
@@ -1071,6 +1074,7 @@ describe("TeamworkSession teammate coordinator", () => {
     const record = {
       schemaVersion: 1 as const, sessionId: plan.sessionId, batchId: plan.batchId,
       planHash: plan.planHash, capacity: 1, ownerPid: process.pid,
+      ownerIdentity: readProcessIdentity(process.pid),
     };
     writeBatchReservation(bucket, record);
     holdTaskRelocation(env.taskRoot, plan);
@@ -1559,12 +1563,16 @@ describe("TeamworkSession teammate coordinator", () => {
   it("retries a failed attempt once in the same logical slot with a new identity", async () => {
     const plan = createPlan(env.taskRoot, ["work-a"], 1);
     const dispatched: TeammateDispatchContext[] = [];
+    const resized: number[] = [];
     const receipt = await runTeamworkCoordinator({
       plan,
       taskRoot: env.taskRoot,
       cwd: env.projectDir,
       host,
-      guard,
+      guard: { ...guard, async resize(remaining) {
+        resized.push(remaining);
+        return remaining === 0 || resized.filter(value => value === 1).length > 1;
+      } },
       config,
       runtime: {
         async dispatch(context) {
@@ -1577,6 +1585,7 @@ describe("TeamworkSession teammate coordinator", () => {
                 kind: "failed",
                 terminal: true,
                 reason: "provider exited before report",
+                failure: { category: "unavailable", retryAfterMs: 0 },
               }
             : { kind: "report", terminal: true };
         },
@@ -1593,6 +1602,7 @@ describe("TeamworkSession teammate coordinator", () => {
       "work-a.attempt.1",
     ]);
     expect(dispatched[0].slot).toBe(dispatched[1].slot);
+    expect(resized).toEqual([0, 1, 1, 0]);
     const result = await buildBatchResult(
       validateTeamworkPlan(plan, env.taskRoot),
       receipt,
@@ -1627,7 +1637,8 @@ describe("TeamworkSession teammate coordinator", () => {
         },
         async wait(context) {
           return context.retryCount === 0
-            ? { kind: "failed", terminal: true, reason: "retry fixture" }
+            ? { kind: "failed", terminal: true, reason: "retry fixture",
+                failure: { category: "unavailable", retryAfterMs: 0 } }
             : { kind: "report", terminal: true };
         },
         async continue() {
@@ -1644,6 +1655,30 @@ describe("TeamworkSession teammate coordinator", () => {
     }
     expect(dispatched[0].attemptId).not.toBe(dispatched[1].attemptId);
     expect(dispatched[0].teammateId).not.toBe(dispatched[1].teammateId);
+  });
+
+  it("does not start a retry after a user stop during backoff with no active provider", async () => {
+    const plan = createPlan(env.taskRoot, ["work-a"], 1);
+    const stop = new AbortController();
+    const dispatch = vi.fn(async () => undefined);
+    const receipt = await runTeamworkCoordinator({
+      plan, taskRoot: env.taskRoot, cwd: env.projectDir, host, config, signal: stop.signal,
+      guard: { ...guard, async resize(remaining) {
+        expect(remaining).toBe(0);
+        stop.abort();
+        return true;
+      } },
+      runtime: {
+        dispatch,
+        async wait() {
+          return { kind: "failed", terminal: true, reason: "temporary upstream outage",
+            failure: { category: "unavailable", retryAfterMs: 1_000 } };
+        },
+        async continue() { throw new Error("no continuation expected"); },
+      },
+    });
+    expect(receipt.status).toBe("SETTLED_WITH_FAILURE");
+    expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
   it("collects a report once and requires explicit main-agent review", async () => {
@@ -2108,6 +2143,7 @@ describe("TeamworkSession teammate coordinator", () => {
             kind: "failed",
             terminal: true,
             reason: "confirmed failure",
+            failure: { category: "unavailable", retryAfterMs: 0 },
           };
         },
         async continue() {
@@ -2703,6 +2739,40 @@ describe("TeamworkSession teammate coordinator", () => {
           event.action === "receipt_recorded",
       );
     expect(restored).toHaveLength(1);
+  });
+
+  it("repairs the batch suffix when the last accepted report was already recorded", async () => {
+    const plan = createPlan(env.taskRoot, ["work-a"]);
+    const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
+      writeReport(env.taskRoot, context);
+    });
+    const input = {
+      plan, taskRoot: env.taskRoot, cwd: env.projectDir, host, guard, config,
+      runtime: {
+        dispatch,
+        async wait() { return { kind: "report" as const, terminal: true as const }; },
+        async continue() { throw new Error("must not restart accepted work"); },
+      },
+    };
+    await runTeamworkCoordinator(input);
+    const report = fs.readFileSync(path.join(env.taskRoot,
+      "teammates/batch-1/work-a/attempts/work-a.attempt.0/report.json"));
+    const accepted = await reviewTeamworkReport({
+      ...input, plan: validateTeamworkPlan(plan, env.taskRoot),
+      assignmentId: "work-a", decision: "accepted", reason: "Checked the frozen report.",
+      reportSha256: crypto.createHash("sha256").update(report).digest("hex"),
+    });
+    const eventPath = path.join(resolveTeamworkSession({ sessionId: "parallel", cwd: env.projectDir }).dir, "events.jsonl");
+    const lines = fs.readFileSync(eventPath, "utf8").trimEnd().split("\n");
+    const cutoff = lines.findIndex(line => {
+      const event = JSON.parse(line);
+      return event.entity === "batch" && event.state === "ALL_ACCEPTED";
+    });
+    expect(cutoff).toBeGreaterThan(0);
+    fs.writeFileSync(eventPath, `${lines.slice(0, cutoff).join("\n")}\n`);
+    expect(await runTeamworkCoordinator(input)).toEqual(accepted);
+    expect(await runTeamworkCoordinator(input)).toEqual(accepted);
+    expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
   it("retains capacity when recovery cannot read an uncertain batch", async () => {

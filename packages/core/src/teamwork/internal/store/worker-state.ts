@@ -45,6 +45,7 @@ export interface WorkerState {
   pendingMessageCount: number;
   inboxPolicy: InboxPolicy;
   spawnedAt?: string;
+  spawnSeq?: number;
   updatedAt: string;
   startedBy?: string;
   exitCode?: number;
@@ -174,6 +175,7 @@ export function reduceWorkerRegistry(
         delete w.reason;
         delete w.error;
         w.spawnedAt = ev.ts;
+        w.spawnSeq = ev.seq;
         w.idleSince = ev.ts;
         w.startedBy = ev.by;
         w.provider = strField(ev, "provider") ?? w.provider;
@@ -202,7 +204,7 @@ export function reduceWorkerRegistry(
         break;
       }
       case "interrupted": {
-        if (ev.outcome !== "interrupted" && ev.outcome !== "no-active-turn")
+        if (ev.outcome !== "interrupted" || (ev.turnId && ev.turnId !== w.activeTurnId))
           break;
         w.activity = "idle";
         delete w.activeTurnId;
@@ -272,7 +274,7 @@ export function reduceWorkerRegistry(
     let pending = 0;
     for (const ev of events) {
       if (ev.seq <= w.consumedInputSeq) continue;
-      if (matchesInboxPolicy(ev, w.workerId, w.inboxPolicy)) pending++;
+      if (matchesInboxPolicy(ev, w.workerId, w.inboxPolicy, w.spawnSeq)) pending++;
     }
     w.pendingMessageCount = pending;
   }

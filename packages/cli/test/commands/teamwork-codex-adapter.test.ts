@@ -225,6 +225,7 @@ describe("Codex sessionId adapter", () => {
         expect(projected.filter((event) => event.kind !== "message")).toEqual([
           {
             kind: "error",
+            failure: { category: "unknown" },
             payload: {
               message:
                 status === "interrupted"
@@ -252,6 +253,7 @@ describe("Codex sessionId adapter", () => {
     expect(result.events).toEqual([
       {
         kind: "error",
+        failure: { category: "unknown" },
         payload: { message: "Model is not available" },
       },
     ]);
@@ -285,10 +287,25 @@ describe("Codex sessionId adapter", () => {
     expect(notification.events).toEqual([
       {
         kind: "error",
+        failure: { category: "unknown" },
         payload: { message: "Request failed with status 400" },
       },
     ]);
     expect(completed.events).toEqual([]);
+  });
+
+  it("distinguishes initial 503, rate limits, policy rejection and provider retries", () => {
+    const terminal = (codexErrorInfo: unknown, ctx = createCodexCtx()) =>
+      parse({ method: "turn/completed", params: { turn: {
+        status: "failed", error: { message: "fixture", codexErrorInfo },
+      } } }, ctx).events[0]?.failure;
+    const unavailable = { httpConnectionFailed: { httpStatusCode: 503 } };
+    expect(terminal(unavailable)).toEqual({ category: "unavailable", retryAfterMs: 1_000 });
+    expect(terminal({ httpConnectionFailed: { httpStatusCode: 429 } })).toEqual({ category: "rate_limit" });
+    expect(terminal("inferenceHookDenied")).toEqual({ category: "policy" });
+    const context = createCodexCtx();
+    parse({ method: "error", params: { willRetry: true, error: { codexErrorInfo: unavailable } } }, context);
+    expect(terminal(unavailable, context)).toEqual({ category: "unavailable" });
   });
 
   it("deduplicates failures in reverse order and resets for the next turn", () => {

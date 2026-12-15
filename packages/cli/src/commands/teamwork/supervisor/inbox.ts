@@ -39,23 +39,43 @@ export interface InboxWatcherArgs {
   signal: AbortSignal;
   /** Inbox delivery policy. Defaults to `explicitOnly` (legacy behavior). */
   inboxPolicy?: InboxPolicy;
+  workerSpawnSeq?: number;
   turnTracker?: TurnTracker;
   context?: string;
 }
 
 export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
+  const shared: { interrupting?: Promise<void> } = {};
+  const lanes = new AbortController();
+  const scoped = {
+    ...args,
+    signal: AbortSignal.any([args.signal, lanes.signal]),
+  };
+  const run = (control: boolean): Promise<void> =>
+    runInboxLane(scoped, control, shared).finally(() => lanes.abort());
+  await Promise.all([run(false), run(true)]);
+}
+
+async function runInboxLane(
+  args: InboxWatcherArgs,
+  control: boolean,
+  shared: { interrupting?: Promise<void> },
+): Promise<void> {
   const { sessionId, workerName, adapter, ctx, child, signal } = args;
   const inboxPolicy = args.inboxPolicy ?? DEFAULT_INBOX_POLICY;
   // Resume from persisted cursor: first-time spawn → 0 (read full backlog);
   // respawn after kill → last forwarded seq (no replay).
-  let cursor = readInboxCursor(sessionId, workerName);
+  const cursorName = control ? "interrupt-cursor" : "inbox-cursor";
+  let cursor = readInboxCursor(sessionId, workerName, cursorName);
   let contextSent = false;
-  const unresolved = await findUnacknowledgedWorkerTurn({
-    sessionId,
-    projectKey: currentProjectKey(),
-    workerId: workerName,
-    afterSeq: cursor,
-  });
+  const unresolved =
+    !control &&
+    (await findUnacknowledgedWorkerTurn({
+      sessionId,
+      projectKey: currentProjectKey(),
+      workerId: workerName,
+      afterSeq: cursor,
+    }));
   if (unresolved) {
     await appendEvent(sessionId, {
       kind: "error",
@@ -71,7 +91,7 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
     sessionId,
     {
       self: workerName, // ignore our own events
-      kind: ["message", "interrupt_requested"],
+      kind: [control ? "interrupt_requested" : "message"],
     },
     // First run with cursor=0 reads backlog from start; subsequent runs
     // use sinceSeq to skip already-processed events. Both cases tail
@@ -83,7 +103,8 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
       // Core decides delivery from the worker's inbox policy: explicitOnly
       // (default) consumes only targeted messages; broadcastAndExplicit
       // also consumes broadcasts.
-      if (!matchesInboxPolicy(ev, workerName, inboxPolicy)) continue;
+      if (!matchesInboxPolicy(ev, workerName, inboxPolicy, args.workerSpawnSeq))
+        continue;
     } else if ((ev as { worker?: string }).worker !== workerName) {
       continue;
     }
@@ -92,6 +113,23 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
     const interruptText = ((ev as { message?: string }).message ?? "").trim();
     const isInterrupt = ev.kind === "interrupt_requested";
     if (!text && (!isInterrupt || !interruptText)) continue;
+    const targetTurn = isInterrupt ? ev.turnId : undefined;
+    if (
+      isInterrupt &&
+      (!targetTurn || args.turnTracker?.current()?.turnId !== targetTurn)
+    ) {
+      await appendEvent(sessionId, {
+        kind: "interrupted",
+        by: workerName,
+        worker: workerName,
+        ...(targetTurn ? { turnId: targetTurn } : {}),
+        outcome: "no-active-turn",
+        method: "none",
+        reason: "user",
+      });
+      writeInboxCursor(sessionId, workerName, cursorName, ev.seq);
+      continue;
+    }
 
     // Block until the adapter says it can accept input (e.g. codex
     // thread/start has produced a threadId). Drop the message if we
@@ -121,12 +159,21 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
 
     if (!isInterrupt) {
       await waitForActiveTurnToFinish(args.turnTracker, signal);
+      await shared.interrupting;
       if (signal.aborted) return;
     }
 
     let turn: ReturnType<TurnTracker["begin"]> | undefined;
+    let releaseInterrupt: (() => void) | undefined;
     try {
       if (isInterrupt) {
+        if (args.turnTracker?.current()?.turnId !== targetTurn) {
+          writeInboxCursor(sessionId, workerName, cursorName, ev.seq);
+          continue;
+        }
+        shared.interrupting = new Promise<void>((resolve) => {
+          releaseInterrupt = resolve;
+        });
         const outcome = adapter.interrupt
           ? await adapter.interrupt(ctx)
           : args.turnTracker?.current()
@@ -135,7 +182,10 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
         if (outcome === "failed" || outcome === "unsupported")
           throw new Error(`provider interrupt ${outcome}`);
         const finished =
-          outcome === "queued" ? undefined : args.turnTracker?.abortCurrent();
+          outcome === "interrupted" &&
+          args.turnTracker?.current()?.turnId === targetTurn
+            ? args.turnTracker?.abortCurrent()
+            : undefined;
         if (finished) {
           await appendEvent(sessionId, {
             kind: "turn_finished",
@@ -150,11 +200,15 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
           kind: "interrupted",
           by: workerName,
           worker: workerName,
-          ...(finished?.turnId ? { turnId: finished.turnId } : {}),
+          ...(targetTurn ? { turnId: targetTurn } : {}),
           reason: "user",
           method: adapter.interrupt ? "provider" : "stdin",
           outcome,
         });
+        if (adapter.interrupt && outcome !== "interrupted") {
+          writeInboxCursor(sessionId, workerName, cursorName, ev.seq);
+          continue;
+        }
       }
       turn = args.turnTracker?.begin(ev.seq);
       if (turn) {
@@ -208,9 +262,14 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
       }
       // stdin closed, worker exiting — bail out
       return;
+    } finally {
+      if (releaseInterrupt) {
+        shared.interrupting = undefined;
+        releaseInterrupt();
+      }
     }
     try {
-      writeInboxCursor(sessionId, workerName, cursor);
+      writeInboxCursor(sessionId, workerName, cursorName, cursor);
     } catch (error) {
       await appendEvent(sessionId, {
         kind: "error",
@@ -231,10 +290,14 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
  * process. The cursor is the highest seq we've already turned into a
  * worker stdin write.
  */
-function readInboxCursor(sessionId: string, workerName: string): number {
+function readInboxCursor(
+  sessionId: string,
+  workerName: string,
+  cursorName: string,
+): number {
   try {
     const raw = fs.readFileSync(
-      workerFile(sessionId, workerName, "inbox-cursor"),
+      workerFile(sessionId, workerName, cursorName),
       "utf-8",
     );
     const n = Number(raw.trim());
@@ -247,12 +310,10 @@ function readInboxCursor(sessionId: string, workerName: string): number {
 function writeInboxCursor(
   sessionId: string,
   workerName: string,
+  cursorName: string,
   seq: number,
 ): void {
-  writeFileAtomic(
-    workerFile(sessionId, workerName, "inbox-cursor"),
-    String(seq),
-  );
+  writeFileAtomic(workerFile(sessionId, workerName, cursorName), String(seq));
 }
 
 function sleep(ms: number): Promise<void> {

@@ -5,6 +5,7 @@ import { z } from "zod";
 
 import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { assertSafeName } from "./store/paths.js";
+import { readProcessIdentity } from "./process-identity.js";
 
 const schema = z
   .object({
@@ -14,9 +15,33 @@ const schema = z
     planHash: z.string().regex(/^[a-f0-9]{64}$/),
     capacity: z.number().int().min(1).max(32),
     ownerPid: z.number().int().positive(),
+    ownerIdentity: z
+      .string()
+      .regex(/^\d+:[a-f0-9-]+:\d+$/)
+      .optional(),
+    remaining: z.number().int().min(0).max(32).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (value) =>
+      value.remaining === undefined || value.remaining <= value.capacity,
+  );
 export type BatchReservation = z.infer<typeof schema>;
+
+export function batchOwnerState(
+  reservation: BatchReservation,
+): "alive" | "exited" | "unknown" {
+  try {
+    process.kill(reservation.ownerPid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH"
+      ? "exited"
+      : "unknown";
+  }
+  const current = readProcessIdentity(reservation.ownerPid);
+  if (!reservation.ownerIdentity || !current) return "unknown";
+  return current === reservation.ownerIdentity ? "alive" : "exited";
+}
 
 export function batchReservationPath(
   bucket: string,

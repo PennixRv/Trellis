@@ -45,12 +45,15 @@ export async function requestInterrupt(
       : {}),
     ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
   });
+  const worker = reduceWorkerRegistry(await readTeamworkEvents(input.sessionId, ref.project))
+    .workers.find(item => item.workerId === input.workerId);
   return appendEvent(
     input.sessionId,
     {
       kind: "interrupt_requested",
       by: input.by,
       worker: input.workerId,
+      turnId: worker?.activeTurnId ?? null,
       ...(input.reason !== undefined ? { reason: input.reason } : {}),
       ...(input.message !== undefined ? { message: input.message } : {}),
       ...(input.origin !== undefined ? { origin: input.origin } : {}),
@@ -116,6 +119,9 @@ export async function interruptWorker(
       delivery: "worker-terminal",
     };
   }
+  if (worker.activity !== "mid-turn" || !turnId) {
+    return { event: requestEvent, interrupted: false, delivery: "no-active-turn" };
+  }
 
   const result: WorkerInterruptResult = runtime.interrupt
     ? await runtime.interrupt({
@@ -144,7 +150,7 @@ export async function interruptWorker(
   );
 
   const delivery: InterruptDelivery =
-    worker.activity === "mid-turn"
+    result.outcome === "interrupted"
       ? "interrupted-current-turn"
       : "no-active-turn";
 

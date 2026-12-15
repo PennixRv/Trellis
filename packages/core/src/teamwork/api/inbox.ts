@@ -153,7 +153,7 @@ export async function readWorkerInbox(
   const out: WorkerInboxMessage[] = [];
   for (const ev of events) {
     if (ev.seq <= afterSeq) continue;
-    if (!matchesInboxPolicy(ev, input.workerId, worker.inboxPolicy)) continue;
+    if (!matchesInboxPolicy(ev, input.workerId, worker.inboxPolicy, worker.spawnSeq)) continue;
     out.push({
       workerId: input.workerId,
       event: ev,
@@ -217,7 +217,7 @@ export async function watchWorkerInbox(
     watchOpts.sinceSeq = lastSeq;
   }
 
-  return inboxWatchGenerator(input.sessionId, input.workerId, policy, watchOpts);
+  return inboxWatchGenerator(input.sessionId, input.workerId, policy, watchOpts, worker.spawnSeq);
 }
 
 async function* inboxWatchGenerator(
@@ -229,6 +229,7 @@ async function* inboxWatchGenerator(
     signal?: AbortSignal;
     sinceSeq?: number;
   },
+  spawnSeq?: number,
 ): AsyncGenerator<WorkerInboxMessage, void, unknown> {
   for await (const ev of watchEvents(
     sessionId,
@@ -236,7 +237,7 @@ async function* inboxWatchGenerator(
     watchOpts,
   )) {
     if (isTerminalForWorker(ev, workerId)) return;
-    if (matchesInboxPolicy(ev, workerId, policy)) {
+    if (matchesInboxPolicy(ev, workerId, policy, spawnSeq)) {
       yield {
         workerId,
         event: ev,

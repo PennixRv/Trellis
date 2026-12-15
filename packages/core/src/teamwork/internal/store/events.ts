@@ -135,6 +135,8 @@ export interface CreateTeamworkEvent extends BaseTeamworkEvent<"create"> {
 
 export interface MessageTeamworkEvent extends BaseTeamworkEvent<"message"> {
   text?: string;
+  /** Strict send targets the exact `spawned` event, never a later same-named worker. */
+  workerGenerations?: { workerId: string; spawnSeq: number }[];
 }
 
 export interface ThreadTeamworkEvent extends BaseTeamworkEvent<"thread"> {
@@ -247,7 +249,7 @@ export interface UndeliverableTeamworkEvent extends BaseTeamworkEvent<"undeliver
 
 export interface InterruptRequestedTeamworkEvent extends BaseTeamworkEvent<"interrupt_requested"> {
   worker: string;
-  turnId?: string;
+  turnId?: string | null;
   reason?: InterruptReason;
   message?: string;
 }

@@ -100,4 +100,14 @@ describe("frozen batch session resolution", () => {
       }),
     ).toMatchObject({ project: session.project });
   });
+
+  it("resolves a first-use session without creating anything during preflight", async () => {
+    const ref = await resolveTeamworkBatchSession({
+      sessionId: "first-use", batchId: "batch", planHash: "frozen", cwd: env.projectDir,
+    });
+    expect(ref).toEqual(resolveTeamworkSession({
+      sessionId: "first-use", cwd: env.projectDir, forCreate: true,
+    }));
+    expect(fs.existsSync(ref.dir)).toBe(false);
+  });
 });

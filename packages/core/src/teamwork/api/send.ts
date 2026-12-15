@@ -17,6 +17,14 @@ export async function sendMessage(
     ...(opts.projectKey !== undefined ? { projectKey: opts.projectKey } : {}),
     ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
   });
+  const targets = opts.to === undefined ? [] : Array.isArray(opts.to) ? opts.to : [opts.to];
+  const mode = opts.deliveryMode ?? "appendOnly";
+  const registry = mode !== "appendOnly" && targets.length
+    ? reduceWorkerRegistry(await readTeamworkEvents(opts.sessionId, ref.project))
+    : undefined;
+  const workerGenerations = registry?.workers.flatMap(worker =>
+    targets.includes(worker.workerId) && worker.spawnSeq !== undefined && !worker.terminal
+      ? [{ workerId: worker.workerId, spawnSeq: worker.spawnSeq }] : []);
   const event = (await appendEvent(
     opts.sessionId,
     {
@@ -29,6 +37,7 @@ export async function sendMessage(
       ...(opts.to !== undefined ? { to: opts.to } : {}),
       ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
       ...(opts.meta !== undefined ? { meta: opts.meta } : {}),
+      ...(workerGenerations ? { workerGenerations } : {}),
     },
     ref.project,
   )) as MessageTeamworkEvent;
@@ -37,12 +46,12 @@ export async function sendMessage(
   // registry and append `undeliverable` for failures. The message event
   // is already durable above, so user intent is never lost. Replays use
   // the persisted event target, not the caller's retry payload.
-  const mode = opts.deliveryMode ?? "appendOnly";
-  if (mode !== "appendOnly" && event.to !== undefined) {
-    const targets = Array.isArray(event.to) ? event.to : [event.to];
-    const events = await readTeamworkEvents(opts.sessionId, ref.project);
-    const registry = reduceWorkerRegistry(events);
-    const failures = classifyDelivery(registry, targets, mode);
+  if (registry && event.to !== undefined && event.workerGenerations !== undefined) {
+    const persistedTargets = Array.isArray(event.to) ? event.to : [event.to];
+    const stamped = event.workerGenerations ?? [];
+    const failures = persistedTargets.filter(targetWorker => !stamped.some(item => item.workerId === targetWorker))
+      .map(targetWorker => classifyDelivery(registry, [targetWorker], mode)[0] ??
+        { targetWorker, reason: "worker-terminal" as const });
     for (const failure of failures) {
       await appendEvent(
         opts.sessionId,

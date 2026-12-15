@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { teamworkOwnerGeneration } from "./task-relocation.js";
 import path from "node:path";
 
 import { z } from "zod";
@@ -172,8 +173,13 @@ export function constructTeamworkPlan(input: {
         : {}),
     };
   });
+  const ownerGeneration = teamworkOwnerGeneration(
+    input.taskRoot,
+    draft.task_id,
+  );
   const plan: Record<string, unknown> = {
     ...draft,
+    ...(ownerGeneration ? { owner_generation: ownerGeneration } : {}),
     coordination_mode: coordination.mode,
     coordination_digest: coordination.configDigest,
     coordination_snapshot: coordination.snapshot,
@@ -187,6 +193,7 @@ export function constructTeamworkPlan(input: {
       phaseId: draft.phase_id,
       taskRouteRevision: draft.task_route_revision,
       inputRevision: draft.input_revision,
+      ownerGeneration,
     },
     input.taskRoot,
   );

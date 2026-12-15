@@ -20,3 +20,15 @@ export function readProcessIdentity(pid: number): string | undefined {
     return undefined;
   }
 }
+
+export function processBirthGone(pid: number, birth: string): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  const current = readProcessIdentity(pid);
+  if (current) return current !== birth;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}

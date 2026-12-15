@@ -1,9 +1,68 @@
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import { writeFileAtomic } from "../../utils/atomic-write.js";
 import type { TeamworkPlan } from "./artifact.js";
 import { assertSafeName } from "./store/paths.js";
+
+export function teamworkTaskProject(taskRoot: string): string | undefined {
+  const task = fs.realpathSync(taskRoot);
+  for (
+    let parent = path.dirname(task);
+    parent !== path.dirname(parent);
+    parent = path.dirname(parent)
+  ) {
+    if (
+      path.basename(parent) === "tasks" &&
+      path.basename(path.dirname(parent)) === ".trellis"
+    )
+      return path.dirname(path.dirname(parent));
+  }
+  return undefined;
+}
+
+/** Read the native ownership fence; the CLI does not interpret or write its records. */
+export function teamworkOwnerGeneration(
+  taskRoot: string,
+  taskId: string,
+): number {
+  const root = teamworkTaskProject(taskRoot);
+  if (!root) return 0;
+  const runtime = path.join(root, ".trellis", ".runtime");
+  if (
+    !["task-ownership", "task-ownership-fences"].some((name) =>
+      fs.lstatSync(path.join(runtime, name), { throwIfNoEntry: false }),
+    )
+  )
+    return 0;
+  const script = fileURLToPath(
+    new URL("../../templates/trellis/scripts/task.py", import.meta.url),
+  );
+  const result = spawnSync(
+    process.platform === "win32" ? "python" : "python3",
+    [
+      script,
+      "transfer",
+      "status",
+      "--require-current-owner",
+      "--task-path",
+      path.relative(root, fs.realpathSync(taskRoot)),
+      "--task-id",
+      taskId,
+    ],
+    { cwd: root, encoding: "utf8", timeout: 10_000, maxBuffer: 65_536 },
+  );
+  if (result.error || result.status !== 0)
+    throw new Error(
+      "Teamwork requires the current native task owner; check Task CLI transfer status",
+    );
+  const { generation } = JSON.parse(result.stdout);
+  if (!Number.isSafeInteger(generation) || generation < 0)
+    throw new Error("Cannot verify the native task owner generation");
+  return generation;
+}
 
 function taskHoldLocation(
   taskRoot: string,

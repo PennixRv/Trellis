@@ -16,7 +16,10 @@ const { spawnMock, appendEventMock } = vi.hoisted(() => ({
   appendEventMock: vi.fn(),
 }));
 
-vi.mock("node:child_process", () => ({ spawn: spawnMock }));
+vi.mock("node:child_process", () => ({
+  spawn: spawnMock,
+  execFileSync: () => { throw new Error("no user scope in this fixture"); },
+}));
 vi.mock("../../src/commands/teamwork/store/events.js", () => ({
   appendEvent: appendEventMock,
 }));
@@ -136,7 +139,7 @@ describe("CLI Teamwork coordinator runtime", () => {
       } as unknown as TeammateDispatchContext;
       const attemptRoot = path.join(taskRoot, "attempts", "diagnostic-attempt");
       fs.mkdirSync(attemptRoot, { recursive: true });
-      const runtime = createCliCoordinatorRuntime(taskRoot, taskRoot);
+      const runtime = createCliCoordinatorRuntime(taskRoot, taskRoot, undefined, "diagnostic-project");
       await runtime.dispatch(context);
       child.stdout.write(
         JSON.stringify({
@@ -176,17 +179,17 @@ describe("CLI Teamwork coordinator runtime", () => {
         batchId: "diagnostic-batch",
         idempotencyKey:
           "session:diagnostic-batch:diagnostic-worker:provider-session",
-      });
+      }, "diagnostic-project");
       expect(appendEventMock).toHaveBeenCalledWith("diagnostic-session", {
         kind: "progress",
         by: "diagnostic-worker",
         detail: { tool: "Read", input_summary: '{"file":"brief.json"}' },
-      });
+      }, "diagnostic-project");
       expect(appendEventMock).toHaveBeenCalledWith("diagnostic-session", {
         kind: "message",
         by: "diagnostic-worker",
         text: "report artifact was not written",
-      });
+      }, "diagnostic-project");
       if (isError)
         expect(appendEventMock).toHaveBeenCalledWith(
           "diagnostic-session",
@@ -194,6 +197,7 @@ describe("CLI Teamwork coordinator runtime", () => {
             kind: "error",
             message: "provider refused",
           }),
+          "diagnostic-project",
         );
       expect(child.kill).toHaveBeenCalledWith("SIGTERM");
       const diagnostic = path.join(attemptRoot, "provider-stderr.log");

@@ -7,6 +7,7 @@ import {
   projectKey,
 } from "@pennixrv/trellis-core/teamwork";
 import { readTeamworkActivity } from "../../src/commands/teamwork/activity.js";
+import { writeBatchReservation } from "../../src/commands/teamwork/batch-reservation.js";
 
 let directory: string;
 let cwd: string;
@@ -109,6 +110,39 @@ it("reports incomplete coverage without dropping an independent, owned channel",
   expect(result.coverage).toBe("partial");
   expect(result.rows).toHaveLength(1);
   expect(result.rows[0]).toMatchObject({ channel: "good", state: "queued" });
+});
+
+it("retains a complete recent batch beyond the channel history limit", () => {
+  const prepared = { kind: "coordination", action: "state_transition", entity: "batch",
+    batchId: "batch", state: "PREPARED" };
+  const failed = { ...assignment("FINAL_FAILED"), payload: { reportState: "missing", failureCategory: "policy" } };
+  const file = log(projectKey(cwd), "long", "thread", [
+    ...Array.from({ length: 2400 }, () => ({ kind: "message", text: "x".repeat(1024) })),
+    prepared, assignment("QUEUED"), failed,
+  ]);
+  expect(fs.statSync(file).size).toBeGreaterThan(2 * 1024 * 1024);
+  const result = readTeamworkActivity(cwd, "thread", 2);
+  expect(result.coverage).toBe("partial");
+  expect(result.history).toEqual([expect.objectContaining({
+    channel: "long", report: "missing", failure: "policy", state: "settled_failed",
+  })]);
+  expect(result.rows).toContainEqual(expect.objectContaining({ batch: "batch", state: "queued" }));
+});
+
+it("does not hide a held batch whose start is older than the available tail", () => {
+  const bucket = projectKey(cwd);
+  log(bucket, "long", "thread", [
+    { kind: "coordination", action: "state_transition", entity: "batch", batchId: "old", state: "PREPARED" },
+    ...Array.from({ length: 2400 }, () => ({ kind: "message", text: "x".repeat(1024) })),
+  ]);
+  writeBatchReservation(path.join(directory, "teamwork", bucket), {
+    schemaVersion: 1, sessionId: "long", batchId: "old", planHash: "a".repeat(64),
+    ownerPid: process.pid, capacity: 1,
+  });
+  expect(readTeamworkActivity(cwd, "thread", 2)).toMatchObject({
+    coverage: "partial",
+    rows: [expect.objectContaining({ batch: "old", state: "needs_reconciliation" })],
+  });
 });
 
 it("v2 keeps a settling or blocked batch visible after all individual rows become terminal", () => {

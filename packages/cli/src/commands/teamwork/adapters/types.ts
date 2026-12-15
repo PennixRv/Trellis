@@ -10,6 +10,17 @@ export interface AdapterEvent {
   kind: TeamworkEventKind;
   /** Free-form payload merged into the event. */
   payload?: Record<string, unknown>;
+  failure?: {
+    category:
+      | "capacity"
+      | "transport"
+      | "rate_limit"
+      | "unavailable"
+      | "policy"
+      | "permission"
+      | "unknown";
+    retryAfterMs?: number;
+  };
 }
 
 /**
