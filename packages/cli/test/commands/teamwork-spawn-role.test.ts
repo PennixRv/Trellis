@@ -4,10 +4,12 @@ import os from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createTeamworkSession as createNativeSession } from "@pennixrv/trellis-core/teamwork";
 
 import { createTeamworkSession } from "../../src/commands/teamwork/create.js";
 import { teamworkSessionSpawn } from "../../src/commands/teamwork/spawn.js";
-import { workerFile } from "../../src/commands/teamwork/store/paths.js";
+import { projectKey, workerFile } from "../../src/commands/teamwork/store/paths.js";
+import { appendEvent } from "../../src/commands/teamwork/store/events.js";
 import { installTeammateAssets } from "../helpers/teammate-assets.js";
 
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -19,6 +21,37 @@ describe("generic agent role admission", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+  });
+
+  it("uses the session's project budget when invoked from another project", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-spawn-budget-"));
+    try {
+      const owner = path.join(root, "owner");
+      const caller = path.join(root, "caller");
+      installTeammateAssets(owner);
+      installTeammateAssets(caller);
+      const config = path.join(owner, ".trellis/teamwork.json");
+      const policy = JSON.parse(fs.readFileSync(config, "utf8"));
+      policy.resources.max_live_teammates = 1;
+      policy.resources.non_batch_reserved = 0;
+      fs.writeFileSync(config, JSON.stringify(policy));
+      vi.stubEnv("TRELLIS_TEAMWORK_ROOT", path.join(root, "sessions"));
+      vi.stubEnv("TRELLIS_TEAMWORK_PROJECT", undefined);
+      vi.stubEnv("TRELLIS_TEAMWORK_MAX_LIVE_TEAMMATES", undefined);
+      vi.spyOn(process, "cwd").mockReturnValue(caller);
+      const bucket = projectKey(owner);
+      await createNativeSession({ sessionId: "owned", by: "main", cwd: owner });
+      await appendEvent("owned", { kind: "spawned", by: "main", as: "first" }, bucket);
+      fs.writeFileSync(workerFile("owned", "first", "pid", bucket), String(process.pid));
+      await expect(teamworkSessionSpawn("owned", {
+        cwd: caller, provider: "codex", as: "second", quiet: true,
+      })).rejects.toThrow(/1\/1 live teammate/);
+      await expect(teamworkSessionSpawn("owned", {
+        cwd: caller, provider: "codex", as: "second", quiet: true, maxLiveWorkers: 0,
+      })).rejects.toThrow(/Runtime override expands/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it.each(["custom-review", "legacy-implement"])(

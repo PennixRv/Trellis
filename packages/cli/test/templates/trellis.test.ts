@@ -139,7 +139,7 @@ describe("trellis template constants", () => {
   it("workflow taskless routing uses governance gates and creation approval", () => {
     expect(workflowMdTemplate).toContain("责任方单一、范围封闭、风险受控");
     expect(workflowMdTemplate).toContain("持久路线、协调、设计、审查、发布、安装、迁移");
-    expect(workflowMdTemplate).toContain("不因当前会话没有活动任务而请求建档");
+    expect(workflowMdTemplate).toContain("不因本会话没有当前任务而请求建档");
     expect(workflowMdTemplate).toContain("获准后再调用 `create`");
     expect(workflowMdTemplate).toContain("用户授权不是唯一充分条件");
   });
@@ -305,7 +305,7 @@ describe("trellis template constants", () => {
 
   it("workflow.md task_error breadcrumb repairs the current task record", () => {
     const taskError = workflowStateBreadcrumb("task_error");
-    expect(taskError).toContain("活动任务记录无法读取");
+    expect(taskError).toContain("当前任务记录无法读取");
     expect(taskError).toContain("依据现有任务资产修复该记录");
   });
 
@@ -425,7 +425,8 @@ describe("getAllAgents", () => {
     expect(processes).toContain("does not control a managed `teamwork batch`");
     expect(skill).toContain("semanticValidation: not_run");
     expect(skill).toContain("Tool permissions are automatically allowed");
-    expect(teammate).toContain("CLI 负责调度、FIFO");
+    expect(teammate).toContain("批次协调器负责调度、FIFO");
+    expect(teammate).toContain("主 Agent 负责报告的语义审阅和任务阶段接受");
     expect(teammate).toContain(
       "不读取或使用环境中的个人、历史会话或跨项目记忆",
     );

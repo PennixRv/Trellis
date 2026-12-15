@@ -410,7 +410,7 @@ def _load_owner(path: Path) -> dict | None:
             raise ContinuityError("TASK_TRANSFER_WITHHELD", f"ownership record is missing: {path}; fence remains at {fence_path}; restore the original record before retrying transfer status, do not remove the fence or start a new transfer")
         return None
     required = {"schema_version", "task_id", "task_path", "package_id", "package_digest", "generation", "status", "source_session_id", "target_session_id", "continuity_digest", "route"}
-    if not required.issubset(record) or set(record) - required - {"target_continuity_digest", "recovery_history"} or record.get("schema_version") != 1 or not isinstance(record.get("generation"), int):
+    if not required.issubset(record) or set(record) - required - {"target_continuity_digest", "recovery_history", "previous_owner"} or record.get("schema_version") != 1 or not isinstance(record.get("generation"), int):
         raise ContinuityError("TASK_TRANSFER_WITHHELD", "ownership record has an invalid shape")
     if "target_continuity_digest" in record and (not isinstance(record["target_continuity_digest"], str) or not PACKAGE_DIGEST_RE.fullmatch(record["target_continuity_digest"])):
         raise ContinuityError("TASK_TRANSFER_WITHHELD", "target continuity digest is invalid")
@@ -503,6 +503,7 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                         raise ContinuityError("TASK_TRANSFER_STALE_PACKAGE", "another handoff requires a new session package")
                 elif args.expected_generation != 0:
                     raise ContinuityError("TASK_TRANSFER_STALE_GENERATION", "initial ownership generation must be 0")
+                previous_owner = record
                 record = {
                     "schema_version": 1, "task_id": task_id, "task_path": task_path,
                     "package_id": args.package_id, "package_digest": args.package_digest,
@@ -510,6 +511,8 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                     "target_session_id": None, "continuity_digest": continuity_digest,
                     "route": _route_snapshot(data),
                 }
+                if previous_owner is not None:
+                    record["previous_owner"] = previous_owner
             else:
                 if record is None:
                     raise ContinuityError("TASK_TRANSFER_ABSENT", "ownership transfer has not started")
@@ -581,12 +584,26 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                     active = resolve_active_task(root)
                     if active.task_path != record["task_path"] or active.context_key != context_key:
                         raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "source task pointer restoration could not be verified")
-                    try:
-                        _ownership_fence_path(path).unlink(missing_ok=True)
-                        path.unlink()
-                    except OSError as error:
-                        raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", f"could not release ownership record: {path}") from error
-                    print(json.dumps({"status": "released", "generation": record["generation"], "task_id": task_id}, ensure_ascii=False, sort_keys=True))
+                    generation = record["generation"]
+                    previous = record.get("previous_owner")
+                    if previous is not None:
+                        if (not isinstance(previous, dict) or previous.get("status") != "consumed"
+                                or previous.get("task_id") != task_id or previous.get("task_path") != task_path
+                                or previous.get("target_session_id") != context_key
+                                or type(previous.get("generation")) is not int or previous["generation"] >= generation):
+                            raise ContinuityError("TASK_TRANSFER_WITHHELD", "previous task ownership cannot be verified")
+                        generation += 1
+                        if not _write_owner(path, {**previous, "generation": generation}):
+                            raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not restore the previously consumed owner")
+                    elif generation == (1 if record["status"] == "quiescing" else 2) and record["status"] != "recovery_required":
+                        try:
+                            _ownership_fence_path(path).unlink(missing_ok=True)
+                            path.unlink()
+                        except OSError as error:
+                            raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", f"could not release ownership record: {path}") from error
+                    else:
+                        raise ContinuityError("TASK_TRANSFER_WITHHELD", "previous task ownership is missing; preserve the current fence")
+                    print(json.dumps({"status": "released", "generation": generation, "task_id": task_id}, ensure_ascii=False, sort_keys=True))
                     return 0
                 if operation == "seal" and record["status"] == "quiescing":
                     record.update({"status": "sealed", "generation": record["generation"] + 1})
@@ -642,6 +659,7 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                     if context_key != record["target_session_id"] or current_path != record["task_path"]:
                         raise ContinuityError("TASK_TRANSFER_WITHHELD", "only the direct target session can consume the task")
                     record.update({"status": "consumed", "generation": record["generation"] + 1})
+                    record.pop("previous_owner", None)
                 else:
                     raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", f"cannot apply {operation} while ownership is {record['status']}")
             if not _write_owner(path, record):

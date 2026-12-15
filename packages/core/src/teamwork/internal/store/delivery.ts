@@ -6,10 +6,9 @@ import type { WorkerRegistry } from "./worker-state.js";
  *
  * - `appendOnly`: current behavior — append the message, never signal.
  *   Preserves pre-spawn backlog delivery.
- * - `requireKnownWorker`: signal `undeliverable` for targets that have
- *   never existed in the durable worker registry.
- * - `requireRunningWorker`: signal `undeliverable` for targets that are
- *   unknown or terminal in the durable worker registry.
+ * - `requireKnownWorker` and `requireRunningWorker`: bind delivery to the
+ *   current registered, nonterminal generation. Neither permits future
+ *   delivery to another generation with the same name.
  */
 export type DeliveryMode =
   | "appendOnly"
@@ -59,7 +58,7 @@ export function classifyDelivery(
       failed.push({ targetWorker: target, reason: "worker-unknown" });
       continue;
     }
-    if (mode === "requireRunningWorker" && worker.terminal) {
+    if (worker.terminal) {
       failed.push({ targetWorker: target, reason: "worker-terminal" });
     }
   }

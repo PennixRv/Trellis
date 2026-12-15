@@ -934,17 +934,30 @@ export function registerTeamworkCommand(program: Command): void {
         .choices(["1", "2"])
         .default("1"),
     )
-    .action((opts: { ownerSession: string; viewVersion: "1" | "2" }) => {
-      console.log(
-        JSON.stringify(
-          readTeamworkActivity(
-            process.cwd(),
-            opts.ownerSession,
-            opts.viewVersion === "2" ? 2 : 1,
+    .option(
+      "--history-page <page>",
+      "bounded terminal history page in view version 2",
+    )
+    .action(
+      (opts: {
+        ownerSession: string;
+        viewVersion: "1" | "2";
+        historyPage?: string;
+      }) => {
+        console.log(
+          JSON.stringify(
+            readTeamworkActivity(
+              process.cwd(),
+              opts.ownerSession,
+              opts.viewVersion === "2" ? 2 : 1,
+              opts.historyPage === undefined
+                ? undefined
+                : Number(opts.historyPage),
+            ),
           ),
-        ),
-      );
-    });
+        );
+      },
+    );
 
   teamwork
     .command("workers <name>")

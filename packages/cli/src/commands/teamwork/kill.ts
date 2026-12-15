@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import { isSupervisorProcess } from "./guard.js";
 import { readProcessIdentity } from "./process-identity.js";
+import {
+  providerScopeState,
+  readProviderScope,
+  stopProviderScope,
+  workerScopeSuffix,
+} from "./process-scope.js";
 
 import { appendEvent } from "./store/events.js";
 import { withLock } from "./store/lock.js";
@@ -48,7 +54,12 @@ async function killLocked(
 ): Promise<void> {
   const pidPath = workerFile(sessionId, opts.as, "pid", project);
   const workerPidPath = workerFile(sessionId, opts.as, "worker-pid", project);
-  if (!fs.existsSync(pidPath) && !fs.existsSync(workerPidPath)) {
+  const scopeFile = workerFile(sessionId, opts.as, workerScopeSuffix, project);
+  if (
+    !fs.existsSync(pidPath) &&
+    !fs.existsSync(workerPidPath) &&
+    !fs.lstatSync(scopeFile, { throwIfNoEntry: false })
+  ) {
     throw new Error(
       `Teammate '${opts.as}' not running in Teamwork Session '${sessionId}'`,
     );
@@ -73,6 +84,7 @@ async function killLocked(
   }
   if (!supervisorPid || !alive(supervisorPid)) {
     await terminateRecordedChild(sessionId, opts.as, project);
+    await finishRecordedScope(scopeFile, workerPidPath);
     await appendEvent(
       sessionId,
       {
@@ -141,7 +153,25 @@ async function killLocked(
   }
 
   await terminateRecordedChild(sessionId, opts.as, project);
+  await finishRecordedScope(scopeFile, workerPidPath);
   cleanupFiles(sessionId, opts.as, project);
+}
+
+async function finishRecordedScope(
+  file: string,
+  launcherFile: string,
+): Promise<void> {
+  const scope = readProviderScope(file);
+  if (!scope) return;
+  const state = await providerScopeState(scope.unit, scope.boot);
+  if (state === "active") {
+    await stopProviderScope(scope.unit);
+    if ((await providerScopeState(scope.unit, scope.boot)) === "exited") return;
+  }
+  if (state === "exited" && fs.existsSync(launcherFile)) return;
+  throw new Error(
+    "Cannot prove the teammate process scope exited; capacity and recovery files preserved",
+  );
 }
 
 function signalSupervisor(
@@ -225,6 +255,8 @@ function cleanupFiles(
     "config",
     "system-prompt.md",
     "spawnlock",
+    "reservation",
+    workerScopeSuffix,
   ]) {
     try {
       fs.unlinkSync(workerFile(sessionId, worker, suffix, project));

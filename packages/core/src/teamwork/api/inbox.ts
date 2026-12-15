@@ -8,7 +8,7 @@ import {
 } from "../internal/store/events.js";
 import { readJsonlTail } from "../internal/store/jsonl.js";
 import { eventsPath } from "../internal/store/paths.js";
-import { matchesInboxPolicy } from "../internal/store/inbox.js";
+import { matchesInboxPolicy, rejectedInboxSequences } from "../internal/store/inbox.js";
 import { watchEvents } from "../internal/store/watch.js";
 import { reduceWorkerRegistry } from "../internal/store/worker-state.js";
 import { resolveTeamworkSession } from "./resolve.js";
@@ -82,17 +82,20 @@ function resolve(input: TeamworkSessionAddressOptions): ReturnType<typeof resolv
 
 /**
  * A durable turn start beyond the saved delivery cursor makes replay ambiguous.
- * Scan only the suffix after that cursor, stopping at the first matching start.
+ * When control has its own cursor, identify each input's lane before judging replay.
  */
 export async function findUnacknowledgedWorkerTurn(
   input: TeamworkSessionAddressOptions & {
     workerId: string;
     afterSeq: number;
+    controlAfterSeq?: number;
   },
 ): Promise<TurnStartedTeamworkEvent | undefined> {
   const ref = resolve(input);
   const file = eventsPath(input.sessionId, ref.project);
   if (!fs.existsSync(file)) return undefined;
+  const floor = Math.min(input.afterSeq, input.controlAfterSeq ?? input.afterSeq);
+  const pending = new Map<number, TurnStartedTeamworkEvent>();
   for await (const { text } of readJsonlTail(file)) {
     let event: TeamworkEvent;
     try {
@@ -100,15 +103,24 @@ export async function findUnacknowledgedWorkerTurn(
     } catch {
       continue;
     }
-    if (event.seq <= input.afterSeq) return undefined;
+    if (event.seq <= floor) break;
     if (
       event.kind === "turn_started" &&
       event.worker === input.workerId &&
-      event.inputSeq > input.afterSeq
-    )
-      return event;
+      event.inputSeq > floor
+    ) {
+      if (input.controlAfterSeq === undefined) return event;
+      pending.set(event.inputSeq, event);
+    }
+    if (event.kind === "message" || event.kind === "interrupt_requested") {
+      const turn = pending.get(event.seq);
+      if (!turn) continue;
+      const cursor = event.kind === "message" ? input.afterSeq : input.controlAfterSeq ?? input.afterSeq;
+      if (turn.inputSeq > cursor) return turn;
+      pending.delete(event.seq);
+    }
   }
-  return undefined;
+  return pending.values().next().value;
 }
 
 /**
@@ -150,10 +162,11 @@ export async function readWorkerInbox(
   if (input.limit === 0) return [];
 
   const afterSeq = input.afterSeq ?? 0;
+  const rejected = rejectedInboxSequences(events, input.workerId);
   const out: WorkerInboxMessage[] = [];
   for (const ev of events) {
     if (ev.seq <= afterSeq) continue;
-    if (!matchesInboxPolicy(ev, input.workerId, worker.inboxPolicy, worker.spawnSeq)) continue;
+    if (!matchesInboxPolicy(ev, input.workerId, worker.inboxPolicy, worker.spawnSeq, rejected)) continue;
     out.push({
       workerId: input.workerId,
       event: ev,
@@ -217,7 +230,7 @@ export async function watchWorkerInbox(
     watchOpts.sinceSeq = lastSeq;
   }
 
-  return inboxWatchGenerator(input.sessionId, input.workerId, policy, watchOpts, worker.spawnSeq);
+  return inboxWatchGenerator(input.sessionId, input.workerId, policy, watchOpts, rejectedInboxSequences(events, input.workerId), worker.spawnSeq);
 }
 
 async function* inboxWatchGenerator(
@@ -229,6 +242,7 @@ async function* inboxWatchGenerator(
     signal?: AbortSignal;
     sinceSeq?: number;
   },
+  rejected: ReadonlySet<number>,
   spawnSeq?: number,
 ): AsyncGenerator<WorkerInboxMessage, void, unknown> {
   for await (const ev of watchEvents(
@@ -237,7 +251,7 @@ async function* inboxWatchGenerator(
     watchOpts,
   )) {
     if (isTerminalForWorker(ev, workerId)) return;
-    if (matchesInboxPolicy(ev, workerId, policy, spawnSeq)) {
+    if (matchesInboxPolicy(ev, workerId, policy, spawnSeq, rejected)) {
       yield {
         workerId,
         event: ev,

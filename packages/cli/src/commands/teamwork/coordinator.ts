@@ -14,6 +14,7 @@ import {
   recordCoordinationEvent,
   resolveTeamworkBatchSession,
   type CoordinationState,
+  type CoordinationTeamworkEvent,
 } from "@pennixrv/trellis-core/teamwork";
 
 import {
@@ -348,6 +349,29 @@ function terminalReceiptFromProjection(
   };
 }
 
+async function receiptAtRecordedSequence(
+  plan: TeamworkPlan,
+  event: CoordinationTeamworkEvent,
+  projectKey: string,
+  cwd: string,
+): Promise<boolean> {
+  const prefix = await readCoordinationState({
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    projectKey,
+    cwd,
+    throughSeq: event.seq,
+  });
+  try {
+    return isDeepStrictEqual(
+      event.payload,
+      terminalReceiptFromProjection(plan, prefix),
+    );
+  } catch {
+    return false;
+  }
+}
+
 function reconciliationReceipt(
   plan: TeamworkPlan,
   projection: Awaited<ReturnType<typeof readCoordinationState>>,
@@ -457,6 +481,7 @@ async function recoverExistingBatch(input: {
   });
   const projection = await readCoordinationState({
     sessionId: input.plan.sessionId,
+    batchId: input.plan.batchId,
     projectKey,
     cwd: input.cwd,
   });
@@ -574,9 +599,19 @@ async function recoverExistingBatch(input: {
         event.payload?.status === receipt.status &&
         event.payload?.status !== "RECONCILIATION_REQUIRED",
     );
+    const latest = receipts.at(-1);
+    const current =
+      latest?.kind === "coordination" &&
+      isDeepStrictEqual(latest.payload, receipt);
     if (
-      receipts.length > 0 &&
-      !isDeepStrictEqual(receipts.at(-1)?.payload, receipt)
+      latest?.kind === "coordination" &&
+      !current &&
+      !(await receiptAtRecordedSequence(
+        input.plan,
+        latest,
+        projectKey,
+        input.cwd,
+      ))
     ) {
       return recordRecoveryReconciliation({
         ...input,
@@ -586,7 +621,7 @@ async function recoverExistingBatch(input: {
           "saved terminal receipt disagrees with durable coordination facts",
       });
     }
-    if (receipts.length === 0) {
+    if (!current) {
       await appendAction({
         sessionId: input.plan.sessionId,
         projectKey,
@@ -595,7 +630,9 @@ async function recoverExistingBatch(input: {
         batchId: input.plan.batchId,
         entity: "batch",
         action: "receipt_recorded",
-        id: `${input.plan.batchId}:${receipt.status}`,
+        id: latest
+          ? `${input.plan.batchId}:review:${crypto.createHash("sha256").update(JSON.stringify(receipt)).digest("hex")}`
+          : `${input.plan.batchId}:${receipt.status}`,
         payload: { ...receipt },
       });
     }
@@ -792,6 +829,7 @@ export async function runTeamworkCoordinator(
   const by = input.by ?? "main";
   const existing = await readCoordinationState({
     sessionId: plan.sessionId,
+    batchId: plan.batchId,
     projectKey,
     cwd,
   });
@@ -940,6 +978,7 @@ export async function runTeamworkCoordinator(
   const pending = [...plan.assignments];
   const active = new Map<number, ActiveAssignment>();
   const waits = new Map<number, Promise<SlotEvent>>();
+  const unresolvedSlots = new Map<number, string>();
   const final = new Map<string, "AWAITING_REVIEW" | "FINAL_FAILED">();
   const retryCounts: Record<string, number> = {};
   const retryAt = new Map<string, number>();
@@ -1352,20 +1391,22 @@ export async function runTeamworkCoordinator(
     const cancel = input.runtime.cancel;
     for (const work of active.values()) work.launch?.abort();
     const outcomes = new Map(
-      [...active.values()].map((current) => [
-        current.slot,
-        Promise.resolve().then(async () => {
-          try {
-            if (terminal?.current === current)
-              return { current, result: terminal.result };
-            if (!cancel)
-              throw new Error(`host cannot cancel active attempt: ${reason}`);
-            return { current, result: await cancel(current.context) };
-          } catch (error) {
-            return { current, error };
-          }
-        }),
-      ]),
+      [...active.values()]
+        .filter((current) => !unresolvedSlots.has(current.slot))
+        .map((current) => [
+          current.slot,
+          Promise.resolve().then(async () => {
+            try {
+              if (terminal?.current === current)
+                return { current, result: terminal.result };
+              if (!cancel)
+                throw new Error(`host cannot cancel active attempt: ${reason}`);
+              return { current, result: await cancel(current.context) };
+            } catch (error) {
+              return { current, error };
+            }
+          }),
+        ]),
     );
     let cancellationFailure: string | undefined;
     while (outcomes.size) {
@@ -1419,7 +1460,9 @@ export async function runTeamworkCoordinator(
       waits.delete(current.slot);
       await releaseIdleCapacity();
     }
-    if (cancellationFailure) return reconcile(cancellationFailure);
+    const unresolved =
+      cancellationFailure ?? unresolvedSlots.values().next().value;
+    if (unresolved) return reconcile(unresolved);
     return settle();
   }
 
@@ -1430,6 +1473,22 @@ export async function runTeamworkCoordinator(
     report?: "missing" | "invalid" | "unknown",
   ): Promise<void> {
     const { assignment, context, retryCount } = activeWork;
+    let reportState = report ?? "unknown";
+    if (report === undefined) {
+      try {
+        fs.lstatSync(
+          attemptArtifactPath(
+            input.taskRoot,
+            assignment.briefPath,
+            context.attemptId,
+            "report.json",
+          ),
+        );
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT")
+          reportState = "missing";
+      }
+    }
     await appendTransition({
       sessionId: plan.sessionId,
       projectKey,
@@ -1447,6 +1506,11 @@ export async function runTeamworkCoordinator(
         ? { providerSessionId: activeWork.providerSessionId }
         : {}),
       terminal: true,
+      payload: {
+        reason,
+        reportState,
+        ...(failure ? { failureCategory: failure.category } : {}),
+      },
     });
     await appendTransition({
       sessionId: plan.sessionId,
@@ -1464,16 +1528,11 @@ export async function runTeamworkCoordinator(
         : {}),
       terminal: true,
     });
-    const delay = failure?.retryAfterMs;
+    const delay =
+      failure?.category === "unavailable" || failure?.category === "rate_limit"
+        ? failure.retryAfterMs
+        : undefined;
     const retryTime = Date.now() + Math.max(delay ?? 0, 1_000);
-    const reportPath = attemptArtifactPath(
-      input.taskRoot,
-      assignment.briefPath,
-      context.attemptId,
-      "report.json",
-    );
-    const reportState =
-      report ?? (fs.existsSync(reportPath) ? "unknown" : "missing");
     if (
       delay !== undefined &&
       Number.isFinite(delay) &&
@@ -1484,7 +1543,6 @@ export async function runTeamworkCoordinator(
       reportState === "missing"
     ) {
       await release(activeWork);
-      retryCounts[assignment.assignmentId] = retryCount + 1;
       retryAt.set(assignment.assignmentId, retryTime);
       pending.push(assignment);
       return;
@@ -1721,6 +1779,7 @@ export async function runTeamworkCoordinator(
     const status = pendingReview ? "AWAITING_REVIEW" : "SETTLED_WITH_FAILURE";
     const settling = await readCoordinationState({
       sessionId: plan.sessionId,
+      batchId: plan.batchId,
       projectKey,
       cwd,
     });
@@ -1750,6 +1809,7 @@ export async function runTeamworkCoordinator(
       plan,
       await readCoordinationState({
         sessionId: plan.sessionId,
+        batchId: plan.batchId,
         projectKey,
         cwd,
       }),
@@ -1790,7 +1850,9 @@ export async function runTeamworkCoordinator(
       );
       if (index === -1) return;
       const assignment = pending[index];
-      const retryCount = retryCounts[assignment.assignmentId] ?? 0;
+      const previousRetries = retryCounts[assignment.assignmentId] ?? 0;
+      const retryCount =
+        previousRetries + Number(retryAt.has(assignment.assignmentId));
       if (active.size >= reservedCapacity) {
         if (!retryAt.has(assignment.assignmentId) || !input.guard.resize)
           return;
@@ -1830,7 +1892,7 @@ export async function runTeamworkCoordinator(
             assignmentId: assignment.assignmentId,
             state: "FINAL_FAILED",
             states: assignmentStates,
-            retryCount,
+            retryCount: previousRetries,
             payload: { reason, dispatched: false },
           });
           final.set(assignment.assignmentId, "FINAL_FAILED");
@@ -1847,7 +1909,7 @@ export async function runTeamworkCoordinator(
   } catch (error) {
     return reconcile(error instanceof Error ? error.message : String(error));
   }
-  while (active.size > 0 || (!admissionClosed && pending.length > 0)) {
+  while (waits.size > 0 || (!admissionClosed && pending.length > 0)) {
     if (input.signal?.aborted)
       return cancelAndDrain("batch coordinator interrupted");
     let next: SlotEvent | { wake: true };
@@ -1925,7 +1987,18 @@ export async function runTeamworkCoordinator(
       current.context.providerSessionId = next.result.providerSessionId;
     }
     if (next.result.kind === "reconciliation") {
-      return reconcile(next.result.reason);
+      unresolvedSlots.set(next.slot, next.result.reason);
+      try {
+        await failPending(
+          "batch stopped admitting work after an unverified provider exit",
+        );
+        await releaseIdleCapacity();
+      } catch (error) {
+        return reconcile(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      continue;
     }
     if (next.result.kind === "cancelled") {
       return cancelAndDrain(next.result.reason ?? "runtime cancellation", {
@@ -2082,7 +2155,8 @@ export async function runTeamworkCoordinator(
     }
   }
 
-  return settle();
+  const unresolved = unresolvedSlots.values().next().value;
+  return unresolved ? reconcile(unresolved) : settle();
 }
 
 export async function assertTeamworkReceiptDurable(
@@ -2099,6 +2173,7 @@ export async function assertTeamworkReceiptDurable(
   const [state, events] = await Promise.all([
     readCoordinationState({
       sessionId: plan.sessionId,
+      batchId: plan.batchId,
       projectKey,
       ...(cwd ? { cwd } : {}),
     }),
@@ -2156,6 +2231,7 @@ export async function reconcileTeamworkBatch(input: {
   });
   const projection = await readCoordinationState({
     sessionId: plan.sessionId,
+    batchId: plan.batchId,
     projectKey,
     cwd,
   });
@@ -2223,8 +2299,8 @@ export async function reconcileTeamworkBatch(input: {
     (entry) => entry.batchId === plan.batchId,
   );
   const blockers = [...projection.invalidHistory];
+  const unsubmittedWithoutTeammate = new Set<string>();
   for (const attempt of attempts) {
-    if (attempt.terminal) continue;
     const facts = events.filter(
       (event) =>
         event.kind === "coordination" &&
@@ -2232,14 +2308,7 @@ export async function reconcileTeamworkBatch(input: {
         event.attemptId === attempt.attemptId &&
         event.planHash === plan.planHash,
     );
-    if (
-      facts.some(
-        (event) =>
-          event.kind === "coordination" && event.action === "process_exited",
-      )
-    )
-      continue;
-    if (
+    const notSubmitted =
       attempt.state === "ASSIGNED" &&
       !events.some(
         (event) =>
@@ -2248,9 +2317,27 @@ export async function reconcileTeamworkBatch(input: {
           event.attemptId === attempt.attemptId &&
           (event.action === "command_issued" ||
             event.action === "process_started"),
+      );
+    const hasTeammate = projection.teammates.some(
+      (entry) =>
+        entry.batchId === plan.batchId &&
+        entry.teammateId === attempt.teammateId,
+    );
+    if (!hasTeammate) {
+      if (
+        notSubmitted &&
+        attempt.teammateId &&
+        plan.assignments.some(
+          (assignment) => assignment.assignmentId === attempt.assignmentId,
+        )
       )
-    )
-      continue;
+        unsubmittedWithoutTeammate.add(attempt.attemptId);
+      else
+        blockers.push(
+          `Attempt ${attempt.attemptId} lacks its confirmed teammate identity`,
+        );
+    }
+    if (notSubmitted) continue;
     const started = facts
       .filter(
         (event) =>
@@ -2271,27 +2358,46 @@ export async function reconcileTeamworkBatch(input: {
       started?.kind === "coordination"
         ? started.payload?.processScopeBoot
         : undefined;
+    if (
+      attempt.terminal &&
+      !started &&
+      !facts.some(
+        (event) =>
+          event.kind === "coordination" && event.action === "process_exited",
+      )
+    )
+      continue;
+    if (
+      typeof pid === "number" &&
+      typeof scope === "string" &&
+      typeof boot === "string" &&
+      facts.some(
+        (event) =>
+          event.kind === "coordination" &&
+          event.action === "process_exited" &&
+          event.payload?.pid === pid &&
+          event.payload.processScope === scope &&
+          event.payload.processScopeBoot === boot,
+      )
+    )
+      continue;
     let exited = false;
     let identityUnknown = true;
-    if (typeof scope === "string" && typeof boot === "string") {
-      const state = await providerScopeState(scope, boot);
-      // A still-running systemd-run child may not have registered the scope yet.
-      const launcherGone =
-        typeof pid === "number" &&
-        typeof birth === "string" &&
-        birth.startsWith(`${pid}:`) &&
-        processBirthGone(pid, birth);
-      exited = state === "exited" && launcherGone;
-      identityUnknown = state === "unknown";
-    } else if (
+    const launcherKnown =
       typeof pid === "number" &&
       Number.isSafeInteger(pid) &&
       pid > 0 &&
       typeof birth === "string" &&
-      birth.startsWith(`${pid}:`)
-    ) {
-      const current = readProcessIdentity(pid);
-      if (current === birth) identityUnknown = false;
+      birth.startsWith(`${pid}:`);
+    const launcherAlive = launcherKnown && readProcessIdentity(pid) === birth;
+    if (typeof scope === "string" && typeof boot === "string") {
+      const state = await providerScopeState(scope, boot);
+      // A still-running systemd-run child may not have registered the scope yet.
+      const launcherGone = launcherKnown && processBirthGone(pid, birth);
+      exited = state === "exited" && launcherGone;
+      identityUnknown = state === "unknown" && !launcherAlive;
+    } else if (launcherAlive) {
+      identityUnknown = false;
     }
     if (
       !exited &&
@@ -2332,6 +2438,49 @@ export async function reconcileTeamworkBatch(input: {
   }
   const by = "main";
   for (const attempt of attempts) {
+    let teammate = projection.teammates.find(
+      (entry) =>
+        entry.batchId === plan.batchId &&
+        entry.teammateId === attempt.teammateId,
+    );
+    if (unsubmittedWithoutTeammate.has(attempt.attemptId)) {
+      const assignment = plan.assignments.find(
+        (item) => item.assignmentId === attempt.assignmentId,
+      );
+      const teammateId = attempt.teammateId;
+      if (!assignment || !teammateId)
+        throw new Error(`Missing frozen identity for ${attempt.attemptId}`);
+      await appendTransition({
+        sessionId: plan.sessionId,
+        projectKey,
+        cwd,
+        by,
+        batchId: plan.batchId,
+        entity: "teammate",
+        id: teammateId,
+        teammateId,
+        attemptId: attempt.attemptId,
+        state: "ASSIGNED",
+        states: new Map(),
+        payload: { provider: assignment.execution.launch.provider },
+      });
+      teammate = (
+        await readCoordinationState({
+          sessionId: plan.sessionId,
+          batchId: plan.batchId,
+          projectKey,
+          cwd,
+        })
+      ).teammates.find(
+        (entry) =>
+          entry.batchId === plan.batchId &&
+          entry.teammateId === attempt.teammateId,
+      );
+      if (!teammate)
+        throw new Error(
+          `Could not restore the unsubmitted teammate for ${attempt.attemptId}`,
+        );
+    }
     await recordCoordinationEvent({
       sessionId: plan.sessionId,
       projectKey,
@@ -2364,11 +2513,6 @@ export async function reconcileTeamworkBatch(input: {
         states: new Map([[attempt.attemptId, attempt.state]]),
         transitionKey: "reconcile",
       });
-    const teammate = projection.teammates.find(
-      (entry) =>
-        entry.batchId === plan.batchId &&
-        entry.teammateId === attempt.teammateId,
-    );
     if (teammate && !["FAILED", "REPORT_SUBMITTED"].includes(teammate.state))
       await appendTransition({
         sessionId: plan.sessionId,
@@ -2464,6 +2608,7 @@ export async function reconcileTeamworkBatch(input: {
     });
   const settledProjection = await readCoordinationState({
     sessionId: plan.sessionId,
+    batchId: plan.batchId,
     projectKey,
     cwd,
   });
@@ -2527,7 +2672,12 @@ export async function reconcileTeamworkBatch(input: {
   });
   const receipt = terminalReceiptFromProjection(
     plan,
-    await readCoordinationState({ sessionId: plan.sessionId, projectKey, cwd }),
+    await readCoordinationState({
+      sessionId: plan.sessionId,
+      batchId: plan.batchId,
+      projectKey,
+      cwd,
+    }),
   );
   await appendAction({
     sessionId: plan.sessionId,
@@ -2557,6 +2707,7 @@ export async function readSettledTeamworkReceipt(
   });
   const state = await readCoordinationState({
     sessionId: plan.sessionId,
+    batchId: plan.batchId,
     projectKey,
     cwd,
   });
@@ -2568,9 +2719,33 @@ export async function readSettledTeamworkReceipt(
     )
   )
     return undefined;
+  if (
+    batch.state === "AWAITING_REVIEW" &&
+    !state.assignments.some(
+      (item) =>
+        item.batchId === plan.batchId && item.state === "AWAITING_REVIEW",
+    )
+  )
+    return undefined;
   const receipt = terminalReceiptFromProjection(plan, state);
-  await assertTeamworkReceiptDurable(plan, receipt, cwd);
-  return receipt;
+  const latest = (
+    await readTeamworkEvents({ sessionId: plan.sessionId, projectKey, cwd })
+  )
+    .filter(
+      (event) =>
+        event.kind === "coordination" &&
+        event.batchId === plan.batchId &&
+        event.action === "receipt_recorded" &&
+        event.payload?.status === receipt.status,
+    )
+    .at(-1);
+  if (latest?.kind !== "coordination") return undefined;
+  if (isDeepStrictEqual(latest.payload, receipt)) return receipt;
+  if (await receiptAtRecordedSequence(plan, latest, projectKey, cwd))
+    return undefined;
+  throw new Error(
+    `batch '${plan.batchId}' has a saved receipt inconsistent with its coordination facts`,
+  );
 }
 
 /** Main-agent review starts only after the CLI has drained the entire batch. */
@@ -2618,6 +2793,7 @@ export async function reviewTeamworkReport(input: {
       }
       const projection = await readCoordinationState({
         sessionId: plan.sessionId,
+        batchId: plan.batchId,
         projectKey,
         cwd,
       });
@@ -2746,6 +2922,7 @@ export async function reviewTeamworkReport(input: {
         });
       let updated = await readCoordinationState({
         sessionId: plan.sessionId,
+        batchId: plan.batchId,
         projectKey,
         cwd,
       });
@@ -2771,6 +2948,7 @@ export async function reviewTeamworkReport(input: {
         });
         updated = await readCoordinationState({
           sessionId: plan.sessionId,
+          batchId: plan.batchId,
           projectKey,
           cwd,
         });

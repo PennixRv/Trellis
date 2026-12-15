@@ -48,6 +48,22 @@ describe("CLI Teamwork coordinator runtime", () => {
     ).toThrow(/policy changed/);
     expect(spawnMock).not.toHaveBeenCalled();
   });
+  it("does not spawn a provider once the frozen deadline has elapsed", async () => {
+    const runtime = createCliCoordinatorRuntime("/tmp", "/tmp/task");
+    const context = {
+      plan: {
+        deadline: new Date(0).toISOString(), coordinationMode: "general",
+        coordinationDigest: readCoordinationConfig("/tmp").configDigest,
+      },
+      attemptId: "expired-attempt",
+      profile: { provider: "claude", options: {} },
+      launch: { instructions: "Read-only review." },
+    } as unknown as TeammateDispatchContext;
+    await runtime.dispatch(context);
+    expect(await runtime.wait(context)).toMatchObject({ kind: "failed", terminal: true,
+      reason: expect.stringMatching(/deadline elapsed before provider start/) });
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
   it("continues waiting on the same process without resending work or extending the deadline", async () => {
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(),

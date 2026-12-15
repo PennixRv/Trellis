@@ -13,7 +13,7 @@ In dsh:
 
 1. Describe the work in natural language and load `trellis-start` when a
    session needs explicit Trellis bootstrap.
-2. Follow the current task phase and authorized contract. Collaboration uses `trellis teamwork` or `paseo-based-parallelism`.
+2. Follow the current task phase and authorized contract. Use "Trellis Teamwork" (`trellis teamwork`) for read-only work and "Paseo Collaboration" (`trellis-worktree-delegation`) for authorized implementation.
 3. Use Delivery Review and On-Site Closeout Phase to review and close the task. `trellis-finish-work` records
    session progress separately and does not change task lifecycle state.
 

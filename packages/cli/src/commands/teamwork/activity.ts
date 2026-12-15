@@ -61,6 +61,7 @@ interface Row {
   attempt?: string;
   report?: "missing" | "invalid" | "awaiting_review" | "accepted" | "unknown";
   failure?: string;
+  endedAt?: number;
 }
 
 interface Activity {
@@ -71,6 +72,7 @@ interface Activity {
   counts: Record<Exclude<Status, "settling">, number> & { settling?: number };
   rows: Row[];
   history?: Row[];
+  historyMore?: boolean;
   more: boolean;
 }
 
@@ -99,8 +101,15 @@ export function readTeamworkActivity(
   cwd: string,
   owner: string,
   version: 1 | 2 = 1,
+  historyPage = 1,
 ): Activity {
   if (!identity(owner)) throw new Error("Teamwork owner identity is invalid");
+  if (
+    !Number.isSafeInteger(historyPage) ||
+    historyPage < 1 ||
+    historyPage > 10_000
+  )
+    throw new Error("Teamwork history page must be between 1 and 10000");
   const rows: Row[] = [];
   let coverage: "complete" | "partial" = "complete";
   const project = projectKey(cwd);
@@ -210,27 +219,39 @@ export function readTeamworkActivity(
                 after.dev !== before.dev ||
                 after.size !== before.size ||
                 after.mtimeMs !== before.mtimeMs ||
-                after.ctimeMs !== before.ctimeMs ||
-                content.at(-1) !== 10
+                after.ctimeMs !== before.ctimeMs
               )
                 throw new Error("Teamwork observation changed");
+              let incomplete = content.at(-1) !== 10;
+              if (incomplete && version === 1)
+                throw new Error("Incomplete Teamwork observation");
+              const endOfFacts = incomplete
+                ? content.lastIndexOf(10) + 1
+                : content.length;
               const lines = content
-                .subarray(tail ? content.indexOf(10) + 1 : 0)
+                .subarray(tail ? content.indexOf(10) + 1 : 0, endOfFacts)
                 .toString("utf8")
                 .trimEnd()
                 .split("\n");
               let lastSeq: number | undefined = tail ? undefined : 0;
-              let events = lines.map((line) => {
-                const event = JSON.parse(line) as TeamworkEvent;
-                if (
-                  !Number.isSafeInteger(event?.seq) ||
-                  (lastSeq !== undefined && event.seq !== lastSeq + 1) ||
-                  typeof event.kind !== "string"
-                )
-                  throw new Error("Invalid Teamwork event sequence");
-                lastSeq = event.seq;
-                return event;
-              });
+              let events: TeamworkEvent[] = [];
+              for (const line of lines) {
+                try {
+                  const event = JSON.parse(line) as TeamworkEvent;
+                  if (
+                    !Number.isSafeInteger(event?.seq) ||
+                    (lastSeq !== undefined && event.seq !== lastSeq + 1) ||
+                    typeof event.kind !== "string"
+                  )
+                    throw new Error("Invalid Teamwork event sequence");
+                  lastSeq = event.seq;
+                  events.push(event);
+                } catch (error) {
+                  if (version === 1) throw error;
+                  incomplete = true;
+                  break;
+                }
+              }
               if (tail) {
                 // Partial history can establish a batch only from its own first event.
                 const starts = new Map<string, number>();
@@ -248,7 +269,26 @@ export function readTeamworkActivity(
                     (starts.get(event.batchId) ?? Infinity) <= event.seq,
                 );
               }
-              const coordination = reduceCoordinationState(events);
+              let coordination = reduceCoordinationState(events);
+              if (version === 2 && coordination.invalidHistory.length) {
+                const valid = new Map<string, TeamworkEvent[]>();
+                for (const event of events) {
+                  if (event.kind !== "coordination") continue;
+                  let group = valid.get(event.batchId);
+                  if (!group) valid.set(event.batchId, (group = []));
+                  group.push(event);
+                }
+                for (const [batchId, group] of valid)
+                  if (reduceCoordinationState(group).invalidHistory.length)
+                    valid.delete(batchId);
+                events = events.filter(
+                  (event) =>
+                    event.kind !== "coordination" || valid.has(event.batchId),
+                );
+                coordination = reduceCoordinationState(events);
+                incomplete = true;
+              }
+              if (incomplete) coverage = "partial";
               if (
                 (version === 2
                   ? coordination.invalidHistory
@@ -280,8 +320,12 @@ export function readTeamworkActivity(
                 ]),
               );
               const dispositions = new Map<string, Record<string, unknown>>();
+              const eventTimes = new Map<number, number>();
               if (version === 2)
                 for (const event of events) {
+                  const at = Date.parse(event.ts);
+                  if (Number.isFinite(at) && at >= 0)
+                    eventTimes.set(event.seq, at);
                   if (
                     event.kind === "coordination" &&
                     event.entity === "assignment" &&
@@ -303,6 +347,9 @@ export function readTeamworkActivity(
                 );
                 const failure = detail?.failureCategory;
                 const report = detail?.reportState;
+                const endedAt = isFinished(state)
+                  ? eventTimes.get(item.lastSeq)
+                  : undefined;
                 found.push({
                   ...base,
                   batch: batchId,
@@ -311,6 +358,7 @@ export function readTeamworkActivity(
                   ...(version === 2 && item.attemptId
                     ? { attempt: item.attemptId }
                     : {}),
+                  ...(endedAt === undefined ? {} : { endedAt }),
                   ...(version === 2 && item.state === "ACCEPTED"
                     ? { report: "accepted" as const }
                     : {}),
@@ -395,9 +443,8 @@ export function readTeamworkActivity(
                     });
                   }
                 }
-                if (tail) {
-                  // An old live batch can start before the bounded tail, but its
-                  // reservation still proves unresolved activity for this channel.
+                if (tail || incomplete) {
+                  // A reservation still proves unresolved activity without a complete log.
                   reservations ??= readBatchReservations(directory);
                   for (const reservation of reservations) {
                     if (
@@ -466,9 +513,12 @@ export function readTeamworkActivity(
   rows.sort(
     (left, right) =>
       Number(isFinished(left.state)) - Number(isFinished(right.state)) ||
+      (right.endedAt ?? 0) - (left.endedAt ?? 0) ||
       right.revision - left.revision,
   );
   for (const row of rows) counts[row.state] = (counts[row.state] ?? 0) + 1;
+  const history =
+    version === 2 ? rows.filter((row) => isFinished(row.state)) : [];
   return {
     version,
     owner,
@@ -478,9 +528,11 @@ export function readTeamworkActivity(
     rows: rows.slice(0, maxRows),
     ...(version === 2
       ? {
-          history: rows
-            .filter((row) => isFinished(row.state))
-            .slice(0, maxRows),
+          history: history.slice(
+            (historyPage - 1) * maxRows,
+            historyPage * maxRows,
+          ),
+          historyMore: history.length > historyPage * maxRows,
         }
       : {}),
     more: rows.length > maxRows,

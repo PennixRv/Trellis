@@ -40,7 +40,11 @@ import { assertTeammateContextCurrent } from "./teammate-launch.js";
 import { CLI_TEAMMATE_HOST, createCliCoordinatorRuntime } from "./runtime.js";
 import { acquireLock, releaseLock } from "./store/lock.js";
 import { projectDir } from "./store/paths.js";
-import { scanLiveWorkers } from "./guard.js";
+import {
+  hasWaitingFirstAdmission,
+  scanLiveWorkers,
+  withFirstAdmission,
+} from "./guard.js";
 import { readTeamworkEvents } from "./store/events.js";
 import {
   evidenceDigest,
@@ -170,6 +174,8 @@ export async function teamworkBatch(
     );
     return;
   }
+  if (Date.parse(plan.deadline) <= Date.now())
+    throw new Error("deadline elapsed before batch dispatch");
   const session = resolveTeamworkSession({
     sessionId: plan.sessionId,
     cwd,
@@ -200,13 +206,19 @@ export async function teamworkBatch(
     plan.sessionId,
     plan.batchId,
   );
-  const canReserve = (remaining: number, alreadyHeld = 0): boolean =>
-    config.guard.maxLiveTeammates === 0 ||
-    scanLiveWorkers({ projectKey: ref.project }).length -
-      alreadyHeld +
-      remaining +
-      config.guard.nonBatchReserved <=
-      config.guard.maxLiveTeammates;
+  const canReserve = (remaining: number, alreadyHeld = 0): boolean => {
+    if (config.guard.maxLiveTeammates === 0) return true;
+    const live = scanLiveWorkers({ projectKey: ref.project });
+    const nonBatch = live.filter((worker) => !worker.batchReservation).length;
+    return (
+      live.length -
+        nonBatch -
+        alreadyHeld +
+        remaining +
+        Math.max(nonBatch, config.guard.nonBatchReserved) <=
+      config.guard.maxLiveTeammates
+    );
+  };
   const runtime = createCliCoordinatorRuntime(
     cwd,
     taskRoot,
@@ -230,59 +242,60 @@ export async function teamworkBatch(
       runtime,
       signal: interrupted.signal,
       guard: {
-        async acquire(): Promise<void> {
-          await acquireLock(lock);
-          try {
-            const reservations = readBatchReservations(bucket);
-            const previous = reservations.find(
-              (item) =>
-                item.sessionId === plan.sessionId &&
-                item.batchId === plan.batchId,
-            );
-            if (previous) {
-              if (
-                previous.planHash !== plan.planHash ||
-                previous.capacity !== capacity
-              )
-                throw new Error(
-                  "batch capacity reservation does not match the frozen plan",
-                );
-              const owner = batchOwnerState(previous);
-              throw new Error(
-                owner === "alive"
-                  ? "batch coordinator is already running"
-                  : "batch capacity is still reserved; use native reconcile before starting",
-              );
-            }
-            if (!canReserve(capacity))
-              throw new Error(
-                "batch capacity exceeds the remaining live teammate budget",
-              );
-            const ownerIdentity = readProcessIdentity(process.pid);
-            writeBatchReservation(bucket, {
-              schemaVersion: 1,
-              sessionId: plan.sessionId,
-              batchId: plan.batchId,
-              planHash: plan.planHash,
-              capacity,
-              ownerPid: process.pid,
-              ...(ownerIdentity ? { ownerIdentity } : {}),
-            });
+        acquire: () =>
+          withFirstAdmission(bucket, async () => {
+            await acquireLock(lock);
             try {
-              holdTaskRelocation(taskRoot, plan);
-              assertTeamworkPlanCurrent(plan, taskRoot);
-              recordForegroundWait(cwd, plan, { planPath, taskRoot });
-            } catch (error) {
-              if (!previous) {
-                fs.rmSync(reservationFile, { force: true });
-                releaseTaskRelocation(taskRoot, plan);
+              const reservations = readBatchReservations(bucket);
+              const previous = reservations.find(
+                (item) =>
+                  item.sessionId === plan.sessionId &&
+                  item.batchId === plan.batchId,
+              );
+              if (previous) {
+                if (
+                  previous.planHash !== plan.planHash ||
+                  previous.capacity !== capacity
+                )
+                  throw new Error(
+                    "batch capacity reservation does not match the frozen plan",
+                  );
+                const owner = batchOwnerState(previous);
+                throw new Error(
+                  owner === "alive"
+                    ? "batch coordinator is already running"
+                    : "batch capacity is still reserved; use native reconcile before starting",
+                );
               }
-              throw error;
+              if (!canReserve(capacity))
+                throw new Error(
+                  "batch capacity exceeds the remaining live teammate budget",
+                );
+              const ownerIdentity = readProcessIdentity(process.pid);
+              writeBatchReservation(bucket, {
+                schemaVersion: 1,
+                sessionId: plan.sessionId,
+                batchId: plan.batchId,
+                planHash: plan.planHash,
+                capacity,
+                ownerPid: process.pid,
+                ...(ownerIdentity ? { ownerIdentity } : {}),
+              });
+              try {
+                holdTaskRelocation(taskRoot, plan);
+                assertTeamworkPlanCurrent(plan, taskRoot);
+                recordForegroundWait(cwd, plan, { planPath, taskRoot });
+              } catch (error) {
+                if (!previous) {
+                  releaseTaskRelocation(taskRoot, plan);
+                  fs.rmSync(reservationFile, { force: true });
+                }
+                throw error;
+              }
+            } finally {
+              releaseLock(lock);
             }
-          } finally {
-            releaseLock(lock);
-          }
-        },
+          }),
         async resize(remaining): Promise<boolean> {
           if (process.platform !== "linux") return false;
           await acquireLock(lock);
@@ -302,7 +315,11 @@ export async function teamworkBatch(
                 "Cannot verify this coordinator's capacity reservation",
               );
             const held = entry.remaining ?? entry.capacity;
-            if (remaining > held && !canReserve(remaining, held)) return false;
+            if (
+              remaining > held &&
+              (hasWaitingFirstAdmission(bucket) || !canReserve(remaining, held))
+            )
+              return false;
             if (remaining !== held)
               writeBatchReservation(bucket, { ...entry, remaining });
             return true;
@@ -313,16 +330,15 @@ export async function teamworkBatch(
         async release(): Promise<void> {
           await acquireLock(lock);
           try {
-            fs.unlinkSync(reservationFile);
             clearForegroundWait(cwd, plan);
+            releaseTaskRelocation(taskRoot, plan);
+            fs.unlinkSync(reservationFile);
           } finally {
             releaseLock(lock);
           }
         },
       },
     });
-    if (isCleanupEligibleState(receipt.status))
-      releaseTaskRelocation(taskRoot, plan);
     if (options.json) {
       const result = await buildBatchResult(plan, receipt, taskRoot, cwd);
       output = result;
@@ -417,6 +433,7 @@ export async function teamworkReconcile(
     }
     const state = await readCoordinationState({
       sessionId: plan.sessionId,
+      batchId: plan.batchId,
       projectKey: ref.project,
       cwd,
     });
@@ -447,8 +464,8 @@ export async function teamworkReconcile(
           "Releasing an unstarted reservation requires an explicit disposition reason",
         );
       clearForegroundWait(cwd, plan, true);
-      fs.unlinkSync(batchReservationPath(bucket, plan.sessionId, plan.batchId));
       releaseTaskRelocation(path.resolve(options.task), plan);
+      fs.unlinkSync(batchReservationPath(bucket, plan.sessionId, plan.batchId));
       console.log(
         JSON.stringify({
           status: "released",
@@ -476,10 +493,10 @@ export async function teamworkReconcile(
         plan.sessionId,
         plan.batchId,
       );
-      if (fs.existsSync(reservationFile)) fs.unlinkSync(reservationFile);
       clearForegroundWait(cwd, plan, true);
       if (isCleanupEligibleState(result.status))
         releaseTaskRelocation(path.resolve(options.task), plan);
+      if (fs.existsSync(reservationFile)) fs.unlinkSync(reservationFile);
     }
     console.log(JSON.stringify(result));
   } finally {
@@ -526,6 +543,7 @@ async function observeTeamworkBatch(
   while (true) {
     const projection = await readCoordinationState({
       sessionId: plan.sessionId,
+      batchId: plan.batchId,
       projectKey,
       cwd,
     });
@@ -566,17 +584,13 @@ async function observeTeamworkBatch(
       }
     }
     let awaitingCleanup = false;
-    const events = await readTeamworkEvents(plan.sessionId, projectKey);
     // A terminal transition can precede its receipt append; never repair it here.
-    const recorded = events.some(
-      (event) =>
-        event.kind === "coordination" &&
-        event.batchId === plan.batchId &&
-        event.action === "receipt_recorded" &&
-        event.payload?.status === batch?.state &&
-        event.payload?.status !== "RECONCILIATION_REQUIRED",
-    );
-    if (recorded) {
+    const terminal =
+      batch &&
+      ["AWAITING_REVIEW", "ALL_ACCEPTED", "SETTLED_WITH_FAILURE"].includes(
+        batch.state,
+      );
+    if (terminal) {
       const receipt = await readSettledTeamworkReceipt(plan, cwd);
       if (receipt) {
         const blockers = pendingBatchCleanup(cwd, bucket, plan);
@@ -607,6 +621,17 @@ async function observeTeamworkBatch(
           return;
         }
         awaitingCleanup = true;
+      } else if (!ownerAlive) {
+        console.log(
+          JSON.stringify({
+            ...snapshot,
+            outcome: "reconciliation_required",
+            blockers: [
+              "The latest settled facts have no matching receipt; run native reconcile",
+            ],
+          }),
+        );
+        return;
       }
     }
     if (ownerExited || batch?.state === "RECONCILIATION_REQUIRED") {
@@ -704,6 +729,7 @@ export async function cleanupTeamworkAttemptEvidence(
       );
     const projection = await readCoordinationState({
       sessionId: plan.sessionId,
+      batchId: plan.batchId,
       projectKey: ref.project,
       cwd,
     });
@@ -973,6 +999,7 @@ export async function buildBatchResult(
   });
   const projection = await readCoordinationState({
     sessionId: plan.sessionId,
+    batchId: plan.batchId,
     projectKey,
     cwd,
   });

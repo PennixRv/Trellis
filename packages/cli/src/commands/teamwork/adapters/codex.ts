@@ -626,11 +626,24 @@ function classifyCodexFailure(
     info === "cyberPolicy" ||
     info === "bioPolicy" ||
     info === "misalignmentPolicyViolation" ||
-    info === "inferenceHookDenied"
+    info === "inferenceHookDenied" ||
+    info === "tooManyDenials"
   )
     return { category: "policy" };
   if (info === "unauthorized" || info === "sandboxError")
     return { category: "permission" };
+  if (
+    typeof info === "string" &&
+    [
+      "sessionBudgetExceeded",
+      "usageLimitExceeded",
+      "apiKeySpendLimitExceeded",
+      "projectSpendLimitExceeded",
+      "organizationSpendLimitExceeded",
+      "policyCapacityUnavailable",
+    ].includes(info)
+  )
+    return { category: "capacity" };
   const failure = isObject(info) ? info.httpConnectionFailed : undefined;
   const status = isObject(failure) ? failure.httpStatusCode : undefined;
   const category =

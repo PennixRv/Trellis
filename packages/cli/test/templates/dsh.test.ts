@@ -9,7 +9,7 @@ describe("dsh template readers", () => {
   it("ships an operator guide with both plugin and no-plugin paths", () => {
     const guide = getDshGuide();
     expect(guide).toContain("trellis teamwork");
-    expect(guide).toContain("paseo-based-parallelism");
+    expect(guide).toContain('"Paseo Collaboration" (`trellis-worktree-delegation`)');
     expect(guide).not.toContain("run_in_background");
     expect(guide).toContain("DSH_TRELLIS_CONTEXT_ID");
     expect(guide).toContain("`DSH_SHELL=1` together with `DSH_SESSION_ID`");
@@ -74,7 +74,7 @@ describe("dsh collectDshTemplates", () => {
     );
 
     expect(metaAgents).toContain(
-      "paseo-based-parallelism",
+      "trellis-worktree-delegation",
     );
     expect(metaAgents).not.toContain("otherwise initial foreground dispatch");
   });

@@ -309,6 +309,7 @@ export async function constructTeamworkRetry(input: {
   });
   const state = await readCoordinationState({
     sessionId: plan.sessionId,
+    batchId: plan.batchId,
     projectKey,
     cwd: input.cwd,
   });
@@ -346,6 +347,24 @@ export async function constructTeamworkRetry(input: {
     )
       throw new Error(
         `Assignment ${id} is not a settled failure in the original batch`,
+      );
+    const failure = events
+      .filter(
+        (event) =>
+          event.kind === "coordination" &&
+          event.batchId === plan.batchId &&
+          event.entity === "assignment" &&
+          event.assignmentId === id &&
+          event.action === "state_transition" &&
+          event.state === "FINAL_FAILED",
+      )
+      .at(-1);
+    if (
+      failure?.kind === "coordination" &&
+      failure.payload?.failureCategory === "policy"
+    )
+      throw new Error(
+        `Assignment ${id} was refused by the provider; use its native review process, not Teamwork retry`,
       );
   }
   const retryOf = {

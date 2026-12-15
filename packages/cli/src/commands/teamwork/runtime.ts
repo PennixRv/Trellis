@@ -24,6 +24,7 @@ import { readProcessIdentity } from "./process-identity.js";
 import {
   providerScopeForHost,
   providerScopeState,
+  scopedProviderCommand,
   stopProviderScope,
 } from "./process-scope.js";
 import { assertFrozenCoordination } from "./coordination.js";
@@ -133,34 +134,24 @@ export function createCliCoordinatorRuntime(
         if (scopeForHost === null) scopeForHost = providerScopeForHost();
         scope = scopeForHost?.();
         const args = [...executable.prefixArgs, ...adapter.buildArgs(view)];
-        child = spawn(
-          scope ? "systemd-run" : executable.command,
-          scope
-            ? [
-                "--user",
-                "--scope",
-                "--quiet",
-                "--collect",
-                "--slice=app.slice",
-                `--unit=${scope.unit}`,
-                "--property=KillMode=control-group",
-                "--property=TimeoutStopSec=3s",
-                "--",
-                executable.command,
-                ...args,
-              ]
-            : args,
-          {
-            cwd,
-            stdio: ["pipe", "pipe", "pipe"],
-            env: {
-              ...process.env,
-              TRELLIS_HOOKS: "0",
-              TRELLIS_TEAMWORK_SESSION: context.plan.sessionId,
-              TRELLIS_TEAMWORK_AS: context.teammateId,
-            },
+        signal?.throwIfAborted();
+        if (Date.parse(context.plan.deadline) <= Date.now())
+          throw new Error("deadline elapsed before provider start");
+        const invocation = scopedProviderCommand(
+          executable.command,
+          args,
+          scope,
+        );
+        child = spawn(invocation.command, invocation.args, {
+          cwd,
+          stdio: ["pipe", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            TRELLIS_HOOKS: "0",
+            TRELLIS_TEAMWORK_SESSION: context.plan.sessionId,
+            TRELLIS_TEAMWORK_AS: context.teammateId,
           },
-        ) as WorkerChild;
+        }) as WorkerChild;
       } catch (error) {
         failBeforeStart(error);
         return;
@@ -186,7 +177,14 @@ export function createCliCoordinatorRuntime(
           }
           clearTimeout(timer);
           clearTimeout(hardTimeout);
-          if (!closed) return false;
+          if (!closed) {
+            // Inherited pipes can outlive their direct process; release only this transport.
+            child.stdin.destroy();
+            child.stdout.destroy();
+            child.stderr.destroy();
+            child.unref();
+            return false;
+          }
           if (!child.pid) return true;
           return (
             !!scope &&
@@ -219,7 +217,12 @@ export function createCliCoordinatorRuntime(
               attemptId: context.attemptId,
               teammateId: context.teammateId,
               planHash: context.plan.planHash,
-              payload: { pid: child.pid },
+              payload: {
+                pid: child.pid,
+                ...(scope
+                  ? { processScope: scope.unit, processScopeBoot: scope.boot }
+                  : {}),
+              },
               idempotencyKey: `${context.plan.batchId}:exit:${context.attemptId}`,
             });
           } catch {
@@ -486,6 +489,8 @@ export function createCliCoordinatorRuntime(
               ].join("\n\n")
             : JSON.stringify(assignmentInput);
         signal?.throwIfAborted();
+        if (Date.parse(context.plan.deadline) <= Date.now())
+          throw new Error("deadline elapsed before provider delivery");
         if (adapter.deliverMessage)
           await adapter.deliverMessage(input, ctx, false);
         else child.stdin.write(adapter.encodeUserMessage(input, ctx));

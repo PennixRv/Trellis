@@ -310,6 +310,12 @@ def checkout_claim(record: dict, path: Path, *, release=False, check=False, reti
     tree = Path(record.get("worktree_path") or record["binding"]["target_locator"])
     directory = (Path(record["checkout_git_dir"]) if record.get("checkout_git_dir")
                  else Path(git(tree, "rev-parse", "--absolute-git-dir")))
+    if (release or check) and not tree.exists() and record["binding"].get("target_mode") == "worktree":
+        pointer = directory / "gitdir"
+        if pointer.is_file():
+            checkout = Path(pointer.read_text(encoding="utf8").strip())
+            if checkout.is_absolute() and checkout.parent != tree and checkout.exists():
+                fail("recorded checkout moved; verify its actual path and preserve the claim")
     if record.get("checkout_git_dir") and not release and not retirement_pending and tree.is_dir() \
             and git(tree, "rev-parse", "--absolute-git-dir") != str(directory):
         fail("active checkout git-dir differs from its recorded ownership claim")

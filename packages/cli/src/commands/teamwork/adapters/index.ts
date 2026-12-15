@@ -240,14 +240,20 @@ async function interruptCodexTurn(
   ctx.terminalStatus = undefined;
   ctx.interrupting = true;
   try {
-    await codexRequest(child, ctx, "turn/interrupt", {
-      threadId: ctx.threadId,
-      turnId: ctx.turnId,
-    });
+    const turnEnd = ctx.turnEnd;
+    try {
+      await codexRequest(child, ctx, "turn/interrupt", {
+        threadId: ctx.threadId,
+        turnId: ctx.turnId,
+      });
+    } catch (error) {
+      if (ctx.terminalStatus === "completed") return "no-active-turn";
+      throw error;
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        ctx.turnEnd,
+        turnEnd,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () =>
@@ -361,8 +367,10 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     }
     if (method === "turn/completed" || method === "turn/aborted") {
       const terminal = JSON.parse(line) as {
-        params?: { turn?: { status?: string } };
+        params?: { turn?: { id?: string; status?: string }; turnId?: string };
       };
+      const ending = terminal.params?.turn?.id ?? terminal.params?.turnId;
+      if (ctx.turnId && ending && ending !== ctx.turnId) return { events: [] };
       ctx.terminalStatus =
         method === "turn/aborted"
           ? "interrupted"
@@ -378,7 +386,9 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
         waiter?.reject(new Error(JSON.stringify(response.error)));
       else waiter?.resolve(response.result);
     }
-    return suppress ? { ...result, events: [] } : result;
+    return suppress && ctx.terminalStatus !== "completed"
+      ? { ...result, events: [] }
+      : result;
   },
   interrupt: interruptCodexTurn,
   async deliverMessage(text, ctx, interrupt) {

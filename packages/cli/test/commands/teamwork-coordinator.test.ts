@@ -773,16 +773,29 @@ describe("TeamworkSession teammate coordinator", () => {
     await expect(
       reconcileTeamworkBatch({ ...request, execute: true }),
     ).rejects.toThrow(/preserve its lease/);
-    await recordCoordinationEvent({
+    const identity = {
       sessionId: plan.sessionId,
       cwd: env.projectDir,
       by: "main",
       batchId: plan.batchId,
-      entity: "attempt",
-      action: "process_exited",
+      entity: "attempt" as const,
       attemptId: "work-a.attempt.0",
       planHash: plan.planHash,
-      idempotencyKey: "fixture-exit",
+    };
+    const scope = {
+      pid: 120,
+      processScope: "trellis-provider-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.scope",
+      processScopeBoot: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    };
+    await recordCoordinationEvent({
+      ...identity, action: "process_started", payload: scope, idempotencyKey: "fixture-start",
+    });
+    await recordCoordinationEvent({
+      ...identity, action: "process_exited", payload: { pid: scope.pid }, idempotencyKey: "legacy-exit",
+    });
+    expect(await reconcileTeamworkBatch(request)).toMatchObject({ status: "blocked" });
+    await recordCoordinationEvent({
+      ...identity, action: "process_exited", payload: scope, idempotencyKey: "fixture-exit",
     });
     expect(await reconcileTeamworkBatch(request)).toEqual({
       status: "ready",
@@ -872,16 +885,25 @@ describe("TeamworkSession teammate coordinator", () => {
         continue: vi.fn(),
       },
     });
-    await recordCoordinationEvent({
+    const identity = {
       sessionId: plan.sessionId,
       cwd: env.projectDir,
       by: "main",
       batchId: plan.batchId,
-      entity: "attempt",
-      action: "process_exited",
+      entity: "attempt" as const,
       attemptId: "work-a.attempt.0",
       planHash: plan.planHash,
-      idempotencyKey: "fixture-exit",
+    };
+    const scope = {
+      pid: 120,
+      processScope: "trellis-provider-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.scope",
+      processScopeBoot: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    };
+    await recordCoordinationEvent({
+      ...identity, action: "process_started", payload: scope, idempotencyKey: "fixture-start",
+    });
+    await recordCoordinationEvent({
+      ...identity, action: "process_exited", payload: scope, idempotencyKey: "fixture-exit",
     });
     await recordCoordinationEvent({
       sessionId: plan.sessionId,
@@ -1678,6 +1700,7 @@ describe("TeamworkSession teammate coordinator", () => {
       },
     });
     expect(receipt.status).toBe("SETTLED_WITH_FAILURE");
+    expect(receipt.retryCounts).toEqual({ "work-a": 0 });
     expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
@@ -2719,7 +2742,7 @@ describe("TeamworkSession teammate coordinator", () => {
     const log = vi.spyOn(console, "log").mockImplementation(vi.fn());
     await teamworkReconcile(planFile, { task: env.taskRoot, wait: "1" });
     expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toMatchObject({
-      outcome: "pending",
+      outcome: "reconciliation_required",
       state: "AWAITING_REVIEW",
     });
     expect(fs.readFileSync(eventPath)).toEqual(beforeObservation);
@@ -2775,6 +2798,70 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
+  it("revises a previously valid receipt when a partial review lost only its receipt append", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a", "work-b"]);
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    const dispatch = vi.fn(async (context: TeammateDispatchContext) => writeReport(env.taskRoot, context));
+    const input = {
+      plan: raw, taskRoot: env.taskRoot, cwd: env.projectDir, host, guard, config,
+      runtime: {
+        dispatch,
+        async wait() { return { kind: "report" as const, terminal: true as const }; },
+        async continue() { throw new Error("must not restart reviewed work"); },
+      },
+    };
+    const collected = await runTeamworkCoordinator(input);
+    const result = await buildBatchResult(plan, collected, env.taskRoot, env.projectDir);
+    const artifact = result.reports[0]?.artifact;
+    if (!artifact) throw new Error("Missing report artifact");
+    const revised = await reviewTeamworkReport({
+      ...input, plan, assignmentId: "work-a", decision: "accepted",
+      reason: "Checked the report", reportSha256: artifact.sha256,
+    });
+    expect(revised.status).toBe("AWAITING_REVIEW");
+    const eventPath = path.join(resolveTeamworkSession({ sessionId: "parallel", cwd: env.projectDir }).dir, "events.jsonl");
+    const lines = fs.readFileSync(eventPath, "utf8").trimEnd().split("\n");
+    expect(JSON.parse(lines.at(-1)!).action).toBe("receipt_recorded");
+    fs.writeFileSync(eventPath, `${lines.slice(0, -1).join("\n")}\n`);
+    expect(await readSettledTeamworkReceipt(plan, env.projectDir)).toBeUndefined();
+    expect(await reconcileTeamworkBatch({
+      plan, cwd: env.projectDir, execute: true, reason: "Recover the partial review receipt",
+    })).toEqual(revised);
+    expect(await readSettledTeamworkReceipt(plan, env.projectDir)).toEqual(revised);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it("drains other live slots without releasing the slot whose exit is unknown", async () => {
+    const plan = createPlan(env.taskRoot, ["work-a", "work-b", "work-c"]);
+    const resize = vi.fn(async () => true);
+    const cancel = vi.fn();
+    const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
+      if (context.assignment.assignmentId === "work-b") writeReport(env.taskRoot, context);
+    });
+    const receipt = await runTeamworkCoordinator({
+      plan, taskRoot: env.taskRoot, cwd: env.projectDir, host, config,
+      guard: { acquire: vi.fn(), release: vi.fn(), resize },
+      runtime: {
+        dispatch, cancel,
+        async wait(context) {
+          if (context.assignment.assignmentId === "work-a")
+            return { kind: "reconciliation", reason: "provider process exit could not be confirmed" };
+          return { kind: "report", terminal: true };
+        },
+        async continue() { throw new Error("unexpected continuation"); },
+      },
+    });
+    expect(receipt.status).toBe("RECONCILIATION_REQUIRED");
+    expect(receipt.assignments).toEqual([
+      { assignmentId: "work-a", status: "UNKNOWN" },
+      { assignmentId: "work-b", status: "AWAITING_REVIEW" },
+      { assignmentId: "work-c", status: "FINAL_FAILED" },
+    ]);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(resize).toHaveBeenLastCalledWith(1);
+  });
+
   it("retains capacity when recovery cannot read an uncertain batch", async () => {
     const plan = createPlan(env.taskRoot, ["work-a"]);
     const batchGuard = {
@@ -2819,6 +2906,7 @@ describe("TeamworkSession teammate coordinator", () => {
   });
 
   it.each([
+    ["attempt assigned before teammate", "attempt", "ASSIGNED", "state_transition", "FINAL_FAILED"],
     ["queue", "assignment", "QUEUED", "state_transition", "FINAL_FAILED"],
     [
       "terminal observation",

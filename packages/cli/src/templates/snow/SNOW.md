@@ -19,7 +19,7 @@ snow
 In Snow:
 
 1. Open a session in the project root — `onSessionStart` injects Trellis context automatically.
-2. Follow the active task phase and authorized contract. Collaboration uses `trellis teamwork` or `paseo-based-parallelism`.
+2. Follow the current task phase and authorized contract. Use "Trellis Teamwork" (`trellis teamwork`) for read-only work and "Paseo Collaboration" (`trellis-worktree-delegation`) for authorized implementation.
 3. Optional: `/trellis-continue` / `/trellis-finish-work`, or `skill-execute` on `trellis-*` skills.
 4. Debug injects: set `SNOW_DEBUG_HOOKS=1` and inspect `.snow/log/hooks-inject.txt`.
 

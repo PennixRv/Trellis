@@ -2,6 +2,14 @@ import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 
+export interface ProviderScope {
+  unit: string;
+  boot: string;
+}
+export const workerScopeSuffix = "provider-scope";
+const validUnit = /^trellis-provider-[a-f0-9-]{36}\.scope$/;
+const validBoot = /^[a-f0-9-]{36}$/;
+
 function bootId(): string | undefined {
   try {
     return (
@@ -13,9 +21,7 @@ function bootId(): string | undefined {
   }
 }
 
-export function providerScopeForHost():
-  | (() => { unit: string; boot: string })
-  | undefined {
+export function providerScopeForHost(): (() => ProviderScope) | undefined {
   if (process.platform !== "linux") return undefined;
   const boot = bootId();
   if (!boot || !fs.existsSync("/sys/fs/cgroup/cgroup.controllers"))
@@ -38,15 +44,61 @@ export function providerScopeForHost():
   return () => ({ unit: `trellis-provider-${randomUUID()}.scope`, boot });
 }
 
+export function scopedProviderCommand(
+  command: string,
+  args: string[],
+  scope?: ProviderScope,
+): {
+  command: string;
+  args: string[];
+} {
+  return scope
+    ? {
+        command: "systemd-run",
+        args: [
+          "--user",
+          "--scope",
+          "--quiet",
+          "--collect",
+          "--slice=app.slice",
+          `--unit=${scope.unit}`,
+          "--property=KillMode=control-group",
+          "--property=TimeoutStopSec=3s",
+          "--",
+          command,
+          ...args,
+        ],
+      }
+    : { command, args };
+}
+
+export function readProviderScope(file: string): ProviderScope | undefined {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (stat.isFile() && stat.size <= 4096) {
+    const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (
+      value &&
+      typeof value === "object" &&
+      "unit" in value &&
+      "boot" in value &&
+      typeof value.unit === "string" &&
+      validUnit.test(value.unit) &&
+      typeof value.boot === "string" &&
+      validBoot.test(value.boot)
+    )
+      return { unit: value.unit, boot: value.boot };
+  }
+  throw new Error(
+    "Cannot verify teammate process scope; recovery files preserved",
+  );
+}
+
 export async function providerScopeState(
   unit: string,
   boot: string,
 ): Promise<"exited" | "active" | "unknown"> {
-  if (
-    !/^trellis-provider-[a-f0-9-]{36}\.scope$/.test(unit) ||
-    !/^[a-f0-9-]{36}$/.test(boot)
-  )
-    return "unknown";
+  if (!validUnit.test(unit) || !validBoot.test(boot)) return "unknown";
   const current = bootId();
   if (!current) return "unknown";
   if (current !== boot) return "exited";

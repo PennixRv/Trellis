@@ -125,6 +125,8 @@ export async function recordCoordinationEvent(
 
 export interface ReadCoordinationStateInput {
   sessionId: string;
+  batchId?: string;
+  throughSeq?: number;
   scope?: TeamworkSessionScope;
   projectKey?: string;
   cwd?: string;
@@ -140,5 +142,7 @@ export async function readCoordinationState(
     ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
   });
   const events = await readTeamworkEvents(input.sessionId, ref.project);
-  return reduceCoordinationState(events);
+  return reduceCoordinationState(events.filter(event =>
+    (input.batchId === undefined || event.kind === "coordination" && event.batchId === input.batchId) &&
+    (input.throughSeq === undefined || event.seq <= input.throughSeq)));
 }

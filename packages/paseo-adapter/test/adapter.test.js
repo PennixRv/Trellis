@@ -400,6 +400,17 @@ test('timeline projects native batch message IDs, turn IDs and gap signals, neve
     assert.deepEqual(result.entries.map(row => [row.message_ids, row.turn_id]), [[['first'], 'one-turn'], [['second'], 'one-turn']]);
     assert.equal(result.has_older, true);
     assert.equal(JSON.stringify(result).includes('private prompt'), false);
+    let calls = 0;
+    const batched = validate(request('timeline', { agent_id: 'agent', cwd, batch_before: true }));
+    const response = await perform(batched, api, { fetchAgentTimeline: async (id, requestOptions) => {
+      const page = await client.fetchAgentTimeline(id, requestOptions);
+      if (++calls === 1) return page;
+      assert.deepEqual(requestOptions.cursor, { epoch: 'epoch', seq: 4 });
+      assert.equal(requestOptions.direction, 'before');
+      return { ...page, entries: [], hasOlder: false, startCursor: { epoch: 'epoch', seq: 1 } };
+    } }, {});
+    assert.deepEqual(response.pages.map(page => page.start_cursor.seq), [4, 1]);
+    assert.equal(calls, 2);
     assert.throws(() => validate(request('timeline', { cursor: { epoch: 'epoch', seq: -1 } })), { category: 'invalid_input' });
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });

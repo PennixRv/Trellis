@@ -60,6 +60,20 @@ def business_target(record: dict) -> dict:
     }}
 
 
+def reuse_timeline_boundary(record: dict, *, rpc):
+    page = rpc(record, "timeline", {**agent_payload(record), "direction": "tail", "limit": 1})
+    cursor = page.get("end_cursor")
+    epoch = page.get("epoch")
+    if (not isinstance(epoch, str) or not epoch or any(page.get(flag) is not False
+            for flag in ("reset", "gap", "stale_cursor", "has_newer"))):
+        fail("native reuse has no verified timeline boundary")
+    if page.get("entries") == [] and page.get("has_older") is False and cursor is None:
+        return {"epoch": epoch, "seq": None}
+    if not isinstance(cursor, dict) or cursor.get("epoch") != epoch or type(cursor.get("seq")) is not int:
+        fail("native reuse has no verified timeline end cursor")
+    return {"epoch": epoch, "seq": cursor["seq"]}
+
+
 def native_lifecycle(record: dict, *, require_setup: bool = False, rpc=None):
     rpc = rpc or adapter
     payload = {"target": record["binding"]["target_locator"],
@@ -92,15 +106,27 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
     queued = {item["id"] for item in queue["items"]}
     inputs = {item["id"]: item for item in record.get("inputs", [])}
     seen, turns, foreign_turns = set(), {}, set()
-    foreign_positions, controlled_positions = {}, {}
+    foreign_positions = {}
     cursor, epoch = None, None
+    buffered = []
     while True:
-        page = rpc(record, "timeline", {**agent_payload(record), "direction": "before" if cursor else "tail",
-                                        "limit": 100, **({"cursor": cursor} if cursor else {})})
+        if not buffered:
+            observed = rpc(record, "timeline", {**agent_payload(record), "direction": "before" if cursor else "tail",
+                                                "limit": 100, **({"batch_before": True} if record.get("timeline_batch") else {}),
+                                                **({"cursor": cursor} if cursor else {})})
+            buffered = observed.get("pages", [observed])
+            if not isinstance(buffered, list) or not 1 <= len(buffered) <= 8:
+                fail("native timeline returned an invalid page batch; preserve pending inputs")
+            buffered = buffered.copy()
+        page = buffered.pop(0)
+        if not isinstance(page, dict):
+            fail("native timeline returned an invalid page; preserve pending inputs")
         if (not isinstance(page.get("entries"), list) or not isinstance(page.get("epoch"), str)
                 or page.get("gap") is not False or page.get("stale_cursor") is not False
                 or type(page.get("has_older")) is not bool or type(page.get("has_newer")) is not bool):
             fail("native timeline has a gap or unverified pagination; preserve pending inputs")
+        if epoch is None and page["has_newer"]:
+            fail("native timeline did not include its latest page; preserve pending inputs")
         if epoch is not None and (page["epoch"] != epoch or page.get("reset")):
             fail("native timeline epoch changed while reading; preserve pending inputs")
         epoch = page["epoch"]
@@ -118,15 +144,14 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
                 foreign_positions[turn] = max(position, previous_position) if (
                     type(position) is int and type(previous_position) is int) else (
                     position if type(position) is int and turn not in foreign_positions else None)
-            position = entry.get("seq_start")
-            if controlled and type(position) is int:
-                controlled_positions[turn] = min(position, controlled_positions.get(turn, position))
             for key in controlled:
                 previous = turns.get(key)
                 if previous and previous != turn:
                     fail("one input is associated with multiple native turns")
                 turns[key] = turn
         if not page["has_older"]:
+            if buffered:
+                fail("native timeline returned pages beyond its oldest page; preserve pending inputs")
             break
         following = page.get("start_cursor")
         if (not isinstance(following, dict) or following.get("epoch") != epoch
@@ -158,10 +183,11 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
             elif item.get("delivery") != "withdrawn":
                 item["delivery"] = "unknown"
     record["timeline_epoch"] = epoch
-    first_controlled = min(controlled_positions.values(), default=None)
+    boundary = record.get("reuse_timeline_boundary") or {}
+    prior_end = boundary.get("seq") if boundary.get("epoch") == epoch else None
     controlled_turns = set(turns.values())
     record["independent_foreign_turns"] = sorted(turn for turn, position in foreign_positions.items()
-        if turn not in controlled_turns and (position is None or first_controlled is None or position >= first_controlled))
+        if turn not in controlled_turns and (position is None or type(prior_end) is not int or position > prior_end))
     record["timeline_pages"] = len(seen) + 1
     record["queue_evidence"] = queue
     save(path, record)
@@ -188,13 +214,14 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
             fail("native provider/model/mode/effort is unavailable or drifted before business input")
     if record.get("intent") or record.get("cancel_requested") or record.get("quarantined"):
         fail("input preflight became stale; preserve the pending operation without sending")
+    package_admission(root, child_dir, record, path)
+    tree = assert_worktree(record)
     if record["binding"].get("format_version") == 3 and record.get("checkout_git_dir"):
         contract.checkout_claim(record, path, check=True)
     if stage == "prepare" and record.get("inputs"):
         if (not instructions.strip() or record.get("execution_permission") != "preparation"
                 or any(item["stage"] != "prepare" for item in record["inputs"])):
             fail("preparation clarification cannot replace an existing business input or permission")
-        package_admission(root, child_dir, record, path)
         if any(item.get("delivery") not in {"queued", "consumed"} or item.get("foreign_input")
                for item in record["inputs"]):
             fail("preparation delivery is unresolved or contaminated; reconcile before clarifying")
@@ -401,8 +428,10 @@ def workspace_absence(record: dict, *, rpc=None) -> dict:
     if not record.get("workspace_id") or record.get("agent_id"):
         fail("workspace-only reconciliation requires an exact workspace and no mapped Agent")
     observed_identity, pages = None, 0
-    for page in inspection_pages(record, {"target": record["binding"]["target_locator"],
-                                         "workspace_id": record["workspace_id"]}, rpc=rpc):
+    payload = {"target": record["binding"]["target_locator"], "workspace_id": record["workspace_id"]}
+    if record["binding"].get("target_mode") == "worktree":
+        payload["workspace_setup"] = True
+    for page in inspection_pages(record, payload, rpc=rpc):
         observed_identity = page.get("identity")
         spaces = page.get("workspaces", [])
         if (not isinstance(observed_identity, dict) or observed_identity != record.get("daemon_identity")
@@ -412,6 +441,8 @@ def workspace_absence(record: dict, *, rpc=None) -> dict:
             fail("native workspace identity changed or is unverified")
         if page["agents"] or not any(observed_identity.get(key) for key in ("server_id", "pid")):
             fail("workspace still contains an Agent; preserve the checkout claim")
+        if payload.get("workspace_setup") and page.get("workspace_setup") != "completed":
+            fail("native worktree setup is not confirmed complete; preserve the checkout claim")
         pages += 1
     return {"complete": True, "pages": pages, "identity": observed_identity}
 
@@ -445,6 +476,8 @@ def owner_takeover(root: Path, record: dict, path: Path, child_dir: Path, args, 
     else:
         fail("owner takeover requires either a closed Agent or verified workspace-only retention")
     contract.current(root, child_dir)
+    if record.get("closure_evidence") != closure:
+        fail("another controller changed the retained disposition; recheck before accepting")
     if read(file_ref(child_dir, args.owner_result_ref)) != source:
         fail("owner result changed during native observation")
     from .task_continuity import _record_lock

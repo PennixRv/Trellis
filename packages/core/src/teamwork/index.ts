@@ -125,6 +125,7 @@ export {
 export {
   DEFAULT_INBOX_POLICY,
   matchesInboxPolicy,
+  rejectedInboxSequences,
 } from "./internal/store/inbox.js";
 
 export type {

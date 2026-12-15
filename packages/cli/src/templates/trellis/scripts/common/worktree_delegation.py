@@ -50,6 +50,7 @@ from .worktree_delegation_messages import (
     owner_takeover as owner_takeover,
     projection as projection,
     refresh_delivery as refresh_delivery,
+    reuse_timeline_boundary,
     send_input as send_input,
     workspace_absence,
 )
@@ -205,35 +206,26 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
         assert_worktree(adopted)
     if record.get("workspace_id") and (record["workspace_id"] != workspace_id or record["worktree_path"] != adopted["worktree_path"]):
         fail("recovery cannot switch existing workspace mappings")
-    # A known UUID with no lookup result is not proof that creation failed.
     if modern and record.get("intent") == "prepare-agent" and not observed.get("agents"):
-        if not args.delivery_evidence_ref:
-            fail("unknown agent creation; provide exact native rejection evidence and prove workspace-wide absence")
-        rejection = file_ref(child_dir, args.delivery_evidence_ref).read_text(encoding="utf8")
-        if not rejection.strip():
-            fail("native rejection evidence is empty")
-        for page in inspection_pages(record, payload, rpc=rpc):
-            if page["identity"] != observed["identity"] or any(
-                a and (a.get("id") == agent_id or (a.get("labels") or {}).get("trellis.attempt") == record["attempt_id"])
-                for a in page["agents"]
-            ):
-                fail("an Agent still matches the pending creation identity; do not allocate another")
-        adopted.pop("agent_id", None)
-        agent_id = None
-        observed["creation_rejection_evidence"] = rejection
+        fail("unknown agent creation; a missing native Agent does not prove rejection. Preserve the exact identity and intent")
     if agent_id:
         agents = [a for a in observed.get("agents", []) if a and a.get("id") == agent_id]
         if len(agents) != 1:
             fail("exact native agent-id not found; no fuzzy or prefix adoption")
         agent = agents[0]
-        if agent.get("workspaceId") != workspace_id or Path(agent.get("cwd", "")).resolve() != Path(adopted["worktree_path"]) or agent.get("labels", {}).get("trellis.attempt") != record["attempt_id"] or agent.get("labels", {}).get("trellis.control") != record["control_project_id"]:
+        labels = {"trellis.attempt": record["attempt_id"], "trellis.control": record["control_project_id"]}
+        if modern:
+            labels["trellis.child"] = record["binding"]["child_task_id"]
+        if (agent.get("workspaceId") != workspace_id or not isinstance(agent.get("cwd"), str)
+                or Path(agent["cwd"]).resolve() != Path(adopted["worktree_path"])
+                or any((agent.get("labels") or {}).get(key) != value for key, value in labels.items())):
             fail("native agent labels/workspace/cwd do not match the pending attempt")
         if record.get("agent_id") and record["agent_id"] != agent_id:
             fail("recovery cannot replace an existing agent")
         adopted.update({"agent_id": agent_id, "status": "running"})
         if record.get("intent") == "reuse-agent":
             _require_reuse_binding(adopted, agent)
-    elif record["intent"] == "prepare-agent" and args.delivery_evidence_ref:
+    elif not modern and record["intent"] == "prepare-agent" and args.delivery_evidence_ref:
         if any(a and a.get("labels", {}).get("trellis.attempt") == record["attempt_id"] for a in observed.get("agents", [])):
             fail("native attempt agent exists; map its exact ID instead of asserting absence")
         file_ref(child_dir, args.delivery_evidence_ref)
@@ -244,11 +236,11 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
         adopted["status"] = "workspace_created"
     evidence = {"observation": observed, "intent": record.get("intent")}
     if modern:
+        assert_worktree(adopted)
         if record.get("status") == "retired":
             adopted.update({"status": "retired", "execution_permission": "none"})
         if not agent_id:
-            assert_worktree(adopted)
-            if record.get("intent") not in {"prepare-workspace", "prepare-agent"}:
+            if record.get("intent") != "prepare-workspace":
                 fail("recovery requires the exact preallocated native Agent identity")
         if not args.execute:
             return {"status": "ready", "recovery": evidence, "adopted": adopted}
@@ -422,6 +414,8 @@ def run(args):
                 package_admission(root, child_dir, record, path, allocate=True)
                 observed = rpc(record, "capability", {"cwd": b["target_locator"]})
                 record["daemon_identity"] = observed["identity"]
+                if observed.get("timeline_batch") is True:
+                    record["timeline_batch"] = True
                 if observed.get("features") != {"queue": True, "queue_management": True, "background_work": True, "runtime_close": True}:
                     fail("native queue, withdrawal, background-work and runtime-only close capabilities are required")
                 models = observed.get("models", [])
@@ -449,6 +443,7 @@ def run(args):
                         fail("another controller record owns this target branch")
                     closure = item.get("native_closure") or (item.get("closure_evidence") or {}).get("native_closure") or {}
                     if (item.get("status") == "retired" and item.get("daemon_identity") == record["daemon_identity"]
+                            and closure.get("observation", {}).get("identity") == record["daemon_identity"]
                             and closure.get("observation", {}).get("agent", {}).get("status") == "closed"
                             and not closure.get("observation", {}).get("agent", {}).get("activeTurn")
                             and closure.get("observation", {}).get("agent", {}).get("id") == item.get("agent_id")
@@ -456,7 +451,7 @@ def run(args):
                             and closure.get("queue", {}).get("items") == []
                             and closure.get("inputs_resolved") is True
                             and item.get("agent_id")):
-                        known_closed[item.get("agent_id")] = item
+                        known_closed.setdefault(item["agent_id"], []).append(item)
                 checkouts = {}
                 for existing in inspection_pages(record, {"target": b["target_locator"]}, rpc=rpc):
                     if existing.get("lifecycle", {}).get("autoArchiveAfterMerge") is not False:
@@ -480,13 +475,13 @@ def run(args):
                                     and git(git_root, "branch", "--show-current") == b["execution_branch"])
                         if not checkouts[checkout]:
                             continue
-                        previous = known_closed.get(agent.get("id"))
-                        archived_verified = (agent.get("archivedAt") and previous is not None
+                        archived_verified = (agent.get("archivedAt") and agent.get("backgroundWork") is None and any(
+                                             previous.get("checkout_git_dir") == git(checkout, "rev-parse", "--absolute-git-dir")
                                              and agent.get("workspaceId") == previous.get("workspace_id")
                                              and agent.get("cwd") == previous.get("worktree_path")
                                              and all((agent.get("labels") or {}).get(key) == value
                                                      for key, value in business_target(previous)["labels"].items())
-                                             and agent.get("backgroundWork") is None)
+                                             for previous in known_closed.get(agent.get("id"), [])))
                         if (agent.get("status") != "closed" or agent.get("activeTurn")
                                 or (agent.get("backgroundWork") != [] and not archived_verified)):
                             fail("another target writer is active or its background work is unverified; reconcile before starting")
@@ -515,6 +510,7 @@ def run(args):
                     source_clean(record, path)
                     record["checkout_git_dir"] = git(Path(record["worktree_path"]), "rev-parse", "--absolute-git-dir")
                     save(path, record)
+                    record["reuse_timeline_boundary"] = reuse_timeline_boundary(record, rpc=rpc)
                     checkout_claim(record, path)
                     save(path, record)
                     agent = rpc(record, "reuse-agent", {**agent_payload(record), "workspace_id": record["workspace_id"],
@@ -634,6 +630,7 @@ def run(args):
                         fail("retirement is pending; retry the same approved reconciliation request")
                     if checkout_claim(record, path, check=True, retirement_pending=True):
                         _recheck_pending_retirement(record, path, rpc=rpc)
+                        contract.task_inputs(child_dir, require_authorization=False)
                     if args.disposition == "integrated":
                         current(root, child_dir)
                         expected = record["owner_acceptance"]
@@ -694,6 +691,7 @@ def run(args):
                             return 0
                         if not args.reason or not args.approval_ref or not args.writer_evidence_ref:
                             fail("workspace-only retention requires explicit approval and external-writer evidence")
+                        contract.task_inputs(child_dir, require_authorization=False)
                         evidence["writer_evidence"] = file_ref(child_dir, args.writer_evidence_ref).read_text(encoding="utf8")
                         _retire_with_claim(record, path, retirement_request, evidence)
                         print(json.dumps(record, ensure_ascii=False))
@@ -716,24 +714,7 @@ def run(args):
                         fail("queued inputs remain; finish or explicitly interrupt them before reconciliation")
                     if args.disposition == "integrated":
                         native_lifecycle(record, rpc=rpc)
-                        if record.get("quarantined") or not record.get("inputs"):
-                            fail("quarantined or inputless attempt cannot be accepted as integrated")
-                        if any(item["stage"] == "prepare" for item in record["inputs"]):
-                            ready = candidate(record, "ready", current_head=False)
-                            if not ready or ready.get("missing") != []:
-                                fail("latest preparation must be ready before acceptance")
-                        for item in record["inputs"]:
-                            report = candidate(record, "ready" if item["stage"] == "prepare" else "result",
-                                               current_head=False, input_id=item["id"])
-                            if not report:
-                                report = candidate(record, "blocked", current_head=False, input_id=item["id"])
-                            if not report:
-                                fail("every consumed input batch needs its own candidate before acceptance")
-                            if item["stage"] != "prepare":
-                                git(Path(record["worktree_path"]), "merge-base", "--is-ancestor",
-                                    report["head_commit"], "HEAD")
-                                if report["kind"] == "result":
-                                    clean_result(record, report, path)
+                        input_candidates = _validated_input_candidates(record, path)
                 result = candidate(record, "result") if args.disposition == "integrated" else None
                 if not result and args.disposition != "retained":
                     fail("bounded result and preserved source evidence required before retirement")
@@ -781,6 +762,7 @@ def run(args):
                                             "acceptance_ref": acceptance_ref}
                     evidence["native_closure"] = close_native(
                         record, path, cancel=False, retain=args.disposition == "retained", rpc=rpc)
+                    contract.task_inputs(child_dir, require_authorization=bool(result))
                     if result:
                         current(root, child_dir)
                         if read(file_ref(child_dir, acceptance_ref)) != expected:
@@ -788,6 +770,8 @@ def run(args):
                         final_result = candidate(record, "result")
                         if final_result != result:
                             fail("source candidate changed during native closure; preserve its claim for owner review")
+                        if _validated_input_candidates(record, path) != input_candidates:
+                            fail("input candidates changed during native closure; preserve the checkout claim")
                         clean_result(record, result, path)
                         git(Path(b["target_locator"]), "merge-base", "--is-ancestor",
                             result["head_commit"], contract.integration_branch_ref(b))
@@ -800,6 +784,8 @@ def run(args):
                     if owner_acceptance is not None:
                         record["owner_acceptance"] = owner_acceptance
                     evidence["result_revision"] = digest(result) if result else None
+                    if result:
+                        evidence["input_candidates_revision"] = digest(input_candidates)
                     evidence.pop("result", None)
                     record["result_evidence"] = result
                     _retire_with_claim(record, path, retirement_request, evidence)
@@ -818,6 +804,29 @@ def _retire_with_claim(record: dict, path: Path, request: dict, evidence: dict) 
                   closure_evidence={**evidence, "reason": request["reason"], "approval_ref": request["approval_ref"]})
     save(path, record)
     _finish_retirement(record, path)
+
+
+def _validated_input_candidates(record: dict, path: Path) -> list[dict]:
+    if record.get("quarantined") or not record.get("inputs"):
+        fail("quarantined or inputless attempt cannot be accepted as integrated")
+    if any(item["stage"] == "prepare" for item in record["inputs"]):
+        ready = candidate(record, "ready", current_head=False)
+        if not ready or ready.get("missing") != []:
+            fail("latest preparation must be ready before acceptance")
+    candidates = []
+    for item in record["inputs"]:
+        report = candidate(record, "ready" if item["stage"] == "prepare" else "result",
+                           current_head=False, input_id=item["id"])
+        if not report:
+            report = candidate(record, "blocked", current_head=False, input_id=item["id"])
+        if not report:
+            fail("every consumed input batch needs its own candidate before acceptance")
+        if item["stage"] != "prepare":
+            git(Path(record["worktree_path"]), "merge-base", "--is-ancestor", report["head_commit"], "HEAD")
+            if report["kind"] == "result":
+                clean_result(record, report, path)
+        candidates.append(report)
+    return candidates
 
 
 def _recheck_pending_retirement(record: dict, path: Path, *, rpc) -> None:
@@ -857,6 +866,9 @@ def _recheck_pending_retirement(record: dict, path: Path, *, rpc) -> None:
         result = candidate(record, "result")
         if not result or result != record["result_evidence"]:
             fail("source candidate changed since retirement was approved; preserve the checkout claim")
+        inputs = _validated_input_candidates(record, path)
+        if evidence.get("input_candidates_revision") and digest(inputs) != evidence["input_candidates_revision"]:
+            fail("input candidates changed since retirement was approved; preserve the checkout claim")
         clean_result(record, result, path)
         git(Path(record["binding"]["target_locator"]), "merge-base", "--is-ancestor",
             result["head_commit"], contract.integration_branch_ref(record["binding"]))

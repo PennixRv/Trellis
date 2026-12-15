@@ -4,6 +4,11 @@ import type { InboxPolicy } from "./schema.js";
 /** Default inbox policy applied to workers / spawned events without one. */
 export const DEFAULT_INBOX_POLICY: InboxPolicy = "explicitOnly";
 
+export function rejectedInboxSequences(events: readonly TeamworkEvent[], workerId: string): Set<number> {
+  return new Set(events.flatMap(event =>
+    event.kind === "undeliverable" && event.targetWorker === workerId ? [event.messageSeq] : []));
+}
+
 function toList(to: string | string[] | undefined): string[] {
   if (to === undefined) return [];
   return Array.isArray(to) ? to : [to];
@@ -25,9 +30,10 @@ export function matchesInboxPolicy(
   workerId: string,
   policy: InboxPolicy,
   spawnSeq?: number,
+  rejected?: ReadonlySet<number>,
 ): ev is MessageTeamworkEvent {
   if (ev.kind !== "message") return false;
-  if (ev.by === workerId) return false;
+  if (ev.by === workerId || rejected?.has(ev.seq)) return false;
   if (ev.workerGenerations !== undefined &&
       !ev.workerGenerations.some(target => target.workerId === workerId && target.spawnSeq === spawnSeq))
     return false;

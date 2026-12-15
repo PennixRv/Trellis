@@ -11,6 +11,7 @@ import {
   sendMessage,
   spawnWorker,
   watchTeamworkSessions,
+  watchWorkerInbox,
   watchWorkers,
   type CrossTeamworkEvent,
   type WorkerRuntime,
@@ -151,7 +152,7 @@ describe("sendMessage delivery modes", () => {
     });
   });
 
-  it("requireRunningWorker signals undeliverable for terminal targets", async () => {
+  it.each(["requireKnownWorker", "requireRunningWorker"] as const)("%s rejects terminal targets", async (deliveryMode) => {
     await createTeamworkSession({ sessionId: "c", by: "main" });
     await spawnWorker(
       { sessionId: "c", cwd: env.projectDir, by: "main", workerId: "w", systemPrompt: "x" },
@@ -168,7 +169,7 @@ describe("sendMessage delivery modes", () => {
       by: "main",
       text: "hi",
       to: "w",
-      deliveryMode: "requireRunningWorker",
+      deliveryMode,
     });
     const events = await readTeamworkEvents({ sessionId: "c" });
     const undeliverable = events.find((e) => e.kind === "undeliverable");
@@ -177,6 +178,22 @@ describe("sendMessage delivery modes", () => {
       messageSeq: msg.seq,
       reason: "worker-terminal",
     });
+  });
+
+  it("suppresses legacy rejections only for their recorded recipient", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    const rejected = await appendEvent("c", { kind: "message", by: "main", to: ["w", "x"], text: "old mixed target" });
+    await appendEvent("c", { kind: "undeliverable", by: "main", targetWorker: "w", messageSeq: rejected.seq, reason: "worker-unknown" });
+    await sendMessage({ sessionId: "c", by: "main", text: "explicit backlog", to: "w" });
+    await appendEvent("c", { kind: "spawned", by: "main", as: "w" });
+    await appendEvent("c", { kind: "spawned", by: "main", as: "x" });
+    expect((await readWorkerInbox({ sessionId: "c", workerId: "x" })).map(row => row.event.text))
+      .toEqual(["old mixed target"]);
+    expect((await readWorkerInbox({ sessionId: "c", workerId: "w" })).map(row => row.event.text))
+      .toEqual(["explicit backlog"]);
+    const watcher = await watchWorkerInbox({ sessionId: "c", workerId: "w", fromStart: true, signal: AbortSignal.timeout(1000) });
+    expect((await watcher.next()).value).toMatchObject({ event: { text: "explicit backlog" } });
+    await watcher.return();
   });
 
   it("requireRunningWorker accepts a running worker", async () => {

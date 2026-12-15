@@ -165,9 +165,12 @@ it("provides a native locator and only admits matching, bounded recovery command
   if (!projection) throw new Error("missing test projection");
   fs.writeFileSync(projection, "{}");
   expect(invoke(`${command} --wait 1`)).toBeUndefined();
+  expect(invoke(`${command} --execute --reason recovery`)).toBeUndefined();
   expect(
-    invoke(`${command} --execute --reason recovery`)?.permissionDecision,
+    invoke(`${command} --execute --reason recovery --confirm-unknown-process-exit`)?.permissionDecision,
   ).toBe("deny");
+  clearForegroundWait(root, plan, true);
+  expect(fs.existsSync(projection)).toBe(false);
   recordForegroundWait(root, plan, { planPath: file, taskRoot: task });
   const alternate = path.join(task, "original.json");
   fs.renameSync(file, alternate);

@@ -54,14 +54,14 @@ export function validate(request) {
     observe: ['agent_id', 'cwd'], wait: ['agent_id', 'cwd', 'timeout_ms'], interrupt: ['agent_id', 'cwd'],
     queue: ['agent_id', 'cwd'], withdraw: ['agent_id', 'cwd', 'client_message_id'],
     'writer-queue': ['agent_id', 'cwd', 'workspace_id'],
-    timeline: ['agent_id', 'cwd', 'cursor', 'direction', 'limit'],
+    timeline: ['agent_id', 'cwd', 'cursor', 'direction', 'limit', 'batch_before'],
     background: ['agent_id', 'cwd'], 'stop-background': ['agent_id', 'cwd', 'item_id', 'stop_token'],
     'archive-agent': ['agent_id', 'cwd', 'workspace_id', 'labels'], 'close-agent': ['agent_id', 'cwd', 'require_idle'],
     'reuse-agent': ['agent_id', 'cwd', 'workspace_id', 'previous_attempt_id', 'model', 'effort', 'labels'],
   };
   keys(request.payload ?? {}, fields[request.operation]);
   for (const [key, value] of Object.entries(request.payload ?? {})) {
-    if (key === 'codegraph' || key === 'require_idle' || key === 'workspace_setup') { if (typeof value !== 'boolean') refuse('invalid_input'); }
+    if (key === 'codegraph' || key === 'require_idle' || key === 'workspace_setup' || key === 'batch_before') { if (typeof value !== 'boolean') refuse('invalid_input'); }
     else if (key === 'timeout_ms') { if (!Number.isInteger(value) || value < 1 || value > 3600000) refuse('invalid_input'); }
     else if (key === 'page_size') { if (!Number.isInteger(value) || value < 1 || value > 100) refuse('invalid_input'); }
     else if (key === 'limit') { if (!Number.isInteger(value) || value < 1 || value > 100) refuse('invalid_input'); }
@@ -156,7 +156,7 @@ export async function perform(request, api, client, identity, tools = {}) {
   if (op === 'capability') {
     const cwd = text(p.cwd);
     const info = client.getLastServerInfoMessage();
-    return { identity, sdk_version: metadata.dependencies['@getpaseo/client'], daemon_version: info.version, protocol: 1,
+    return { identity, sdk_version: metadata.dependencies['@getpaseo/client'], daemon_version: info.version, protocol: 1, timeline_batch: true,
       features: { queue: info.features?.nonAgentMessageQueue === true, queue_management: info.features?.agentMessageQueue === true, background_work: info.features?.agentBackgroundWork === true,
         runtime_close: typeof tools.canClose === 'function' && await tools.canClose() },
       models: await api.providers.listModels('codex', { cwd }), modes: await api.providers.listModes('codex', { cwd }) };
@@ -236,16 +236,33 @@ export async function perform(request, api, client, identity, tools = {}) {
   }
   if (op === 'timeline') {
     const ref = await agent();
-    const page = await client.fetchAgentTimeline(ref.id, { direction: p.direction ?? (p.cursor ? 'after' : 'tail'), cursor: p.cursor, limit: p.limit ?? 100 });
-    if (page?.error || !Array.isArray(page?.entries) || typeof page.epoch !== 'string'
-        || ['reset', 'staleCursor', 'gap', 'hasOlder', 'hasNewer'].some(key => typeof page[key] !== 'boolean')) refuse('invalid_response');
-    return { identity, epoch: page.epoch, reset: page.reset, stale_cursor: page.staleCursor, gap: page.gap,
-      has_older: page.hasOlder, has_newer: page.hasNewer, start_cursor: page.startCursor, end_cursor: page.endCursor,
-      entries: page.entries.map(row => {
+    async function projectPage(direction, cursor) {
+      const page = await client.fetchAgentTimeline(ref.id, { direction, cursor, limit: p.limit ?? 100 });
+      if (page?.error || !Array.isArray(page?.entries) || typeof page.epoch !== 'string'
+          || ['reset', 'staleCursor', 'gap', 'hasOlder', 'hasNewer'].some(key => typeof page[key] !== 'boolean')) refuse('invalid_response');
+      return { identity, epoch: page.epoch, reset: page.reset, stale_cursor: page.staleCursor, gap: page.gap,
+        has_older: page.hasOlder, has_newer: page.hasNewer, start_cursor: page.startCursor, end_cursor: page.endCursor,
+        entries: page.entries.map(row => {
         if (!row?.item || !Number.isInteger(row.seqStart) || !Number.isInteger(row.seqEnd)) refuse('invalid_response');
         return { kind: row.item.type, turn_id: row.turnId ?? null, seq_start: row.seqStart, seq_end: row.seqEnd,
           message_ids: row.item.type === 'user_message' ? [...new Set([row.item.clientMessageId, row.item.messageId].filter(id => typeof id === 'string'))] : [] };
-      }) };
+        }) };
+    }
+    const first = await projectPage(p.direction ?? (p.cursor ? 'after' : 'tail'), p.cursor);
+    if (p.batch_before !== true) return first;
+    const pages = [first];
+    let bytes = Buffer.byteLength(JSON.stringify(first));
+    for (let previous = first; pages.length < 8 && previous.has_older;) {
+      if (previous.gap || previous.stale_cursor || !previous.start_cursor) break;
+      const next = await projectPage('before', previous.start_cursor);
+      const size = Buffer.byteLength(JSON.stringify(next));
+      if (bytes + size > MAX_BYTES - 4096) break;
+      pages.push(next);
+      bytes += size;
+      if (next.epoch !== first.epoch || next.reset || next.start_cursor?.seq >= previous.start_cursor.seq) break;
+      previous = next;
+    }
+    return { identity, pages };
   }
   if (['background', 'stop-background'].includes(op)) {
     const ref = await agent();

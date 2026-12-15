@@ -394,7 +394,7 @@ function buildCompactCurrentState(ctx, platformInput, specIndexPaths) {
         ["planning", "in_progress"].includes(task.status),
       );
       lines.push(
-        `Active tasks: ${activeTasks.length} total. Use \`python3 ./.trellis/scripts/task.py list --mine\` only if needed.`,
+        `Open tasks: ${activeTasks.length} total. Use \`python3 ./.trellis/scripts/task.py list --mine\` only if needed.`,
       );
     } catch {
       // Ignore task list errors

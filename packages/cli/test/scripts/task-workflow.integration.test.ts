@@ -4531,5 +4531,21 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     );
     expect(staleGeneration.status).toBe(1);
     expect(staleGeneration.stdout).toContain("TASK_TRANSFER_STALE_GENERATION");
+
+    const nextPackage = packageArgs.map((arg, index) =>
+      packageArgs[index - 1] === "--package-id" ? "second-handoff" : arg,
+    );
+    const nextTransfer = (action: string, generation: number) =>
+      JSON.parse(
+        runOkAs(root, "replacement-session", "transfer", action, ...nextPackage,
+          "--expected-generation", String(generation), "--explicit-user-request"),
+      );
+    expect(nextTransfer("quiesce", 8)).toMatchObject({ generation: 9, status: "quiescing" });
+    expect(nextTransfer("release", 9)).toMatchObject({ generation: 10, status: "released" });
+    expect(JSON.parse(transfer("replacement-session", "status", 10))).toMatchObject({
+      generation: 10, status: "consumed", target_session_id: "replacement-session",
+    });
+    expect(runTaskAs(root, "source-session", "set-meta", TASK, "owner", "stale").status).toBe(1);
+    runOkAs(root, "replacement-session", "set-meta", TASK, "owner", "released-to-current-owner");
   });
 });

@@ -3,7 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { InboxPolicy } from "@pennixrv/trellis-core/teamwork";
+import {
+  readTeamworkEvents,
+  type InboxPolicy,
+} from "@pennixrv/trellis-core/teamwork";
 
 import { loadAgent } from "./agent-loader.js";
 import { resolveTeammateProfile, type ReasoningEffort } from "./profiles.js";
@@ -17,17 +20,20 @@ import {
   enforceSpawnBudget,
   formatBudgetOverflowError,
   resolveTeammateGuardConfig,
+  withFirstAdmission,
 } from "./guard.js";
 import { withLock } from "./store/lock.js";
 import {
   sessionDir,
   projectDir,
+  isTeamworkSessionInProject,
   resolveExistingTeamworkSession,
   workerFile,
   workerLockPath,
 } from "./store/paths.js";
 import { parseTeamworkSessionScope } from "./store/schema.js";
 import { writeSupervisorConfig } from "./supervisor.js";
+import { workerScopeSuffix } from "./process-scope.js";
 
 export interface SpawnOptions {
   quiet?: boolean;
@@ -197,12 +203,34 @@ export async function teamworkSessionSpawn(
   }
 
   const resolved = resolveSpawn(sessionId, opts);
+  let policyCwd = process.cwd();
+  if (ref.scope === "project") {
+    const [created] = await readTeamworkEvents({
+      sessionId,
+      projectKey: ref.project,
+      afterSeq: 0,
+      limit: 1,
+    });
+    if (
+      created?.kind === "create" &&
+      typeof created.cwd === "string" &&
+      path.isAbsolute(created.cwd) &&
+      fs.statSync(created.cwd, { throwIfNoEntry: false })?.isDirectory()
+    ) {
+      policyCwd = created.cwd;
+    } else if (!isTeamworkSessionInProject(sessionId, ref.project, policyCwd)) {
+      throw new Error(
+        "Cannot identify the owning project policy; run from the original Teamwork project",
+      );
+    }
+  }
 
   // OOM guard: enforce the live-teammate budget for this project/scope before
   // forking a supervisor. Expired idle teammates are cleaned first; if the
   // budget is still exhausted we reject rather than guess which non-
   // expired teammate to kill.
   const guardPolicy = resolveTeammateGuardConfig({
+    cwd: policyCwd,
     ...(opts.idleTimeoutMs !== undefined
       ? { flagIdleTimeoutMs: opts.idleTimeoutMs }
       : {}),
@@ -213,9 +241,9 @@ export async function teamworkSessionSpawn(
   // Serialize the budget check across the whole project bucket. A per-teammate
   // lock is not enough: two different teammate names could otherwise both see
   // a free slot and fork supervisors at the same time.
-  return withLock(
-    path.join(projectDir(ref.project), ".worker-guard.lock"),
-    async () => {
+  const bucket = projectDir(ref.project);
+  return withFirstAdmission(bucket, () =>
+    withLock(path.join(bucket, ".worker-guard.lock"), async () => {
       const guard = await enforceSpawnBudget({
         projectKey: ref.project,
         policy: guardPolicy,
@@ -252,7 +280,7 @@ export async function teamworkSessionSpawn(
           );
         },
       );
-    },
+    }),
   );
 }
 
@@ -279,6 +307,15 @@ async function spawnLocked(
       );
     }
   }
+  if (
+    fs.lstatSync(
+      workerFile(sessionId, resolved.as, workerScopeSuffix, project),
+      { throwIfNoEntry: false },
+    )
+  )
+    throw new Error(
+      `Teammate '${resolved.as}' has a retained process scope; reconcile it with native Teamwork kill before reusing the name`,
+    );
 
   const spawnedBy =
     opts.by ??

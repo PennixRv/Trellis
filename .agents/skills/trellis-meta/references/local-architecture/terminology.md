@@ -1,6 +1,6 @@
 # Workflow Terminology
 
-Use the same name for the same concept in the workflow, prompts, user-facing messages and documentation. On a bilingual first mention use `「中文」("English")` for named phases, roles and mechanisms. In Chinese or English prose use the corresponding quoted name for those proper names. Titles or labels may omit quotation marks where they already stand alone or the syntax requires the exact literal. Preserve CLI names, Skill IDs, configuration keys, protocol fields and historical evidence.
+Use the same name for the same concept in the workflow, prompts, user-facing messages and documentation. On a bilingual first mention use `「中文」("English")` for named phases, roles and mechanisms. In Chinese or English prose use the corresponding quoted name for those proper names. Omit quotation marks only where the syntax requires the exact literal. Preserve CLI names, Skill IDs, configuration keys, protocol fields and historical evidence.
 
 | Concept | Chinese | English | Distinction or native identifier |
 | --- | --- | --- | --- |
@@ -12,8 +12,9 @@ Use the same name for the same concept in the workflow, prompts, user-facing mes
 | Read-only collaboration | 「Trellis 团队协作」／「Trellis 团队成员」 | "Trellis Teamwork" / "Trellis teammate" or "Trellis teammates" | `trellis teamwork`; the batch coordinator (批次协调器) supervises execution. |
 | Independent implementation | 「Paseo 协作」／「Paseo 协作者」 | "Paseo Collaboration" / "Paseo Collaborator" or "Paseo Collaborators" | `trellis-worktree-delegation`, `task.py delegate-*`; distinct from Paseo subagents and orchestration. |
 | User-facing responsibility | 主 Agent | main agent | Handles user decisions, phase transitions and acceptance. |
-| Unit of work | 工作包／任务分配 | work package / assignment | Package sets an approved scope; assignment records work given to a member. |
-| Task selection and status | 当前任务／未结任务／实施中任务 | current task / unfinished tasks / in-progress tasks | Session selection, nonterminal lifecycle subset and `in_progress`, respectively. |
+| Unit of work | 工作包／任务分配／尝试 | work package / assignment / attempt | The work package sets the scope; an assignment names the member's work; an attempt is one execution. |
+| Task selection and status | 当前任务／未结任务／实施中任务 | current task / open tasks / tasks in progress | Session selection, nonterminal lifecycle subset and `in_progress`, respectively. |
+| Phase order and guidance | 阶段路线／工作流选择 | phase route / workflow selector | `phase route` configures the ordered phases; the workflow selector chooses the guidance document. |
 | Workflow gates | 需求确认／方案接受／实施授权／交付接受／原生操作确认 | requirements confirmation / design acceptance / implementation authorization / delivery acceptance / native action confirmation | Confirming requirements or accepting a candidate does not authorize implementation or a privileged operation. |
 | Phase evidence | 阶段产物／候选／阶段结果 | phase artifact / candidate / phase result | `artifact_revision` binds the candidate; `result_ref` identifies the accepted result. |
 | Continuity | 续接／恢复阶段／阶段回流／重开任务／回退 | resume work / resume phase / phase return / reopen task / rollback | `phase resume`, `phase return` and `reopen` are separate actions. Rollback returns to a verified earlier deployment or artifact. |

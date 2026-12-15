@@ -29,6 +29,13 @@ import { getAdapter, type Provider } from "./adapters/index.js";
 import type { ReasoningEffort } from "./profiles.js";
 import { appendEvent } from "./store/events.js";
 import { readProcessIdentity } from "./process-identity.js";
+import {
+  providerScopeForHost,
+  providerScopeState,
+  scopedProviderCommand,
+  stopProviderScope,
+  workerScopeSuffix,
+} from "./process-scope.js";
 import { workerFile } from "./store/paths.js";
 import { scheduleSupervisorIdleTimer } from "./supervisor/idle.js";
 import { runInboxWatcher } from "./supervisor/inbox.js";
@@ -240,17 +247,25 @@ export async function runSupervisor(
   const logPath = workerFile(sessionId, workerName, "log", project);
   const log = fs.createWriteStream(logPath, { mode: 0o600 });
   const resolvedProvider = resolveProviderPath(adapter.provider, config.cwd);
-  log.write(`[supervisor] starting ${adapter.provider}\n`);
-
-  const child = spawn(
+  const scope = providerScopeForHost()?.();
+  if (scope)
+    fs.writeFileSync(
+      workerFile(sessionId, workerName, workerScopeSuffix, project),
+      JSON.stringify(scope),
+      { mode: 0o600, flag: "wx" },
+    );
+  const invocation = scopedProviderCommand(
     resolvedProvider.command,
     [...resolvedProvider.prefixArgs, ...args],
-    {
-      cwd: config.cwd,
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-    },
-  ) as Child;
+    scope,
+  );
+  log.write(`[supervisor] starting ${adapter.provider}\n`);
+
+  const child = spawn(invocation.command, invocation.args, {
+    cwd: config.cwd,
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+  }) as Child;
 
   // ── shutdown controller declared before listener attachment ──
   // Node fires `error` on next tick when spawn fails (ENOENT / EACCES);
@@ -396,7 +411,18 @@ export async function runSupervisor(
           `[supervisor] stdout did not close within ${SHUTDOWN_GRACE_MS}ms; draining buffered lines and exiting\n`,
         ),
       finalizeOnExit: () => shutdown.finalizeOnExit(code, sig),
-      cleanup: () => cleanup(sessionId, workerName),
+      cleanup: async () => {
+        if (scope) {
+          await stopProviderScope(scope.unit);
+          if ((await providerScopeState(scope.unit, scope.boot)) !== "exited") {
+            log.write(
+              "[supervisor] teammate process scope exit unverified; retaining capacity\n",
+            );
+            return;
+          }
+        }
+        await cleanup(sessionId, workerName);
+      },
       exit: () => process.exit(0),
     });
   });
@@ -588,6 +614,7 @@ async function cleanup(sessionId: string, workerName: string): Promise<void> {
     "spawnlock",
     "shutdown-reason",
     "reservation",
+    workerScopeSuffix,
   ]) {
     try {
       fs.unlinkSync(

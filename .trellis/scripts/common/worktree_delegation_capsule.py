@@ -57,6 +57,20 @@ def _closed_accepted_attempt(record):
             and closure.get("inputs_resolved") is True)
 
 
+def _accepted_owner_result(record):
+    closure = record.get("closure_evidence") or {}
+    result = closure.get("owner_result")
+    outcome = record.get("owner_acceptance") or {}
+    if (record.get("status") == "retired" and record.get("execution_permission") == "none"
+            and closure.get("disposition") == "integrated" and outcome.get("origin") == "owner_takeover"
+            and isinstance(result, dict) and outcome.get("attempt_id") == record.get("attempt_id")
+            and outcome.get("binding_revision") == record["binding"]["binding_revision"]
+            and bool(outcome.get("head_commit")) and outcome["head_commit"] == result.get("head_commit")
+            and outcome.get("result_revision") == digest(result)):
+        return result
+    return None
+
+
 def _project(root, child_dir, child, record, server_id):
     attempt = record.get("attempt_id")
     status = record.get("status")
@@ -64,9 +78,10 @@ def _project(root, child_dir, child, record, server_id):
     latest = inputs[-1] if inputs else {}
     result = None
     blocked = None
+    owner_result = _accepted_owner_result(record) if status == "retired" else None
     if status == "retired":
-        stage = "integrated" if _closed_accepted_attempt(record) or record.get("reused_by") and record.get("owner_acceptance") else "retained"
-        result = record.get("result_evidence")
+        stage = "integrated" if owner_result or _closed_accepted_attempt(record) or record.get("reused_by") and record.get("owner_acceptance") else "retained"
+        result = owner_result or record.get("result_evidence")
     elif (record.get("quarantined") or record.get("cancel_requested") or record.get("safety_intent")
           or record.get("independent_foreign_turns")):
         stage = "blocked"
@@ -90,7 +105,7 @@ def _project(root, child_dir, child, record, server_id):
         review = {"headCommit": head if isinstance(head, str) and len(head) in {40, 64}
                   and all(c in "0123456789abcdef" for c in head) else None,
                   **counts}
-    agent_id = record.get("agent_id") if not record.get("reused_by") else None
+    agent_id = record.get("agent_id") if not (record.get("reused_by") or owner_result) else None
     archived = False
     if record.get("archive_receipt") and agent_id and (record.get("daemon_identity") or {}).get("server_id") == server_id:
         try:

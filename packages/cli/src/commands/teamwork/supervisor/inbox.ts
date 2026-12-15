@@ -17,11 +17,12 @@ import {
   DEFAULT_INBOX_POLICY,
   findUnacknowledgedWorkerTurn,
   matchesInboxPolicy,
+  rejectedInboxSequences,
   type InboxPolicy,
 } from "@pennixrv/trellis-core/teamwork";
 
 import type { WorkerAdapter } from "../adapters/index.js";
-import { appendEvent } from "../store/events.js";
+import { appendEvent, readTeamworkEvents } from "../store/events.js";
 import { currentProjectKey, workerFile } from "../store/paths.js";
 import { watchEvents } from "../store/watch.js";
 import type { TurnTracker } from "./turns.js";
@@ -45,37 +46,16 @@ export interface InboxWatcherArgs {
 }
 
 export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
-  const shared: { interrupting?: Promise<void> } = {};
-  const lanes = new AbortController();
-  const scoped = {
-    ...args,
-    signal: AbortSignal.any([args.signal, lanes.signal]),
-  };
-  const run = (control: boolean): Promise<void> =>
-    runInboxLane(scoped, control, shared).finally(() => lanes.abort());
-  await Promise.all([run(false), run(true)]);
-}
-
-async function runInboxLane(
-  args: InboxWatcherArgs,
-  control: boolean,
-  shared: { interrupting?: Promise<void> },
-): Promise<void> {
-  const { sessionId, workerName, adapter, ctx, child, signal } = args;
-  const inboxPolicy = args.inboxPolicy ?? DEFAULT_INBOX_POLICY;
-  // Resume from persisted cursor: first-time spawn → 0 (read full backlog);
-  // respawn after kill → last forwarded seq (no replay).
-  const cursorName = control ? "interrupt-cursor" : "inbox-cursor";
-  let cursor = readInboxCursor(sessionId, workerName, cursorName);
-  let contextSent = false;
-  const unresolved =
-    !control &&
-    (await findUnacknowledgedWorkerTurn({
-      sessionId,
-      projectKey: currentProjectKey(),
-      workerId: workerName,
-      afterSeq: cursor,
-    }));
+  const { sessionId, workerName } = args;
+  const ordinary = readInboxCursor(sessionId, workerName, "inbox-cursor");
+  const control = readInboxCursor(sessionId, workerName, "interrupt-cursor");
+  const unresolved = await findUnacknowledgedWorkerTurn({
+    sessionId,
+    projectKey: currentProjectKey(),
+    workerId: workerName,
+    afterSeq: ordinary,
+    controlAfterSeq: control,
+  });
   if (unresolved) {
     await appendEvent(sessionId, {
       kind: "error",
@@ -86,6 +66,37 @@ async function runInboxLane(
     });
     return;
   }
+  const shared: { interrupting?: Promise<void> } = {};
+  const lanes = new AbortController();
+  const scoped = {
+    ...args,
+    signal: AbortSignal.any([args.signal, lanes.signal]),
+  };
+  const run = (isControl: boolean): Promise<void> =>
+    runInboxLane(
+      scoped,
+      isControl,
+      isControl ? control : ordinary,
+      shared,
+    ).finally(() => lanes.abort());
+  await Promise.all([run(false), run(true)]);
+}
+
+async function runInboxLane(
+  args: InboxWatcherArgs,
+  control: boolean,
+  cursor: number,
+  shared: { interrupting?: Promise<void> },
+): Promise<void> {
+  const { sessionId, workerName, adapter, ctx, child, signal } = args;
+  const inboxPolicy = args.inboxPolicy ?? DEFAULT_INBOX_POLICY;
+  // Resume from persisted cursor: first-time spawn → 0 (read full backlog);
+  // respawn after kill → last forwarded seq (no replay).
+  const cursorName = control ? "interrupt-cursor" : "inbox-cursor";
+  let contextSent = false;
+  const rejected = control
+    ? undefined
+    : rejectedInboxSequences(await readTeamworkEvents(sessionId), workerName);
 
   for await (const ev of watchEvents(
     sessionId,
@@ -103,7 +114,15 @@ async function runInboxLane(
       // Core decides delivery from the worker's inbox policy: explicitOnly
       // (default) consumes only targeted messages; broadcastAndExplicit
       // also consumes broadcasts.
-      if (!matchesInboxPolicy(ev, workerName, inboxPolicy, args.workerSpawnSeq))
+      if (
+        !matchesInboxPolicy(
+          ev,
+          workerName,
+          inboxPolicy,
+          args.workerSpawnSeq,
+          rejected,
+        )
+      )
         continue;
     } else if ((ev as { worker?: string }).worker !== workerName) {
       continue;

@@ -42,9 +42,9 @@ export interface SendMessageOptions
   to?: string | string[];
   /**
    * Delivery validation mode. Defaults to `appendOnly`, which preserves
-   * append-only / pre-spawn backlog behavior. Strict modes append the
-   * message first, then append `undeliverable` events for targeted
-   * workers that fail the selected condition.
+   * append-only / pre-spawn backlog behavior. Both strict modes target
+   * the current registered, nonterminal generation only and record
+   * `undeliverable` for targets with no eligible generation.
    */
   deliveryMode?: DeliveryMode;
 }

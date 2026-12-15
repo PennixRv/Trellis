@@ -92,20 +92,27 @@ export function clearForegroundWait(
       const file = path.join(directory, name);
       const stat = fs.lstatSync(file);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) continue;
-      let value: Record<string, unknown>;
+      let value: Record<string, unknown> | null;
       try {
         value = JSON.parse(fs.readFileSync(file, "utf8")) as Record<
           string,
           unknown
-        >;
+        > | null;
       } catch {
         if (allowDamagedLocator) fs.unlinkSync(file);
         continue;
       }
+      const hasIdentity =
+        value &&
+        typeof value.sessionId === "string" &&
+        typeof value.batchId === "string" &&
+        typeof value.planHash === "string" &&
+        /^[a-f0-9]{64}$/.test(value.planHash);
       if (
-        value.sessionId === plan.sessionId &&
-        value.batchId === plan.batchId &&
-        value.planHash === plan.planHash
+        (!hasIdentity && allowDamagedLocator) ||
+        (value?.sessionId === plan.sessionId &&
+          value.batchId === plan.batchId &&
+          value.planHash === plan.planHash)
       )
         fs.unlinkSync(file);
     }

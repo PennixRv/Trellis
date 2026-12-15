@@ -125,8 +125,22 @@ it("retains a complete recent batch beyond the channel history limit", () => {
   expect(result.coverage).toBe("partial");
   expect(result.history).toEqual([expect.objectContaining({
     channel: "long", report: "missing", failure: "policy", state: "settled_failed",
+    endedAt: Date.parse("2026-12-14T02:00:00Z"),
   })]);
   expect(result.rows).toContainEqual(expect.objectContaining({ batch: "batch", state: "queued" }));
+});
+
+it("retains proven rows in the same channel when a sibling batch and the tail are damaged", () => {
+  const file = log(projectKey(cwd), "partial", "thread", [
+    assignment("QUEUED"),
+    assignment("FINAL_FAILED"),
+    { ...assignment("ACCEPTED"), batchId: "damaged" },
+  ]);
+  fs.appendFileSync(file, '{"seq":5');
+  expect(readTeamworkActivity(cwd, "thread", 2)).toMatchObject({
+    coverage: "partial",
+    history: [expect.objectContaining({ batch: "batch", state: "settled_failed" })],
+  });
 });
 
 it("does not hide a held batch whose start is older than the available tail", () => {
@@ -143,6 +157,23 @@ it("does not hide a held batch whose start is older than the available tail", ()
     coverage: "partial",
     rows: [expect.objectContaining({ batch: "old", state: "needs_reconciliation" })],
   });
+});
+
+it("pages terminal history separately without changing the activity counts", () => {
+  const rows = Array.from({ length: 129 }, (_, index) =>
+    ["QUEUED", "FINAL_FAILED"].map(state => ({
+      ...assignment(state), assignmentId: `work-${index}`, attemptId: `attempt-${index}`, teammateId: `member-${index}`,
+    })),
+  ).flat();
+  log(projectKey(cwd), "history", "thread", rows);
+  const first = readTeamworkActivity(cwd, "thread", 2);
+  const second = readTeamworkActivity(cwd, "thread", 2, 2);
+  expect(first.history).toHaveLength(128);
+  expect(first.historyMore).toBe(true);
+  expect(second.history).toHaveLength(1);
+  expect(second.historyMore).toBe(false);
+  expect(second.counts.settled_failed).toBe(129);
+  expect(first.history?.some(row => row.assignment === second.history?.[0].assignment)).toBe(false);
 });
 
 it("v2 keeps a settling or blocked batch visible after all individual rows become terminal", () => {

@@ -65,6 +65,8 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 
 `delegate-inspect` / `delegate-observe` 查准确现场。未知创建、发送或实例变化时，用 `delegate-reconcile --recover --workspace-id <完整 ID> --agent-id <预分配完整 UUID>` 预览；核对准确 labels、workspace、cwd 与 Git 后，显式 `--execute --reason ... --approval-ref ...` 保存重识证据。新格式未知发送只由准确队列／timeline 事实收敛，不接受自由文本声称已投递，不重放请求。旧格式的 delivery-evidence-ref 只服务原版本收尾，不补造新消息身份。
 
+新格式创建请求结果不明时，暂时查不到预分配 UUID 不代表请求已被拒绝。保留原意图和工作树占用，等原生现场能核对同一 Agent 后再恢复。没有映射 Agent 的 worktree 也须确认原生 setup 完成，才能按原生缺席和外部写入者证据保全或接手；`directory` 不增加 setup 前置。
+
 安全观察、映射恢复、停止和保全可在父授权撤销或 ownership/quiesce 后由准确原 owner／接手 owner 执行；它们不恢复实施许可。新实例必须重识同一 home 中的旧资源，不自动更新写入身份。历史其他 home 只能安全收尾。
 
 `delegate-interrupt <child>` 停止准确 Agent，撤回本控制方准确排队 ID，按 item/token 停止可停止的 provider background work，再通过公开原生 MCP `kill_agent` 关闭运行态，保留未归档历史。already_dispatching 按已派发核对，not_found 不等于撤回成功；未知结果保留意图和 claim。不得撤回他人输入、delete 历史、按进程名清理或用 cancel 返回代替关闭证明。取消时有未消费／未知输入则隔离旧 Agent，即使后来撤回成功也不再复用。

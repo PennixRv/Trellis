@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.56",
+  "description": "Protect collaboration ownership and recover Teamwork reviews from durable evidence",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "**Paseo Collaboration:** Recheck ownership at write boundaries, retain unknown resources, and separate native prehistory from later input. **Trellis Teamwork:** Recover partial review receipts, preserve unresolved process slots, and distinguish prior delivery refusals from pre-spawn messages. Collaboration reads preserve proven activity when part of a channel cannot be read.",
+  "migrations": [],
+  "notes": "Keep CLI, Core and Paseo adapter versions aligned on beta. Review changes to bundled Hooks, roles and workflow guidance with native project update."
+}

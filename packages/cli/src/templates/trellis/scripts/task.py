@@ -8,9 +8,9 @@ Usage:
     python3 task.py add-context <dir> <file> <path> [reason] # Add jsonl entry
     python3 task.py validate <dir>              # Validate jsonl files
     python3 task.py list-context <dir>          # List jsonl entries
-    python3 task.py start <dir>                 # Set active task; enter implementation only after phase authorization
-    python3 task.py current [--source] [--json] # Show active task
-    python3 task.py finish                      # Clear active task
+    python3 task.py start <dir>                 # Set current task; enter implementation only after phase authorization
+    python3 task.py current [--source] [--json] # Show current task
+    python3 task.py finish                      # Clear current task
     python3 task.py workflow <id>|--clear       # Set/clear per-task workflow selection
     python3 task.py phase <action> <task-dir>    # Read/update task phase workflow state
     python3 task.py cancel <task-dir> --reason <text> --evidence-ref <ref>  # Cancel task lifecycle
@@ -21,7 +21,7 @@ Usage:
     python3 task.py set-meta <dir> <key> <value>  # Set a task metadata key
     python3 task.py rename <dir> <new-slug> [--dry-run]  # Rename task + references
     python3 task.py complete <task-dir>       # Complete after Delivery Review and On-Site Closeout Phase acceptance
-    python3 task.py list                        # List active tasks
+    python3 task.py list                        # List open tasks
     python3 task.py add-subtask <parent-dir> <child-dir>     # Link child to parent
     python3 task.py remove-subtask <parent-dir> <child-dir>  # Unlink child from parent
 """
@@ -559,7 +559,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             return 1
         print(colored(f"My tasks (assignee: {developer}):", Colors.BLUE))
     else:
-        print(colored("All active tasks:", Colors.BLUE))
+        print(colored("Open tasks:", Colors.BLUE))
     print()
 
     # Display tasks hierarchically
@@ -614,7 +614,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         if filter_mine:
             print("  (no tasks assigned to you)")
         else:
-            print("  (no active tasks)")
+            print("  (no open tasks)")
 
     print()
     print(f"Total: {count} task(s)")
@@ -638,10 +638,10 @@ Usage:
   python3 task.py add-context <dir> <jsonl> <path> [reason]  Add entry to jsonl
   python3 task.py validate <dir>                     Validate jsonl files
   python3 task.py list-context <dir>                 List jsonl entries
-  python3 task.py start <dir>                        Set active task; enter implementation only after phase authorization
-  python3 task.py current [--source]                 Show active task
-  python3 task.py finish                             Clear active task
-  python3 task.py workflow <id>                      Select workflow variant for active task
+  python3 task.py start <dir>                        Set current task; enter implementation only after phase authorization
+  python3 task.py current [--source]                 Show current task
+  python3 task.py finish                             Clear current task
+  python3 task.py workflow <id>                      Select the workflow for the current task
   python3 task.py workflow --clear                   Clear selection (use default resolution)
   python3 task.py set-branch <dir> <branch>          Set git branch
   python3 task.py set-base-branch <dir> <branch>     Set PR target branch
@@ -679,7 +679,7 @@ Examples:
   python3 task.py complete add-login
   python3 task.py add-subtask parent-task child-task  # Link existing tasks
   python3 task.py remove-subtask parent-task child-task
-  python3 task.py list                               # List all active tasks
+  python3 task.py list                               # List open tasks
   python3 task.py list --mine                        # List my tasks only
   python3 task.py list --mine --status in_progress   # List my in-progress tasks
 """)
@@ -780,17 +780,17 @@ def main() -> int:
     p_listctx.add_argument("dir", help="Task directory")
 
     # start
-    p_start = subparsers.add_parser("start", help="Set active task")
+    p_start = subparsers.add_parser("start", help="Set current task")
     p_start.add_argument("dir", help="Task directory")
     # current
-    p_current = subparsers.add_parser("current", help="Show active task")
+    p_current = subparsers.add_parser("current", help="Show current task")
     p_current.add_argument("--source", action="store_true",
-                           help="Show active task source")
+                           help="Show current task source")
     p_current.add_argument("--json", action="store_true",
                            help="Output machine-readable JSON")
 
     # finish
-    subparsers.add_parser("finish", help="Clear active task")
+    subparsers.add_parser("finish", help="Clear current task")
 
     # workflow
     p_workflow = subparsers.add_parser("workflow", help="Set/clear per-task workflow selection")
@@ -820,14 +820,14 @@ def main() -> int:
     p_phase.add_argument("--includes-implementation-approval", action="store_true",
                          help="For design acceptance only: the verified text reply also explicitly approves implementation")
     p_phase.add_argument("--return-kind", choices=("contract_change", "execution_rework", "withdrawal"), default="contract_change", help="Classify a return or explicitly record user withdrawal")
-    p_phase.add_argument("--artifact-ref", action="append", help="Task-relative file in the current phase output")
+    p_phase.add_argument("--artifact-ref", action="append", help="Task-relative path to a current phase artifact")
     p_phase.add_argument("--artifact-revision", help="Current artifact_revision required for acceptance")
     p_phase.add_argument("--result-ref", help="Task result artifact reference")
     p_phase.add_argument("--outcome-kind", help="Phase result kind; pending phase outcomes may accompany wait/block")
     p_phase.add_argument("--evidence-ref", action="append", help="Evidence reference (repeatable)")
     p_phase.add_argument("--reason", help="Reason for skip, block, return, route change, or cancellation")
     p_phase.add_argument("--contract-ref", help="Accepted implementation contract reference")
-    p_phase.add_argument("--approval-ref", help="Explicit implementation approval reference")
+    p_phase.add_argument("--approval-ref", help="Explicit implementation authorization reference")
     p_phase.add_argument("--closeout-disposition", help="delivery_ready | no_go | cancelled (Delivery Review and On-Site Closeout Phase)")
     p_phase.add_argument("--child-disposition", action="append", help="Child task disposition as <task-id>=integrated|continue|independent|cancelled (repeatable at closeout)")
     p_phase.add_argument("--dependency", action="append", help="Route dependency identifier (admission)")

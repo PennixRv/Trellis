@@ -517,14 +517,18 @@ describe("Teamwork Session storage and forums", () => {
     "records provider %s without fabricating a completed turn",
     async (outcome) => {
       await createTeamworkSession("confirmed-interrupt", { by: "main" });
-      const tracker = new TurnTracker();
-      tracker.begin(1);
       await appendEvent("confirmed-interrupt", {
         kind: "spawned", by: "main", as: "worker", provider: "codex",
       });
-      await appendEvent("confirmed-interrupt", {
-        kind: "turn_started", by: "worker", worker: "worker", inputSeq: 1, turnId: "msg:1",
+      const input = await appendEvent("confirmed-interrupt", {
+        kind: "message", by: "main", to: "worker", text: "in flight",
       });
+      const tracker = new TurnTracker();
+      const turn = tracker.begin(input.seq);
+      await appendEvent("confirmed-interrupt", {
+        kind: "turn_started", by: "worker", worker: "worker", inputSeq: input.seq, turnId: turn.turnId,
+      });
+      fs.writeFileSync(workerFile("confirmed-interrupt", "worker", "inbox-cursor"), String(input.seq));
       let confirm!: (value: typeof outcome) => void;
       const interrupt = vi.fn(
         () =>
@@ -683,6 +687,33 @@ describe("Teamwork Session storage and forums", () => {
         "delivery outcome is unknown for input 40001",
       ),
     });
+  });
+
+  it("resumes ordinary backlog after an acknowledged control turn without sending a legacy rejection", async () => {
+    const sessionId = "restart-control";
+    await createTeamworkSession(sessionId, { by: "main" });
+    const rejected = await appendEvent(sessionId, { kind: "message", by: "main", text: "rejected", to: "worker" });
+    await appendEvent(sessionId, { kind: "undeliverable", by: "main", targetWorker: "worker", messageSeq: rejected.seq, reason: "worker-unknown" });
+    const ordinary = await appendEvent(sessionId, { kind: "message", by: "main", text: "kept backlog", to: "worker" });
+    const control = await appendEvent(sessionId, { kind: "interrupt_requested", by: "main", worker: "worker", turnId: "old-turn", message: "replacement" });
+    await appendEvent(sessionId, { kind: "turn_started", by: "worker", worker: "worker", turnId: "control-turn", inputSeq: control.seq });
+    await appendEvent(sessionId, { kind: "turn_finished", by: "worker", worker: "worker", turnId: "control-turn", inputSeq: control.seq, outcome: "done" });
+    fs.writeFileSync(workerFile(sessionId, "worker", "interrupt-cursor"), String(control.seq));
+    const stop = new AbortController();
+    const deliver = vi.fn();
+    const watcher = runInboxWatcher({
+      sessionId, workerName: "worker", signal: stop.signal, ctx: undefined,
+      child: { stdin: { write: vi.fn() } } as never,
+      adapter: { isReady: () => true, deliverMessage: deliver } as never,
+    });
+    try {
+      await vi.waitUntil(() => fs.existsSync(workerFile(sessionId, "worker", "inbox-cursor")));
+      expect(fs.readFileSync(workerFile(sessionId, "worker", "inbox-cursor"), "utf8")).toBe(String(ordinary.seq));
+      expect(deliver.mock.calls).toEqual([["kept backlog", undefined, false]]);
+    } finally {
+      stop.abort();
+      await watcher;
+    }
   });
 
   it("queues normal messages until the active turn finishes", async () => {

@@ -13,6 +13,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -34,6 +35,8 @@ import {
 } from "./store/paths.js";
 import { parseDuration } from "./wait.js";
 import { readBatchReservations } from "./batch-reservation.js";
+import { processBirthGone, readProcessIdentity } from "./process-identity.js";
+import { workerScopeSuffix } from "./process-scope.js";
 import { readCoordinationConfig } from "./coordination.js";
 
 /** Built-in default idle-cleanup TTL for spawned teammates (5 minutes). */
@@ -95,6 +98,15 @@ export function resolveTeammateGuardConfig(
       : coordination.config.resources.max_live_teammates,
     DEFAULT_MAX_LIVE_TEAMMATES,
   );
+  const projectCap = coordination.config.resources.max_live_teammates;
+  if (
+    !coordination.legacy &&
+    projectCap > 0 &&
+    (maxLiveWorkers === 0 || maxLiveWorkers > projectCap)
+  )
+    throw new Error(
+      `Runtime override expands the owning project's live teammate budget (${projectCap})`,
+    );
 
   return { idleTimeoutMs, maxLiveWorkers };
 }
@@ -276,6 +288,7 @@ export interface LiveWorker {
   supervisorVerified?: boolean;
   /** Worker child pid, when readable. */
   workerPid?: number;
+  batchReservation?: true;
 }
 
 export interface ScanLiveWorkersOptions {
@@ -289,6 +302,45 @@ export interface ScanLiveWorkersOptions {
     sessionId: string,
     worker: string,
   ) => boolean;
+}
+
+const firstAdmissionPrefix = ".first-admission-";
+
+/** Publish waiting first work before it competes for the shared budget lock. */
+export async function withFirstAdmission<T>(
+  bucket: string,
+  admit: () => Promise<T>,
+): Promise<T> {
+  if (process.platform !== "linux") return admit();
+  const identity = readProcessIdentity(process.pid);
+  if (!identity)
+    throw new Error("Cannot verify first-admission process identity");
+  const ticket = path.join(
+    bucket,
+    `${firstAdmissionPrefix}${identity}.${randomUUID()}`,
+  );
+  fs.closeSync(fs.openSync(ticket, "wx", 0o600));
+  try {
+    return await admit();
+  } finally {
+    fs.unlinkSync(ticket);
+  }
+}
+
+export function hasWaitingFirstAdmission(bucket: string): boolean {
+  for (const entry of fs.readdirSync(bucket, { withFileTypes: true })) {
+    if (!entry.name.startsWith(firstAdmissionPrefix)) continue;
+    const ticket = /^((\d+):[a-f0-9-]+:\d+)\.[a-f0-9-]{36}$/.exec(
+      entry.name.slice(firstAdmissionPrefix.length),
+    );
+    if (
+      !entry.isFile() ||
+      !ticket ||
+      !processBirthGone(Number(ticket[2]), ticket[1])
+    )
+      return true;
+  }
+  return false;
 }
 
 /**
@@ -313,6 +365,7 @@ export function scanLiveWorkers(
         (_, slot) => ({
           sessionId: reservation.sessionId,
           workerId: `batch:${reservation.batchId}:${slot}`,
+          batchReservation: true as const,
           state: {
             workerId: `batch:${reservation.batchId}:${slot}`,
             lifecycle: "starting" as const,
@@ -375,15 +428,25 @@ export function scanLiveWorkers(
       const supervisorPid = readPid(
         workerFile(entry, state.workerId, "pid", project),
       );
-      if (supervisorPid === undefined || !pidAlive(supervisorPid)) continue;
-      const supervisorVerified = opts.isSupervisorProcess
-        ? opts.isSupervisorProcess(supervisorPid, entry, state.workerId)
-        : isSupervisorProcess(supervisorPid, entry, state.workerId);
+      const alive = supervisorPid !== undefined && pidAlive(supervisorPid);
+      const scopeFile = workerFile(
+        entry,
+        state.workerId,
+        workerScopeSuffix,
+        project,
+      );
+      if (!alive && !fs.lstatSync(scopeFile, { throwIfNoEntry: false }))
+        continue;
+      const supervisorVerified =
+        alive &&
+        (opts.isSupervisorProcess
+          ? opts.isSupervisorProcess(supervisorPid, entry, state.workerId)
+          : isSupervisorProcess(supervisorPid, entry, state.workerId));
       out.push({
         sessionId: entry,
         workerId: state.workerId,
         state,
-        supervisorPid,
+        ...(alive ? { supervisorPid } : {}),
         supervisorVerified,
       });
     }
@@ -402,22 +465,25 @@ function readReservationWorkers(
   } catch {
     return [];
   }
-  const workers: WorkerState[] = [];
+  const held = new Set<string>();
   for (const file of files) {
-    if (!file.endsWith(".reservation")) continue;
-    const worker = file.slice(0, -".reservation".length);
-    workers.push({
-      workerId: worker,
-      lifecycle: "starting",
-      terminal: false,
-      activity: "idle",
-      pendingMessageCount: 0,
-      inboxPolicy: "explicitOnly",
-      updatedAt: new Date(0).toISOString(),
-      lastSeq: 0,
-    });
+    const suffix = [".reservation", `.${workerScopeSuffix}`].find((value) =>
+      file.endsWith(value),
+    );
+    if (!suffix) continue;
+    const worker = file.slice(0, -suffix.length);
+    if (isSafeName(worker)) held.add(worker);
   }
-  return workers;
+  return [...held].map((worker) => ({
+    workerId: worker,
+    lifecycle: "starting",
+    terminal: false,
+    activity: "idle",
+    pendingMessageCount: 0,
+    inboxPolicy: "explicitOnly",
+    updatedAt: new Date(0).toISOString(),
+    lastSeq: 0,
+  }));
 }
 
 function readFileEventsSync(file: string): TeamworkEvent[] {

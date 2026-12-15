@@ -1,5 +1,5 @@
 import type { TeamworkEvent } from "./events.js";
-import { matchesInboxPolicy, DEFAULT_INBOX_POLICY } from "./inbox.js";
+import { matchesInboxPolicy, rejectedInboxSequences, DEFAULT_INBOX_POLICY } from "./inbox.js";
 import type { TeamworkSessionRef, InboxPolicy } from "./schema.js";
 
 /**
@@ -272,9 +272,10 @@ export function reduceWorkerRegistry(
       continue;
     }
     let pending = 0;
+    const rejected = rejectedInboxSequences(events, w.workerId);
     for (const ev of events) {
       if (ev.seq <= w.consumedInputSeq) continue;
-      if (matchesInboxPolicy(ev, w.workerId, w.inboxPolicy, w.spawnSeq)) pending++;
+      if (matchesInboxPolicy(ev, w.workerId, w.inboxPolicy, w.spawnSeq, rejected)) pending++;
     }
     w.pendingMessageCount = pending;
   }

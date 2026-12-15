@@ -681,15 +681,15 @@ Trellis is a workflow layer over Claude Code / Cursor / etc. that keeps AI
 agents consistent with project-specific conventions instead of writing generic
 code every session.
 
-+ **Business phases**: Goal Exploration and Requirements Confirmation Phase; decision
-  space construction and merging; Solution Design and Convergence Phase; task
-  implementation; Delivery Review and On-Site Closeout Phase. Each phase has its own Skill
-  and workflow. Full reference: \`.trellis/workflow.md\`.
++ **Business phases**: "Goal Exploration and Requirements Confirmation Phase";
+  "Decision Space Construction and Consolidation Phase"; "Solution Design and Convergence Phase";
+  "Task Implementation and Test Verification Phase"; "Delivery Review and On-Site Closeout Phase".
+  The task's phase route selects the applicable phases. See \`.trellis/workflow.md\`.
 - **Task lifecycle**: planning → in_progress when authorized implementation
   begins → completed or cancelled. Phase state is recorded separately in the
   Trellis task workflow.
 - **Core slash commands**:
-  - \`/trellis:continue\` — resume the current session's active task
+  - \`/trellis:continue\` — resume this session's current task
   - \`/trellis:finish-work\` — record session progress in the developer journal
   - \`/trellis:start\` — session boot from scratch (not needed here; the
     SessionStart hook does its job automatically)
@@ -697,14 +697,14 @@ code every session.
 ### 2. Runtime mechanics (explain when they ask "how does it know what to do")
 
 - **SessionStart hook** runs \`get_context.py\` and injects identity, git
-  status, session active task, active tasks, and workflow phase into the AI
+  status, the current task, open tasks, and the workflow phase into the AI
   conversation at every session start.
 - **\`<workflow-state>\` tag** is auto-injected with every user message,
   carrying the current task + phase hint.
 - **\`/trellis:continue\`** reads the active phase from the Trellis task record
   and routes to that phase's Skill.
-- Collaboration uses \`trellis teamwork\` for read-only packages or
-  \`paseo-based-parallelism\` for authorized implementation packages.
+- Use "Trellis Teamwork" (\`trellis teamwork\`) for read-only work packages
+  and "Paseo Collaboration" (\`trellis-worktree-delegation\`) for authorized implementation work packages.
 
 File layout (mention when they ask "where does what live"):
 - \`.trellis/.runtime/sessions/<session>.json\` — session active-task state, gitignored

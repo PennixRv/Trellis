@@ -37,7 +37,7 @@ def read_record(file: Path, limit: int) -> dict:
     return value
 
 
-def recovery_arguments(command: str) -> tuple[str, str, bool] | None:
+def recovery_arguments(command: str) -> tuple[str, str, str] | None:
     if any(character in command for character in "$`;\n\r&|<>"):
         return None
     argv = shlex.split(command)
@@ -71,7 +71,8 @@ def recovery_arguments(command: str) -> tuple[str, str, bool] | None:
         return None
     if "--execute" in options and not str(options.get("--reason", "")).strip():
         return None
-    return plan, task, "--execute" not in options
+    mode = "manual" if "--confirm-unknown-process-exit" in options else "verify" if "--execute" in options else "observe"
+    return plan, task, mode
 
 
 def decision(payload: dict) -> dict | None:
@@ -100,8 +101,10 @@ def decision(payload: dict) -> dict | None:
     if not records and not unsafe_directory:
         return None
     states: list[dict] = []
+    unreadable: dict[str, dict] = {}
     hints: list[str] = []
     for record in records:
+        state: dict = {}
         try:
             safe_path(str(record), root)
             state = read_record(record, 4096)
@@ -122,6 +125,7 @@ def decision(payload: dict) -> dict | None:
                 task_path = safe_path(state["taskRoot"], root)
                 hints.append(f"trellis teamwork reconcile {shlex.quote(str(plan_path))} --task {shlex.quote(str(task_path))} --wait 30")
         except (OSError, ValueError, TypeError):
+            unreadable[record.name] = state
             continue
     tool = str(payload.get("tool_name", "")).rsplit(".", 1)[-1]
     if tool in {"write_stdin", "wait", "request_user_input"}:
@@ -139,14 +143,23 @@ def decision(payload: dict) -> dict | None:
                 plan = read_record(plan_path, 2097152)
                 if not task_path.is_dir():
                     raise ValueError("missing owning task")
-                if arguments[2] and not unsafe_directory:
+                if not unsafe_directory:
                     session_id, batch_id = plan.get("session_id"), plan.get("batch_id")
                     if isinstance(session_id, str) and session_id and isinstance(batch_id, str) and batch_id:
                         expected = hashlib.sha256(f"{session_id}:{batch_id}".encode()).hexdigest() + ".json"
-                        if any(record.name == expected for record in records):
-                            # Native reconcile validates the frozen inputs. A damaged
-                            # locator must not prevent read-only diagnosis of that batch.
+                        if arguments[2] == "observe" and any(record.name == expected for record in records):
                             return None
+                        if arguments[2] == "verify" and expected in unreadable:
+                            record = safe_path(str(directory / expected), root)
+                            info = record.lstat()
+                            damaged = unreadable[expected]
+                            identity_agrees = all(key not in damaged or damaged[key] == identity for key, identity in (
+                                ("sessionId", session_id), ("batchId", batch_id), ("planHash", plan.get("plan_hash"))))
+                            paths_agree = all(key not in damaged or safe_path(damaged[key], root) == expected_path for key, expected_path in (
+                                ("planPath", plan_path), ("taskRoot", task_path)))
+                            if stat.S_ISREG(info.st_mode) and info.st_size <= 4096 and identity_agrees and paths_agree:
+                                # Native reconcile still verifies the frozen plan, owner and exit.
+                                return None
                 matches = [state for state in states if state["sessionId"] == plan.get("session_id") and state["batchId"] == plan.get("batch_id") and state["planHash"] == plan.get("plan_hash")]
                 if len(matches) == 1:
                     state = matches[0]

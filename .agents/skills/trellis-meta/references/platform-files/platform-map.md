@@ -30,4 +30,5 @@ This page lists common Trellis file locations in a user project by platform. Whe
 
 ## Capability Groups
 
-协作使用 `trellis teamwork` 或 `paseo-based-parallelism`。平台资产仅提供主会话接入，具体角色与节点见 `agents.md`。
+
+只读工作通过「Trellis 团队协作」（`trellis teamwork`）派发；获准的实施工作通过「Paseo 协作」（`trellis-worktree-delegation`）派发。平台资产仅提供主会话入口，角色与节点见 `agents.md`。

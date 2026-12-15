@@ -303,6 +303,8 @@ describe("Codex sessionId adapter", () => {
     expect(terminal(unavailable)).toEqual({ category: "unavailable", retryAfterMs: 1_000 });
     expect(terminal({ httpConnectionFailed: { httpStatusCode: 429 } })).toEqual({ category: "rate_limit" });
     expect(terminal("inferenceHookDenied")).toEqual({ category: "policy" });
+    expect(terminal("tooManyDenials")).toEqual({ category: "policy" });
+    expect(terminal("policyCapacityUnavailable")).toEqual({ category: "capacity" });
     const context = createCodexCtx();
     parse({ method: "error", params: { willRetry: true, error: { codexErrorInfo: unavailable } } }, context);
     expect(terminal(unavailable, context)).toEqual({ category: "unavailable" });
