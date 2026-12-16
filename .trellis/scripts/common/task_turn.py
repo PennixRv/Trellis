@@ -329,6 +329,8 @@ def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict |
                                             "artifact_revision": revision, "outcome": args.approval_outcome}
     elif kind == "user_stop":
         result["user_prompt_digest"] = _digest(_text(args.user_instruction, "user instruction", 1024 * 1024))
+    if kind == "task_complete" and snapshot is None:
+        raise TurnError("TASK_TURN_WITHHELD: no task was observed for this turn; completion cannot be recorded")
     if not _valid_exit(result, snapshot, turn):
         raise TurnError("TASK_TURN_WITHHELD: exit evidence does not match native task, scope or user input")
     return result
@@ -553,6 +555,12 @@ def stop(root: Path, event: dict) -> dict:
         evidence = turn.get("evidence")
         snapshot = _snapshot(root, context, turn)
         valid = _valid_exit(evidence, snapshot, turn)
+        if not isinstance(evidence, dict):
+            problem = "No valid exit evidence has been recorded for this turn."
+        elif evidence.get("snapshot_digest") != _digest(snapshot):
+            problem = "Task state or bound artifacts changed after exit evidence was recorded."
+        else:
+            problem = "Recorded exit evidence no longer matches the current turn."
         guarded_approval = None
         if valid and snapshot is not None and isinstance(evidence, dict) and "approval_candidate" in evidence:
             expected = evidence["approval_candidate"]
@@ -571,12 +579,16 @@ def stop(root: Path, event: dict) -> dict:
                     }
             except (TaskWorkflowError, KeyError, TypeError):
                 valid = False
+            if not valid:
+                problem = "The recorded approval candidate is no longer valid for this turn."
         if valid and isinstance(evidence, dict) and evidence.get("kind") in {"waiting_authorization", "waiting_input", "external_block"}:
             message = event.get("last_assistant_message")
             length = evidence.get("final_text_length")
             valid = (isinstance(message, str) and len(message) <= 65536 and type(length) is int
                      and 0 < length <= 512 and any(_digest(message[i:i + length]) == evidence["final_text_digest"]
                                                   for i in range(len(message) - length + 1)))
+            if not valid:
+                problem = "The proposed final reply does not contain the recorded question or external blocker."
         if valid:
             if guarded_approval is not None:
                 context["approval_wait"] = guarded_approval
@@ -584,7 +596,7 @@ def stop(root: Path, event: dict) -> dict:
             return {}
         if turn["corrections"] >= MAX_CORRECTIONS:
             return {"continue": False, "systemMessage": "TASK_TURN_PROTECTION_FAILED: correction limit reached; task remains unfinished. Inspect turn evidence before continuing manually."}
-        reason = ("Trellis turn guard: continue independent authorized work. If a necessary choice is ready "
+        reason = (f"Trellis turn guard: {problem} Continue independent authorized work. If a necessary choice is ready "
                   "and native synchronous input is allowed, ask directly without recording a wait. "
                   "Use native task.py turn evidence only when ending the turn; for a required text fallback "
                   "with no independent work left, record the wait and ask once in the final response. "

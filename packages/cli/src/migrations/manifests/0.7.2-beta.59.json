@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.59",
+  "description": "Preserve Codex turn evidence when completing a task in the same turn",
+  "breaking": false,
+  "recommendMigrate": true,
+  "changelog": "Keep the archived task observable to the Codex turn that finished it, and identify why a Stop hook requests another pass.",
+  "migrations": [],
+  "notes": "Update the bundled native project assets. The Stop hook still checks turn exits; it does not retract an answer that Codex has already sent."
+}

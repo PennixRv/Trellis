@@ -47,7 +47,9 @@ def main() -> int:
                       "wait and ask once in the final response. "
                       "Only when actually ending the turn, use one direct Python "
                       ".trellis/scripts/task.py turn record command from the project root "
-                      "(see turn record --help). This guard grants no permission or task-phase acceptance."}}
+                      "(see turn record --help), and check that it succeeded before sending the final reply. "
+                      "If it is rejected, resolve the reason before replying. "
+                      "This guard grants no permission or task-phase acceptance."}}
         elif name == "PostToolUse":
             result = observe(root, event)
         elif name == "PreToolUse" and event.get("tool_name") == "request_user_input":

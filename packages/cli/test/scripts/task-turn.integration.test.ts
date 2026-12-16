@@ -237,7 +237,9 @@ describe("native Codex turn evidence", () => {
     taskOk("phase", "wait", taskRef, "--expected-route-revision", "1",
       "--reason", "Synthetic baseline approval", "--evidence-ref", "prd.md");
     expect(record(args).status).toBe(0);
-    expect(hook("Stop", { last_assistant_message: "I am waiting for confirmation." }).decision).toBe("block");
+    expect(hook("Stop", { last_assistant_message: "I am waiting for confirmation." })).toMatchObject({
+      decision: "block", reason: expect.stringContaining("does not contain the recorded question or external blocker"),
+    });
     expect(hook("Stop", { last_assistant_message: "Approve this fixture baseline?" })).toEqual({});
     const runtime = fs.readFileSync(session(), "utf-8");
     expect(runtime).not.toContain("Approve this fixture baseline?");
@@ -584,9 +586,10 @@ describe("native Codex turn evidence", () => {
     expect(hook("Stop")).toEqual({});
   });
 
-  it("records native completion after complete clears the task pointer and relocates task evidence", () => {
+  it.each([false, true])("records native completion after relocation (task bound mid-turn: %s)", (midTurn) => {
+    if (!midTurn) bindTask();
     start();
-    bindTask();
+    if (midTurn) bindTask();
     for (const outcome of ["accepted", "delivery_ready"]) {
       const revision = JSON.parse(taskOk("phase", "artifact", taskRef,
         "--expected-route-revision", "1", "--artifact-ref", "prd.md")).artifact_revision;
@@ -596,14 +599,30 @@ describe("native Codex turn evidence", () => {
         ...(outcome === "delivery_ready" ? ["--closeout-disposition", "delivery_ready"] : []));
     }
     expect(record("--kind task_complete --evidence-ref prd.md").status).toBe(1);
-    const pending = "--kind external_block --no-independent-work --blocker 'Archive storage is offline.' --evidence-ref prd.md";
-    expect(record(pending).status).toBe(0);
-    expect(hook("Stop", { last_assistant_message: "Archive storage is offline." })).toEqual({});
+    if (midTurn) {
+      expect(hook("UserPromptSubmit", { session_id: "other", prompt: "Another turn." })).toBeDefined();
+      const other = JSON.parse(fs.readFileSync(session("other"), "utf-8"));
+      fs.writeFileSync(session("other"), JSON.stringify({ ...other, current_task: taskRef }));
+    }
     taskOk("complete", taskRef);
-    expect(JSON.parse(fs.readFileSync(session(), "utf-8")).turn.turn_id).toBe("turn-1");
-    expect(hook("Stop").decision).toBe("block");
+    const completed = JSON.parse(fs.readFileSync(session(), "utf-8"));
+    expect(completed.current_task).toBeUndefined();
+    expect(completed.turn.turn_id).toBe("turn-1");
+    expect(completed.turn.observed_task).toMatch(/\/completed\/.+\/11-28-turn-fixture$/);
+    if (midTurn) {
+      const other = JSON.parse(fs.readFileSync(session("other"), "utf-8"));
+      expect(other.current_task).toBeUndefined();
+      expect(other.turn.observed_task).toBeNull();
+    }
     expect(record("--kind task_complete --evidence-ref prd.md").status).toBe(0);
     expect(hook("Stop")).toEqual({});
+    start({ turn_id: "turn-2", prompt: "A new request." });
+    const stale = rewrite("python3 .trellis/scripts/task.py turn record --kind task_complete --evidence-ref prd.md", {
+      turn_id: "turn-2",
+    });
+    const result = spawnSync("bash", ["-c", stale.hookSpecificOutput.updatedInput.command],
+      { cwd: root, env, encoding: "utf-8" });
+    expect(result.stderr).toContain("no task was observed for this turn");
   });
 
   it("allows verified bounded maintenance and a specific taskless blocker without manufacturing a task", () => {

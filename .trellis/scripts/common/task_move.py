@@ -125,8 +125,9 @@ def _assert_teamwork_relocation_clear(root: Path, sources) -> None:
 
 def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict], *,
           reopen: tuple[Path, Path] | None = None) -> dict:
-    from .active_task import resolve_active_task
+    from .active_task import resolve_active_task, resolve_context_key
     from .task_continuity import _load_owner, _ownership_path
+    from .task_turn import TurnError, _turn
 
     mapping = {old.relative_to(root).as_posix(): new.relative_to(root).as_posix() for old, new in moves if old != new}
     rewrites = {**mapping, **{str(root / old): str(root / new) for old, new in mapping.items()}}
@@ -207,6 +208,9 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
     runtime = root / ".trellis/.runtime"
     terminal = {directory.relative_to(root).as_posix() for directory, data in updates.items()
                 if data.get("status") in {"completed", "cancelled"}}
+    finishing = {directory.relative_to(root).as_posix() for directory in terminal_moves}
+    finishing_refs = finishing | {str(root / ref) for ref in finishing}
+    finishing_session = resolve_context_key() if finishing else None
     if reopen is not None:
         terminal.update(directory.relative_to(root).as_posix() for directory in reopen)
     terminal_hashes = {hashlib.sha256(ref.encode()).hexdigest() for ref in terminal}
@@ -216,6 +220,18 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
             record = _read(path)
             if folder == "sessions" and record.get("current_task") in terminal_refs:
                 updated = {key: value for key, value in record.items() if key != "current_task"}
+                binding = record["current_task"]
+                if path.stem == finishing_session and binding in finishing_refs:
+                    try:
+                        turn = _turn(record)
+                    except TurnError:
+                        pass  # An unsupported turn does not prevent task archival.
+                    else:
+                        if not turn["interrupted"] and resolve_context_key(
+                            {"session_id": turn["session_id"]}, platform="codex", allow_environment_context=False
+                        ) == finishing_session:
+                            # Retain the terminal target for the completing session's current turn.
+                            updated["turn"] = {**turn, "observed_task": binding}
                 change(path, _json(_rewrite(updated, rewrites)) if updated else None)
                 continue
             if folder != "sessions" and path.stem in terminal_hashes:
