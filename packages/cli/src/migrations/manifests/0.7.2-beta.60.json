@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.60",
+  "description": "Clarify bundled Skill boundaries and native workflow actions",
+  "breaking": false,
+  "recommendMigrate": true,
+  "changelog": "Distinguish phase acceptance, implementation authorization and lifecycle closeout. Keep session journal writes separate from Git commits. Clarify project-scoped history, read-only review, and current Teamwork recovery and cleanup.",
+  "migrations": [],
+  "notes": "Update the bundled native project assets. Teamwork scheduling and activity projection do not change in this release."
+}

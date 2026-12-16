@@ -31,6 +31,10 @@ Read the specific guideline files referenced — the index is a pointer, not the
 
 ## Step 3: Run Project Checks
 
+For a read-only review, collect and report findings without fixing them. Make a
+local correction only if current implementation authorization covers it, and
+route changes to shared specifications through their actual owner.
+
 Run the applicable required project checks and verification appropriate to the changed behavior and risk. Investigate failures and fix those caused by the change within its authorization; record unrelated baseline failures and unavailable checks accurately. Do not silently expand the task to repair unrelated failures or claim checks passed when evidence is incomplete.
 
 ## Step 4: Review Against Checklist

@@ -104,7 +104,6 @@ Three levels of insight:
 2. **Strategic**: How to prevent THIS CLASS of bugs
 3. **Philosophical**: How to expand thinking patterns
 
-30 minutes of analysis saves 30 hours of future debugging.
 
 
 ## Thinking Framework: Bayesian Reasoning

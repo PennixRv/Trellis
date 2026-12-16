@@ -8,22 +8,24 @@ Create a migration manifest for a new patch, beta, rc, or minor release based on
 
 ## Package release model
 
-Trellis currently publishes two npm packages from the same git tag:
+Trellis publishes three npm packages from the same git tag:
 
 - `@pennixrv/trellis`
 - `@pennixrv/trellis-core`
+- `@pennixrv/trellis-paseo-adapter`
 
-Both packages must always share the exact same version and npm dist-tag. Source uses `workspace:*`; the packed CLI must depend on the exact published core version.
+All three packages share the exact version and npm dist-tag. Source uses `workspace:*`; verify packed dependency versions through the release preflight.
 
 Official npm publishing is CI-only. Never use local `npm publish` or `pnpm publish` to compensate for a failed or partial release. Local verification may use `pnpm pack`, `release-preflight`, tests, lint, typecheck, and `npm view`.
 
 ## Step 1: Identify Last Release
 
 ```bash
-git tag --sort=-v:refname | head -5
+git branch --show-current
+git tag --merged HEAD --sort=-v:refname | head -10
 ```
 
-Pick the most recent release tag on the current release line, for example `v0.5.14` or `v0.6.0-beta.13`.
+Confirm the authorized maintenance branch and use its newest reachable release tag. Match the exact next version and release type before writing the manifest; do not select a tag from an unrelated line merely because its version is higher.
 
 ## Step 2: Gather Changes
 
@@ -207,14 +209,13 @@ Verify:
    ```
 
    The selected branch must appear in that output. Inspect `.gitmodules` and the actual remote before release; this fork uses `PennixRv/docs` and bundles its native workflow in the CLI source.
-5. `@pennixrv/trellis` and `@pennixrv/trellis-core` versions still match.
+5. CLI, Core SDK and Paseo adapter versions still match, and the three-package publication plan is correct.
 
 ## Step 11: Publish Through CI
 
-Use the project release script so the tag starts CI:
+After approval for the exact version and branch, use the matching project release script so the tag starts CI. Stable maintenance and prerelease commands have distinct branch requirements; do not run all examples.
 
 ```bash
-pnpm release
 pnpm release:beta
 pnpm release:rc
 pnpm release:promote
@@ -225,6 +226,7 @@ After CI succeeds, verify public npm:
 ```bash
 npm view @pennixrv/trellis@<version> version dist-tags --json --registry=https://registry.npmjs.org/
 npm view @pennixrv/trellis-core@<version> version dist-tags --json --registry=https://registry.npmjs.org/
+npm view @pennixrv/trellis-paseo-adapter@<version> version dist-tags --json --registry=https://registry.npmjs.org/
 ```
 
 If CI fails or npm visibility is wrong, fix the workflow/scripts and re-run the CI path. Do not use local publish to fill the gap.

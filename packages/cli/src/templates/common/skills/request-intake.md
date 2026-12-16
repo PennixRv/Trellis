@@ -28,6 +28,10 @@ Choose auxiliary methods from the host's available Skills according to the actua
 
        {{PYTHON_CMD}} ./.trellis/scripts/task.py phase init <task> --task-kind <analysis|implementation|combined> --complexity <simple|standard|complex> --project-context <new|existing> --phase-ids <ordered-phase-ids>
 
+   For an abbreviated route, pass `--route-reason` and
+   `--route-evidence-ref` when the CLI requires justification. Evidence is
+   task-relative; do not silently omit a phase or treat a plan as approval.
+
 4. Load trellis-goal-exploration-and-requirements and its workflow.md. Record the current goal, scope, acceptance, constraints, evidence, and unresolved user decisions in the task artifacts.
 5. Obtain explicit user confirmation of the current requirements artifact revision before leaving Goal Exploration and Requirements Confirmation Phase. This confirmation does not approve a solution or authorize implementation.
 

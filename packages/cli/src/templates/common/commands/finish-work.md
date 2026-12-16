@@ -15,6 +15,7 @@ Review the current task, repository changes, and recent commits. Make the journa
     {{PYTHON_CMD}} ./.trellis/scripts/add_session.py \
       --title "Session title" \
       --commit "hash1,hash2" \
-      --summary "Progress, remaining work, and blockers"
+      --summary "Progress, remaining work, and blockers" \
+      --no-commit
 
-Pass only commit hashes that belong to this session. Omit --commit when no relevant commit exists. Leave task state to Trellis CLI and formal session handoff to its separate, explicitly requested workflow.
+Use `--no-commit` when the request only authorizes the journal write. Omitting it can stage and commit journal and task files when session auto-commit is enabled; use the repository's Git workflow and explicit approval for that operation. Pass only hashes that belong to this session. Omit `--commit` when no relevant commit exists. Leave task state to Trellis CLI and formal session handoff to its separate, explicitly requested workflow.

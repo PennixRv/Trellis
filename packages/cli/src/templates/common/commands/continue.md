@@ -5,7 +5,7 @@ Resume from the active Trellis task and its current phase. The task record and p
 ## Resolve the current task and phase
 
 - Reuse the project and active task already established by startup or the host. Run `{{PYTHON_CMD}} ./.trellis/scripts/get_context.py` only if they are missing or may have changed.
-- Follow the current phase breadcrumb to its bundled Skill and `workflow.md`. If the phase route is missing or the task, phase, or workflow source changed, run `{{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode phase` once for the current route.
+- Follow the current phase breadcrumb to its bundled Skill and `workflow.md`. If the breadcrumb is unavailable or the task, phase, or workflow source changed, use `get_context.py --mode phase` for the phase guide and `task.py phase show <task>` for the current phase and authorization.
 
 Use the task CLI to inspect or change phase state. A resume does not itself accept an artifact, grant authorization, or move the task.
 

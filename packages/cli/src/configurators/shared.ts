@@ -234,7 +234,7 @@ const SKILL_DESCRIPTIONS: Record<string, string> = {
   start:
     "Initializes session context from .trellis/, including workflow, developer identity, git status, tasks and guidelines. Routes new requests through trellis-request-intake and existing work through trellis-continue. Use when beginning a session or re-establishing missing project context.",
   continue:
-    "Resume work on the current task. Loads the workflow Phase Index, figures out which phase/step to pick up at, then pulls the step-level detail via get_context.py --mode phase. Use when coming back to an in-progress task and you need to know what to do next.",
+    "Resume an existing Trellis task from its native current phase, accepted evidence and known unfinished action. Use when coming back to a planning, in-progress or accepted-but-not-yet-archived task.",
   "finish-work":
     "Record verified progress, remaining work, and blockers in the developer session journal. Does not change task lifecycle or phase state. Use when ending a session.",
   "before-dev":

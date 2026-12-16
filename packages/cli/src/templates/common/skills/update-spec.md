@@ -2,6 +2,8 @@
 
 When you learn something valuable (from debugging, implementing, or discussion), use this to update the relevant code-spec documents.
 
+A read-only review produces findings, not spec edits. Record the applicable evidence and proposed owner; update the existing spec only within authorized scope. Changes to shared workflow rules or another component's contract require that owner's approval.
+
 **Timing**: After completing a task, fixing a bug, or discovering a new pattern
 
 ---

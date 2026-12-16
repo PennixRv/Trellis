@@ -14,7 +14,7 @@ description: "维护 PennixRv/Trellis fork 的源码、内置工作流、Skill �
 | CLI 与平台配置器 | packages/cli/src/ | pnpm lint、pnpm typecheck、pnpm test |
 | Core SDK | packages/core/src/ | Core 规范及对应测试 |
 | 内置工作流 | packages/cli/src/templates/trellis/workflow.md | 构建产物、原生 init/update |
-| 内置 Skill | packages/cli/src/templates/common/skills/ 或 bundled-skills/ | 当前解析器、生成文件和哈希登记 |
+| 内置 Skill 和入口 | packages/cli/src/templates/common/ 下的 skills/、bundled-skills/ 和 commands/ | 当前解析器、生成文件和哈希登记 |
 | 文档 | docs-site/ 独立 submodule | 文档规范、双语页面、docs.json 导航 |
 | 仓库专用辅助 Skill、命令 | 当前 .agents/、.claude/、.cursor/、.codex/ 中相应文件 | 核对其他宿主副本、真实命令及引用 |
 

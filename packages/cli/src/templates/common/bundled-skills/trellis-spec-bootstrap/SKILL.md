@@ -1,6 +1,6 @@
 ---
 name: trellis-spec-bootstrap
-description: "Bootstrap project-specific Trellis coding specs with a platform-neutral single-agent workflow. Use when creating or refreshing .trellis/spec guidelines, analyzing a codebase with approved available tools or source inspection, decomposing package/layer spec work, and writing real codebase-backed spec docs without placeholder text."
+description: "Create or refresh project-specific Trellis coding conventions under .trellis/spec when the request authorizes spec work. Ordinary read-only source review and Trellis initialization do not trigger this Skill."
 ---
 
 # Trellis Spec Bootstrap
