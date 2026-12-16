@@ -36,6 +36,10 @@ def adapter(record: dict, operation: str, payload: dict):
                 and category == "workspace_not_submitted"):
             from .task_workflow import TaskWorkflowError
             raise TaskWorkflowError("TASK_DELEGATE_WORKSPACE_NOT_SUBMITTED", "Paseo did not receive a workspace creation request")
+        if (operation == "prepare-agent" and result.returncode == 1 and value.get("ok") is False
+                and category == "agent_not_submitted"):
+            from .task_workflow import TaskWorkflowError
+            raise TaskWorkflowError("TASK_DELEGATE_AGENT_NOT_SUBMITTED", "Paseo did not receive an Agent creation request")
         fail(f"adapter {category}; inspect native resources before retry")
     observed = value["observations"]
     if record.get("daemon_identity") and observed.get("identity") != record["daemon_identity"] and (

@@ -89,6 +89,7 @@ export interface TeammateGuard {
     batchId: string;
     planHash: string;
     capacity: number;
+    retainTaskHold: boolean;
   }): Promise<void>;
   shrink?(remaining: number): Promise<void>;
   resize?(remaining: number): Promise<boolean>;
@@ -147,9 +148,14 @@ export function assertTeamworkPlanCurrent(
     | "taskRouteRevision"
     | "inputRevision"
     | "ownerGeneration"
+    | "taskLocation"
   >,
   taskRoot: string,
 ): void {
+  if (plan.taskLocation && fs.realpathSync(taskRoot) !== plan.taskLocation)
+    throw new Error(
+      "Teamwork plan belongs to a different physical task directory",
+    );
   const taskFile = path.join(taskRoot, "task.json");
   const stat = fs.lstatSync(taskFile);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 2 * 1024 * 1024) {
@@ -868,21 +874,12 @@ export async function runTeamworkCoordinator(
   const recovered = await recoverExistingBatch({ plan, cwd, by, capacity });
   if (recovered) {
     if (recovered.status !== "RECONCILIATION_REQUIRED") {
-      await input.guard.release({
-        batchId: plan.batchId,
-        planHash: plan.planHash,
-        capacity,
-      });
-      guardHeld = false;
+      await releaseGuard(recovered.status === "AWAITING_REVIEW");
     }
     return recovered;
   }
   if (Date.parse(plan.deadline) <= Date.now()) {
-    await input.guard.release({
-      batchId: plan.batchId,
-      planHash: plan.planHash,
-      capacity,
-    });
+    await releaseGuard(false);
     throw new Error("deadline elapsed before batch dispatch");
   }
   try {
@@ -900,12 +897,7 @@ export async function runTeamworkCoordinator(
       });
     }
   } catch (error) {
-    await input.guard.release({
-      batchId: plan.batchId,
-      planHash: plan.planHash,
-      capacity,
-    });
-    guardHeld = false;
+    await releaseGuard(false);
     throw error;
   }
   await appendTransition({
@@ -1195,7 +1187,14 @@ export async function runTeamworkCoordinator(
     waits.set(
       slot,
       Promise.resolve()
-        .then(() => input.runtime.dispatch(context, launchAbort.signal))
+        .then(() =>
+          input.runtime.dispatch(
+            context,
+            input.signal
+              ? AbortSignal.any([input.signal, launchAbort.signal])
+              : launchAbort.signal,
+          ),
+        )
         .then((launched) => ({ slot, launched }))
         .catch((error: unknown) => ({
           slot,
@@ -1299,12 +1298,13 @@ export async function runTeamworkCoordinator(
     activeWork.leaseReleased = true;
   }
 
-  async function releaseGuard(): Promise<void> {
+  async function releaseGuard(retainTaskHold: boolean): Promise<void> {
     if (!guardHeld) return;
     await input.guard.release({
       batchId: plan.batchId,
       planHash: plan.planHash,
       capacity,
+      retainTaskHold,
     });
     guardHeld = false;
   }
@@ -1825,7 +1825,7 @@ export async function runTeamworkCoordinator(
       payload: { ...receipt },
     });
     await assertTeamworkReceiptDurable(plan, receipt, cwd);
-    await releaseGuard();
+    await releaseGuard(pendingReview);
     return receipt;
   }
 
@@ -2214,6 +2214,7 @@ export async function reconcileTeamworkBatch(input: {
   confirmUnknownProcessExit?: boolean;
   /** CLI verified the original reservation owner is absent under its lock. */
   coordinatorExited?: boolean;
+  retainCapacity?: (unverified: number) => void;
 }): Promise<
   | TeamworkReceipt
   | {
@@ -2299,6 +2300,7 @@ export async function reconcileTeamworkBatch(input: {
     (entry) => entry.batchId === plan.batchId,
   );
   const blockers = [...projection.invalidHistory];
+  const unverifiedAttempts = new Set<string>();
   const unsubmittedWithoutTeammate = new Set<string>();
   for (const attempt of attempts) {
     const facts = events.filter(
@@ -2332,10 +2334,12 @@ export async function reconcileTeamworkBatch(input: {
         )
       )
         unsubmittedWithoutTeammate.add(attempt.attemptId);
-      else
+      else {
+        unverifiedAttempts.add(attempt.attemptId);
         blockers.push(
           `Attempt ${attempt.attemptId} lacks its confirmed teammate identity`,
         );
+      }
     }
     if (notSubmitted) continue;
     const started = facts
@@ -2407,10 +2411,12 @@ export async function reconcileTeamworkBatch(input: {
       input.reason?.trim()
     )
       exited = true;
-    if (!exited)
+    if (!exited) {
+      unverifiedAttempts.add(attempt.attemptId);
       blockers.push(
         `Attempt ${attempt.attemptId} lacks confirmed process exit; preserve its lease`,
       );
+    }
   }
   if (!input.execute)
     return {
@@ -2418,9 +2424,13 @@ export async function reconcileTeamworkBatch(input: {
       blockers,
       ...(needsRecovery ? { coordinatorRecoveryRequired: true as const } : {}),
     };
-  if (blockers.length) throw new Error(blockers.join("; "));
   if (!input.reason?.trim())
     throw new Error("Reconciliation requires an explicit disposition reason");
+  if (blockers.length) {
+    if (input.coordinatorExited && !projection.invalidHistory.length)
+      input.retainCapacity?.(unverifiedAttempts.size);
+    throw new Error(blockers.join("; "));
+  }
   if (needsRecovery) {
     if (
       typeof batch.effectiveCapacity !== "number" ||
@@ -2761,6 +2771,10 @@ export async function reviewTeamworkReport(input: {
 }): Promise<TeamworkReceipt> {
   const { plan, taskRoot } = input;
   const cwd = teamworkTaskProject(taskRoot) ?? input.cwd;
+  if (plan.taskLocation && fs.realpathSync(taskRoot) !== plan.taskLocation)
+    throw new Error(
+      "Teamwork review belongs to a different physical task directory",
+    );
   const { project: projectKey } = await resolveTeamworkBatchSession({
     sessionId: plan.sessionId,
     batchId: plan.batchId,
@@ -2784,13 +2798,6 @@ export async function reviewTeamworkReport(input: {
         throw new Error(
           "Teamwork review belongs to another native task owner generation",
         );
-      if (input.decision === "accepted") {
-        assertTeamworkPlanCurrent(plan, taskRoot);
-        if (Date.parse(plan.deadline) <= Date.now())
-          throw new Error(
-            "An expired report can only be closed with final_failed, not accepted",
-          );
-      }
       const projection = await readCoordinationState({
         sessionId: plan.sessionId,
         batchId: plan.batchId,
@@ -2870,6 +2877,22 @@ export async function reviewTeamworkReport(input: {
       if (work.state !== "AWAITING_REVIEW" && work.state !== state)
         throw new Error("Report already has a different final disposition");
       const by = input.by ?? "main";
+      const dispositionPath = attemptArtifactPath(
+        taskRoot,
+        assignment.briefPath,
+        work.attemptId,
+        "disposition.json",
+      );
+      if (
+        input.decision === "accepted" &&
+        !fs.lstatSync(dispositionPath, { throwIfNoEntry: false })
+      ) {
+        assertTeamworkPlanCurrent(plan, taskRoot);
+        if (Date.parse(plan.deadline) <= Date.now())
+          throw new Error(
+            "An expired report can only be closed with final_failed, not accepted",
+          );
+      }
       if (
         teamworkOwnerGeneration(taskRoot, plan.taskId) !==
         (plan.ownerGeneration ?? 0)

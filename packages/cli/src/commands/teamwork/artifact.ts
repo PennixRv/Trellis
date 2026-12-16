@@ -48,6 +48,7 @@ export interface TeamworkPlan {
   taskRouteRevision: string;
   inputRevision: string;
   ownerGeneration?: number;
+  taskLocation?: string;
   planSummary: string;
   coordinationMode: CoordinationMode;
   coordinationDigest: string;
@@ -320,6 +321,12 @@ export function validateTeamworkPlan(
       "Teamwork plan schema_version must be 2; construct a new frozen plan",
     );
   const taskId = id(value.task_id, "task_id");
+  const taskLocation = value.task_location;
+  if (
+    taskLocation !== undefined &&
+    (typeof taskLocation !== "string" || !path.isAbsolute(taskLocation))
+  )
+    throw new Error("Teamwork plan task_location must be an absolute path");
   const batchId = id(value.batch_id, "batch_id");
   const sessionId = id(value.session_id, "session_id");
   const phaseId = boundedText(value.phase_id, "phase_id");
@@ -744,6 +751,7 @@ export function validateTeamworkPlan(
   const plan: TeamworkPlan = {
     schemaVersion: 2,
     ...(typeof ownerGeneration === "number" ? { ownerGeneration } : {}),
+    ...(typeof taskLocation === "string" ? { taskLocation } : {}),
     taskId,
     batchId,
     sessionId,

@@ -58,8 +58,6 @@ export interface CodexCtx {
   pendingDone: boolean;
   /** Prevent duplicate terminal errors when Codex reports one failure twice. */
   terminalErrorSeen: boolean;
-  upstreamRetried: boolean;
-  turnProducedItems: boolean;
   /** Last-known thread id (used to scope future requests). */
   threadId?: string;
   /** Monotonic outbound id allocator. */
@@ -73,8 +71,6 @@ export function createCodexCtx(): CodexCtx {
     finalMessageSeen: false,
     pendingDone: false,
     terminalErrorSeen: false,
-    upstreamRetried: false,
-    turnProducedItems: false,
     nextId: 1,
   };
 }
@@ -243,10 +239,8 @@ function handleNotification(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
 
   switch (method) {
     case "item/started":
-      ctx.turnProducedItems = true;
       return handleItemStarted(msg, ctx);
     case "item/completed":
-      ctx.turnProducedItems = true;
       return handleItemCompleted(msg, ctx);
     case "item/agentMessage/delta":
       return handleAgentMessageDelta(msg, ctx);
@@ -267,7 +261,7 @@ function handleNotification(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
             {
               kind: "error",
               payload: { message },
-              failure: classifyCodexFailure(turn?.error, ctx),
+              failure: classifyCodexFailure(turn?.error),
             },
           ],
         };
@@ -284,7 +278,6 @@ function handleNotification(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
       const params = msg.params ?? {};
       const message = errorMessage(params.error, "Codex app-server error");
       if (params.willRetry === true) {
-        ctx.upstreamRetried = true;
         return {
           events: [
             {
@@ -302,7 +295,7 @@ function handleNotification(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
           {
             kind: "error",
             payload: { message },
-            failure: classifyCodexFailure(params.error, ctx),
+            failure: classifyCodexFailure(params.error),
           },
         ],
       };
@@ -619,7 +612,6 @@ function isObject(x: unknown): x is Record<string, unknown> {
 
 function classifyCodexFailure(
   error: unknown,
-  ctx: CodexCtx,
 ): NonNullable<AdapterEvent["failure"]> {
   const info = isObject(error) ? error.codexErrorInfo : undefined;
   if (
@@ -658,14 +650,8 @@ function classifyCodexFailure(
               "responseTooManyFailedAttempts" in info)
           ? "transport"
           : "unknown";
-  // Only an explicit initial refusal to connect, before any provider retry or
-  // turn item, proves it is safe to send the same work again.
-  return {
-    category,
-    ...(status === 503 && !ctx.upstreamRetried && !ctx.turnProducedItems
-      ? { retryAfterMs: 1_000 }
-      : {}),
-  };
+  // Codex's HTTP failure event supplies status, not a verified Retry-After.
+  return { category };
 }
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -706,8 +692,6 @@ export function encodeCodexUserMessage(
   ctx.finalMessageSeen = false;
   ctx.pendingDone = false;
   ctx.terminalErrorSeen = false;
-  ctx.upstreamRetried = false;
-  ctx.turnProducedItems = false;
   return encodeCodexRequest(
     ctx,
     "turn/start",

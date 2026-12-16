@@ -49,6 +49,7 @@ from .worktree_delegation_messages import (
     native_lifecycle as native_lifecycle,
     owner_takeover as owner_takeover,
     projection as projection,
+    prove_workspace_setup_closed,
     refresh_delivery as refresh_delivery,
     reuse_timeline_boundary,
     send_input as send_input,
@@ -63,7 +64,7 @@ def controller_transaction(root: Path):
     lock = layout_lock(root)
     lock.__enter__()
 
-    def rpc(record, operation, payload):
+    def rpc(record, operation, payload, *, native_record=None):
         nonlocal lock
         path = runtime_path(root, record["control_task_name"])
         safety = operation in {"inspect", "observe", "interrupt", "queue", "withdraw", "timeline",
@@ -85,7 +86,7 @@ def controller_transaction(root: Path):
         lock.__exit__(None, None, None)
         lock = None
         try:
-            observed = adapter(record, operation, payload)
+            observed = adapter(native_record if native_record is not None else record, operation, payload)
         except TaskWorkflowError as error:
             observed = None
             rpc_error = error
@@ -95,10 +96,16 @@ def controller_transaction(root: Path):
             lock = layout_lock(root)
             lock.__enter__()
             require_settled_layout(root)
+        evidence = observed
+        if operation == "timeline" and observed is not None:
+            pages = observed.get("pages", [observed])
+            epoch = pages[0].get("epoch") if isinstance(pages, list) and pages and isinstance(pages[0], dict) else None
+            evidence = {"pages": len(pages) if isinstance(pages, list) else None,
+                        "epoch": epoch if isinstance(epoch, str) and len(epoch) <= 128 else None}
         latest = read(path)
         if (any(latest.get(key) != value for key, value in expected.items())
                 or latest.get("status") == "retired" and record.get("status") != "retired"):
-            latest.setdefault("late_receipts", []).append({"operation": operation, "observation": observed})
+            latest.setdefault("late_receipts", []).append({"operation": operation, "observation": evidence})
             save(path, latest)
             fail("resource mapping changed during RPC; late receipt preserved without granting writes")
         for key, value in latest.items():
@@ -106,7 +113,7 @@ def controller_transaction(root: Path):
                 record[key] = value
         if rpc_error is not None:
             raise rpc_error
-        record["last_rpc_receipt"] = {"operation": operation, "observation": observed}
+        record["last_rpc_receipt"] = {"operation": operation, "observation": evidence}
         save(path, record)
         return observed
 
@@ -119,6 +126,7 @@ def controller_transaction(root: Path):
 
 
 def prepare_agent(root: Path, child_dir: Path, record: dict, path: Path, *, rpc=None):
+    from .task_workflow import TaskWorkflowError
     rpc = rpc or adapter
     modern = record["binding"].get("format_version") == 3
     if modern and not record.get("agent_id"):
@@ -135,7 +143,13 @@ def prepare_agent(root: Path, child_dir: Path, record: dict, path: Path, *, rpc=
     record["intent"] = "prepare-agent"
     save(path, record)
     creation = {"agent_id": record["agent_id"]} if modern else {"prompt": f"prepare：读取 {context}，只准备并提交 ready.json；当前 agent_id 映射由主控落盘，身份不完整时只报告阻断。"}
-    agent = rpc(record, "prepare-agent", {"workspace_id": record["workspace_id"], "cwd": record["worktree_path"], "model": record["settings"]["model"], "effort": record["settings"]["effort"], "role": role, "context": str(context), **creation, "codegraph": codegraph, **tool_payload, "labels": {"trellis.control": record["control_project_id"], "trellis.child": record["binding"]["child_task_id"], "trellis.attempt": record["attempt_id"]}})["agent"]
+    try:
+        agent = rpc(record, "prepare-agent", {"workspace_id": record["workspace_id"], "cwd": record["worktree_path"], "model": record["settings"]["model"], "effort": record["settings"]["effort"], "role": role, "context": str(context), **creation, "codegraph": codegraph, **tool_payload, "labels": {"trellis.control": record["control_project_id"], "trellis.child": record["binding"]["child_task_id"], "trellis.attempt": record["attempt_id"]}})["agent"]
+    except TaskWorkflowError as error:
+        if error.code == "TASK_DELEGATE_AGENT_NOT_SUBMITTED":
+            record.update(agent_id=None, intent=None)
+            save(path, record)
+        raise
     if not agent or not agent.get("id") or agent.get("workspaceId") != record["workspace_id"]:
         fail("agent creation outcome unknown; preserve intent")
     if modern and agent["id"] != record["agent_id"]:
@@ -510,7 +524,10 @@ def run(args):
                     source_clean(record, path)
                     record["checkout_git_dir"] = git(Path(record["worktree_path"]), "rev-parse", "--absolute-git-dir")
                     save(path, record)
-                    record["reuse_timeline_boundary"] = reuse_timeline_boundary(record, rpc=rpc)
+                    record["reuse_timeline_boundary"] = reuse_timeline_boundary(
+                        source, rpc=lambda old, operation, payload: rpc(record, operation, payload, native_record=old))
+                    if read(source_path) != source or record.get("cancel_requested"):
+                        fail("accepted reuse source or cancellation changed while reading its timeline")
                     checkout_claim(record, path)
                     save(path, record)
                     agent = rpc(record, "reuse-agent", {**agent_payload(record), "workspace_id": record["workspace_id"],
@@ -557,6 +574,11 @@ def run(args):
                 package_admission(root, child_dir, record, path)
                 prepare_agent(root, child_dir, record, path, rpc=rpc)
             elif operation in {"inspect", "observe", "interrupt"}:
+                if operation == "interrupt" and record.get("agent_id") and (
+                        getattr(args, "expected_agent", None) != record.get("agent_id")
+                        or getattr(args, "expected_attempt", None) != record.get("attempt_id")
+                        or getattr(args, "expected_binding", None) != b.get("binding_revision")):
+                    fail("approved stop target changed; inspect the current binding and confirm the exact Agent again")
                 if b.get("format_version") == 3 and operation == "interrupt":
                     if not record.get("agent_id") or record.get("intent") in {"prepare-workspace", "prepare-agent"}:
                         if record.get("intent"):
@@ -702,7 +724,9 @@ def run(args):
                 if (not agent or agent.get("id") != record["agent_id"] or agent.get("activeTurn")
                         or agent.get("status") != "closed"):
                     fail(f"Agent {record['agent_id']} is not confirmed closed; reconciliation does not stop it. "
-                         f"If you explicitly approve stopping it, use task.py delegate-interrupt {child_dir.name}")
+                         f"If you explicitly approve stopping it, use task.py delegate-interrupt {child_dir.name} "
+                         f"--expected-agent {record['agent_id']} --expected-attempt {record['attempt_id']} "
+                         f"--expected-binding {b['binding_revision']}")
                 preview_closed = None
                 if b.get("format_version") == 3:
                     if not args.execute:
@@ -745,6 +769,9 @@ def run(args):
                     print(json.dumps({"status": "ready", "evidence": evidence}, ensure_ascii=False)); return 0
                 if not args.reason or not args.approval_ref or not args.writer_evidence_ref:
                     fail("reason, approval-ref and controller-owned writer-evidence-ref required; idle/cancel alone do not prove background writers stopped")
+                if b.get("format_version") == 2:
+                    close_native(record, path, cancel=False, retain=args.disposition == "retained", rpc=rpc,
+                                 verify_only=True)
                 evidence["writer_evidence"] = file_ref(child_dir, args.writer_evidence_ref).read_text(encoding="utf8")
                 if record.get("status") == "retired":
                     record["prior_closure_evidence"] = record.get("closure_evidence")
@@ -790,7 +817,8 @@ def run(args):
                     record["result_evidence"] = result
                     _retire_with_claim(record, path, retirement_request, evidence)
                 else:
-                    record.update({"status": "retired", "intent": None, "result_evidence": result, "closure_evidence": {**evidence, "reason": args.reason, "approval_ref": args.approval_ref}})
+                    record.update({"status": "retired", "intent": None, "execution_permission": "none",
+                                   "result_evidence": result, "closure_evidence": {**evidence, "reason": args.reason, "approval_ref": args.approval_ref}})
                     save(path, record)
             else:
                 fail("unsupported delegation operation")
@@ -800,7 +828,7 @@ def run(args):
 
 def _retire_with_claim(record: dict, path: Path, request: dict, evidence: dict) -> None:
     checkout_claim(record, path, check=True)
-    record.update(pending_retirement=request, retirement_request=request,
+    record.update(pending_retirement=request, retirement_request=request, execution_permission="none",
                   closure_evidence={**evidence, "reason": request["reason"], "approval_ref": request["approval_ref"]})
     save(path, record)
     _finish_retirement(record, path)
@@ -853,6 +881,8 @@ def _recheck_pending_retirement(record: dict, path: Path, *, rpc) -> None:
                 or not closure_inputs_resolved(record, allow_retained=evidence["disposition"] == "retained")):
             fail("native input or background work changed; preserve the checkout claim")
         require_closed()
+        if record["binding"].get("target_mode") == "worktree":
+            prove_workspace_setup_closed(record, rpc=rpc)
     else:
         if workspace_absence(record, rpc=rpc)["identity"] != evidence["agent_scan"]["identity"]:
             fail("native workspace ownership changed; preserve the checkout claim")

@@ -179,6 +179,7 @@ async function runInboxLane(
     if (!isInterrupt) {
       await waitForActiveTurnToFinish(args.turnTracker, signal);
       await shared.interrupting;
+      await waitForActiveTurnToFinish(args.turnTracker, signal);
       if (signal.aborted) return;
     }
 

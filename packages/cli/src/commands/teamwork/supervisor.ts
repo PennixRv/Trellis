@@ -34,6 +34,7 @@ import {
   providerScopeState,
   scopedProviderCommand,
   stopProviderScope,
+  unknownProviderExitSuffix,
   workerScopeSuffix,
 } from "./process-scope.js";
 import { workerFile } from "./store/paths.js";
@@ -254,6 +255,12 @@ export async function runSupervisor(
       JSON.stringify(scope),
       { mode: 0o600, flag: "wx" },
     );
+  else
+    fs.writeFileSync(
+      workerFile(sessionId, workerName, unknownProviderExitSuffix, project),
+      "provider scope unavailable\n",
+      { mode: 0o600, flag: "wx" },
+    );
   const invocation = scopedProviderCommand(
     resolvedProvider.command,
     [...resolvedProvider.prefixArgs, ...args],
@@ -420,6 +427,11 @@ export async function runSupervisor(
             );
             return;
           }
+        } else if (child.pid) {
+          log.write(
+            "[supervisor] provider group exit unverified; retaining capacity\n",
+          );
+          return;
         }
         await cleanup(sessionId, workerName);
       },
@@ -614,6 +626,7 @@ async function cleanup(sessionId: string, workerName: string): Promise<void> {
     "spawnlock",
     "shutdown-reason",
     "reservation",
+    unknownProviderExitSuffix,
     workerScopeSuffix,
   ]) {
     try {

@@ -69,7 +69,7 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 
 安全观察、映射恢复、停止和保全可在父授权撤销或 ownership/quiesce 后由准确原 owner／接手 owner 执行；它们不恢复实施许可。新实例必须重识同一 home 中的旧资源，不自动更新写入身份。历史其他 home 只能安全收尾。
 
-`delegate-interrupt <child>` 停止准确 Agent，撤回本控制方准确排队 ID，按 item/token 停止可停止的 provider background work，再通过公开原生 MCP `kill_agent` 关闭运行态，保留未归档历史。already_dispatching 按已派发核对，not_found 不等于撤回成功；未知结果保留意图和 claim。不得撤回他人输入、delete 历史、按进程名清理或用 cancel 返回代替关闭证明。取消时有未消费／未知输入则隔离旧 Agent，即使后来撤回成功也不再复用。
+`delegate-reconcile` 会显示 `delegate-interrupt <child> --expected-agent <id> --expected-attempt <id> --expected-binding <revision>`。授权后按原样执行：绑定改变时拒绝停止，须重新核对。命令只撤回本控制方的准确排队 ID，按 item/token 停止可停止的后台工作，再经原生 MCP `kill_agent` 关闭运行态并保留未归档历史。`already_dispatching` 按已派发核对，`not_found` 不证明撤回；未知结果保留意图和占用。不得撤回他人输入、删除历史、按进程名清理或用取消返回代替关闭证据。取消时若有未消费或结果未知的输入，隔离旧 Agent，不再复用。
 
 创建仍在途时 interrupt 只登记取消要求，迟到映射不得触发准备或业务消息；随后按保存的准确资源恢复和关闭。从未创建的 bound 记录可直接 retained，无需为取消创建 Agent。
 
@@ -85,7 +85,7 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 
 预览的 evidence.acceptance_candidate 已给出这些准确字段；审查当前源码与候选后再保存为接受文件，不自行重算或把预览当作接受。
 
-`delegate-reconcile --disposition integrated` 先预览，再用 `--execute --reason ... --approval-ref ... --writer-evidence-ref <当前外部 writer 证据> --acceptance-ref <准确接受文件>` 核销。所有应完成的输入均须确证已消费并有对应候选。普通核销只观察已关闭的 Agent，确认无活动回合、排队输入或后台写入；空闲不足以放行。确需主动停止时，先确认准确目标和可能中止的工作，再使用明确获准的 `delegate-interrupt`。停止不代表成果已接受，普通核销不会发出停止请求。
+`delegate-reconcile --disposition integrated` 先预览，再用 `--execute --reason ... --approval-ref ... --writer-evidence-ref <当前外部 writer 证据> --acceptance-ref <准确接受文件>` 核销。所有应完成的输入均须确证已消费并有对应候选。普通核销只观察已关闭的 Agent，确认无活动回合、排队输入和后台写入；工作树工作区还须确认初始化已结束，普通目录无需此检查。确需主动停止时，先确认目标和可能中止的工作，再运行获准的 `delegate-interrupt`。停止不代表成果已接受。
 
 已恢复的历史输入可以保留其真实 blocked，不能为了核销补写 ready 或 result。每个历史批次仍核准确身份和消费，最新准备必须 ready／missing=[]，当前业务输入必须交合格 result／remaining=[]；未恢复的当前阻断不能作为接受结果。
 

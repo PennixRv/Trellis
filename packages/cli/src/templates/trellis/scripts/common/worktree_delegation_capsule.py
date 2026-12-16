@@ -13,30 +13,35 @@ from .worktree_delegation_messages import agent_payload, candidate
 from .worktree_delegation_transport import adapter
 
 
-def _rows(root, parent_dir, parent, server_id):
+def _rows(root, parent_dir, parent, server_id, invalid=None):
     children = parent.get("children", [])
     if not isinstance(children, list) or len(children) > 128:
         fail("controller child inventory is unavailable")
     for name in children:
-        child_dir = _task_dir(name)
-        child, _ = _load(child_dir)
-        path = runtime_path(root, child_dir.name)
-        if not path.exists():
-            continue
-        record = read(path)
-        binding = record.get("binding", {})
-        if binding.get("format_version") != 3:
-            continue
-        if (binding.get("binding_revision") != digest({k: v for k, v in binding.items() if k != "binding_revision"})
-                or binding.get("parent_task_id") != parent["id"]
-                or binding.get("child_task_id") != child["id"]
-                or child.get("parent") not in {parent["id"], parent_dir.name}
-                or record.get("control_project_id") != digest(str(root).encode())):
-            fail("delegation record does not match the controller")
-        native = record.get("daemon_identity") or {}
-        if native.get("server_id") not in {None, server_id}:
-            continue
-        yield child_dir, child, record
+        try:
+            child_dir = _task_dir(name)
+            child, _ = _load(child_dir)
+            path = runtime_path(root, child_dir.name)
+            if not path.exists():
+                continue
+            record = read(path)
+            binding = record.get("binding", {})
+            if binding.get("format_version") != 3:
+                continue
+            if (binding.get("binding_revision") != digest({k: v for k, v in binding.items() if k != "binding_revision"})
+                    or binding.get("parent_task_id") != parent["id"]
+                    or binding.get("child_task_id") != child["id"]
+                    or child.get("parent") not in {parent["id"], parent_dir.name}
+                    or record.get("control_project_id") != digest(str(root).encode())):
+                fail("delegation record does not match the controller")
+            native = record.get("daemon_identity") or {}
+            if native.get("server_id") not in {None, server_id}:
+                continue
+            yield child_dir, child, record
+        except (TaskWorkflowError, OSError, AttributeError, TypeError, KeyError):
+            if invalid is None:
+                raise
+            invalid.append(name)
 
 
 def _closed_accepted_attempt(record):
@@ -71,7 +76,7 @@ def _accepted_owner_result(record):
     return None
 
 
-def _project(root, child_dir, child, record, server_id):
+def _project(root, child_dir, child, record, server_id, observe=None):
     attempt = record.get("attempt_id")
     status = record.get("status")
     inputs = record.get("inputs", [])
@@ -109,7 +114,7 @@ def _project(root, child_dir, child, record, server_id):
     archived = False
     if record.get("archive_receipt") and agent_id and (record.get("daemon_identity") or {}).get("server_id") == server_id:
         try:
-            native = adapter(record, "observe", agent_payload(record)).get("agent") or {}
+            native = (observe or adapter)(record, "observe", agent_payload(record)).get("agent") or {}
         except TaskWorkflowError:
             native = {}
         if native.get("id") == agent_id and native.get("workspaceId") == record.get("workspace_id"):
@@ -124,6 +129,28 @@ def _project(root, child_dir, child, record, server_id):
 
 
 def capsule(args):
+    pending, observations = [], []
+
+    def collect(record, _operation, _payload):
+        pending.append(record)
+        return {}
+
+    def reuse_observation(record, _operation, _payload):
+        return next((value for original, value in observations if record == original), {})
+
+    first = _capsule_snapshot(args, collect)
+    if not pending:
+        return first
+    for record in pending:
+        try:
+            value = adapter(record, "observe", agent_payload(record))
+        except TaskWorkflowError:
+            value = {}
+        observations.append((record, value))
+    return _capsule_snapshot(args, reuse_observation)
+
+
+def _capsule_snapshot(args, observe):
     root = get_repo_root().resolve()
     active_input = {"session_id": args.thread}
     version = getattr(args, "view_version", 1)
@@ -148,14 +175,15 @@ def capsule(args):
             # The native public archive operation cannot atomically check for a newer turn.
             fail("Use the native Paseo menu to archive the session; no archive was sent")
         if version == 1:
-            return {"version": 1, "rows": [_project(root, child_dir, child, record, args.server_id)
+            return {"version": 1, "rows": [_project(root, child_dir, child, record, args.server_id, observe)
                                           for child_dir, child, record in _rows(root, parent_dir, parent, args.server_id)]}
         rows, current, coverage, more = [], [], "complete", False
+        invalid = []
         try:
-            for child_dir, child, record in _rows(root, parent_dir, parent, args.server_id):
+            for child_dir, child, record in _rows(root, parent_dir, parent, args.server_id, invalid):
                 current.append((child_dir, child, record))
                 try:
-                    row = _project(root, child_dir, child, record, args.server_id)
+                    row = _project(root, child_dir, child, record, args.server_id, observe)
                     native = record.get("daemon_identity") or {}
                     rows.append({**row, "childId": child["id"], "control": record["control_project_id"],
                                  "binding": record["binding"]["binding_revision"],
@@ -167,6 +195,8 @@ def capsule(args):
                 except (TaskWorkflowError, OSError):
                     coverage = "partial"
         except (TaskWorkflowError, OSError):
+            coverage = "partial"
+        if invalid:
             coverage = "partial"
         # Old attempts remain distinguishable without reusing the current row's Agent address.
         try:

@@ -197,12 +197,21 @@ class Delegation(unittest.TestCase):
                 return {"held": False, "items": [{"id": key} for key in queued]}
             if operation == "timeline":
                 entries = [{"kind": "user_message", "message_ids": [item["id"]], "turn_id": turn}
-                           for item in record["inputs"] if item["id"] not in queued]
+                           for item in record.get("inputs", []) if item["id"] not in queued]
                 if foreign:
                     entries.append({"kind": "user_message", "message_ids": ["foreign"], "turn_id": turn})
                 return {"epoch": "epoch", "entries": entries, "reset": False, "stale_cursor": False,
                         "gap": False, "has_older": False, "has_newer": False}
             raise AssertionError(operation)
+        return native
+
+    def closed_native(self, record, observation):
+        def native(current, operation, payload):
+            if operation in {"timeline", "queue"}:
+                return self.native_delivery(record)(current, operation, payload)
+            if operation == "background":
+                return {"items": []}
+            return observation
         return native
 
     def test_package_attachment_binds_exact_child_and_rejects_unapproved_or_cyclic_packages(self):
@@ -446,7 +455,7 @@ class Delegation(unittest.TestCase):
         self.assertEqual(recovered["instance_history"], [old_identity])
         self.assertEqual(recovered["inputs"][0]["delivery"], "consumed")
         self.assertIsNone(recovered["intent"])
-        self.assertEqual(calls, ["inspect", "queue", "timeline"])
+        self.assertEqual(calls, ["inspect", "timeline", "queue"])
         record["inputs"][0] = {"id": "input", "stage": "execute", "delivery": "unknown"}
         delivery = self.native_delivery({**record, "inputs": []})
         with self.assertRaisesRegex(TaskWorkflowError, "unknown send remains"):
@@ -506,6 +515,8 @@ class Delegation(unittest.TestCase):
                         "page_info": {"next_cursor": None, "complete": True}}
             if operation == "timeline":
                 self.assertEqual(payload["direction"], "tail")
+                self.assertEqual(_record["attempt_id"], previous["attempt_id"])
+                self.assertEqual(_record["binding"]["binding_revision"], previous["binding"]["binding_revision"])
                 return {"epoch": "epoch", "entries": [{"seq_end": 10}], "end_cursor": {"epoch": "epoch", "seq": 10},
                         "reset": False, "stale_cursor": False, "gap": False, "has_older": True, "has_newer": False}
             if operation == "reuse-agent":
@@ -599,7 +610,9 @@ class Delegation(unittest.TestCase):
              patch("common.task_workflow._task_dir", return_value=self.child), \
              patch.object(d, "adapter") as native, \
              self.assertRaisesRegex(TaskWorkflowError, "current owner"):
-            d.run(argparse.Namespace(command="delegate-interrupt", child_task=str(self.child)))
+            d.run(argparse.Namespace(command="delegate-interrupt", child_task=str(self.child),
+                expected_agent=recovered["agent_id"], expected_attempt=recovered["attempt_id"],
+                expected_binding=recovered["binding"]["binding_revision"]))
         native.assert_not_called()
         self.assertFalse((self.target / ".git/trellis-delegation-owner.json").exists())
 
@@ -1649,11 +1662,14 @@ print('second safety finished before first RPC returned')
             with patch.object(d, "get_repo_root", return_value=self.root), patch.object(contract, "get_repo_root", return_value=self.root), patch("common.task_workflow.get_repo_root", return_value=self.root), patch("common.task_workflow._task_dir", side_effect=lambda p: self.child if str(p) in {str(self.child), self.child.name} else self.child.parent / "parent"), patch("common.task_workflow._load", side_effect=lambda p: (child, {}) if p == self.child else (parent, {})), patch("common.task_workflow._state", return_value=state), patch("common.task_workflow.implementation_start_ready", return_value=False), patch("common.task_continuity.assert_task_mutation_allowed"), contextlib.redirect_stdout(io.StringIO()):
                 for operation in ["inspect", "interrupt", "reconcile"]:
                     args = argparse.Namespace(command=f"delegate-{operation}", child_task=str(self.child), recover=False, disposition="retained", execute=True, reason="preserve revoked work", approval_ref="existing approval", writer_evidence_ref="writer.md")
-                    with self.subTest(operation=operation), patch.object(d, "adapter", return_value=observation) as native:
+                    args.expected_agent = record["agent_id"]
+                    args.expected_attempt = record["attempt_id"]
+                    args.expected_binding = record["binding"]["binding_revision"]
+                    with self.subTest(operation=operation), patch.object(d, "adapter", side_effect=self.closed_native(record, observation)) as native:
                         self.assertEqual(d.run(args), 0)
                         self.assertTrue(native.called)
                 self.assertEqual(d.read(path)["status"], "retired")
-                self.assertEqual(d.read(path)["execution_permission"], "implementation")
+                self.assertEqual(d.read(path)["execution_permission"], "none")
                 for operation in ["start", "execute", "followup"]:
                     args = argparse.Namespace(command=f"delegate-{operation}", child_task=str(self.child))
                     with self.subTest(operation=operation), patch.object(d, "adapter") as native, self.assertRaises(TaskWorkflowError):
@@ -1729,7 +1745,7 @@ print('second safety finished before first RPC returned')
         with patch.object(d, "get_repo_root", return_value=self.root), \
              patch("common.task_workflow.get_repo_root", return_value=self.root), \
              patch("common.task_workflow._task_dir", return_value=self.child), \
-             patch.object(d, "adapter", return_value=observation), contextlib.redirect_stdout(io.StringIO()):
+             patch.object(d, "adapter", side_effect=self.closed_native(record, observation)), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(d.run(args), 0)
         self.assertEqual((tree / "source.py").read_text(), "new partial work\n")
         self.assertEqual(json.loads((tree / ".trellis-delegation" / record["attempt_id"] / "result.json").read_text()), stale)
@@ -1953,6 +1969,33 @@ print('second safety finished before first RPC returned')
             page["workspace_setup"] = "completed"
             self.assertTrue(d.workspace_absence(record)["complete"])
             self.assertIs(native.call_args.args[2]["workspace_setup"], True)
+
+    def test_closed_mapped_agent_does_not_release_a_running_workspace_setup(self):
+        record = self.modern_record()
+        record["binding"]["target_mode"] = "worktree"
+        record["daemon_identity"] = {"server_id": "daemon"}
+        path = d.runtime_path(self.root, self.child.name)
+        agent = {**self.agent_binding(record), "status": "closed"}
+        setup = "running"
+
+        def native(current, operation, payload):
+            if operation == "observe":
+                return {"agent": agent}
+            if operation == "background":
+                return {"items": []}
+            if operation == "inspect":
+                self.assertTrue(payload["workspace_setup"])
+                return {"identity": record["daemon_identity"], "agents": [agent],
+                        "workspaces": [{"id": record["workspace_id"], "workspaceDirectory": record["worktree_path"]}],
+                        "workspace_setup": setup}
+            return self.native_delivery(record)(current, operation, payload)
+
+        with self.assertRaisesRegex(TaskWorkflowError, "setup is not confirmed"):
+            d.close_native(record, path, cancel=False, rpc=native)
+        self.assertNotIn("native_closure", record)
+        setup = "completed"
+        closure = d.close_native(record, path, cancel=False, rpc=native)
+        self.assertEqual(closure["workspace_setup"], {"workspace_id": record["workspace_id"], "status": "completed"})
 
     def test_one_runtime_resolver_preserves_legacy_and_blocks_active_closure(self):
         legacy = {"status": "retired"}

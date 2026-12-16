@@ -1594,7 +1594,14 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(delivered.status, delivered.stderr).toBe(0);
     expect(JSON.parse(delivered.stdout).record.inputs.every((input: { delivery: string }) =>
       input.delivery === "consumed")).toBe(true);
-    const stopped = run("delegate-interrupt", childId);
+    const observedRecord = JSON.parse(delivered.stdout).record;
+    const stopTarget = ["--expected-agent", observedRecord.agent_id,
+      "--expected-attempt", observedRecord.attempt_id,
+      "--expected-binding", observedRecord.binding.binding_revision];
+    const rebound = run("delegate-interrupt", childId, ...stopTarget.slice(0, -1), "b".repeat(64));
+    expect(rebound.status).toBe(1);
+    expect(rebound.stderr).toContain("approved stop target changed");
+    const stopped = run("delegate-interrupt", childId, ...stopTarget);
     expect(stopped.status, stopped.stderr).toBe(0);
     expect(JSON.parse(stopped.stdout).native_closure.observation.agent.status).toBe("closed");
     const preview = run("delegate-reconcile", childId);

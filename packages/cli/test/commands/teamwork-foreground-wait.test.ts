@@ -44,7 +44,7 @@ it("guards the owner session until native settlement, preserving original contin
     __dirname,
     "../../src/templates/shared-hooks/guard-teamwork-wait.py",
   );
-  const invoke = (session: string, tool: string, command = "") => {
+  const invoke = (session: string, tool: string, command = "", hooks = "1") => {
     const result = spawnSync("python3", [hook], {
       encoding: "utf8",
       input: JSON.stringify({
@@ -53,7 +53,7 @@ it("guards the owner session until native settlement, preserving original contin
         tool_name: tool,
         tool_input: { command },
       }),
-      env: { ...process.env, TRELLIS_HOOKS: "1" },
+      env: { ...process.env, TRELLIS_HOOKS: hooks },
     });
     expect(result.status, result.stderr).toBe(0);
     return result.stdout
@@ -64,6 +64,7 @@ it("guards the owner session until native settlement, preserving original contin
     "deny",
   );
   expect(invoke("owner", "Edit")).toBe("deny");
+  expect(invoke("owner", "Edit", "", "0")).toBeUndefined();
   expect(invoke("other", "Bash")).toBeUndefined();
   expect(invoke("owner", "write_stdin")).toBeUndefined();
   expect(invoke("owner", "request_user_input")).toBeUndefined();

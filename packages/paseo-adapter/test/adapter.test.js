@@ -279,7 +279,7 @@ test('verified closed nonarchived snapshots distinguish empty state from hidden 
   assert.deepEqual(await backgroundInventory(ref, client),
     { items: [], evidence: 'closed_nonarchived_snapshot_v0.19.1' });
   assert.equal(calls, 0);
-  for (const verifiedVersion of ['0.20.3', '0.21.1', '0.21.3']) {
+  for (const verifiedVersion of ['0.20.3', '0.21.1', '0.21.3', '0.21.5']) {
     version = verifiedVersion;
     assert.deepEqual(await backgroundInventory(ref, client),
       { items: [], evidence: `closed_nonarchived_snapshot_v${version}` });

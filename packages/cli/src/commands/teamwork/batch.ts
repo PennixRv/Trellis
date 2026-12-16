@@ -51,8 +51,8 @@ import {
   inspectEvidenceReferences,
 } from "./evidence-references.js";
 import {
-  batchReservationPath,
   batchOwnerState,
+  findBatchReservation,
   readBatchReservations,
   writeBatchReservation,
 } from "./batch-reservation.js";
@@ -74,12 +74,26 @@ export async function teamworkBatch(
   },
 ): Promise<void> {
   const taskRoot = path.resolve(options.task);
-  const cwd = teamworkTaskProject(taskRoot) ?? process.cwd();
-  const frozenInput = readPlanFile(path.resolve(planPath));
+  const project = teamworkTaskProject(taskRoot);
+  const cwd = project ?? process.cwd();
+  const requestedPlan = path.resolve(planPath);
+  if (fs.lstatSync(requestedPlan).isSymbolicLink())
+    throw new Error("Teamwork plan must not be a symlink");
+  const planFile = project
+    ? safePath(fs.realpathSync(taskRoot), fs.realpathSync(requestedPlan))
+    : requestedPlan;
+  const frozenInput = readPlanFile(planFile);
   const candidate = validateTeamworkPlan(frozenInput, taskRoot, undefined, {
     allowExpired: true,
     historical: true,
   });
+  if (
+    candidate.taskLocation &&
+    fs.realpathSync(taskRoot) !== candidate.taskLocation
+  )
+    throw new Error(
+      "Teamwork plan belongs to a different physical task directory",
+    );
   const settled = await readSettledTeamworkReceipt(candidate, cwd);
   if (settled && !options.preflight) {
     const ref = await resolveTeamworkBatchSession({
@@ -201,11 +215,23 @@ export async function teamworkBatch(
     );
   const bucket = projectDir(ref.project);
   const lock = path.join(bucket, ".worker-guard.lock");
-  const reservationFile = batchReservationPath(
-    bucket,
-    plan.sessionId,
-    plan.batchId,
-  );
+  const reservation = (): ReturnType<typeof findBatchReservation> =>
+    findBatchReservation(bucket, plan.sessionId, plan.batchId);
+  const ownedReservation = (): NonNullable<
+    ReturnType<typeof findBatchReservation>
+  > => {
+    const record = reservation();
+    if (
+      record?.value.ownerPid !== process.pid ||
+      record.value.planHash !== plan.planHash ||
+      (process.platform === "linux" &&
+        (!record.value.ownerIdentity ||
+          record.value.ownerIdentity !== readProcessIdentity(process.pid)))
+    ) {
+      throw new Error("Cannot verify this coordinator's capacity reservation");
+    }
+    return record;
+  };
   const canReserve = (remaining: number, alreadyHeld = 0): boolean => {
     if (config.guard.maxLiveTeammates === 0) return true;
     const live = scanLiveWorkers({ projectKey: ref.project });
@@ -246,12 +272,7 @@ export async function teamworkBatch(
           withFirstAdmission(bucket, async () => {
             await acquireLock(lock);
             try {
-              const reservations = readBatchReservations(bucket);
-              const previous = reservations.find(
-                (item) =>
-                  item.sessionId === plan.sessionId &&
-                  item.batchId === plan.batchId,
-              );
+              const previous = reservation()?.value;
               if (previous) {
                 if (
                   previous.planHash !== plan.planHash ||
@@ -272,6 +293,10 @@ export async function teamworkBatch(
                   "batch capacity exceeds the remaining live teammate budget",
                 );
               const ownerIdentity = readProcessIdentity(process.pid);
+              if (process.platform === "linux" && !ownerIdentity)
+                throw new Error(
+                  "Cannot verify the coordinator process identity",
+                );
               writeBatchReservation(bucket, {
                 schemaVersion: 1,
                 sessionId: plan.sessionId,
@@ -284,12 +309,14 @@ export async function teamworkBatch(
               try {
                 holdTaskRelocation(taskRoot, plan);
                 assertTeamworkPlanCurrent(plan, taskRoot);
-                recordForegroundWait(cwd, plan, { planPath, taskRoot });
+                recordForegroundWait(cwd, plan, {
+                  planPath: planFile,
+                  taskRoot: fs.realpathSync(taskRoot),
+                });
               } catch (error) {
-                if (!previous) {
-                  releaseTaskRelocation(taskRoot, plan);
-                  fs.rmSync(reservationFile, { force: true });
-                }
+                const record = ownedReservation();
+                releaseTaskRelocation(taskRoot, plan);
+                fs.unlinkSync(record.file);
                 throw error;
               }
             } finally {
@@ -300,20 +327,7 @@ export async function teamworkBatch(
           if (process.platform !== "linux") return false;
           await acquireLock(lock);
           try {
-            const entry = readBatchReservations(bucket).find(
-              (item) =>
-                item.sessionId === plan.sessionId &&
-                item.batchId === plan.batchId,
-            );
-            if (
-              entry?.ownerPid !== process.pid ||
-              entry.planHash !== plan.planHash ||
-              !entry.ownerIdentity ||
-              entry.ownerIdentity !== readProcessIdentity(process.pid)
-            )
-              throw new Error(
-                "Cannot verify this coordinator's capacity reservation",
-              );
+            const { value: entry } = ownedReservation();
             const held = entry.remaining ?? entry.capacity;
             if (
               remaining > held &&
@@ -327,12 +341,13 @@ export async function teamworkBatch(
             releaseLock(lock);
           }
         },
-        async release(): Promise<void> {
+        async release({ retainTaskHold }): Promise<void> {
           await acquireLock(lock);
           try {
+            const record = ownedReservation();
             clearForegroundWait(cwd, plan);
-            releaseTaskRelocation(taskRoot, plan);
-            fs.unlinkSync(reservationFile);
+            if (!retainTaskHold) releaseTaskRelocation(taskRoot, plan);
+            fs.unlinkSync(record.file);
           } finally {
             releaseLock(lock);
           }
@@ -386,6 +401,10 @@ export async function teamworkReconcile(
     undefined,
     { allowExpired: true, historical: true },
   );
+  if (plan.taskLocation && fs.realpathSync(options.task) !== plan.taskLocation)
+    throw new Error(
+      "Teamwork plan belongs to a different physical task directory",
+    );
   if (
     options.execute &&
     teamworkOwnerGeneration(path.resolve(options.task), plan.taskId) !==
@@ -414,10 +433,8 @@ export async function teamworkReconcile(
   const lock = path.join(bucket, ".worker-guard.lock");
   await acquireLock(lock);
   try {
-    const reservation = readBatchReservations(bucket).find(
-      (entry) =>
-        entry.sessionId === plan.sessionId && entry.batchId === plan.batchId,
-    );
+    const record = findBatchReservation(bucket, plan.sessionId, plan.batchId);
+    const reservation = record?.value;
     let coordinatorExited = false;
     if (reservation) {
       if (reservation.planHash !== plan.planHash)
@@ -438,6 +455,7 @@ export async function teamworkReconcile(
       cwd,
     });
     if (
+      record &&
       coordinatorExited &&
       !state.batches.some((batch) => batch.batchId === plan.batchId)
     ) {
@@ -465,7 +483,7 @@ export async function teamworkReconcile(
         );
       clearForegroundWait(cwd, plan, true);
       releaseTaskRelocation(path.resolve(options.task), plan);
-      fs.unlinkSync(batchReservationPath(bucket, plan.sessionId, plan.batchId));
+      fs.unlinkSync(record.file);
       console.log(
         JSON.stringify({
           status: "released",
@@ -481,6 +499,15 @@ export async function teamworkReconcile(
       reason: options.reason,
       confirmUnknownProcessExit: options.confirmUnknownProcessExit,
       coordinatorExited,
+      retainCapacity: reservation
+        ? (unverified) => {
+            if (unverified < (reservation.remaining ?? reservation.capacity))
+              writeBatchReservation(bucket, {
+                ...reservation,
+                remaining: unverified,
+              });
+          }
+        : undefined,
     });
     if (
       options.execute &&
@@ -488,15 +515,10 @@ export async function teamworkReconcile(
       result.status !== "RECONCILIATION_REQUIRED"
     ) {
       await assertTeamworkReceiptDurable(plan, result, cwd);
-      const reservationFile = batchReservationPath(
-        bucket,
-        plan.sessionId,
-        plan.batchId,
-      );
       clearForegroundWait(cwd, plan, true);
       if (isCleanupEligibleState(result.status))
         releaseTaskRelocation(path.resolve(options.task), plan);
-      if (fs.existsSync(reservationFile)) fs.unlinkSync(reservationFile);
+      if (record) fs.unlinkSync(record.file);
     }
     console.log(JSON.stringify(result));
   } finally {
@@ -510,9 +532,7 @@ function pendingBatchCleanup(
   plan: TeamworkPlan,
 ): string[] {
   const blockers: string[] = [];
-  if (
-    fs.existsSync(batchReservationPath(bucket, plan.sessionId, plan.batchId))
-  ) {
+  if (findBatchReservation(bucket, plan.sessionId, plan.batchId)) {
     blockers.push(
       "Capacity reservation remains; continue the original coordinator or use native reconcile",
     );
@@ -552,10 +572,11 @@ async function observeTeamworkBatch(
     );
     if (batch && batch.planHash !== plan.planHash)
       throw new Error("Batch does not match the frozen plan");
-    const reservation = readBatchReservations(bucket).find(
-      (entry) =>
-        entry.sessionId === plan.sessionId && entry.batchId === plan.batchId,
-    );
+    const reservation = findBatchReservation(
+      bucket,
+      plan.sessionId,
+      plan.batchId,
+    )?.value;
     if (reservation && reservation.planHash !== plan.planHash)
       throw new Error("Capacity reservation does not match the frozen plan");
     const snapshot = {

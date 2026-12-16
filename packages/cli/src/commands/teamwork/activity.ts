@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { createHash } from "node:crypto";
 
 import {
@@ -16,7 +17,7 @@ import {
 } from "@pennixrv/trellis-core/teamwork";
 import {
   batchOwnerState,
-  batchReservationPath,
+  findBatchReservation,
   readBatchReservations,
 } from "./batch-reservation.js";
 
@@ -59,6 +60,7 @@ interface Row {
   assignment: string | null;
   state: Status;
   attempt?: string;
+  codexSessionId?: string;
   report?: "missing" | "invalid" | "awaiting_review" | "accepted" | "unknown";
   failure?: string;
   endedAt?: number;
@@ -68,6 +70,7 @@ interface Activity {
   version: 1 | 2;
   owner: string;
   observedAt: number;
+  scanStartedAt?: number;
   coverage: "complete" | "partial";
   counts: Record<Exclude<Status, "settling">, number> & { settling?: number };
   rows: Row[];
@@ -82,6 +85,22 @@ const maxChannels = 512;
 const maxRows = 128;
 const isFinished = (state: Status): boolean =>
   state === "settled" || state === "settled_failed";
+
+function* channelEntries(
+  entries: fs.Dir,
+  priority: Set<string>,
+): Generator<string | fs.Dirent> {
+  yield* priority;
+  for (let entry = entries.readSync(); entry; entry = entries.readSync()) {
+    if (
+      priority.has(entry.name) ||
+      entry.name.startsWith(".") ||
+      !isSafeName(entry.name)
+    )
+      continue;
+    yield entry;
+  }
+}
 
 function identity(value: string | null): boolean {
   return value === null || (value.length > 0 && value.length <= 128);
@@ -102,8 +121,10 @@ export function readTeamworkActivity(
   owner: string,
   version: 1 | 2 = 1,
   historyPage = 1,
+  historyBatch?: string,
 ): Activity {
   if (!identity(owner)) throw new Error("Teamwork owner identity is invalid");
+  const scanStartedAt = Date.now();
   if (
     !Number.isSafeInteger(historyPage) ||
     historyPage < 1 ||
@@ -141,25 +162,37 @@ export function readTeamworkActivity(
       const info = fs.lstatSync(directory, { throwIfNoEntry: false });
       if (info === undefined) continue;
       if (!info.isDirectory()) throw new Error("Unverified Teamwork bucket");
+      const priority = new Set<string>();
+      if (version === 2) {
+        try {
+          reservations = readBatchReservations(directory);
+          for (const reservation of reservations)
+            priority.add(reservation.sessionId);
+        } catch {
+          coverage = "partial";
+        }
+      }
       const entries = fs.opendirSync(directory);
       try {
-        for (
-          let entry = entries.readSync();
-          entry;
-          entry = entries.readSync()
-        ) {
-          const name = entry.name;
-          if (name.startsWith(".") || !isSafeName(name)) continue;
-          if (entry.isSymbolicLink()) {
-            coverage = "partial";
-            continue;
+        for (const entry of channelEntries(entries, priority)) {
+          const name = typeof entry === "string" ? entry : entry.name;
+          if (typeof entry !== "string") {
+            if (entry.isSymbolicLink()) {
+              coverage = "partial";
+              continue;
+            }
+            if (!entry.isDirectory()) continue;
           }
-          if (!entry.isDirectory()) continue;
           if (++channels > maxChannels || bytes >= maxTotalBytes) {
             coverage = "partial";
             break scan;
           }
           try {
+            if (
+              typeof entry === "string" &&
+              !fs.lstatSync(path.join(directory, name)).isDirectory()
+            )
+              throw new Error("Unverified reserved Teamwork channel");
             const file = eventsPath(name, bucket);
             const fd = fs.openSync(
               file,
@@ -217,11 +250,13 @@ export function readTeamworkActivity(
                 !after.isFile() ||
                 after.ino !== before.ino ||
                 after.dev !== before.dev ||
-                after.size !== before.size ||
-                after.mtimeMs !== before.mtimeMs ||
-                after.ctimeMs !== before.ctimeMs
+                after.size < before.size ||
+                (after.size === before.size &&
+                  (after.mtimeMs !== before.mtimeMs ||
+                    after.ctimeMs !== before.ctimeMs))
               )
                 throw new Error("Teamwork observation changed");
+              if (after.size !== before.size) coverage = "partial";
               let incomplete = content.at(-1) !== 10;
               if (incomplete && version === 1)
                 throw new Error("Incomplete Teamwork observation");
@@ -321,11 +356,44 @@ export function readTeamworkActivity(
               );
               const dispositions = new Map<string, Record<string, unknown>>();
               const eventTimes = new Map<number, number>();
+              const codexAttempts = new Map<string, string>();
+              const sessionBindings = new Map<string, string | null>();
+              const memberKey = (
+                batch: string | undefined,
+                member: string,
+              ): string => JSON.stringify([batch ?? null, member]);
               if (version === 2)
                 for (const event of events) {
                   const at = Date.parse(event.ts);
                   if (Number.isFinite(at) && at >= 0)
                     eventTimes.set(event.seq, at);
+                  if (
+                    event.kind === "coordination" &&
+                    event.entity === "teammate" &&
+                    event.state === "ASSIGNED" &&
+                    event.teammateId &&
+                    event.attemptId &&
+                    event.payload?.provider === "codex"
+                  ) {
+                    codexAttempts.set(
+                      memberKey(event.batchId, event.teammateId),
+                      event.attemptId,
+                    );
+                  }
+                  if (
+                    event.kind === "session_bound" &&
+                    event.worker &&
+                    /^[a-zA-Z0-9_-]{1,128}$/.test(event.sessionId)
+                  ) {
+                    const key = memberKey(event.batchId, event.worker);
+                    const prior = sessionBindings.get(key);
+                    sessionBindings.set(
+                      key,
+                      prior === undefined || prior === event.sessionId
+                        ? event.sessionId
+                        : null,
+                    );
+                  }
                   if (
                     event.kind === "coordination" &&
                     event.entity === "assignment" &&
@@ -350,6 +418,12 @@ export function readTeamworkActivity(
                 const endedAt = isFinished(state)
                   ? eventTimes.get(item.lastSeq)
                   : undefined;
+                const key = teammateId && memberKey(batchId, teammateId);
+                const codexSessionId =
+                  item.attemptId &&
+                  key &&
+                  codexAttempts.get(key) === item.attemptId &&
+                  sessionBindings.get(key);
                 found.push({
                   ...base,
                   batch: batchId,
@@ -358,6 +432,7 @@ export function readTeamworkActivity(
                   ...(version === 2 && item.attemptId
                     ? { attempt: item.attemptId }
                     : {}),
+                  ...(codexSessionId ? { codexSessionId } : {}),
                   ...(endedAt === undefined ? {} : { endedAt }),
                   ...(version === 2 && item.state === "ACCEPTED"
                     ? { report: "accepted" as const }
@@ -423,13 +498,7 @@ export function readTeamworkActivity(
                     isFinished(state) &&
                     (receipt?.status !== batch.state ||
                       receipt.seq <= batch.lastSeq ||
-                      fs.existsSync(
-                        batchReservationPath(
-                          projectDir(bucket),
-                          name,
-                          batch.batchId,
-                        ),
-                      ))
+                      findBatchReservation(directory, name, batch.batchId))
                   ) {
                     state = "settling";
                   }
@@ -466,11 +535,15 @@ export function readTeamworkActivity(
                 }
               }
               for (const worker of reduceWorkerRegistry(events).workers) {
+                const codexSessionId =
+                  worker.provider === "codex" &&
+                  sessionBindings.get(memberKey(undefined, worker.workerId));
                 found.push({
                   ...base,
                   batch: null,
                   assignment: null,
                   member: worker.workerId,
+                  ...(codexSessionId ? { codexSessionId } : {}),
                   state:
                     worker.lifecycle === "starting"
                       ? "queued"
@@ -518,11 +591,26 @@ export function readTeamworkActivity(
   );
   for (const row of rows) counts[row.state] = (counts[row.state] ?? 0) + 1;
   const history =
-    version === 2 ? rows.filter((row) => isFinished(row.state)) : [];
+    version === 2
+      ? rows.filter(
+          (row) =>
+            isFinished(row.state) &&
+            (historyBatch === undefined ||
+              historyBatch ===
+                JSON.stringify([
+                  row.scope,
+                  row.project,
+                  row.channel,
+                  row.generation,
+                  row.batch,
+                ])),
+        )
+      : [];
   return {
     version,
     owner,
     observedAt: Date.now(),
+    ...(version === 2 ? { scanStartedAt } : {}),
     coverage,
     counts,
     rows: rows.slice(0, maxRows),

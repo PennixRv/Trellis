@@ -36,7 +36,10 @@ import {
 import { parseDuration } from "./wait.js";
 import { readBatchReservations } from "./batch-reservation.js";
 import { processBirthGone, readProcessIdentity } from "./process-identity.js";
-import { workerScopeSuffix } from "./process-scope.js";
+import {
+  unknownProviderExitSuffix,
+  workerScopeSuffix,
+} from "./process-scope.js";
 import { readCoordinationConfig } from "./coordination.js";
 
 /** Built-in default idle-cleanup TTL for spawned teammates (5 minutes). */
@@ -435,7 +438,17 @@ export function scanLiveWorkers(
         workerScopeSuffix,
         project,
       );
-      if (!alive && !fs.lstatSync(scopeFile, { throwIfNoEntry: false }))
+      const unknownExit = workerFile(
+        entry,
+        state.workerId,
+        unknownProviderExitSuffix,
+        project,
+      );
+      if (
+        !alive &&
+        !fs.lstatSync(scopeFile, { throwIfNoEntry: false }) &&
+        !fs.lstatSync(unknownExit, { throwIfNoEntry: false })
+      )
         continue;
       const supervisorVerified =
         alive &&
@@ -467,9 +480,11 @@ function readReservationWorkers(
   }
   const held = new Set<string>();
   for (const file of files) {
-    const suffix = [".reservation", `.${workerScopeSuffix}`].find((value) =>
-      file.endsWith(value),
-    );
+    const suffix = [
+      ".reservation",
+      `.${workerScopeSuffix}`,
+      `.${unknownProviderExitSuffix}`,
+    ].find((value) => file.endsWith(value));
     if (!suffix) continue;
     const worker = file.slice(0, -suffix.length);
     if (isSafeName(worker)) held.add(worker);

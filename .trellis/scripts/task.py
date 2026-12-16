@@ -873,6 +873,10 @@ def main() -> int:
             command.add_argument("--instructions-ref", required=True)
         if operation == "wait":
             command.add_argument("--timeout-ms", type=int, default=3600000)
+        if operation == "interrupt":
+            command.add_argument("--expected-agent", required=True)
+            command.add_argument("--expected-attempt", required=True)
+            command.add_argument("--expected-binding", required=True)
 
     add_continuity_commands(subparsers)
 

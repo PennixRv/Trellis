@@ -179,6 +179,7 @@ export function constructTeamworkPlan(input: {
   );
   const plan: Record<string, unknown> = {
     ...draft,
+    task_location: fs.realpathSync(input.taskRoot),
     ...(ownerGeneration ? { owner_generation: ownerGeneration } : {}),
     coordination_mode: coordination.mode,
     coordination_digest: coordination.configDigest,
@@ -422,6 +423,7 @@ export async function constructTeamworkRetry(input: {
     });
   const next: Record<string, unknown> = {
     ...original,
+    task_location: fs.realpathSync(input.taskRoot),
     batch_id: input.batch,
     coordination_mode: "general",
     deadline: input.deadline,

@@ -61,6 +61,20 @@ const assignment = (state: string) => ({
   state,
 });
 
+it("projects only the exact unambiguous Codex binding for a teammate attempt", () => {
+  const active = ["QUEUED", "ASSIGNED", "EXECUTING"].map(assignment);
+  const agent = { ...assignment("ASSIGNED"), entity: "teammate", payload: { provider: "codex" } };
+  const binding = { kind: "session_bound", batchId: "batch", worker: "reviewer", sessionId: "codex-session" };
+  const bucket = projectKey(cwd);
+  log(bucket, "codex", "thread", [...active, agent, binding]);
+  log(bucket, "other-provider", "thread", [...active, { ...agent, payload: { provider: "claude" } }, binding]);
+  log(bucket, "ambiguous", "thread", [...active, agent, binding, { ...binding, sessionId: "other-session" }]);
+  const v2 = readTeamworkActivity(cwd, "thread", 2);
+  expect(v2.rows.filter(row => row.codexSessionId).map(row => [row.channel, row.codexSessionId]))
+    .toEqual([["codex", "codex-session"]]);
+  expect(readTeamworkActivity(cwd, "thread").rows.some(row => row.codexSessionId)).toBe(false);
+});
+
 it("shows submitted work as awaiting review until native acceptance; preserves separate channel identity", () => {
   const events = [
     "QUEUED",

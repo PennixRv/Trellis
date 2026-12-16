@@ -100,10 +100,6 @@ def native_lifecycle(record: dict, *, require_setup: bool = False, rpc=None):
 def refresh_delivery(record: dict, path: Path, *, rpc=None):
     """Public projected user messages associate our message IDs with native turns."""
     rpc = rpc or adapter
-    queue = rpc(record, "queue", agent_payload(record))
-    if not isinstance(queue.get("items"), list) or type(queue.get("held")) is not bool:
-        fail("native queue inventory is incomplete")
-    queued = {item["id"] for item in queue["items"]}
     inputs = {item["id"]: item for item in record.get("inputs", [])}
     seen, turns, foreign_turns = set(), {}, set()
     foreign_positions = {}
@@ -162,6 +158,10 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
             fail("native timeline pagination does not move backwards")
         seen.add(marker)
         cursor = following
+    queue = rpc(record, "queue", agent_payload(record))
+    if not isinstance(queue.get("items"), list) or type(queue.get("held")) is not bool:
+        fail("native queue inventory is incomplete")
+    queued = {item["id"] for item in queue["items"]}
     prior_epoch = record.get("timeline_epoch")
     if set(inputs) != {item["id"] for item in record.get("inputs", [])}:
         fail("input inventory changed during observation; refresh without sending")
@@ -404,6 +404,16 @@ def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False
         fail("unknown input delivery remains; empty queue is not withdrawal evidence")
     evidence = {"observation": observation, "queue": record["queue_evidence"],
                 "background": work, "inputs_resolved": True}
+    if record["binding"].get("target_mode") == "worktree":
+        evidence["workspace_setup"] = prove_workspace_setup_closed(record, rpc=rpc)
+    final_queue = rpc(record, "queue", agent_payload(record))
+    final = rpc(record, "observe", agent_payload(record))
+    current = final.get("agent") or {}
+    if (type(final_queue.get("held")) is not bool or final_queue.get("items") != []
+            or current.get("id") != record["agent_id"] or current.get("status") != "closed"
+            or current.get("activeTurn")):
+        fail("native runtime, queue or background writers are not confirmed closed")
+    evidence.update(observation=final, queue=final_queue)
     if verify_only:
         return evidence
     record.update(execution_permission="none", native_closure=evidence)
@@ -422,6 +432,29 @@ def closure_inputs_resolved(record: dict, *, allow_retained: bool) -> bool:
             and record.get("withdrawals", {}).get(item["id"], {}).get("withdrawn") is True)
         for item in record.get("inputs", [])
     )
+
+
+def prove_workspace_setup_closed(record: dict, *, rpc=None) -> dict:
+    rpc = rpc or adapter
+    observed = rpc(record, "inspect", {
+        "target": record["binding"]["target_locator"], "workspace_id": record["workspace_id"],
+        "agent_id": record["agent_id"], "workspace_setup": True,
+    })
+    identity = record.get("daemon_identity")
+    spaces = observed.get("workspaces", [])
+    agents = observed.get("agents", [])
+    labels = business_target(record)["labels"]
+    if (not identity or observed.get("identity") != identity
+            or len(spaces) != 1 or spaces[0].get("id") != record["workspace_id"]
+            or spaces[0].get("workspaceDirectory") != record["worktree_path"]
+            or len(agents) != 1 or agents[0].get("id") != record["agent_id"]
+            or agents[0].get("workspaceId") != record["workspace_id"]
+            or agents[0].get("status") != "closed" or agents[0].get("activeTurn")
+            or any((agents[0].get("labels") or {}).get(key) != value for key, value in labels.items())):
+        fail("native workspace or closed Agent identity changed; preserve the checkout claim")
+    if observed.get("workspace_setup") != "completed":
+        fail("native worktree setup is not confirmed complete; preserve the checkout claim")
+    return {"workspace_id": record["workspace_id"], "status": "completed"}
 
 
 def workspace_absence(record: dict, *, rpc=None) -> dict:

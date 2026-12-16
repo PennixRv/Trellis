@@ -98,8 +98,6 @@ export function createCliCoordinatorRuntime(
       );
     },
     async dispatch(context, signal): Promise<undefined> {
-      signal?.throwIfAborted();
-      if (aborted) throw new Error("batch runtime has been cancelled");
       const failBeforeStart = (error: unknown): void => {
         active.set(context.attemptId, {
           result: Promise.resolve({
@@ -111,6 +109,8 @@ export function createCliCoordinatorRuntime(
         });
       };
       try {
+        signal?.throwIfAborted();
+        if (aborted) throw new Error("batch runtime has been cancelled");
         runtime.prepare?.(context);
       } catch (error) {
         failBeforeStart(error);

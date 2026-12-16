@@ -93,7 +93,7 @@ export async function backgroundInventory(ref, client) {
   return { items, evidence: 'native_inventory' };
 }
 function hasClosedEmptyInventory(snapshot, info) {
-  return ['0.19.1', '0.20.3', '0.21.1', '0.21.3'].includes(info?.version) && info.features?.agentBackgroundWork === true
+  return ['0.19.1', '0.20.3', '0.21.1', '0.21.3', '0.21.5'].includes(info?.version) && info.features?.agentBackgroundWork === true
     && snapshot?.status === 'closed' && !snapshot.activeTurn && snapshot.archivedAt === null
     && snapshot.backgroundWork === undefined;
 }
@@ -177,19 +177,27 @@ export async function perform(request, api, client, identity, tools = {}) {
     return { identity, workspace: workspace(ref.current()) };
   }
   if (op === 'prepare-agent') {
-    const cwd = realpathSync(text(p.cwd));
-    const config = { provider: `codex/${text(p.model)}`, thinkingOptionId: text(p.effort), modeId: 'full-access', systemPrompt: text(p.role) };
-    if (p.codegraph) {
-      const command = text(p.codegraph_command);
-      if (!isAbsolute(command) || !statSync(command).isFile()) refuse('invalid_input');
-      accessSync(command, constants.X_OK);
-      // The daemon may have a narrower PATH than the controller that admitted the tool.
-      config.mcpServers = { codegraph: { type: 'stdio', command, args: ['serve', '--mcp', '--bound-worktree', cwd] } };
+    let agents, input;
+    try {
+      const cwd = realpathSync(text(p.cwd));
+      const config = { provider: `codex/${text(p.model)}`, thinkingOptionId: text(p.effort), modeId: 'full-access', systemPrompt: text(p.role) };
+      if (p.codegraph) {
+        const command = text(p.codegraph_command);
+        if (!isAbsolute(command) || !statSync(command).isFile()) refuse('invalid_input');
+        accessSync(command, constants.X_OK);
+        // The daemon may have a narrower PATH than the controller that admitted the tool.
+        config.mcpServers = { codegraph: { type: 'stdio', command, args: ['serve', '--mcp', '--bound-worktree', cwd] } };
+      }
+      const fingerprint = JSON.stringify({ config, cwd, workspace: p.workspace_id, agent: p.agent_id, context: p.context, prompt: p.prompt, labels: p.labels });
+      agents = api.workspaces.ref(text(p.workspace_id)).agents;
+      if (typeof agents?.create !== 'function') refuse('unsupported');
+      input = { config, env: { TRELLIS_DELEGATION_CONTEXT: text(p.context) },
+        ...(p.agent_id ? { agentId: text(p.agent_id) } : {}), ...(p.prompt ? { prompt: text(p.prompt) } : {}),
+        labels: p.labels, idempotencyKey: createHash('sha256').update(request.attempt_id + request.binding_revision + fingerprint).digest('hex') };
+    } catch {
+      refuse('agent_not_submitted');
     }
-    const fingerprint = JSON.stringify({ config, cwd, workspace: p.workspace_id, agent: p.agent_id, context: p.context, prompt: p.prompt, labels: p.labels });
-    const ref = await api.workspaces.ref(text(p.workspace_id)).agents.create({ config, env: { TRELLIS_DELEGATION_CONTEXT: text(p.context) },
-      ...(p.agent_id ? { agentId: text(p.agent_id) } : {}), ...(p.prompt ? { prompt: text(p.prompt) } : {}),
-      labels: p.labels, idempotencyKey: createHash('sha256').update(request.attempt_id + request.binding_revision + fingerprint).digest('hex') });
+    const ref = await agents.create(input);
     await ref.refresh();
     return { identity, agent: projectAgent(ref.current()) };
   }

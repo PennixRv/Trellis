@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.58",
+  "description": "Preserve Teamwork review ownership and verify Paseo checkout closure",
+  "breaking": false,
+  "recommendMigrate": true,
+  "changelog": "Keep the task owner fence while Teamwork reports await review. Verify setup, queue, background work and the exact requested stop target for Paseo delegation. Activity v2 can expose the verified Codex session for an exact teammate attempt.",
+  "migrations": [],
+  "notes": "Update the bundled native project assets. The delegate-interrupt command now requires the Agent, attempt and binding supplied by the reconciliation preview."
+}

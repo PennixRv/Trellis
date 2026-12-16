@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   batchReservationPath,
   batchOwnerState,
+  findBatchReservation,
   readBatchReservations,
   writeBatchReservation,
 } from "../../src/commands/teamwork/batch-reservation.js";
@@ -76,6 +77,29 @@ describe("durable batch capacity", () => {
     expect(() => batchReservationPath(root, "../escape", "b")).toThrow(
       /Invalid/,
     );
+  });
+
+  it("keeps dotted identities separate without moving a live legacy reservation", () => {
+    const legacy = {
+      schemaVersion: 1 as const,
+      sessionId: "s.part",
+      batchId: "b",
+      planHash: "a".repeat(64),
+      capacity: 1,
+      ownerPid: process.pid,
+    };
+    const legacyFile = path.join(root, ".s.part.b.batch-reservation.json");
+    fs.writeFileSync(legacyFile, JSON.stringify(legacy));
+    expect(findBatchReservation(root, "s", "part.b")).toBeUndefined();
+    const other = { ...legacy, sessionId: "s", batchId: "part.b" };
+    writeBatchReservation(root, other);
+    writeBatchReservation(root, { ...legacy, remaining: 0 });
+    expect(readBatchReservations(root)).toHaveLength(2);
+    expect(findBatchReservation(root, "s.part", "b")).toEqual({
+      file: legacyFile,
+      value: { ...legacy, remaining: 0 },
+    });
+    expect(findBatchReservation(root, "s", "part.b")?.value).toEqual(other);
   });
 
   it("distinguishes a reused PID from the original coordinator without releasing its slots", () => {

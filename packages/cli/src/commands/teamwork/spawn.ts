@@ -33,7 +33,10 @@ import {
 } from "./store/paths.js";
 import { parseTeamworkSessionScope } from "./store/schema.js";
 import { writeSupervisorConfig } from "./supervisor.js";
-import { workerScopeSuffix } from "./process-scope.js";
+import {
+  unknownProviderExitSuffix,
+  workerScopeSuffix,
+} from "./process-scope.js";
 
 export interface SpawnOptions {
   quiet?: boolean;
@@ -308,9 +311,10 @@ async function spawnLocked(
     }
   }
   if (
-    fs.lstatSync(
-      workerFile(sessionId, resolved.as, workerScopeSuffix, project),
-      { throwIfNoEntry: false },
+    [workerScopeSuffix, unknownProviderExitSuffix].some((suffix) =>
+      fs.lstatSync(workerFile(sessionId, resolved.as, suffix, project), {
+        throwIfNoEntry: false,
+      }),
     )
   )
     throw new Error(

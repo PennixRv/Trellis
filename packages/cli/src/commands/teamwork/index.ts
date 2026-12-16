@@ -22,11 +22,7 @@ import {
   teamworkReconcile,
   cleanupTeamworkAttemptEvidence,
 } from "./batch.js";
-import {
-  readPlanFile,
-  loadTeamworkPlan,
-  reviewTeamworkReport,
-} from "./coordinator.js";
+import { readPlanFile, reviewTeamworkReport } from "./coordinator.js";
 import { validateTeamworkPlan } from "./artifact.js";
 import { resolveTeammateRuntimeConfig } from "./teammate-config.js";
 import {
@@ -668,15 +664,12 @@ export function registerTeamworkCommand(program: Command): void {
         console.log(
           JSON.stringify(
             await reviewTeamworkReport({
-              plan:
-                options.decision === "accepted"
-                  ? loadTeamworkPlan(path.resolve(planPath), taskRoot)
-                  : validateTeamworkPlan(
-                      readPlanFile(path.resolve(planPath)),
-                      taskRoot,
-                      undefined,
-                      { allowExpired: true, historical: true },
-                    ),
+              plan: validateTeamworkPlan(
+                readPlanFile(path.resolve(planPath)),
+                taskRoot,
+                undefined,
+                { allowExpired: true, historical: true },
+              ),
               taskRoot,
               cwd: process.cwd(),
               assignmentId: options.assignment,
@@ -938,11 +931,16 @@ export function registerTeamworkCommand(program: Command): void {
       "--history-page <page>",
       "bounded terminal history page in view version 2",
     )
+    .option(
+      "--history-batch <identity>",
+      "exact terminal history batch identity in view version 2",
+    )
     .action(
       (opts: {
         ownerSession: string;
         viewVersion: "1" | "2";
         historyPage?: string;
+        historyBatch?: string;
       }) => {
         console.log(
           JSON.stringify(
@@ -953,6 +951,7 @@ export function registerTeamworkCommand(program: Command): void {
               opts.historyPage === undefined
                 ? undefined
                 : Number(opts.historyPage),
+              opts.historyBatch,
             ),
           ),
         );
@@ -1116,6 +1115,10 @@ export function registerTeamworkCommand(program: Command): void {
     .requiredOption("--as <agent>", "teammate agent name")
     .option("--scope <scope>", "Teamwork session scope: project | global")
     .option("--force", "skip graceful shutdown, send SIGKILL immediately")
+    .option(
+      "--confirm-unknown-process-exit <reason>",
+      "retire an exited supervisor only after independently confirming its provider group stopped",
+    )
     .action(async (name: string, raw: Record<string, unknown>) => {
       const opts = raw as { as: string; force?: boolean; scope?: string };
       try {

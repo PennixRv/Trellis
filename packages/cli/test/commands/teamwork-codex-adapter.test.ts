@@ -300,7 +300,7 @@ describe("Codex sessionId adapter", () => {
         status: "failed", error: { message: "fixture", codexErrorInfo },
       } } }, ctx).events[0]?.failure;
     const unavailable = { httpConnectionFailed: { httpStatusCode: 503 } };
-    expect(terminal(unavailable)).toEqual({ category: "unavailable", retryAfterMs: 1_000 });
+    expect(terminal(unavailable)).toEqual({ category: "unavailable" });
     expect(terminal({ httpConnectionFailed: { httpStatusCode: 429 } })).toEqual({ category: "rate_limit" });
     expect(terminal("inferenceHookDenied")).toEqual({ category: "policy" });
     expect(terminal("tooManyDenials")).toEqual({ category: "policy" });

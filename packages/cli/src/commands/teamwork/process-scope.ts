@@ -7,6 +7,7 @@ export interface ProviderScope {
   boot: string;
 }
 export const workerScopeSuffix = "provider-scope";
+export const unknownProviderExitSuffix = "provider-exit-unverified";
 const validUnit = /^trellis-provider-[a-f0-9-]{36}\.scope$/;
 const validBoot = /^[a-f0-9-]{36}$/;
 

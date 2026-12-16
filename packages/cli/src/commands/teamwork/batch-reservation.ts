@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 
 import { z } from "zod";
 
@@ -50,34 +51,81 @@ export function batchReservationPath(
 ): string {
   assertSafeName(sessionId);
   assertSafeName(batchId, "batch");
+  const key = createHash("sha256")
+    .update(JSON.stringify([sessionId, batchId]))
+    .digest("hex");
+  return path.join(bucket, `.${key}.batch-reservation.json`);
+}
+
+function legacyPath(
+  bucket: string,
+  sessionId: string,
+  batchId: string,
+): string {
   return path.join(bucket, `.${sessionId}.${batchId}.batch-reservation.json`);
+}
+
+function readReservation(
+  bucket: string,
+  file: string,
+  legacyProbe = false,
+): BatchReservation | undefined {
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 4096)
+      throw new Error(`invalid batch capacity reservation: ${file}`);
+    const value = schema.parse(JSON.parse(fs.readFileSync(file, "utf8")));
+    if (
+      batchReservationPath(bucket, value.sessionId, value.batchId) !== file &&
+      legacyPath(bucket, value.sessionId, value.batchId) !== file
+    )
+      throw new Error(`batch capacity reservation identity mismatch: ${file}`);
+    return value;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || (legacyProbe && code === "ENAMETOOLONG")) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+export function findBatchReservation(
+  bucket: string,
+  sessionId: string,
+  batchId: string,
+): { file: string; value: BatchReservation } | undefined {
+  const files = [
+    batchReservationPath(bucket, sessionId, batchId),
+    legacyPath(bucket, sessionId, batchId),
+  ];
+  const matches = files.flatMap((file, index) => {
+    const value = readReservation(bucket, file, index === 1);
+    return value?.sessionId === sessionId && value.batchId === batchId
+      ? [{ file, value }]
+      : [];
+  });
+  if (matches.length > 1)
+    throw new Error("Duplicate batch capacity reservation");
+  return matches[0];
 }
 
 /** Dead coordinators do not prove that their provider processes stopped. */
 export function readBatchReservations(bucket: string): BatchReservation[] {
   if (!fs.existsSync(bucket)) return [];
+  const seen = new Set<string>();
   return fs
     .readdirSync(bucket)
     .filter((name) => name.endsWith(".batch-reservation.json"))
     .flatMap((name) => {
       const file = path.join(bucket, name);
-      try {
-        const stat = fs.lstatSync(file);
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096)
-          throw new Error(`invalid batch capacity reservation: ${file}`);
-        const value = schema.parse(JSON.parse(fs.readFileSync(file, "utf8")));
-        if (
-          batchReservationPath(bucket, value.sessionId, value.batchId) !== file
-        )
-          throw new Error(
-            `batch capacity reservation identity mismatch: ${file}`,
-          );
-        return [value];
-      } catch (error) {
-        // A settling coordinator may remove its reservation after readdir.
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-        throw error;
-      }
+      const value = readReservation(bucket, file);
+      if (!value) return [];
+      const key = batchReservationPath(bucket, value.sessionId, value.batchId);
+      if (seen.has(key))
+        throw new Error("Duplicate batch capacity reservation");
+      seen.add(key);
+      return [value];
     });
 }
 
@@ -87,7 +135,8 @@ export function writeBatchReservation(
 ): void {
   const value = schema.parse(reservation);
   writeFileAtomic(
-    batchReservationPath(bucket, value.sessionId, value.batchId),
+    findBatchReservation(bucket, value.sessionId, value.batchId)?.file ??
+      batchReservationPath(bucket, value.sessionId, value.batchId),
     JSON.stringify(value),
   );
 }

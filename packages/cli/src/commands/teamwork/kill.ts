@@ -5,6 +5,7 @@ import {
   providerScopeState,
   readProviderScope,
   stopProviderScope,
+  unknownProviderExitSuffix,
   workerScopeSuffix,
 } from "./process-scope.js";
 
@@ -23,6 +24,7 @@ export interface KillOptions {
   scope?: string;
   /** Internal project bucket for session removal across projects. */
   project?: string;
+  confirmUnknownProcessExit?: string;
 }
 
 const POLL_INTERVAL_MS = 100;
@@ -55,10 +57,17 @@ async function killLocked(
   const pidPath = workerFile(sessionId, opts.as, "pid", project);
   const workerPidPath = workerFile(sessionId, opts.as, "worker-pid", project);
   const scopeFile = workerFile(sessionId, opts.as, workerScopeSuffix, project);
+  const unknownExitFile = workerFile(
+    sessionId,
+    opts.as,
+    unknownProviderExitSuffix,
+    project,
+  );
   if (
     !fs.existsSync(pidPath) &&
     !fs.existsSync(workerPidPath) &&
-    !fs.lstatSync(scopeFile, { throwIfNoEntry: false })
+    !fs.lstatSync(scopeFile, { throwIfNoEntry: false }) &&
+    !fs.lstatSync(unknownExitFile, { throwIfNoEntry: false })
   ) {
     throw new Error(
       `Teammate '${opts.as}' not running in Teamwork Session '${sessionId}'`,
@@ -85,6 +94,23 @@ async function killLocked(
   if (!supervisorPid || !alive(supervisorPid)) {
     await terminateRecordedChild(sessionId, opts.as, project);
     await finishRecordedScope(scopeFile, workerPidPath);
+    if (fs.lstatSync(unknownExitFile, { throwIfNoEntry: false })) {
+      if (!opts.confirmUnknownProcessExit?.trim())
+        throw new Error(
+          "Provider group exit unverified; preserve capacity or supply a confirmed exit reason",
+        );
+      await appendEvent(
+        sessionId,
+        {
+          kind: "killed",
+          by: "cli:kill",
+          worker: opts.as,
+          reason: "explicit-kill",
+          detail: `Provider group exit explicitly confirmed: ${opts.confirmUnknownProcessExit}`,
+        },
+        project,
+      );
+    }
     await appendEvent(
       sessionId,
       {
@@ -154,6 +180,10 @@ async function killLocked(
 
   await terminateRecordedChild(sessionId, opts.as, project);
   await finishRecordedScope(scopeFile, workerPidPath);
+  if (fs.lstatSync(unknownExitFile, { throwIfNoEntry: false }))
+    throw new Error(
+      "Provider group exit unverified; confirm the process exit after the supervisor is stopped",
+    );
   cleanupFiles(sessionId, opts.as, project);
 }
 
@@ -256,6 +286,7 @@ function cleanupFiles(
     "system-prompt.md",
     "spawnlock",
     "reservation",
+    unknownProviderExitSuffix,
     workerScopeSuffix,
   ]) {
     try {
