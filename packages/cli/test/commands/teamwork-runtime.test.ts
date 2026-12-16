@@ -18,7 +18,9 @@ const { spawnMock, appendEventMock } = vi.hoisted(() => ({
 
 vi.mock("node:child_process", () => ({
   spawn: spawnMock,
-  execFileSync: () => { throw new Error("no user scope in this fixture"); },
+  execFileSync: () => {
+    throw new Error("no user scope in this fixture");
+  },
 }));
 vi.mock("../../src/commands/teamwork/store/events.js", () => ({
   appendEvent: appendEventMock,
@@ -52,7 +54,8 @@ describe("CLI Teamwork coordinator runtime", () => {
     const runtime = createCliCoordinatorRuntime("/tmp", "/tmp/task");
     const context = {
       plan: {
-        deadline: new Date(0).toISOString(), coordinationMode: "general",
+        deadline: new Date(0).toISOString(),
+        coordinationMode: "general",
         coordinationDigest: readCoordinationConfig("/tmp").configDigest,
       },
       attemptId: "expired-attempt",
@@ -60,8 +63,11 @@ describe("CLI Teamwork coordinator runtime", () => {
       launch: { instructions: "Read-only review." },
     } as unknown as TeammateDispatchContext;
     await runtime.dispatch(context);
-    expect(await runtime.wait(context)).toMatchObject({ kind: "failed", terminal: true,
-      reason: expect.stringMatching(/deadline elapsed before provider start/) });
+    expect(await runtime.wait(context)).toMatchObject({
+      kind: "failed",
+      terminal: true,
+      reason: expect.stringMatching(/deadline elapsed before provider start/),
+    });
     expect(spawnMock).not.toHaveBeenCalled();
   });
   it("continues waiting on the same process without resending work or extending the deadline", async () => {
@@ -155,7 +161,12 @@ describe("CLI Teamwork coordinator runtime", () => {
       } as unknown as TeammateDispatchContext;
       const attemptRoot = path.join(taskRoot, "attempts", "diagnostic-attempt");
       fs.mkdirSync(attemptRoot, { recursive: true });
-      const runtime = createCliCoordinatorRuntime(taskRoot, taskRoot, undefined, "diagnostic-project");
+      const runtime = createCliCoordinatorRuntime(
+        taskRoot,
+        taskRoot,
+        undefined,
+        "diagnostic-project",
+      );
       await runtime.dispatch(context);
       child.stdout.write(
         JSON.stringify({
@@ -187,25 +198,38 @@ describe("CLI Teamwork coordinator runtime", () => {
         kind: isError ? "failed" : "report",
         terminal: true,
       });
-      expect(appendEventMock).toHaveBeenCalledWith("diagnostic-session", {
-        kind: "session_bound",
-        by: "diagnostic-worker",
-        worker: "diagnostic-worker",
-        sessionId: "provider-session",
-        batchId: "diagnostic-batch",
-        idempotencyKey:
-          "session:diagnostic-batch:diagnostic-worker:provider-session",
-      }, "diagnostic-project");
-      expect(appendEventMock).toHaveBeenCalledWith("diagnostic-session", {
-        kind: "progress",
-        by: "diagnostic-worker",
-        detail: { tool: "Read", input_summary: '{"file":"brief.json"}' },
-      }, "diagnostic-project");
-      expect(appendEventMock).toHaveBeenCalledWith("diagnostic-session", {
-        kind: "message",
-        by: "diagnostic-worker",
-        text: "report artifact was not written",
-      }, "diagnostic-project");
+      expect(appendEventMock).toHaveBeenCalledWith(
+        "diagnostic-session",
+        {
+          kind: "session_bound",
+          attemptId: "diagnostic-attempt",
+          by: "diagnostic-worker",
+          worker: "diagnostic-worker",
+          sessionId: "provider-session",
+          batchId: "diagnostic-batch",
+          idempotencyKey:
+            "session:diagnostic-batch:diagnostic-worker:provider-session",
+        },
+        "diagnostic-project",
+      );
+      expect(appendEventMock).toHaveBeenCalledWith(
+        "diagnostic-session",
+        {
+          kind: "progress",
+          by: "diagnostic-worker",
+          detail: { tool: "Read", input_summary: '{"file":"brief.json"}' },
+        },
+        "diagnostic-project",
+      );
+      expect(appendEventMock).toHaveBeenCalledWith(
+        "diagnostic-session",
+        {
+          kind: "message",
+          by: "diagnostic-worker",
+          text: "report artifact was not written",
+        },
+        "diagnostic-project",
+      );
       if (isError)
         expect(appendEventMock).toHaveBeenCalledWith(
           "diagnostic-session",

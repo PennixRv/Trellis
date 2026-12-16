@@ -91,8 +91,17 @@ const BATCH_TRANSITIONS: Record<string, readonly string[]> = {
     "CANCEL_PENDING",
     "RECONCILIATION_REQUIRED",
   ],
-  SETTLING: ["AWAITING_REVIEW", "ALL_ACCEPTED", "SETTLED_WITH_FAILURE", "RECONCILIATION_REQUIRED"],
-  AWAITING_REVIEW: ["ALL_ACCEPTED", "SETTLED_WITH_FAILURE", "RECONCILIATION_REQUIRED"],
+  SETTLING: [
+    "AWAITING_REVIEW",
+    "ALL_ACCEPTED",
+    "SETTLED_WITH_FAILURE",
+    "RECONCILIATION_REQUIRED",
+  ],
+  AWAITING_REVIEW: [
+    "ALL_ACCEPTED",
+    "SETTLED_WITH_FAILURE",
+    "RECONCILIATION_REQUIRED",
+  ],
   SUSPENDED: ["RUNNING", "CANCEL_PENDING", "RECONCILIATION_REQUIRED"],
   CANCEL_PENDING: ["SETTLING", "RECONCILIATION_REQUIRED"],
   RECONCILIATION_REQUIRED: [
@@ -170,6 +179,7 @@ export function isCoordinationAction(
     value === "reconciliation_required" ||
     value === "reconciliation_resolved" ||
     value === "process_started" ||
+    value === "execution_started" ||
     value === "process_exited"
   );
 }

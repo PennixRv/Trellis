@@ -1,0 +1,8 @@
+{
+  "version": "0.7.2-beta.61",
+  "description": "Teamwork member budgets, same-thread Codex recovery, and bounded activity",
+  "breaking": false,
+  "changelog": "Freeze a budget per member, recover verified Codex attempts in the original thread, allow late review of timely reports, and separate lifecycle evidence from progress output.",
+  "migrations": [],
+  "notes": "New Teamwork drafts use schema 3. Existing immutable schema-2 plans and historical receipts remain readable and keep their deadlines."
+}

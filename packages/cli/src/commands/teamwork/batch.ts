@@ -8,6 +8,7 @@ import {
   resolveTeamworkBatchSession,
 } from "@pennixrv/trellis-core/teamwork";
 import {
+  batchDeadline,
   readTeammateReport,
   validateTeamworkPlan,
   safePath,
@@ -71,6 +72,7 @@ export async function teamworkBatch(
     task: string;
     preflight?: boolean;
     json?: boolean;
+    resumePlanHash?: string;
   },
 ): Promise<void> {
   const taskRoot = path.resolve(options.task);
@@ -87,6 +89,15 @@ export async function teamworkBatch(
     allowExpired: true,
     historical: true,
   });
+  const outputWithLineage = (
+    result: TeamworkReceipt | TeamworkResult,
+  ): (TeamworkReceipt | TeamworkResult) & {
+    resumeOf?: TeamworkPlan["resumeOf"];
+    resumePlan?: string;
+  } =>
+    candidate.resumeOf
+      ? { ...result, resumeOf: candidate.resumeOf, resumePlan: planFile }
+      : result;
   if (
     candidate.taskLocation &&
     fs.realpathSync(taskRoot) !== candidate.taskLocation
@@ -127,7 +138,7 @@ export async function teamworkBatch(
     const result = options.json
       ? await buildBatchResult(candidate, settled, taskRoot, cwd)
       : undefined;
-    console.log(JSON.stringify(result ?? settled));
+    console.log(JSON.stringify(outputWithLineage(result ?? settled)));
     if (result?.reports.some((item) => item.validation === "failed"))
       process.exitCode = 1;
     if (!["AWAITING_REVIEW", "ALL_ACCEPTED"].includes(settled.status))
@@ -137,6 +148,14 @@ export async function teamworkBatch(
   const plan = validateTeamworkPlan(frozenInput, taskRoot, undefined, {
     allowExpired: true,
   });
+  if (
+    plan.resumeOf &&
+    !options.preflight &&
+    options.resumePlanHash !== plan.planHash
+  )
+    throw new Error(
+      "Revalidate this managed attempt through teamwork resume with its original plan",
+    );
   assertTeamworkPlanCurrent(plan, taskRoot);
   assertFrozenCoordination(
     cwd,
@@ -188,7 +207,7 @@ export async function teamworkBatch(
     );
     return;
   }
-  if (Date.parse(plan.deadline) <= Date.now())
+  if (batchDeadline(plan) <= Date.now())
     throw new Error("deadline elapsed before batch dispatch");
   const session = resolveTeamworkSession({
     sessionId: plan.sessionId,
@@ -367,7 +386,7 @@ export async function teamworkBatch(
     process.off("SIGTERM", onSignal);
     await runtime.shutdown("batch coordinator finished");
   }
-  console.log(JSON.stringify(output));
+  console.log(JSON.stringify(outputWithLineage(output)));
 }
 
 export async function teamworkReconcile(
@@ -495,6 +514,7 @@ export async function teamworkReconcile(
     const result = await reconcileTeamworkBatch({
       plan,
       cwd,
+      taskRoot: path.resolve(options.task),
       execute: options.execute,
       reason: options.reason,
       confirmUnknownProcessExit: options.confirmUnknownProcessExit,

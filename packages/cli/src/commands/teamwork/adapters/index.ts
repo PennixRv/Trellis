@@ -107,6 +107,7 @@ export interface WorkerAdapter<Ctx = AdapterCtx> {
    * always ready immediately after spawn.
    */
   isReady(ctx: Ctx): boolean;
+  sessionIdentity?(ctx: Ctx): string | undefined;
   /** Parse one line of worker stdout into Teamwork Session events + side effects. */
   parseLine(line: string, ctx: Ctx): ParseResult;
   /**
@@ -353,9 +354,14 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
         ),
       );
     ctx.threadId = response.thread.id;
+    if (view.resume && ctx.threadId !== view.resume)
+      throw new Error("Codex returned a different thread for thread/resume");
   },
   isReady(ctx) {
     return Boolean(ctx.threadId);
+  },
+  sessionIdentity(ctx) {
+    return ctx.threadId;
   },
   parseLine(line, ctx) {
     const suppress = ctx.interrupting;

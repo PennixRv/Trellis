@@ -4,7 +4,9 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   GLOBAL_PROJECT_KEY,
+  appendEvent,
   projectKey,
+  rebuildTeamworkLifecycle,
 } from "@pennixrv/trellis-core/teamwork";
 import { readTeamworkActivity } from "../../src/commands/teamwork/activity.js";
 import { writeBatchReservation } from "../../src/commands/teamwork/batch-reservation.js";
@@ -63,16 +65,39 @@ const assignment = (state: string) => ({
 
 it("projects only the exact unambiguous Codex binding for a teammate attempt", () => {
   const active = ["QUEUED", "ASSIGNED", "EXECUTING"].map(assignment);
-  const agent = { ...assignment("ASSIGNED"), entity: "teammate", payload: { provider: "codex" } };
-  const binding = { kind: "session_bound", batchId: "batch", worker: "reviewer", sessionId: "codex-session" };
+  const agent = {
+    ...assignment("ASSIGNED"),
+    entity: "teammate",
+    payload: { provider: "codex" },
+  };
+  const binding = {
+    kind: "session_bound",
+    batchId: "batch",
+    worker: "reviewer",
+    sessionId: "codex-session",
+  };
   const bucket = projectKey(cwd);
   log(bucket, "codex", "thread", [...active, agent, binding]);
-  log(bucket, "other-provider", "thread", [...active, { ...agent, payload: { provider: "claude" } }, binding]);
-  log(bucket, "ambiguous", "thread", [...active, agent, binding, { ...binding, sessionId: "other-session" }]);
+  log(bucket, "other-provider", "thread", [
+    ...active,
+    { ...agent, payload: { provider: "claude" } },
+    binding,
+  ]);
+  log(bucket, "ambiguous", "thread", [
+    ...active,
+    agent,
+    binding,
+    { ...binding, sessionId: "other-session" },
+  ]);
   const v2 = readTeamworkActivity(cwd, "thread", 2);
-  expect(v2.rows.filter(row => row.codexSessionId).map(row => [row.channel, row.codexSessionId]))
-    .toEqual([["codex", "codex-session"]]);
-  expect(readTeamworkActivity(cwd, "thread").rows.some(row => row.codexSessionId)).toBe(false);
+  expect(
+    v2.rows
+      .filter((row) => row.codexSessionId)
+      .map((row) => [row.channel, row.codexSessionId]),
+  ).toEqual([["codex", "codex-session"]]);
+  expect(
+    readTeamworkActivity(cwd, "thread").rows.some((row) => row.codexSessionId),
+  ).toBe(false);
 });
 
 it("shows submitted work as awaiting review until native acceptance; preserves separate channel identity", () => {
@@ -126,22 +151,85 @@ it("reports incomplete coverage without dropping an independent, owned channel",
   expect(result.rows[0]).toMatchObject({ channel: "good", state: "queued" });
 });
 
-it("retains a complete recent batch beyond the channel history limit", () => {
-  const prepared = { kind: "coordination", action: "state_transition", entity: "batch",
-    batchId: "batch", state: "PREPARED" };
-  const failed = { ...assignment("FINAL_FAILED"), payload: { reportState: "missing", failureCategory: "policy" } };
+it("backfills old large logs without allowing progress to hide known lifecycle", () => {
+  const prepared = {
+    kind: "coordination",
+    action: "state_transition",
+    entity: "batch",
+    batchId: "batch",
+    state: "PREPARED",
+  };
+  const failed = {
+    ...assignment("FINAL_FAILED"),
+    payload: { reportState: "missing", failureCategory: "policy" },
+  };
   const file = log(projectKey(cwd), "long", "thread", [
-    ...Array.from({ length: 2400 }, () => ({ kind: "message", text: "x".repeat(1024) })),
-    prepared, assignment("QUEUED"), failed,
+    prepared,
+    assignment("QUEUED"),
+    ...Array.from({ length: 25000 }, () => ({
+      kind: "progress",
+      text: "x".repeat(155),
+    })),
+    failed,
   ]);
   expect(fs.statSync(file).size).toBeGreaterThan(2 * 1024 * 1024);
   const result = readTeamworkActivity(cwd, "thread", 2);
-  expect(result.coverage).toBe("partial");
-  expect(result.history).toEqual([expect.objectContaining({
-    channel: "long", report: "missing", failure: "policy", state: "settled_failed",
-    endedAt: Date.parse("2026-12-14T02:00:00Z"),
-  })]);
-  expect(result.rows).toContainEqual(expect.objectContaining({ batch: "batch", state: "queued" }));
+  expect(result).toMatchObject({
+    coverage: "complete",
+    activeCoverage: "complete",
+    historyCoverage: "complete",
+  });
+  expect(result.history).toEqual([
+    expect.objectContaining({
+      channel: "long",
+      report: "missing",
+      failure: "policy",
+      state: "settled_failed",
+      endedAt: Date.parse("2026-12-14T02:00:00Z"),
+    }),
+  ]);
+  expect(result.rows).toContainEqual(
+    expect.objectContaining({ batch: "batch", state: "queued" }),
+  );
+});
+
+it("rebuilds one bounded page at a time and keeps canonical events intact", async () => {
+  const bucket = projectKey(cwd);
+  const file = log(bucket, "older", "thread", [
+    assignment("QUEUED"),
+    ...Array.from({ length: 10_000 }, () => ({
+      kind: "progress",
+      text: "x".repeat(900),
+    })),
+    assignment("FINAL_FAILED"),
+  ]);
+  const source = fs.readFileSync(file);
+  expect(source.length).toBeGreaterThan(8 * 1024 * 1024);
+  expect(readTeamworkActivity(cwd, "thread", 2).historyCoverage).toBe(
+    "partial",
+  );
+  await expect(
+    rebuildTeamworkLifecycle("older", bucket, "wrong-owner"),
+  ).rejects.toThrow(/owner/);
+  const first = await rebuildTeamworkLifecycle("older", bucket, "thread");
+  expect(first).toMatchObject({ complete: false, progressed: true });
+  const last = await rebuildTeamworkLifecycle("older", bucket, "thread");
+  expect(last).toMatchObject({ complete: true, progressed: true });
+  expect(last.lastSeq).toBe(10_003);
+  expect(fs.readFileSync(file).equals(source)).toBe(true);
+  await appendEvent(
+    "older",
+    { kind: "progress", by: "reviewer", text: "transient output" },
+    bucket,
+  );
+  expect(fs.statSync(`${file}.lifecycle`).size).toBeLessThan(1024);
+  expect(readTeamworkActivity(cwd, "thread", 2)).toMatchObject({
+    activeCoverage: "complete",
+    historyCoverage: "complete",
+    history: [expect.objectContaining({ state: "settled_failed" })],
+  });
+  fs.appendFileSync(file, '{"seq":10005');
+  expect(readTeamworkActivity(cwd, "thread", 2).activeCoverage).toBe("partial");
 });
 
 it("retains proven rows in the same channel when a sibling batch and the tail are damaged", () => {
@@ -153,30 +241,50 @@ it("retains proven rows in the same channel when a sibling batch and the tail ar
   fs.appendFileSync(file, '{"seq":5');
   expect(readTeamworkActivity(cwd, "thread", 2)).toMatchObject({
     coverage: "partial",
-    history: [expect.objectContaining({ batch: "batch", state: "settled_failed" })],
+    history: [
+      expect.objectContaining({ batch: "batch", state: "settled_failed" }),
+    ],
   });
 });
 
-it("does not hide a held batch whose start is older than the available tail", () => {
+it("does not hide a held batch whose start precedes extensive output", () => {
   const bucket = projectKey(cwd);
   log(bucket, "long", "thread", [
-    { kind: "coordination", action: "state_transition", entity: "batch", batchId: "old", state: "PREPARED" },
-    ...Array.from({ length: 2400 }, () => ({ kind: "message", text: "x".repeat(1024) })),
+    {
+      kind: "coordination",
+      action: "state_transition",
+      entity: "batch",
+      batchId: "old",
+      state: "PREPARED",
+    },
+    ...Array.from({ length: 2400 }, () => ({
+      kind: "message",
+      text: "x".repeat(1024),
+    })),
   ]);
   writeBatchReservation(path.join(directory, "teamwork", bucket), {
-    schemaVersion: 1, sessionId: "long", batchId: "old", planHash: "a".repeat(64),
-    ownerPid: process.pid, capacity: 1,
+    schemaVersion: 1,
+    sessionId: "long",
+    batchId: "old",
+    planHash: "a".repeat(64),
+    ownerPid: process.pid,
+    capacity: 1,
   });
   expect(readTeamworkActivity(cwd, "thread", 2)).toMatchObject({
-    coverage: "partial",
-    rows: [expect.objectContaining({ batch: "old", state: "needs_reconciliation" })],
+    coverage: "complete",
+    rows: [
+      expect.objectContaining({ batch: "old", state: "needs_reconciliation" }),
+    ],
   });
 });
 
 it("pages terminal history separately without changing the activity counts", () => {
   const rows = Array.from({ length: 129 }, (_, index) =>
-    ["QUEUED", "FINAL_FAILED"].map(state => ({
-      ...assignment(state), assignmentId: `work-${index}`, attemptId: `attempt-${index}`, teammateId: `member-${index}`,
+    ["QUEUED", "FINAL_FAILED"].map((state) => ({
+      ...assignment(state),
+      assignmentId: `work-${index}`,
+      attemptId: `attempt-${index}`,
+      teammateId: `member-${index}`,
     })),
   ).flat();
   log(projectKey(cwd), "history", "thread", rows);
@@ -187,7 +295,11 @@ it("pages terminal history separately without changing the activity counts", () 
   expect(second.history).toHaveLength(1);
   expect(second.historyMore).toBe(false);
   expect(second.counts.settled_failed).toBe(129);
-  expect(first.history?.some(row => row.assignment === second.history?.[0].assignment)).toBe(false);
+  expect(
+    first.history?.some(
+      (row) => row.assignment === second.history?.[0].assignment,
+    ),
+  ).toBe(false);
 });
 
 it("v2 keeps a settling or blocked batch visible after all individual rows become terminal", () => {
@@ -223,7 +335,13 @@ it("v2 keeps a settling or blocked batch visible after all individual rows becom
     ...failed,
     batch("SETTLING"),
     batch("RECONCILIATION_REQUIRED"),
-    { kind: "coordination", action: "reconciliation_required", entity: "batch", batchId: "batch", reason: "provider exit unknown" },
+    {
+      kind: "coordination",
+      action: "reconciliation_required",
+      entity: "batch",
+      batchId: "batch",
+      reason: "provider exit unknown",
+    },
   ]);
   const recovery = readTeamworkActivity(cwd, "thread", 2);
   expect(recovery.coverage).toBe("complete");
@@ -238,10 +356,20 @@ it("v2 keeps a settling or blocked batch visible after all individual rows becom
     batch("SETTLED_WITH_FAILURE"),
   ]);
   expect(readTeamworkActivity(cwd, "thread", 2).counts.settling).toBe(1);
-  const receipt = { kind: "coordination", action: "receipt_recorded", entity: "batch",
-    batchId: "batch", receiptId: "batch:review:opaque", payload: { status: "SETTLED_WITH_FAILURE" } };
+  const receipt = {
+    kind: "coordination",
+    action: "receipt_recorded",
+    entity: "batch",
+    batchId: "batch",
+    receiptId: "batch:review:opaque",
+    payload: { status: "SETTLED_WITH_FAILURE" },
+  };
   log(bucket, "batch-lifecycle", "thread", [
-    ...start, ...failed, batch("SETTLING"), batch("SETTLED_WITH_FAILURE"), receipt,
+    ...start,
+    ...failed,
+    batch("SETTLING"),
+    batch("SETTLED_WITH_FAILURE"),
+    receipt,
   ]);
   expect(
     readTeamworkActivity(cwd, "thread", 2).rows.map((row) => row.state),

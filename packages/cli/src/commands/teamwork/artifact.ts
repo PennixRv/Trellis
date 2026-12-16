@@ -37,10 +37,14 @@ export interface TeammateAssignment {
   contextManifests?: string[];
   acceptance: string[];
   maxRetries: number;
+  executionBudgetSeconds?: number;
 }
 
+export const DEFAULT_EXECUTION_BUDGET_SECONDS = 40 * 60;
+export const MAX_EXECUTION_BUDGET_SECONDS = Math.floor(2_147_483_647 / 1000);
+
 export interface TeamworkPlan {
-  schemaVersion: 2;
+  schemaVersion: 2 | 3;
   taskId: string;
   batchId: string;
   sessionId: string;
@@ -59,11 +63,23 @@ export interface TeamworkPlan {
     assignmentIds: string[];
     approvalRef: string;
   };
+  resumeOf?: {
+    batchId: string;
+    planHash: string;
+    assignmentId: string;
+    attemptId: string;
+    codexSessionId: string;
+    approvalRef: string;
+  };
   planHash: string;
   requestedCapacity?: number;
   assignments: TeammateAssignment[];
-  deadline: string;
+  deadline?: string;
   protectedTargets: string[];
+}
+
+export function batchDeadline(plan: TeamworkPlan): number {
+  return plan.deadline === undefined ? Infinity : Date.parse(plan.deadline);
 }
 
 export interface TeamworkPlanContext {
@@ -316,9 +332,10 @@ export function validateTeamworkPlan(
   if (!input || typeof input !== "object" || Array.isArray(input))
     throw new Error("Teamwork plan must be an object");
   const value = input as Record<string, unknown>;
-  if (value.schema_version !== 2)
+  const schemaVersion = value.schema_version;
+  if (schemaVersion !== 2 && schemaVersion !== 3)
     throw new Error(
-      "Teamwork plan schema_version must be 2; construct a new frozen plan",
+      "Teamwork plan schema_version must be 2 or 3; construct a new frozen plan",
     );
   const taskId = id(value.task_id, "task_id");
   const taskLocation = value.task_location;
@@ -369,11 +386,17 @@ export function validateTeamworkPlan(
         );
     }
   }
-  const deadline = boundedText(value.deadline, "deadline");
-  const deadlineAt = Date.parse(deadline);
-  if (Number.isNaN(deadlineAt)) throw new Error("deadline must be an ISO date");
-  if (!options.allowExpired && deadlineAt <= Date.now())
-    throw new Error("deadline must be in the future");
+  let deadline: string | undefined;
+  if (schemaVersion === 2) {
+    deadline = boundedText(value.deadline, "deadline");
+    const deadlineAt = Date.parse(deadline);
+    if (Number.isNaN(deadlineAt))
+      throw new Error("deadline must be an ISO date");
+    if (!options.allowExpired && deadlineAt <= Date.now())
+      throw new Error("deadline must be in the future");
+  } else if (Object.hasOwn(value, "deadline")) {
+    throw new Error("New Teamwork plans cannot declare a batch deadline");
+  }
   const assignmentValue = value.assignments;
   if (!Array.isArray(assignmentValue) || assignmentValue.length === 0)
     throw new Error("Teamwork plan assignments must be non-empty");
@@ -393,6 +416,18 @@ export function validateTeamworkPlan(
       if (!raw || typeof raw !== "object" || Array.isArray(raw))
         throw new Error(`assignments[${index}] must be an object`);
       const item = raw as Record<string, unknown>;
+      const seconds = item.execution_budget_seconds;
+      if (
+        schemaVersion === 3
+          ? typeof seconds !== "number" ||
+            !Number.isSafeInteger(seconds) ||
+            seconds < 1 ||
+            seconds > MAX_EXECUTION_BUDGET_SECONDS
+          : seconds !== undefined
+      )
+        throw new Error(
+          "assignment execution_budget_seconds does not match the plan schema",
+        );
       const assignmentId = id(
         item.assignment_id,
         `assignments[${index}].assignment_id`,
@@ -541,7 +576,7 @@ export function validateTeamworkPlan(
           `brief.${assignmentId} digest does not match the Teamwork plan`,
         );
       for (const [field, expected] of Object.entries({
-        schema_version: 2,
+        schema_version: schemaVersion,
         task_id: taskId,
         batch_id: batchId,
         assignment_id: assignmentId,
@@ -550,6 +585,7 @@ export function validateTeamworkPlan(
         scope,
         lens,
         deadline,
+        execution_budget_seconds: seconds,
       })) {
         if (brief[field] !== expected)
           throw new Error(`brief.${field} does not match the Teamwork plan`);
@@ -630,6 +666,9 @@ export function validateTeamworkPlan(
           ),
         ),
         maxRetries: maxRetries as number,
+        ...(typeof seconds === "number"
+          ? { executionBudgetSeconds: seconds }
+          : {}),
       };
       rejectSecrets(assignment, `assignments[${index}]`);
       return assignment;
@@ -670,6 +709,7 @@ export function validateTeamworkPlan(
       "brief_digest",
       "execution",
       "selection_reason",
+      "execution_budget_seconds",
     ];
     const briefFields = [
       "assignment_id",
@@ -679,6 +719,7 @@ export function validateTeamworkPlan(
       "lens",
       "execution",
       "selection_reason",
+      "execution_budget_seconds",
     ];
     const first = members[0];
     if (!first) throw new Error("committee has no assignments");
@@ -748,8 +789,45 @@ export function validateTeamworkPlan(
       (requestedCapacityValue as number) <= 0)
   )
     throw new Error("requested_capacity must be a positive integer");
+  let resumeOf: TeamworkPlan["resumeOf"];
+  if (value.resume_of !== undefined) {
+    const original = value.resume_of as Record<string, unknown>;
+    if (
+      !original ||
+      typeof original !== "object" ||
+      Array.isArray(original) ||
+      schemaVersion !== 3 ||
+      retryOf ||
+      assignments.length !== 1 ||
+      requestedCapacityValue !== 1 ||
+      assignments[0].provider !== "codex" ||
+      assignments[0].maxRetries !== 0
+    )
+      throw new Error("A managed resume must have one frozen Codex assignment");
+    const codexSessionId = boundedText(
+      original.codex_session_id,
+      "resume_of.codex_session_id",
+    );
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(codexSessionId))
+      throw new Error("Invalid original Codex session id");
+    resumeOf = {
+      batchId: id(original.batch_id, "resume_of.batch_id"),
+      planHash: digest(original.plan_hash, "resume_of.plan_hash"),
+      assignmentId: id(original.assignment_id, "resume_of.assignment_id"),
+      attemptId: id(original.attempt_id, "resume_of.attempt_id"),
+      codexSessionId,
+      approvalRef: boundedText(original.approval_ref, "resume_of.approval_ref"),
+    };
+    if (
+      resumeOf.batchId === batchId ||
+      resumeOf.assignmentId !== assignments[0].assignmentId
+    )
+      throw new Error(
+        "Managed resume must preserve the original assignment and use a distinct execution id",
+      );
+  }
   const plan: TeamworkPlan = {
-    schemaVersion: 2,
+    schemaVersion,
     ...(typeof ownerGeneration === "number" ? { ownerGeneration } : {}),
     ...(typeof taskLocation === "string" ? { taskLocation } : {}),
     taskId,
@@ -762,6 +840,7 @@ export function validateTeamworkPlan(
     coordinationMode,
     coordinationDigest,
     ...(retryOf ? { retryOf } : {}),
+    ...(resumeOf ? { resumeOf } : {}),
     ...(value.coordination_snapshot
       ? { coordinationSnapshot: value.coordination_snapshot }
       : {}),
@@ -770,7 +849,7 @@ export function validateTeamworkPlan(
       ? { requestedCapacity: requestedCapacityValue as number }
       : {}),
     assignments,
-    deadline,
+    ...(deadline === undefined ? {} : { deadline }),
     protectedTargets,
   };
   if (

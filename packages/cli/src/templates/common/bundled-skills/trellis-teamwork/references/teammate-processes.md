@@ -7,15 +7,16 @@ evidence, path, secret, and symlink rules. The teammate writes only its
 current attempt artifacts. It does not modify product source, Git state, task
 status, or another teammate's artifacts.
 
-When a managed batch runtime wait yields before the frozen deadline, the CLI
-may continue waiting on the same provider process and attempt identity. This
-continuation does not send another provider prompt, extend the deadline, or
-consume the full-attempt retry budget. The CLI keeps other active slots moving
-while that wait is pending. At the deadline it closes FIFO admission and
-cancels active attempts. A confirmed execution or acceptance failure may
-consume the assignment's explicit retry budget and create a new attempt
-identity. A `blocked` report with evidence stays available for the main
+Managed schema-3 plans start an execution clock only at provider-confirmed
+input, after queue, launch and handshake. Expiry drains that member and
+returns its slot after verified exit; it does not cancel other members. A
+permitted mechanical retry cannot replenish execution time already spent.
+Legacy schema-2 plans still stop admission and cancel active attempts at
+their frozen batch deadline. A `blocked` report with evidence stays available for the main
 agent's review after the attempt ends and does not stop later FIFO work.
+An ordinary wait continuation stays on the same provider process and attempt identity
+and does not send another provider prompt. Use `teamwork resume` only after
+verified exit of an eligible Codex attempt and explicit approval.
 An uncertain command, changed host identity,
 incomplete report write, or unconfirmed cancellation enters reconciliation and
 is not automatically duplicated. Reconciliation is a runtime outcome; the
@@ -139,9 +140,9 @@ view, even with no rows, cannot establish that work is finished. Use the
 original plan's native receipt and report review to establish terminal state.
 
 For a managed batch whose original host handle is unavailable, use
-`teamwork reconcile <original-plan> --task <task-dir> --wait 30`. The observation
-budget is an integer from 1 to 60 seconds, not an extension of the batch deadline.
-The JSON `mode: observe` result binds the original identity and deadline.
+`teamwork reconcile <original-plan> --task <task-dir> --wait 30`. Its
+observation budget is an integer from 1 to 60 seconds and does not change
+execution time. The JSON `mode: observe` result binds the original identity.
 `outcome: pending` permits another bounded observation; `settled` contains the
 durable receipt and the ordinary batch `result`, including report artifacts and
 pending semantic review. A terminal transition without its receipt stays pending.
@@ -167,7 +168,8 @@ reconciliation bridge. A live or unverifiable owner cannot be taken over.
 
 After a durable failed settlement and explicit bounded retry approval, construct
 `teamwork retry <original-plan> --task <task-dir> --output <new-plan> --batch <new-id>
---assignments <failed-id,...> --deadline <ISO-time> --approval-ref <approval>`.
+--assignments <failed-id,...> --approval-ref <approval>`. Add
+`--deadline <ISO-time>` only for a legacy schema-2 plan.
 Only failed assignments enter the new plan; frozen inputs and parent lineage
 are retained. Repeating the same output is idempotent. Execute the new plan
 normally; the original terminal result remains unchanged. A recovered subset

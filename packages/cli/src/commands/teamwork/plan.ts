@@ -4,7 +4,15 @@ import path from "node:path";
 
 import { z } from "zod";
 
-import { computeTeamworkPlanHash, validateTeamworkPlan } from "./artifact.js";
+import {
+  DEFAULT_EXECUTION_BUDGET_SECONDS,
+  MAX_EXECUTION_BUDGET_SECONDS,
+  computeTeamworkPlanHash,
+  readTeammateReport,
+  safePath,
+  TeammateReportReadError,
+  validateTeamworkPlan,
+} from "./artifact.js";
 import {
   readCoordinationState,
   readTeamworkEvents,
@@ -25,12 +33,21 @@ import {
   assertTeamworkPlanCurrent,
   assertTeamworkReceiptDurable,
   readPlanFile,
+  readSettledTeamworkReceipt,
 } from "./coordinator.js";
 import { assertFrozenCoordination } from "./coordination.js";
 import { writeFileAtomic } from "../../utils/atomic-write.js";
+import { withLock } from "./store/lock.js";
+import { projectDir } from "./store/paths.js";
+import { findBatchReservation } from "./batch-reservation.js";
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
 const text = z.string().trim().min(1).max(4096);
+const executionBudget = z
+  .number()
+  .int()
+  .min(1)
+  .max(MAX_EXECUTION_BUDGET_SECONDS);
 const assignmentSchema = z
   .object({
     assignment_id: identifier,
@@ -52,11 +69,12 @@ const assignmentSchema = z
     context_manifests: z.array(text).optional(),
     acceptance: z.array(text).min(1),
     max_retries: z.number().int().min(0).max(10),
+    execution_budget_seconds: executionBudget.optional(),
   })
   .strict();
 const draftSchema = z
   .object({
-    schema_version: z.literal(2),
+    schema_version: z.literal(3),
     task_id: identifier,
     batch_id: identifier,
     session_id: identifier,
@@ -66,7 +84,9 @@ const draftSchema = z
     plan_summary: text,
     coordination_mode: z.enum(COORDINATION_MODES).optional(),
     requested_capacity: z.number().int().positive().optional(),
-    deadline: text,
+    default_execution_budget_seconds: executionBudget.default(
+      DEFAULT_EXECUTION_BUDGET_SECONDS,
+    ),
     protected_targets: z.array(text).default([]),
     assignments: z.array(assignmentSchema).min(1).max(32),
   })
@@ -138,9 +158,12 @@ export function constructTeamworkPlan(input: {
       options: _options,
       ...fields
     } = assignment;
+    const executionBudgetSeconds =
+      assignment.execution_budget_seconds ??
+      draft.default_execution_budget_seconds;
     const brief = {
       ...fields,
-      schema_version: 2,
+      schema_version: 3,
       task_id: draft.task_id,
       batch_id: draft.batch_id,
       provider: profile.provider,
@@ -148,7 +171,7 @@ export function constructTeamworkPlan(input: {
       model: profile.model,
       execution,
       input: taskInput,
-      deadline: draft.deadline,
+      execution_budget_seconds: executionBudgetSeconds,
     };
     const briefPath = path.join(
       "teammates",
@@ -162,6 +185,7 @@ export function constructTeamworkPlan(input: {
     });
     return {
       ...fields,
+      execution_budget_seconds: executionBudgetSeconds,
       provider: profile.provider,
       profile: profile.profile,
       model: profile.model,
@@ -198,9 +222,6 @@ export function constructTeamworkPlan(input: {
     },
     input.taskRoot,
   );
-  const deadline = Date.parse(draft.deadline);
-  if (!Number.isFinite(deadline) || deadline <= Date.now())
-    throw new Error("deadline must be in the future");
   return publishTeamworkPlan(plan, pending, input);
 }
 
@@ -264,7 +285,7 @@ export async function constructTeamworkRetry(input: {
   output: string;
   batch: string;
   assignments: string;
-  deadline: string;
+  deadline?: string;
   approvalRef: string;
 }): Promise<Record<string, unknown>> {
   identifier.parse(input.batch);
@@ -291,6 +312,14 @@ export async function constructTeamworkRetry(input: {
   const plan = validateTeamworkPlan(original, input.taskRoot, undefined, {
     allowExpired: true,
   });
+  if (plan.resumeOf)
+    throw new Error(
+      "Continue a managed resume through native reconciliation, not retry",
+    );
+  if ((plan.schemaVersion === 2) !== (input.deadline !== undefined))
+    throw new Error(
+      "A retry deadline is required for legacy v2 plans and forbidden for v3 plans",
+    );
   assertTeamworkPlanCurrent(plan, input.taskRoot);
   assertFrozenCoordination(
     input.cwd,
@@ -403,7 +432,7 @@ export async function constructTeamworkRetry(input: {
         ),
       ) as Record<string, unknown>;
       brief.batch_id = input.batch;
-      brief.deadline = input.deadline;
+      if (input.deadline !== undefined) brief.deadline = input.deadline;
       const briefPath = path.join(
         "teammates",
         input.batch,
@@ -426,7 +455,7 @@ export async function constructTeamworkRetry(input: {
     task_location: fs.realpathSync(input.taskRoot),
     batch_id: input.batch,
     coordination_mode: "general",
-    deadline: input.deadline,
+    ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
     requested_capacity: Math.min(
       plan.requestedCapacity ?? selected.length,
       selected.length,
@@ -436,4 +465,297 @@ export async function constructTeamworkRetry(input: {
   };
   next.plan_hash = computeTeamworkPlanHash(next);
   return publishTeamworkPlan(next, pending, input);
+}
+
+/** A recovery lane owns one new attempt without amending the old receipt. */
+export async function prepareTeamworkResume(input: {
+  planPath: string;
+  cwd: string;
+  taskRoot: string;
+  assignmentId: string;
+  attemptId: string;
+  approvalRef: string;
+}): Promise<{ planPath: string; planHash: string }> {
+  const { cwd, taskRoot } = input;
+  const oldPath = safePath(
+    fs.realpathSync(taskRoot),
+    path.resolve(input.planPath),
+  );
+  const original = readPlanFile(oldPath) as Record<string, unknown>;
+  const plan = validateTeamworkPlan(original, taskRoot, undefined, {
+    allowExpired: true,
+  });
+  const assignmentId = identifier.parse(input.assignmentId);
+  const attemptId = identifier.parse(input.attemptId);
+  const approvalRef = text.parse(input.approvalRef);
+  assertTeamworkPlanCurrent(plan, taskRoot);
+  assertFrozenCoordination(
+    cwd,
+    plan.coordinationDigest,
+    plan.coordinationSnapshot,
+  );
+  const assignment = plan.assignments.find(
+    (entry) => entry.assignmentId === assignmentId,
+  );
+  if (assignment?.provider !== "codex")
+    throw new Error(
+      "Only a frozen Codex assignment can resume a verified thread",
+    );
+  const batchId = `resume-${computeTeamworkPlanHash([plan.planHash, assignmentId, attemptId]).slice(0, 32)}`;
+  const output = path.join(taskRoot, "teammates", batchId, "plan.json");
+  return withLock(
+    safePath(taskRoot, path.join(taskRoot, "teammates", `${batchId}.lock`)),
+    async () => {
+      const { project: projectKey } = await resolveTeamworkBatchSession({
+        sessionId: plan.sessionId,
+        batchId: plan.batchId,
+        planHash: plan.planHash,
+        cwd,
+      });
+      const receipt = await readSettledTeamworkReceipt(plan, cwd);
+      if (
+        !receipt ||
+        receipt.assignments.find((item) => item.assignmentId === assignmentId)
+          ?.status !== "FINAL_FAILED"
+      )
+        throw new Error(
+          "Resume requires a durable failed disposition for the original assignment",
+        );
+      if (
+        findBatchReservation(
+          projectDir(projectKey),
+          plan.sessionId,
+          plan.batchId,
+        )
+      )
+        throw new Error(
+          "Original batch still holds a reservation; reconcile it before resume",
+        );
+      const reader = { sessionId: plan.sessionId, projectKey, cwd };
+      const state = await readCoordinationState({
+        ...reader,
+        batchId: plan.batchId,
+      });
+      const work = state.assignments.find(
+        (entry) => entry.assignmentId === assignmentId,
+      );
+      const attempt = state.attempts.find(
+        (entry) =>
+          entry.attemptId === attemptId && entry.assignmentId === assignmentId,
+      );
+      if (
+        work?.attemptId !== attemptId ||
+        attempt?.state !== "FINAL_FAILED" ||
+        !attempt.terminal ||
+        !attempt.teammateId
+      )
+        throw new Error(
+          "Original attempt is not the assignment's confirmed terminal failure",
+        );
+      const events = await readTeamworkEvents(reader);
+      const stopped = events.find(
+        (event) =>
+          event.kind === "coordination" &&
+          event.entity === "batch" &&
+          event.batchId === plan.batchId &&
+          event.state === "CANCEL_PENDING",
+      );
+      if (
+        stopped?.kind === "coordination" &&
+        stopped.payload?.reason !== "batch deadline elapsed"
+      )
+        throw new Error("An explicitly stopped batch cannot be resumed");
+      const facts = events.filter(
+        (event) =>
+          event.kind === "coordination" &&
+          event.batchId === plan.batchId &&
+          event.attemptId === attemptId &&
+          event.teammateId === attempt.teammateId,
+      );
+      const started = facts.find(
+        (event) =>
+          event.kind === "coordination" && event.action === "process_started",
+      );
+      const exited = facts.find(
+        (event) =>
+          started?.kind === "coordination" &&
+          event.kind === "coordination" &&
+          event.action === "process_exited" &&
+          event.seq > started.seq &&
+          event.planHash === plan.planHash &&
+          started.planHash === plan.planHash &&
+          typeof started.payload?.processScope === "string" &&
+          typeof started.payload?.processScopeBoot === "string" &&
+          typeof started.payload?.pid === "number" &&
+          event.payload?.pid === started.payload.pid &&
+          event.payload.processScope === started.payload.processScope &&
+          event.payload.processScopeBoot === started.payload.processScopeBoot,
+      );
+      const bindings = events.filter(
+        (event) =>
+          event.kind === "session_bound" &&
+          event.batchId === plan.batchId &&
+          event.worker === attempt.teammateId &&
+          (event.attemptId === undefined || event.attemptId === attemptId),
+      );
+      const binding = bindings[0];
+      const failure = facts.find(
+        (event) =>
+          event.kind === "coordination" &&
+          event.action === "state_transition" &&
+          event.state === "FAILED",
+      );
+      const independentlyReconciled = facts.some(
+        (event) =>
+          event.kind === "coordination" &&
+          event.action === "state_transition" &&
+          event.state === "FINAL_FAILED" &&
+          event.payload?.reconciledProcessExit === true,
+      );
+      const reason =
+        failure?.kind === "coordination" ? failure.payload?.reason : undefined;
+      const category =
+        failure?.kind === "coordination"
+          ? failure.payload?.failureCategory
+          : undefined;
+      if (
+        !exited ||
+        !started ||
+        bindings.length !== 1 ||
+        binding?.kind !== "session_bound" ||
+        binding.seq <= started.seq ||
+        binding.seq >= exited.seq ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(binding.sessionId) ||
+        (attempt.providerSessionId !== undefined &&
+          attempt.providerSessionId !== binding.sessionId)
+      )
+        throw new Error(
+          "Original process exit or exact Codex thread is not verified",
+        );
+      if (
+        category === "policy" ||
+        category === "permission" ||
+        (!independentlyReconciled &&
+          (typeof reason !== "string" ||
+            (!/^(member execution budget elapsed|batch deadline elapsed|provider stream ended|provider input failed|provider failure:|Codex .+ connection closed)/.test(
+              reason,
+            ) &&
+              !(
+                stopped?.kind === "coordination" &&
+                stopped.payload?.reason === "batch deadline elapsed" &&
+                reason === "provider cancelled by coordinator"
+              ))))
+      )
+        throw new Error(
+          "Original attempt is not a verified resumable interruption or timeout",
+        );
+      try {
+        readTeammateReport({
+          taskRoot,
+          briefPath: assignment.briefPath,
+          attemptId,
+          identity: {
+            taskId: plan.taskId,
+            batchId: plan.batchId,
+            assignmentId,
+            teammateId: attempt.teammateId,
+            planHash: plan.planHash,
+            phaseId: plan.phaseId,
+            taskRouteRevision: plan.taskRouteRevision,
+            inputRevision: plan.inputRevision,
+          },
+          sourceDigest: assignment.sourceDigest,
+        });
+        throw new Error(
+          "Original attempt has a usable report; recover the report instead",
+        );
+      } catch (error) {
+        if (
+          !(error instanceof TeammateReportReadError) ||
+          error.kind !== "missing"
+        )
+          throw error;
+      }
+      assertTeammateContextCurrent(assignment.execution.launch, cwd);
+      assertTeamworkPlanCurrent(plan, taskRoot);
+      const resumeOf = {
+        batch_id: plan.batchId,
+        plan_hash: plan.planHash,
+        assignment_id: assignmentId,
+        attempt_id: attemptId,
+        codex_session_id: binding.sessionId,
+        approval_ref: approvalRef,
+      };
+      if (fs.existsSync(output)) {
+        const existing = readPlanFile(output) as Record<string, unknown>;
+        if (JSON.stringify(existing.resume_of) !== JSON.stringify(resumeOf))
+          throw new Error(
+            "This original attempt already has a different managed resume",
+          );
+        return {
+          planPath: output,
+          planHash: validateTeamworkPlan(existing, taskRoot).planHash,
+        };
+      }
+      const raw = (original.assignments as Record<string, unknown>[]).find(
+        (entry) => entry.assignment_id === assignmentId,
+      );
+      if (!raw) throw new Error("Original frozen assignment is missing");
+      const brief = readPlanFile(
+        path.join(taskRoot, assignment.briefPath),
+      ) as Record<string, unknown>;
+      const { deadline: _deadline, ...briefFields } = brief;
+      const seconds =
+        assignment.executionBudgetSeconds ?? DEFAULT_EXECUTION_BUDGET_SECONDS;
+      const resumed = {
+        ...briefFields,
+        schema_version: 3,
+        batch_id: batchId,
+        execution_budget_seconds: seconds,
+        max_retries: 0,
+      };
+      const briefPath = path.join(
+        "teammates",
+        batchId,
+        assignmentId,
+        "brief.json",
+      );
+      const {
+        deadline: _oldDeadline,
+        retry_of: _retryOf,
+        ...planFields
+      } = original;
+      const { evaluation_group: _group, ...assignmentFields } = raw;
+      const next: Record<string, unknown> = {
+        ...planFields,
+        schema_version: 3,
+        batch_id: batchId,
+        coordination_mode: "general",
+        resume_of: resumeOf,
+        requested_capacity: 1,
+        assignments: [
+          {
+            ...assignmentFields,
+            execution_budget_seconds: seconds,
+            max_retries: 0,
+            brief_path: briefPath,
+            brief_digest: computeTeamworkPlanHash(resumed),
+          },
+        ],
+      };
+      const planHash = computeTeamworkPlanHash(next);
+      next.plan_hash = planHash;
+      publishTeamworkPlan(
+        next,
+        [
+          {
+            file: path.join(taskRoot, briefPath),
+            data: `${JSON.stringify(resumed, null, 2)}\n`,
+          },
+        ],
+        { taskRoot, output },
+      );
+      return { planPath: output, planHash };
+    },
+  );
 }

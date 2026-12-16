@@ -25,6 +25,10 @@ export {
   type SessionDescendants,
 } from "./internal/store/session-relations.js";
 export { redactDiagnostic } from "./internal/store/diagnostics.js";
+export {
+  readTeamworkLifecycle,
+  rebuildTeamworkLifecycle,
+} from "./internal/store/lifecycle.js";
 
 export type {
   TeamworkSessionScope,

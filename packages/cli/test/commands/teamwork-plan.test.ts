@@ -75,7 +75,7 @@ describe("configurable professional roles and immutable plans", () => {
 
   function draft() {
     return {
-      schema_version: 2,
+      schema_version: 3,
       task_id: "task-1",
       batch_id: "b1",
       session_id: "s1",
@@ -83,7 +83,6 @@ describe("configurable professional roles and immutable plans", () => {
       task_route_revision: "1",
       input_revision: "1",
       plan_summary: "Inspect the selected source",
-      deadline: new Date(Date.now() + 60000).toISOString(),
       assignments: [
         {
           assignment_id: "a1",
@@ -98,6 +97,41 @@ describe("configurable professional roles and immutable plans", () => {
       ],
     };
   }
+
+  it("freezes the member budget, permits overrides and rejects a batch deadline", () => {
+    const raw = draft();
+    const input = {
+      cwd,
+      taskRoot,
+      output: path.join(taskRoot, "plan.json"),
+      host: CLI_TEAMMATE_HOST,
+      dryRun: true,
+    };
+    const budget = (result: Record<string, unknown>) =>
+      (result.assignments as { execution_budget_seconds: number }[])[0]
+        .execution_budget_seconds;
+    expect(budget(constructTeamworkPlan({ ...input, draft: raw }))).toBe(2400);
+    expect(
+      budget(
+        constructTeamworkPlan({
+          ...input,
+          draft: {
+            ...raw,
+            default_execution_budget_seconds: 300,
+            assignments: [
+              { ...raw.assignments[0], execution_budget_seconds: 25 },
+            ],
+          },
+        }),
+      ),
+    ).toBe(25);
+    expect(() =>
+      constructTeamworkPlan({
+        ...input,
+        draft: { ...raw, deadline: new Date().toISOString() },
+      }),
+    ).toThrow(/deadline/);
+  });
 
   it("resolves every shipped candidate from the actual JSON and selected professional card", () => {
     const registry = JSON.parse(

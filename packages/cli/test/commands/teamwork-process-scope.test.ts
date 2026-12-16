@@ -11,7 +11,8 @@ import {
 const scopeForHost = process.env.TRELLIS_TEST_USER_SCOPE === "1" ? providerScopeForHost() : undefined;
 
 test.skipIf(!scopeForHost)("sees a grandchild after its launcher exits and confirms whole-scope shutdown", async () => {
-  const scope = scopeForHost!();
+  if (!scopeForHost) throw new Error("Missing user scope");
+  const scope = scopeForHost();
   const child = spawn("systemd-run", [
     "--user", "--scope", "--quiet", "--collect", "--slice=app.slice",
     `--unit=${scope.unit}`, "--property=KillMode=control-group", "--property=TimeoutStopSec=3s",

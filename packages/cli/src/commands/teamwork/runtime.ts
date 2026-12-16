@@ -29,7 +29,11 @@ import {
 } from "./process-scope.js";
 import { assertFrozenCoordination } from "./coordination.js";
 import { resolveTeammateRuntimeConfig } from "./teammate-config.js";
-import { attemptArtifactPath } from "./artifact.js";
+import {
+  attemptArtifactPath,
+  batchDeadline,
+  readTeammateReport,
+} from "./artifact.js";
 
 /** The CLI owns foreground waiting and artifact validation; write restrictions remain role obligations. */
 export const CLI_TEAMMATE_HOST: TeammateHostCapabilities = {
@@ -58,6 +62,7 @@ export function createCliCoordinatorRuntime(
   projectKey?: string,
 ): CliCoordinatorRuntime {
   const active = new Map<string, ActiveProcess>();
+  const consumed = new Map<string, number>();
   let scopeForHost: ReturnType<typeof providerScopeForHost> | null = null;
   let aborted = false;
   const runtime: CliCoordinatorRuntime = {
@@ -122,6 +127,7 @@ export function createCliCoordinatorRuntime(
       let scope: ReturnType<NonNullable<typeof scopeForHost>> | undefined;
       const view = {
         cwd,
+        resume: context.plan.resumeOf?.codexSessionId,
         model: context.profile.model,
         reasoningEffort: context.profile.reasoningEffort,
         options: context.profile.options,
@@ -135,7 +141,7 @@ export function createCliCoordinatorRuntime(
         scope = scopeForHost?.();
         const args = [...executable.prefixArgs, ...adapter.buildArgs(view)];
         signal?.throwIfAborted();
-        if (Date.parse(context.plan.deadline) <= Date.now())
+        if (batchDeadline(context.plan) <= Date.now())
           throw new Error("deadline elapsed before provider start");
         const invocation = scopedProviderCommand(
           executable.command,
@@ -194,6 +200,35 @@ export function createCliCoordinatorRuntime(
       let settle: (result: AttemptWaitResult) => void = () => undefined;
       let settled = false;
       let providerSessionId: string | undefined;
+      async function bindSession(sessionId: string): Promise<void> {
+        if (providerSessionId && providerSessionId !== sessionId)
+          throw new Error(
+            "Provider returned a different session for this attempt",
+          );
+        providerSessionId = sessionId;
+        await appendEvent(
+          context.plan.sessionId,
+          {
+            kind: "session_bound",
+            by: context.teammateId,
+            worker: context.teammateId,
+            sessionId,
+            batchId: context.plan.batchId,
+            attemptId: context.attemptId,
+            idempotencyKey: `session:${context.plan.batchId}:${context.teammateId}:${sessionId}`,
+          },
+          projectKey,
+        );
+      }
+      let startLimit: ReturnType<typeof setTimeout> | undefined;
+      let executionLimit: ReturnType<typeof setTimeout> | undefined;
+      let inputSent = false;
+      let startedAt: number | undefined;
+      let starting: Promise<unknown> | undefined;
+      let finishing: Promise<void> | undefined;
+      const budget = context.assignment.executionBudgetSeconds;
+      const used = consumed.get(context.assignment.assignmentId) ?? 0;
+      const remaining = budget === undefined ? undefined : budget * 1000 - used;
       const result = new Promise<AttemptWaitResult>((resolve) => {
         settle = (outcome): void => {
           if (!settled) {
@@ -202,8 +237,77 @@ export function createCliCoordinatorRuntime(
           }
         };
       });
-      const finish = async (outcome: AttemptWaitResult): Promise<void> => {
+      const finish = (outcome: AttemptWaitResult): Promise<void> =>
+        (finishing ??= finishOnce(outcome));
+      async function finishOnce(outcome: AttemptWaitResult): Promise<void> {
+        clearTimeout(startLimit);
+        clearTimeout(executionLimit);
+        if (startedAt !== undefined && remaining !== undefined) {
+          const elapsed = performance.now() - startedAt;
+          consumed.set(context.assignment.assignmentId, used + elapsed);
+          if (outcome.kind === "report" && elapsed > remaining)
+            outcome = {
+              kind: "failed",
+              terminal: true,
+              reason: "member execution budget elapsed",
+            };
+        }
+        if (
+          outcome.kind === "report" &&
+          remaining !== undefined &&
+          startedAt === undefined
+        )
+          outcome = {
+            kind: "failed",
+            terminal: true,
+            reason: "provider never confirmed execution start",
+          };
+        const stoppedAt = Date.now();
         const confirmed = await stop();
+        if (starting) {
+          try {
+            await starting;
+          } catch {
+            settle({
+              kind: "reconciliation",
+              reason: "provider execution start could not be recorded",
+            });
+            return;
+          }
+        }
+        let reportSha256: string | undefined;
+        if (
+          confirmed &&
+          outcome.kind === "report" &&
+          stoppedAt <= batchDeadline(context.plan)
+        ) {
+          try {
+            assertTeammateContextCurrent(context.launch, cwd);
+            const report = readTeammateReport({
+              taskRoot,
+              briefPath: context.assignment.briefPath,
+              attemptId: context.attemptId,
+              identity: {
+                taskId: context.plan.taskId,
+                batchId: context.plan.batchId,
+                assignmentId: context.assignment.assignmentId,
+                teammateId: context.teammateId,
+                planHash: context.plan.planHash,
+                phaseId: context.plan.phaseId,
+                taskRouteRevision: context.plan.taskRouteRevision,
+                inputRevision: context.plan.inputRevision,
+              },
+              sourceDigest: context.assignment.sourceDigest,
+            });
+            if (
+              context.launch.reportVersion !== 2 ||
+              report.schemaVersion === 2
+            )
+              reportSha256 = report.artifact.sha256;
+          } catch {
+            // Normal collection still reports the exact validation failure to the owner.
+          }
+        }
         if (confirmed && child.pid) {
           try {
             await recordCoordinationEvent({
@@ -219,6 +323,9 @@ export function createCliCoordinatorRuntime(
               planHash: context.plan.planHash,
               payload: {
                 pid: child.pid,
+                ...(reportSha256
+                  ? { reportSha256, observedAt: stoppedAt }
+                  : {}),
                 ...(scope
                   ? { processScope: scope.unit, processScopeBoot: scope.boot }
                   : {}),
@@ -270,6 +377,7 @@ export function createCliCoordinatorRuntime(
         if (outcome.kind === "report") {
           try {
             assertTeammateContextCurrent(context.launch, cwd);
+            outcome = { ...outcome, observedAt: stoppedAt };
           } catch (error) {
             outcome = {
               kind: "failed",
@@ -289,7 +397,43 @@ export function createCliCoordinatorRuntime(
                 reason: "provider process exit could not be confirmed",
               },
         );
-      };
+      }
+      function confirmExecution(): void {
+        if (remaining === undefined || starting || finishing) return;
+        clearTimeout(startLimit);
+        startedAt = performance.now();
+        const confirmedAt = Date.now();
+        starting = recordCoordinationEvent({
+          sessionId: context.plan.sessionId,
+          cwd,
+          projectKey,
+          by: "main",
+          batchId: context.plan.batchId,
+          entity: "attempt",
+          action: "execution_started",
+          assignmentId: context.assignment.assignmentId,
+          attemptId: context.attemptId,
+          teammateId: context.teammateId,
+          planHash: context.plan.planHash,
+          payload: { confirmedAt, remainingMs: remaining },
+          idempotencyKey: `${context.plan.batchId}:execution:${context.attemptId}`,
+        });
+        void starting.catch(() =>
+          finish({
+            kind: "reconciliation",
+            reason: "provider execution start could not be recorded",
+          }),
+        );
+        executionLimit = setTimeout(
+          () =>
+            void finish({
+              kind: "failed",
+              terminal: true,
+              reason: "member execution budget elapsed",
+            }),
+          Math.max(0, remaining),
+        );
+      }
       child.once("error", (error) => {
         // A spawn failure has no PID; other errors still require confirmed shutdown.
         if (!child.pid) {
@@ -319,24 +463,19 @@ export function createCliCoordinatorRuntime(
         adapter.output?.(child, ctx) ?? child.stdout,
         async (line) => {
           const parsed = adapter.parseLine(line, ctx);
-          if (parsed.side?.persistSessionId) {
-            providerSessionId = parsed.side.persistSessionId;
-            await appendEvent(
-              context.plan.sessionId,
-              {
-                kind: "session_bound",
-                by: context.teammateId,
-                worker: context.teammateId,
-                sessionId: providerSessionId,
-                batchId: context.plan.batchId,
-                idempotencyKey: `session:${context.plan.batchId}:${context.teammateId}:${providerSessionId}`,
-              },
-              projectKey,
-            );
-          }
+          if (parsed.side?.persistSessionId)
+            await bindSession(parsed.side.persistSessionId);
           for (const reply of parsed.side?.reply ?? [])
             child.stdin.write(reply);
           for (const event of parsed.events) {
+            if (
+              inputSent &&
+              adapter.provider !== "codex" &&
+              (event.kind === "message" ||
+                event.kind === "progress" ||
+                event.kind === "done")
+            )
+              confirmExecution();
             if (
               event.kind === "message" ||
               event.kind === "error" ||
@@ -351,8 +490,11 @@ export function createCliCoordinatorRuntime(
                 },
                 projectKey,
               );
-            if (event.kind === "done")
+            if (event.kind === "done") {
+              // Very short turns may finish before the turn/start reply is consumed.
+              if (inputSent) confirmExecution();
               void finish({ kind: "report", terminal: true });
+            }
             if (event.kind === "error")
               void finish({
                 kind: "failed",
@@ -419,10 +561,7 @@ export function createCliCoordinatorRuntime(
                     reject(new Error("provider handshake deadline elapsed")),
                   Math.max(
                     1,
-                    Math.min(
-                      30_000,
-                      Date.parse(context.plan.deadline) - Date.now(),
-                    ),
+                    Math.min(30_000, batchDeadline(context.plan) - Date.now()),
                   ),
                 );
               }),
@@ -432,6 +571,14 @@ export function createCliCoordinatorRuntime(
           }
         }
         if (closed) return;
+        if (view.resume) {
+          const identity = adapter.sessionIdentity?.(ctx);
+          if (identity !== view.resume)
+            throw new Error(
+              "Provider did not confirm the original Codex thread",
+            );
+          await bindSession(identity);
+        }
         const attemptDir = path.join(
           taskRoot,
           path.dirname(context.assignment.briefPath),
@@ -465,6 +612,11 @@ export function createCliCoordinatorRuntime(
           context.launch.reportVersion === 2
             ? [
                 "## 当前任务",
+                ...(view.resume
+                  ? [
+                      "从此线程中断处续接已批准的同一工作包。保留已完成的工作；仅使用下列本次尝试身份和新报告路径。",
+                    ]
+                  : []),
                 context.assignment.taskInput,
                 `范围：${context.assignment.scope}`,
                 ...(context.assignment.lens
@@ -489,11 +641,26 @@ export function createCliCoordinatorRuntime(
               ].join("\n\n")
             : JSON.stringify(assignmentInput);
         signal?.throwIfAborted();
-        if (Date.parse(context.plan.deadline) <= Date.now())
+        if (batchDeadline(context.plan) <= Date.now())
           throw new Error("deadline elapsed before provider delivery");
-        if (adapter.deliverMessage)
+        if (remaining !== undefined && remaining <= 0)
+          throw new Error("member execution budget already spent");
+        if (remaining !== undefined) {
+          startLimit = setTimeout(
+            () =>
+              void finish({
+                kind: "failed",
+                terminal: true,
+                reason: "provider did not confirm execution start",
+              }),
+            30_000,
+          );
+        }
+        inputSent = true;
+        if (adapter.deliverMessage) {
           await adapter.deliverMessage(input, ctx, false);
-        else child.stdin.write(adapter.encodeUserMessage(input, ctx));
+          if (adapter.provider === "codex") confirmExecution();
+        } else child.stdin.write(adapter.encodeUserMessage(input, ctx));
       } catch (error) {
         await finish({
           kind: "failed",
@@ -510,6 +677,7 @@ export function createCliCoordinatorRuntime(
           kind: "reconciliation",
           reason: "attempt process handle is missing",
         };
+      if (context.plan.schemaVersion === 3) return process.result;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
@@ -518,7 +686,7 @@ export function createCliCoordinatorRuntime(
             timer = setTimeout(
               () =>
                 resolve({ kind: "timeout", reason: "batch deadline elapsed" }),
-              Math.max(1, Date.parse(context.plan.deadline) - Date.now()),
+              Math.max(1, batchDeadline(context.plan) - Date.now()),
             );
           }),
         ]);

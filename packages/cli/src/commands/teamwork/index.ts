@@ -15,7 +15,11 @@ import {
   COORDINATION_MODES,
   type CoordinationMode,
 } from "./coordination.js";
-import { constructTeamworkPlan, constructTeamworkRetry } from "./plan.js";
+import {
+  constructTeamworkPlan,
+  constructTeamworkRetry,
+  prepareTeamworkResume,
+} from "./plan.js";
 import { CLI_TEAMMATE_HOST } from "./runtime.js";
 import {
   teamworkBatch,
@@ -56,6 +60,8 @@ import { parseCsv } from "./store/schema.js";
 import {
   listSessionDescendants,
   parseInboxPolicy,
+  rebuildTeamworkLifecycle,
+  resolveTeamworkSession,
 } from "@pennixrv/trellis-core/teamwork";
 
 function parseNonNegativeInteger(value: string): number {
@@ -683,6 +689,45 @@ export function registerTeamworkCommand(program: Command): void {
     );
 
   teamwork
+    .command("resume <plan>")
+    .description(
+      "Resume one failed managed assignment in its original Codex thread and wait for the result",
+    )
+    .requiredOption("--task <path>", "original task directory")
+    .requiredOption("--assignment <id>", "original assignment identity")
+    .requiredOption("--attempt <id>", "original terminal attempt identity")
+    .requiredOption(
+      "--approval-ref <text>",
+      "explicit authorization for this exact resume",
+    )
+    .action(
+      async (
+        planPath: string,
+        options: {
+          task: string;
+          assignment: string;
+          attempt: string;
+          approvalRef: string;
+        },
+      ) => {
+        const taskRoot = path.resolve(options.task);
+        const prepared = await prepareTeamworkResume({
+          planPath,
+          cwd: process.cwd(),
+          taskRoot,
+          approvalRef: options.approvalRef,
+          assignmentId: options.assignment,
+          attemptId: options.attempt,
+        });
+        await teamworkBatch(prepared.planPath, {
+          task: taskRoot,
+          json: true,
+          resumePlanHash: prepared.planHash,
+        });
+      },
+    );
+
+  teamwork
     .command("retry <plan>")
     .description(
       "Publish a linked retry round for selected failed assignments; never rerun accepted work",
@@ -694,7 +739,7 @@ export function registerTeamworkCommand(program: Command): void {
       "--assignments <ids>",
       "comma-separated failed assignment ids",
     )
-    .requiredOption("--deadline <iso>", "new round deadline")
+    .option("--deadline <iso>", "new round deadline for legacy v2 plans only")
     .requiredOption(
       "--approval-ref <text>",
       "explicit authorization for this retry round",
@@ -707,7 +752,7 @@ export function registerTeamworkCommand(program: Command): void {
           output: string;
           batch: string;
           assignments: string;
-          deadline: string;
+          deadline?: string;
           approvalRef: string;
         },
       ) => {
@@ -917,6 +962,35 @@ export function registerTeamworkCommand(program: Command): void {
         process.exit(1);
       }
     });
+
+  teamwork
+    .command("activity-rebuild <session>")
+    .description(
+      "Rebuild one bounded page of the lifecycle read cache; leave the event log intact",
+    )
+    .requiredOption("--owner-session <id>", "original main session identity")
+    .option("--scope <scope>", "project | global")
+    .action(
+      async (
+        sessionId: string,
+        options: { ownerSession: string; scope?: "project" | "global" },
+      ) => {
+        const session = resolveTeamworkSession({
+          sessionId,
+          cwd: process.cwd(),
+          scope: options.scope,
+        });
+        console.log(
+          JSON.stringify(
+            await rebuildTeamworkLifecycle(
+              sessionId,
+              session.project,
+              options.ownerSession,
+            ),
+          ),
+        );
+      },
+    );
 
   teamwork
     .command("activity")

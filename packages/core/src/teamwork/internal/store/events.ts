@@ -5,6 +5,7 @@ import { readJsonlForward, readJsonlTail } from "./jsonl.js";
 import { withLock } from "./lock.js";
 import { recordSessionBinding } from "./session-relations.js";
 import { redactDiagnostic } from "./diagnostics.js";
+import { recordTeamworkLifecycle } from "./lifecycle.js";
 import { sessionDir, eventsPath, lockPath, seqSidecarPath } from "./paths.js";
 import { reconcileSeq, truncateIncompleteTail, writeSidecar } from "./seq.js";
 import type {
@@ -359,6 +360,7 @@ export type CoordinationAction =
   | "reconciliation_required"
   | "reconciliation_resolved"
   | "process_started"
+  | "execution_started"
   | "process_exited";
 
 export interface CoordinationTeamworkEvent extends BaseTeamworkEvent<"coordination"> {
@@ -518,6 +520,7 @@ export async function appendEvent(
     }
 
     const lastSeq = await reconcileSeq(jsonl, sidecar);
+    const prior = fs.lstatSync(jsonl, { throwIfNoEntry: false });
     const event = {
       ...(partial.kind === "error" || partial.kind === "progress"
         ? redactDiagnostic(partial)
@@ -530,6 +533,11 @@ export async function appendEvent(
       mode: 0o600,
     });
     await writeSidecar(sidecar, event.seq);
+    try {
+      recordTeamworkLifecycle(jsonl, prior);
+    } catch {
+      // Readers fall back to the canonical log if the optional cache lags.
+    }
     return event;
   });
 }

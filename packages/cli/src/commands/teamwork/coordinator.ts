@@ -19,6 +19,7 @@ import {
 
 import {
   attemptArtifactPath,
+  batchDeadline,
   type TeamworkPlan,
   TeammateReportReadError,
   readTeammateReport,
@@ -51,7 +52,12 @@ import {
 import { isCleanupEligibleState } from "./cleanup-policy.js";
 
 export type AttemptWaitResult =
-  | { kind: "report"; terminal: true; providerSessionId?: string }
+  | {
+      kind: "report";
+      terminal: true;
+      providerSessionId?: string;
+      observedAt?: number;
+    }
   | { kind: "timeout"; reason?: string; providerSessionId?: string }
   | {
       kind: "failed";
@@ -878,7 +884,7 @@ export async function runTeamworkCoordinator(
     }
     return recovered;
   }
-  if (Date.parse(plan.deadline) <= Date.now()) {
+  if (batchDeadline(plan) <= Date.now()) {
     await releaseGuard(false);
     throw new Error("deadline elapsed before batch dispatch");
   }
@@ -918,6 +924,12 @@ export async function runTeamworkCoordinator(
       nonBatchReserved: config.guard.nonBatchReserved,
       verifiedHostCap: input.host.verifiedHostCap,
       ...(config.sourceDigest ? { configDigest: config.sourceDigest } : {}),
+      ...(plan.resumeOf
+        ? {
+            resumedBatch: plan.resumeOf.batchId,
+            resumedAttempt: plan.resumeOf.attemptId,
+          }
+        : {}),
     },
   });
   await appendTransition({
@@ -1067,6 +1079,7 @@ export async function runTeamworkCoordinator(
     retryCount: number,
   ): Promise<void> {
     const boundedId = (kind: string): string => {
+      if (plan.resumeOf) return `${kind}.${plan.batchId}`;
       const candidate = `${assignment.assignmentId}.${kind}.${retryCount}`;
       return candidate.length <= 64
         ? candidate
@@ -1449,7 +1462,7 @@ export async function runTeamworkCoordinator(
         }
         await resumeFromWait(current);
         if (result.kind === "report") {
-          await complete(current);
+          await complete(current, result.observedAt);
         } else await fail(current, result.reason ?? "cancelled by coordinator");
       } catch (error) {
         cancellationFailure ??=
@@ -1538,7 +1551,7 @@ export async function runTeamworkCoordinator(
       Number.isFinite(delay) &&
       delay >= 0 &&
       !admissionClosed &&
-      retryTime < Date.parse(plan.deadline) &&
+      retryTime < batchDeadline(plan) &&
       retryCount < Math.min(1, assignment.maxRetries) &&
       reportState === "missing"
     ) {
@@ -1591,6 +1604,7 @@ export async function runTeamworkCoordinator(
       states: assignmentStates,
       assignmentId: assignment.assignmentId,
       attemptId: context.attemptId,
+      teammateId: context.teammateId,
       retryCount,
       payload: {
         reason,
@@ -1631,7 +1645,10 @@ export async function runTeamworkCoordinator(
     final.set(assignment.assignmentId, "AWAITING_REVIEW");
   }
 
-  async function complete(activeWork: ActiveAssignment): Promise<void> {
+  async function complete(
+    activeWork: ActiveAssignment,
+    observedAt?: number,
+  ): Promise<void> {
     const { assignment, context, retryCount } = activeWork;
     await recordCoordinationEvent({
       sessionId: plan.sessionId,
@@ -1647,6 +1664,7 @@ export async function runTeamworkCoordinator(
         ? { providerSessionId: activeWork.providerSessionId }
         : {}),
       terminal: true,
+      ...(observedAt === undefined ? {} : { payload: { observedAt } }),
       idempotencyKey: `${plan.batchId}:terminal:${context.attemptId}`,
     });
     let report: ReturnType<typeof readTeammateReport>;
@@ -1729,6 +1747,7 @@ export async function runTeamworkCoordinator(
         ? { providerSessionId: activeWork.providerSessionId }
         : {}),
       terminal: true,
+      payload: { reportSha256: report.artifact.sha256 },
     });
     await appendTransition({
       sessionId: plan.sessionId,
@@ -1833,7 +1852,7 @@ export async function runTeamworkCoordinator(
     if (admissionClosed || input.signal?.aborted) return;
     while (active.size < capacity && pending.length > 0) {
       if (input.signal?.aborted) return;
-      if (Date.parse(plan.deadline) <= Date.now()) {
+      if (batchDeadline(plan) <= Date.now()) {
         await failPending("batch deadline elapsed before dispatch");
         return;
       }
@@ -1923,14 +1942,15 @@ export async function runTeamworkCoordinator(
           : Infinity;
       const remaining = Math.max(
         0,
-        Math.min(Date.parse(plan.deadline), retry) - Date.now(),
+        Math.min(batchDeadline(plan), retry) - Date.now(),
       );
       next = await Promise.race([
         ...waits.values(),
         new Promise<{ wake: true }>((resolve) => {
           wakeOnAbort = (): void => resolve({ wake: true });
           input.signal?.addEventListener("abort", wakeOnAbort, { once: true });
-          timer = setTimeout(wakeOnAbort, Math.min(remaining, 2_147_483_647));
+          if (Number.isFinite(remaining))
+            timer = setTimeout(wakeOnAbort, Math.min(remaining, 2_147_483_647));
         }),
       ]);
     } catch (error) {
@@ -1942,7 +1962,7 @@ export async function runTeamworkCoordinator(
     if (input.signal?.aborted)
       return cancelAndDrain("batch coordinator interrupted");
     if ("wake" in next) {
-      if (Date.now() >= Date.parse(plan.deadline))
+      if (Date.now() >= batchDeadline(plan))
         return cancelAndDrain("batch deadline elapsed");
       try {
         await fill();
@@ -1957,7 +1977,7 @@ export async function runTeamworkCoordinator(
     if (!current) continue;
     waits.delete(next.slot);
     if ("launched" in next) {
-      if (Date.now() >= Date.parse(plan.deadline))
+      if (Date.now() >= batchDeadline(plan))
         return cancelAndDrain("batch deadline elapsed");
       try {
         await confirmLaunch(current, next.launched);
@@ -2014,7 +2034,7 @@ export async function runTeamworkCoordinator(
     let releaseSlot = true;
     if (next.result.kind === "timeout") {
       current.continuations += 1;
-      if (Date.now() >= Date.parse(plan.deadline))
+      if (Date.now() >= batchDeadline(plan))
         return cancelAndDrain("batch deadline elapsed");
       const transitionKey = `continuation:${current.continuations}`;
       await appendTransition({
@@ -2126,7 +2146,7 @@ export async function runTeamworkCoordinator(
       releaseSlot = false;
     } else if (next.result.kind === "report") {
       try {
-        await complete(current);
+        await complete(current, next.result.observedAt);
       } catch (error) {
         return reconcile(
           error instanceof Error ? error.message : String(error),
@@ -2209,6 +2229,7 @@ export async function assertTeamworkReceiptDurable(
 export async function reconcileTeamworkBatch(input: {
   plan: TeamworkPlan;
   cwd: string;
+  taskRoot?: string;
   execute?: boolean;
   reason?: string;
   confirmUnknownProcessExit?: boolean;
@@ -2301,6 +2322,7 @@ export async function reconcileTeamworkBatch(input: {
   );
   const blockers = [...projection.invalidHistory];
   const unverifiedAttempts = new Set<string>();
+  const independentlyExited = new Map<string, Record<string, unknown>>();
   const unsubmittedWithoutTeammate = new Set<string>();
   for (const attempt of attempts) {
     const facts = events.filter(
@@ -2399,6 +2421,12 @@ export async function reconcileTeamworkBatch(input: {
       // A still-running systemd-run child may not have registered the scope yet.
       const launcherGone = launcherKnown && processBirthGone(pid, birth);
       exited = state === "exited" && launcherGone;
+      if (exited)
+        independentlyExited.set(attempt.attemptId, {
+          pid,
+          processScope: scope,
+          processScopeBoot: boot,
+        });
       identityUnknown = state === "unknown" && !launcherAlive;
     } else if (launcherAlive) {
       identityUnknown = false;
@@ -2447,7 +2475,27 @@ export async function reconcileTeamworkBatch(input: {
     return reconcileTeamworkBatch({ ...input, coordinatorExited: false });
   }
   const by = "main";
+  const taskRoot = input.taskRoot ?? plan.taskLocation;
+  const recoveredReports = new Set<string>();
   for (const attempt of attempts) {
+    const observedExit = independentlyExited.get(attempt.attemptId);
+    if (observedExit) {
+      await recordCoordinationEvent({
+        sessionId: plan.sessionId,
+        projectKey,
+        cwd,
+        by,
+        batchId: plan.batchId,
+        entity: "attempt",
+        action: "process_exited",
+        attemptId: attempt.attemptId,
+        assignmentId: attempt.assignmentId,
+        teammateId: attempt.teammateId,
+        planHash: plan.planHash,
+        payload: observedExit,
+        idempotencyKey: `${plan.batchId}:exit:${attempt.attemptId}`,
+      });
+    }
     let teammate = projection.teammates.find(
       (entry) =>
         entry.batchId === plan.batchId &&
@@ -2491,6 +2539,99 @@ export async function reconcileTeamworkBatch(input: {
           `Could not restore the unsubmitted teammate for ${attempt.attemptId}`,
         );
     }
+    const work = projection.assignments.find(
+      (item) => item.attemptId === attempt.attemptId,
+    );
+    const planned = plan.assignments.find(
+      (item) => item.assignmentId === work?.assignmentId,
+    );
+    const delivery = events.find(
+      (event) =>
+        event.kind === "coordination" &&
+        event.batchId === plan.batchId &&
+        event.attemptId === attempt.attemptId &&
+        event.teammateId === attempt.teammateId &&
+        event.action === "process_exited" &&
+        event.planHash === plan.planHash &&
+        typeof event.payload?.reportSha256 === "string" &&
+        typeof event.payload?.observedAt === "number" &&
+        event.payload.observedAt <= batchDeadline(plan),
+    );
+    if (
+      taskRoot &&
+      delivery?.kind === "coordination" &&
+      planned &&
+      work &&
+      teammate &&
+      ["EXECUTING", "REPORT_PENDING", "VALIDATING"].includes(work.state) &&
+      ["RUNNING", "REPORT_SUBMITTED"].includes(attempt.state) &&
+      ["RUNNING", "REPORT_SUBMITTED"].includes(teammate.state)
+    ) {
+      let report: ReturnType<typeof readTeammateReport> | undefined;
+      try {
+        assertTeamworkPlanCurrent(plan, taskRoot);
+        report = readTeammateReport({
+          taskRoot,
+          briefPath: planned.briefPath,
+          attemptId: attempt.attemptId,
+          identity: {
+            taskId: plan.taskId,
+            batchId: plan.batchId,
+            assignmentId: planned.assignmentId,
+            teammateId: teammate.teammateId,
+            planHash: plan.planHash,
+            phaseId: plan.phaseId,
+            taskRouteRevision: plan.taskRouteRevision,
+            inputRevision: plan.inputRevision,
+          },
+          sourceDigest: planned.sourceDigest,
+          reportSha256: delivery.payload?.reportSha256 as string,
+        });
+      } catch {
+        // Stale or invalid data cannot establish recoverable report delivery.
+      }
+      if (
+        report &&
+        (planned.execution.launch.reportVersion !== 2 ||
+          report.schemaVersion === 2)
+      ) {
+        const identity = {
+          sessionId: plan.sessionId,
+          projectKey,
+          cwd,
+          by,
+          batchId: plan.batchId,
+          assignmentId: planned.assignmentId,
+          attemptId: attempt.attemptId,
+          teammateId: teammate.teammateId,
+          terminal: true,
+        };
+        await recordCoordinationEvent({
+          ...identity,
+          entity: "attempt",
+          action: "terminal_observed",
+          payload: { observedAt: delivery.payload?.observedAt },
+          idempotencyKey: `${plan.batchId}:terminal:${attempt.attemptId}`,
+        });
+        for (const [entity, id, state] of [
+          ["teammate", teammate.teammateId, teammate.state],
+          ["attempt", attempt.attemptId, attempt.state],
+        ] as const) {
+          if (state === "REPORT_SUBMITTED") continue;
+          await appendTransition({
+            ...identity,
+            entity,
+            id,
+            state: "REPORT_SUBMITTED",
+            states: new Map([[id, state]]),
+            retryCount: attempt.retryCount,
+            payload: { reportSha256: report.artifact.sha256 },
+          });
+        }
+        recoveredReports.add(attempt.attemptId);
+        continue;
+      }
+    }
     await recordCoordinationEvent({
       sessionId: plan.sessionId,
       projectKey,
@@ -2522,6 +2663,7 @@ export async function reconcileTeamworkBatch(input: {
         terminal: true,
         states: new Map([[attempt.attemptId, attempt.state]]),
         transitionKey: "reconcile",
+        ...(observedExit ? { payload: { reconciledProcessExit: true } } : {}),
       });
     if (teammate && !["FAILED", "REPORT_SUBMITTED"].includes(teammate.state))
       await appendTransition({
@@ -2557,10 +2699,11 @@ export async function reconcileTeamworkBatch(input: {
         entry.teammateId === attempt?.teammateId,
     );
     const submitted =
-      attempt?.state === "REPORT_SUBMITTED" &&
-      attempt.terminal === true &&
-      teammate?.state === "REPORT_SUBMITTED" &&
-      teammate.terminal === true;
+      (attempt !== undefined && recoveredReports.has(attempt.attemptId)) ||
+      (attempt?.state === "REPORT_SUBMITTED" &&
+        attempt.terminal === true &&
+        teammate?.state === "REPORT_SUBMITTED" &&
+        teammate.terminal === true);
     const steps: CoordinationState[] = !assignment
       ? ["QUEUED", "FINAL_FAILED"]
       : ["ACCEPTED", "AWAITING_REVIEW", "FINAL_FAILED"].includes(
@@ -2888,9 +3031,50 @@ export async function reviewTeamworkReport(input: {
         !fs.lstatSync(dispositionPath, { throwIfNoEntry: false })
       ) {
         assertTeamworkPlanCurrent(plan, taskRoot);
-        if (Date.parse(plan.deadline) <= Date.now())
+        const events = await readTeamworkEvents({
+          sessionId: plan.sessionId,
+          projectKey,
+        });
+        const attemptEvents = events.filter(
+          (event) =>
+            event.kind === "coordination" &&
+            event.entity === "attempt" &&
+            event.batchId === plan.batchId &&
+            event.assignmentId === assignment.assignmentId &&
+            event.attemptId === work.attemptId &&
+            event.teammateId === work.teammateId,
+        );
+        const observed = attemptEvents.find(
+          (event) =>
+            event.kind === "coordination" &&
+            event.action === "terminal_observed" &&
+            event.terminal === true,
+        );
+        const submitted = attemptEvents.find(
+          (event) =>
+            event.kind === "coordination" &&
+            event.action === "state_transition" &&
+            event.state === "REPORT_SUBMITTED" &&
+            event.terminal === true,
+        );
+        if (
+          !observed ||
+          submitted?.kind !== "coordination" ||
+          observed.seq >= submitted.seq ||
+          (submitted.payload?.reportSha256 !== undefined &&
+            submitted.payload.reportSha256 !== reportSha256)
+        )
           throw new Error(
-            "An expired report can only be closed with final_failed, not accepted",
+            "Review lacks matching durable report delivery evidence",
+          );
+        const time =
+          observed.kind === "coordination" &&
+          typeof observed.payload?.observedAt === "number"
+            ? observed.payload.observedAt
+            : Date.parse(observed.ts);
+        if (!(time <= batchDeadline(plan)))
+          throw new Error(
+            "The report has no confirmed delivery within the execution deadline",
           );
       }
       if (

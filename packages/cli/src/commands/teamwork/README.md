@@ -50,11 +50,17 @@ with the recorded reconciliation reason. Inbox cursors use atomic replacement;
 if a restart finds a durable turn start beyond its saved cursor, delivery is
 unknown and stops for reconciliation instead of replaying the input.
 
-The frozen plan's `deadline` bounds batch dispatch and execution. A provider
-request has its own transport timeout (for example, a 30-second handshake
-request), capped by the batch deadline. `reconcile --wait 1` is a monotonic
-one-second observation budget: it neither extends the plan deadline nor proves
-that the provider has stopped when observation ends.
+New schema-3 plans freeze a budget per member, defaulting to 40 minutes. A
+member starts spending it on confirmed execution, not while waiting for a
+slot, launching, or completing a provider handshake. A member timeout stops
+only that member. Old immutable schema-2 plans keep their original deadline.
+Transport timeouts and `reconcile --wait` are independent of execution time.
+
+Use `teamwork resume PLAN --task TASK --assignment ID --attempt OLD --approval-ref REF`
+after a verified interrupted/expired Codex attempt, if no usable report exists.
+The call binds the same Codex thread and waits for a new linked receipt, leaving
+the old receipt intact. Timely durable reports may be reviewed after the
+execution cutoff; existing dispositions are not rewritten.
 
 An interrupt request is intent. Codex and ACP only record a confirmed
 interruption after a terminal response identifying an interrupted/cancelled
@@ -63,6 +69,11 @@ An unconfirmed stdin control request is `queued`; it does not fabricate a
 `turn_finished` abort or make the worker registry idle.
 
 ## JSONL and read limits
+
+Activity v2 reads a lifecycle-only sidecar when available, leaving progress
+and message bodies in the canonical log. Use `teamwork activity-rebuild SESSION
+--owner-session OWNER` to backfill a bounded page for an older large log.
+Partial coverage does not establish inactivity.
 
 Complete JSON at EOF is readable even without its final newline. The next
 append preserves that event and adds the delimiter before allocating the next
