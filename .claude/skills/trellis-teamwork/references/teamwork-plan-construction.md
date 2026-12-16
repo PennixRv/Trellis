@@ -13,12 +13,12 @@ plan_summary
 coordination_mode
 ```
 
-The plan also freezes the Teamwork Session, batch, deadline, protected targets,
+The plan also freezes the Teamwork Session, batch, protected targets,
 and ordered `assignments`. Each assignment has an `assignment_id`, selected
 profile/configuration, selection reason, task input, scope, optional lens,
 source digest, acceptance criteria, and an explicit retry budget. The native
 constructor resolves the effective provider/model/effort/options and common
-plus professional instructions, then publishes schema-2 plan and briefs.
+plus professional instructions, then publishes schema-3 plans and briefs.
 Claims also use schema 2; new launches freeze `reportVersion: 2`. Historical
 frozen launches without it continue to read schema-1 reports. Do not hand-author frozen
 execution objects, role or capability digests, claims, or plan hashes.
@@ -53,9 +53,10 @@ trellis teamwork batch <task-dir>/plan.json --task <task-dir> --preflight
 trellis teamwork batch <task-dir>/plan.json --task <task-dir> --json
 ```
 
-The draft is a JSON object with `schema_version: 2`, the binding fields above,
-safe `batch_id` and `session_id`, `deadline`, optional `requested_capacity`
-and `protected_targets`, and explicit `assignments`. A minimal member is:
+The draft is a JSON object with `schema_version: 3`, the binding fields above,
+safe `batch_id` and `session_id`, optional `requested_capacity`,
+`default_execution_budget_seconds` (default `2400`) and `protected_targets`,
+and explicit `assignments`. Do not specify a batch `deadline`. A minimal member is:
 
 ```json
 {
@@ -72,7 +73,7 @@ and `protected_targets`, and explicit `assignments`. A minimal member is:
 }
 ```
 
-Optional member overrides are `provider`, `model`, `reasoning_effort`, and
+Optional member overrides include `execution_budget_seconds`, `provider`, `model`, `reasoning_effort`, and
 adapter-supported `options`; context comes from `context_files` and
 `context_manifests`. Committee members additionally need distinct `lens`
 values and otherwise share the same task/evidence/acceptance contract. The
@@ -89,12 +90,11 @@ negotiates provider model and effort and fails explicitly if unsupported.
 Invoke one foreground `trellis teamwork batch` command and wait for its
 receipt. The CLI owns FIFO admission, capacity, provider waits, retries,
 cancellation, report acceptance, and settlement. The main agent does not
-schedule per-assignment waits or retries. A timeout continuation waits on the
-same provider process under the frozen batch deadline; it does not send another
-provider prompt or consume a full-attempt retry. At the batch deadline, the CLI
-closes admission, marks undispatched FIFO work `FINAL_FAILED`, then cancels and
-drains active attempts. Confirmed outcomes settle as `SETTLED_WITH_FAILURE`;
-unconfirmed process exit requires reconciliation.
+schedule per-assignment waits or retries. A member's budget starts only when
+the provider confirms the assigned input has begun. Queue time, launch and
+handshake do not consume the budget. A member's expiry stops and drains that
+member; the other members and the queue continue within the shared capacity.
+Legacy frozen schema-2 plans still use their original batch deadline.
 
 If the host handle becomes unavailable, observe only that original frozen plan
 with `trellis teamwork reconcile <plan> --task <task-dir> --wait 30`. This is
@@ -103,21 +103,31 @@ Only a verified durable receipt exposes a settled result; reports still need
 main-agent review. Coordinator loss follows explicit reconciliation and never
 proves provider termination by itself.
 
-If the managed attempt has verifiably exited, `continue` cannot restart it.
-With explicit approval, an exact provider thread recovered from the native
-`session_bound` event can be opened in a new interactive worker using
-`teamwork spawn --resume <thread-id>`. Keep the original batch and its receipt
-unchanged. Send to the exact worker with `--as` and wait for that worker and
-input sequence; an interactive report is separate evidence, not a report from
-the expired managed attempt. A new managed retry round requires its own
-approval and is not same-thread continuation.
+If a managed Codex attempt exited abnormally or expired and has no usable
+report, resume it only with explicit approval:
+
+```bash
+trellis teamwork resume <original-plan> --task <task-dir> \
+  --assignment <assignment-id> --attempt <old-attempt-id> --approval-ref <reference>
+```
+
+The command uses the exact original thread, assignment, model and role. It
+waits in the foreground for the new attempt and returns its own linked receipt
+without changing the original receipt. Reentering the same request cannot
+launch another attempt. If the command handle is lost, consult the managed
+resume plan and reconcile its reservation before doing anything else.
+`spawn --resume` remains an interactive operation; its reports do not become
+managed results. A linked `retry` starts a new round, not the old thread.
+Only a legacy schema-2 retry takes `--deadline`.
 
 A valid `blocked` report with evidence enters `AWAITING_REVIEW` after its
 attempt ends. The CLI continues the remaining FIFO work and preserves the
 report for the main agent's disposition. An absent report alone does not
 trigger a retry. The original coordinator may retry once after a verified
 transient provider failure, provided no report was written and the frozen
-retry allowance and deadline permit it. Content refusal, invalid reports and
+retry allowance and remaining member budget (or legacy deadline) permit it.
+Review may take place after execution ends; the CLI checks the report's
+delivery fact rather than using the review time. Content refusal, invalid reports and
 unverified exit do not trigger an automatic retry. First attempts take
 priority over retry admission to the shared budget.
 
