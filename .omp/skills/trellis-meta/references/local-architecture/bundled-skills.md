@@ -31,6 +31,7 @@ The set is discovered at runtime by listing directories under `templates/common/
 | `trellis-session-insight` | Wraps the `trellis mem` CLI so an AI knows when and how to reach into past Claude Code / Codex / Pi Agent conversation logs. |
 | `trellis-spec-bootstrap` | Platform-neutral workflow for creating or refreshing `.trellis/spec/` from current source, tests, and approved available analysis tools. |
 | `trellis-teamwork`        | Capability skill teaching an AI when to reach for `trellis teamwork` for multi-agent collaboration, forum/thread persistent boards, and dispatcher-wait patterns. |
+| `trellis-worktree-delegation` | Uses Paseo for authorized implementation, with native task binding, checkout verification, and closeout. |
 
 This inventory reflects the directories currently in the source tree. The CLI discovers them at runtime, so adding a directory under `bundled-skills/` makes it available to the shared loader (see "Adding a New Bundled Skill" below).
 

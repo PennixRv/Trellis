@@ -15,7 +15,7 @@ The user is asking "how did we (or I) solve this before". Past dialogue holds th
 - "之前是怎么搞定 X 的?"
 - "我记得以前修过类似的"
 
-Reach: `trellis mem search "<symptom keyword>" --global --limit 10`, then `context` into the hit that looks closest.
+Reach: `trellis mem search "<symptom keyword>" --limit 10` from the authorized project, then `context` into the most relevant hit. Expand with `--global` only when the user has authorized cross-project history.
 
 ## Decision retrieval
 
@@ -54,7 +54,7 @@ The current bug feels like one already seen. Past sessions probably hold the res
 - "这个 bug 是不是上次那个?"
 - "怎么又是这个 error?"
 
-Reach: `trellis mem search "<error message fragment>" --global`. Anchor on a short, distinctive token from the actual error string.
+Reach: `trellis mem search "<error message fragment>"` from the authorized project. Anchor on a short, distinctive token from the actual error string.
 
 ## Self-pattern spotting
 
@@ -67,7 +67,7 @@ The user is asking whether they keep repeating the same kind of mistake or decis
 - "我老犯这个错?"
 - "这类问题之前出现过几次?"
 
-Reach: `trellis mem search "<topic>" --global --limit 50` and scan the dates / projects in the listing. Optionally `extract` two or three for comparison.
+Reach: `trellis mem search "<topic>" --limit 50` and scan the dates in the current project. Add `--global` only for an explicitly authorized cross-project comparison. Optionally `extract` two or three known sessions for comparison.
 
 ## Finish-work retrospective (on demand)
 

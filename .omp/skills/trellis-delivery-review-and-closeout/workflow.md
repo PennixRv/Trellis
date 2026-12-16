@@ -12,6 +12,8 @@
 
 若用户明确撤回，走原生取消路线并记录原因。路线仍以目标探索与需求核对阶段为首，当前阶段转至交付审查与现场收尾阶段；保留已有接受，不补造尚未发生的需求接受。不能把路线缩为只有交付阶段，准确参数以原生 `task.py phase` 帮助为准。关联子任务逐项确定继续、独立或取消；继续保留关系，独立记录依据后解除，取消用子任务自己的流程。只核对实际涉及的外部执行资源；可能继续写入、泄露、造成数据风险或状态未知时保留现场，阻止 `complete` 或 `cancel`。
 
+资源与子任务处置可核实时，先绑定本阶段收尾产物，再用 `phase accept` 提交 `cancelled` 结果、同名 `--closeout-disposition` 及任务相对的 `--evidence-ref`。取消结果已接受后才执行 `task.py cancel <task> --reason <原因> --evidence-ref <证据>`；接受阶段结果不会自动归档任务。
+
 ```mermaid
 flowchart TD
   candidate["绑定当前 revision 的分析产物或实施交付候选"] --> review["按当前合同核验工作包、适用的集成与验证、差异及相关子任务和资源"]
@@ -53,7 +55,8 @@ flowchart TD
   cancelReview --> safe{"是否仍有资源可能写入、泄露或造成数据风险？"}
   safe -->|"是或状态未知"| preserve["保留现场并阻止取消"]
   preserve --> cancelReview
-  safe -->|"否"| cancel["Trellis CLI cancel --reason"]
+  safe -->|"否"| cancelled_accept["绑定并接受 cancelled 结果及证据"]
+  cancelled_accept --> cancel["task.py cancel --reason --evidence-ref"]
 ```
 
 ### 与会话交接的边界

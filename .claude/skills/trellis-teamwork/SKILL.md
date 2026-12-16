@@ -5,10 +5,9 @@ description: Use Trellis Teamwork for live multi-agent collaboration, Teamwork S
 
 # trellis-teamwork
 
-Mechanism: **Trellis Teamwork** (Trellis 团队协作). One executor is a
-**Trellis teammate**; plural **Trellis teammates** (Trellis 团队成员).
-**Paseo-based-parallelism** (Paseo 并行协作) and its **Paseo delegated-agent**
-(Paseo 委派 Agent) are a separate implementation mechanism and executor role.
+Mechanism: "Trellis Teamwork". One executor is a "Trellis teammate"; plural
+"Trellis teammates". "Paseo Collaboration" and its "Paseo Collaborator"
+are a separate implementation mechanism and role.
 Sessions, worktrees, nodes and attempts retain their own object names.
 
 `trellis teamwork` is the local multi-agent collaboration runtime. A

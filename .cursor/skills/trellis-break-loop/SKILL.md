@@ -109,8 +109,6 @@ Three levels of insight:
 2. **Strategic**: How to prevent THIS CLASS of bugs
 3. **Philosophical**: How to expand thinking patterns
 
-30 minutes of analysis saves 30 hours of future debugging.
-
 ## Thinking Framework: Bayesian Reasoning
 
 When multiple root causes are plausible and evidence is incomplete, update your beliefs proportionally to new evidence rather than clinging to initial assumptions.

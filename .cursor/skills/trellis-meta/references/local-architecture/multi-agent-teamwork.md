@@ -1,8 +1,8 @@
 # Teamwork Runtime
 
-The mechanism is Trellis Teamwork (Trellis 团队协作); an executor is a Trellis
-teammate, plural Trellis teammates (Trellis 团队成员). Paseo-based-parallelism
-(Paseo 并行协作) and its Paseo delegated-agent (Paseo 委派 Agent) are separate.
+The mechanism is "Trellis Teamwork"; an executor is a "Trellis teammate",
+plural "Trellis teammates". "Paseo Collaboration" and its "Paseo Collaborator"
+have separate responsibilities.
 Sessions, worktrees, nodes, attempts and work packages keep their own meanings.
 Native commands, paths and protocol fields retain their exact identifiers.
 

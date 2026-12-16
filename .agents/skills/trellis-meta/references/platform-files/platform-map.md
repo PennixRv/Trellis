@@ -19,7 +19,7 @@ This page lists common Trellis file locations in a user project by platform. Whe
 | CodeBuddy | `--codebuddy` | `.codebuddy/` | `.codebuddy/skills/` | `.codebuddy/hooks/` + `.codebuddy/settings.json` |
 | GitHub Copilot | `--copilot` | `.github/` | `.github/skills/` | `.github/copilot/hooks/` + prompts |
 | Factory Droid | `--droid` | `.factory/` | `.factory/skills/` | `.factory/hooks/` + settings |
-| Pi Agent | `--pi` | `.pi/` | `.agents/skills/` | `.pi/extensions/trellis/` (native `trellis_subagent` tool) + `.pi/settings.json` |
+| Pi Agent | `--pi` | `.pi/` | `.agents/skills/` | `.pi/extensions/trellis/index.ts` + `.pi/settings.json`; prompts in `.pi/prompts/` |
 | Trae IDE | `--trae` | `.trae/` | `.trae/skills/` | `.trae/hooks/` + `.trae/hooks.json` |
 | Reasonix | `--reasonix` | `.reasonix/` | `.reasonix/skills/` | None |
 | ZCode | `--zcode` | `.zcode/` | `.zcode/skills/` | 主会话原生接入；以当前 configurator 输出为准 |
@@ -30,5 +30,4 @@ This page lists common Trellis file locations in a user project by platform. Whe
 
 ## Capability Groups
 
-
-只读工作通过「Trellis 团队协作」（`trellis teamwork`）派发；获准的实施工作通过「Paseo 协作」（`trellis-worktree-delegation`）派发。平台资产仅提供主会话入口，角色与节点见 `agents.md`。
+只读工作通过「Trellis 小队」（`trellis teamwork`）派发；获准的实施工作通过「Paseo 协作」（`trellis-worktree-delegation`）派发。平台资产仅提供主会话入口，角色与节点见 `agents.md`。

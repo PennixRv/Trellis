@@ -103,6 +103,15 @@ Only a verified durable receipt exposes a settled result; reports still need
 main-agent review. Coordinator loss follows explicit reconciliation and never
 proves provider termination by itself.
 
+If the managed attempt has verifiably exited, `continue` cannot restart it.
+With explicit approval, an exact provider thread recovered from the native
+`session_bound` event can be opened in a new interactive worker using
+`teamwork spawn --resume <thread-id>`. Keep the original batch and its receipt
+unchanged. Send to the exact worker with `--as` and wait for that worker and
+input sequence; an interactive report is separate evidence, not a report from
+the expired managed attempt. A new managed retry round requires its own
+approval and is not same-thread continuation.
+
 A valid `blocked` report with evidence enters `AWAITING_REVIEW` after its
 attempt ends. The CLI continues the remaining FIFO work and preserves the
 report for the main agent's disposition. An absent report alone does not

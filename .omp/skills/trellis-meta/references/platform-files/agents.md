@@ -5,7 +5,7 @@
 | 机制与实例 | 适用工作 | 项目资产与入口 |
 | --- | --- | --- |
 | trellis teamwork / trellis teammates | 明确工作包的只读研究、审查与验证 | `.trellis/agents/teammate.md`、`teammate-profiles.json`、`profiles/`；使用 `trellis-teamwork` |
-| paseo-based-parallelism / paseo delegated-agent | 已授权实施阶段的完整实施结果包 | `.trellis/agents/delegated-worktree-primary-agent.md`、`worktree-delegation-node.md`；使用 `trellis-worktree-delegation` |
+| 「Paseo 协作」／「Paseo 协作者」 | 获得实施授权的完整工作包 | `.trellis/agents/delegated-worktree-primary-agent.md`、`worktree-delegation-node.md`；使用 `trellis-worktree-delegation` |
 
 修改前读取当前任务合同、目标角色文件和对应 Skill 的原生说明。角色卡描述职责、输入、写入边界和报告格式；任务状态、接受与授权仍由 Task CLI 管理。节点收到明确工作包后执行，遇到缺失输入或权限冲突向主会话报告，由主会话处理用户决策。
 

@@ -126,6 +126,18 @@ with `--confirm <preview-digest>` deletes those files; a changed preview or an
 unresolved reservation is rejected. Read and accept needed evidence before
 cleanup. Session removal alone does not delete task-owned attempt evidence.
 
+`teamwork rm <name> --scope project` previews retirement of one session;
+`teamwork prune --scope project <criteria>` previews a set. Use global scope
+only for an explicitly authorized global session or cleanup. Review exact
+eligibility and retained evidence before confirming a preview; a live or
+unresolved session is not eligible, and cleanup does not grant authority to
+stop its process.
+
+For a capsule or status discrepancy, run `teamwork activity --owner-session
+<main-session-id> --view-version 2` for the exact main session. A `partial`
+view, even with no rows, cannot establish that work is finished. Use the
+original plan's native receipt and report review to establish terminal state.
+
 For a managed batch whose original host handle is unavailable, use
 `teamwork reconcile <original-plan> --task <task-dir> --wait 30`. The observation
 budget is an integer from 1 to 60 seconds, not an extension of the batch deadline.
