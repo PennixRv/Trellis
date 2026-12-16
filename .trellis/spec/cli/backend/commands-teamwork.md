@@ -12,8 +12,8 @@ This spec records the current runtime contracts for `packages/cli/src/commands/t
 
 ## Collaboration terminology and role boundaries
 
-The mechanism is **Trellis Teamwork** (Trellis 团队协作); its executor is a
-**Trellis teammate**, plural **Trellis teammates** (Trellis 团队成员).
+The mechanism is **Trellis Teamwork** (Trellis 小队); its executor is a
+**Trellis teammate**, plural **Trellis teammates** (Trellis 队员).
 **Paseo-based-parallelism** (Paseo 并行协作) is the separate worktree implementation
 mechanism; its executor is a **Paseo delegated-agent** (Paseo 委派 Agent).
 Keep mechanisms, executor instances, sessions, worktrees and attempts distinct.

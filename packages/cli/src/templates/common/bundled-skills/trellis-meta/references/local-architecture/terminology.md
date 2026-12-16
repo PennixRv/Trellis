@@ -9,7 +9,7 @@ Use the same name for the same concept in the workflow, prompts, user-facing mes
 | Design phase | 「解决方案设计与收敛阶段」 | "Solution Design and Convergence Phase" | `solution_design_and_convergence` |
 | Implementation phase | 「任务实施与测试验证阶段」 | "Task Implementation and Test Verification Phase" | `task_implementation` |
 | Delivery phase | 「交付审查与现场收尾阶段」 | "Delivery Review and On-Site Closeout Phase" | `delivery_review_and_closeout`; refer to the phase by name, not its position on a particular route. |
-| Read-only collaboration | 「Trellis 团队协作」／「Trellis 团队成员」 | "Trellis Teamwork" / "Trellis teammate" or "Trellis teammates" | `trellis teamwork`; the batch coordinator (批次协调器) supervises execution. |
+| Read-only collaboration | 「Trellis 小队」／「Trellis 队员」 | "Trellis Teamwork" / "Trellis teammate" or "Trellis teammates" | `trellis teamwork`; the batch coordinator (批次协调器) supervises execution. |
 | Independent implementation | 「Paseo 协作」／「Paseo 协作者」 | "Paseo Collaboration" / "Paseo Collaborator" or "Paseo Collaborators" | `trellis-worktree-delegation`, `task.py delegate-*`; distinct from Paseo subagents and orchestration. |
 | User-facing responsibility | 主 Agent | main agent | Handles user decisions, phase transitions and acceptance. |
 | Unit of work | 工作包／任务分配／尝试 | work package / assignment / attempt | The work package sets the scope; an assignment names the member's work; an attempt is one execution. |

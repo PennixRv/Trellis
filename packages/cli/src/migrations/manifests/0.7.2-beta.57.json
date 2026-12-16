@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.57",
+  "description": "Rename Trellis Teamwork and its teammate role in Chinese",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Use 「Trellis 小队」 and 「Trellis 队员」 in Chinese user-facing copy, bundled workflow assets and CLI role prompts. English names and all command and protocol identifiers are unchanged.",
+  "migrations": [],
+  "notes": "Update project assets through the native bundled Trellis update route."
+}

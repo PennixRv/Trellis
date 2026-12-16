@@ -5,7 +5,7 @@ description: 在 Trellis 已授权实施阶段，把完整结果包交由同机 
 
 # 「Paseo 协作」("Paseo Collaboration")
 
-执行者称为「Paseo 协作者」("Paseo Collaborator"，复数 "Paseo Collaborators")，与「Trellis 团队协作」中的只读「Trellis 团队成员」职责不同。Skill ID 和 `task.py delegate-*` 命令保持不变。
+执行者称为「Paseo 协作者」("Paseo Collaborator"，复数 "Paseo Collaborators")，与「Trellis 小队」中的只读「Trellis 队员」职责不同。Skill ID 和 `task.py delegate-*` 命令保持不变。
 
 先读取 [操作合同](workflow.md)。此入口只编排已批准的完整工作包；任务阶段、授权和接受由主控 Trellis 维护，workspace、agent 和 provider thread 由 Paseo 维护。Teamwork 用于有界只读研究或审查，不获得源码实施权。
 
