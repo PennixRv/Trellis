@@ -28,6 +28,7 @@ const assignmentStatus = {
   WAITING_FOR_MAIN_COMMAND: "needs_reconciliation",
   ACCEPTED: "settled",
   FINAL_FAILED: "settled_failed",
+  HISTORICAL_SETTLED: "settled",
 } as const;
 
 type Status =
@@ -42,6 +43,7 @@ const batchActivity = {
   AWAITING_REVIEW: "awaiting_review",
   ALL_ACCEPTED: "settled",
   SETTLED_WITH_FAILURE: "settled_failed",
+  HISTORICAL_SETTLED: "settled",
   SUSPENDED: "needs_reconciliation",
   CANCEL_PENDING: "needs_reconciliation",
   RECONCILIATION_REQUIRED: "needs_reconciliation",
@@ -467,11 +469,15 @@ export function readTeamworkActivity(
                 for (const event of events) {
                   if (
                     event.kind === "coordination" &&
-                    event.action === "receipt_recorded"
+                    (event.action === "receipt_recorded" ||
+                      event.action === "historical_settled")
                   )
                     receipts.set(event.batchId, {
                       seq: event.seq,
-                      status: event.payload?.status,
+                      status:
+                        event.action === "historical_settled"
+                          ? "HISTORICAL_SETTLED"
+                          : event.payload?.status,
                     });
                 }
                 for (const batch of coordination.batches) {
@@ -493,7 +499,9 @@ export function readTeamworkActivity(
                   if (
                     isFinished(state) &&
                     (receipt?.status !== batch.state ||
-                      receipt.seq <= batch.lastSeq ||
+                      receipt.seq < batch.lastSeq ||
+                      (receipt.seq === batch.lastSeq &&
+                        batch.state !== "HISTORICAL_SETTLED") ||
                       reservation)
                   ) {
                     state = "settling";

@@ -52,7 +52,7 @@ def recovery_arguments(command: str) -> tuple[str, str, str] | None:
             return None
         if name in {"--execute", "--confirm-unknown-process-exit"}:
             options[name] = True
-        elif name in {"--task", "--wait", "--reason"} and index + 1 < len(argv):
+        elif name in {"--task", "--wait", "--reason", "--retain-historical-reports"} and index + 1 < len(argv):
             index += 1
             options[name] = argv[index]
         else:
@@ -65,12 +65,17 @@ def recovery_arguments(command: str) -> tuple[str, str, str] | None:
         seconds = options["--wait"]
         if not isinstance(seconds, str) or len(seconds) > 2 or not seconds.isascii() or not seconds.isdecimal() or str(int(seconds)) != seconds or not 1 <= int(seconds) <= 60:
             return None
-        if any(name in options for name in {"--execute", "--reason", "--confirm-unknown-process-exit"}):
+        if any(name in options for name in {"--execute", "--reason", "--confirm-unknown-process-exit", "--retain-historical-reports"}):
             return None
     if "--confirm-unknown-process-exit" in options and "--execute" not in options:
         return None
     if "--execute" in options and not str(options.get("--reason", "")).strip():
         return None
+    if "--retain-historical-reports" in options:
+        digest = str(options["--retain-historical-reports"])
+        if ("--execute" not in options or "--confirm-unknown-process-exit" in options
+                or len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest)):
+            return None
     mode = "manual" if "--confirm-unknown-process-exit" in options else "verify" if "--execute" in options else "observe"
     return plan, task, mode
 

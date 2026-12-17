@@ -60,9 +60,18 @@ def _write_owner(path: Path, record: dict) -> bool:
 
 
 @contextlib.contextmanager
-def _record_lock(path: Path):
+def _record_lock(path: Path, *, inherited_fd: int | None = None):
     lock_path = path.with_suffix(".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if inherited_fd is not None:
+        import fcntl
+
+        # The caller keeps this open file description until its mutation ends.
+        if not os.path.samestat(os.fstat(inherited_fd), lock_path.stat()):
+            raise ValueError("Inherited descriptor does not match the task layout lock")
+        fcntl.flock(inherited_fd, fcntl.LOCK_EX)
+        yield
+        return
     with lock_path.open("a+b") as handle:
         if os.name == "nt":
             import msvcrt
@@ -818,3 +827,18 @@ def task_mutation_guard(repo_root: Path, task_dir: Path, data: dict):
             active = resolve_active_task(repo_root)
             allowed = record["status"] == "consumed" and active.context_key == record["target_session_id"] and active.task_path == task_path
             yield allowed
+
+
+def historical_teamwork_owner(root: Path, task_path: str, task_id: str, original_generation: int) -> int:
+    from .task_move import require_settled_layout
+
+    require_settled_layout(root)
+    directory, data, actual_id, current_session = _task(root, task_path)
+    record = _load_owner(_ownership_path(root, task_path))
+    if (os.environ.get("TRELLIS_DELEGATION_CONTEXT") or actual_id != task_id
+            or directory != root / task_path or data.get("status") in {"completed", "cancelled"}
+            or record is None or record["task_id"] != task_id or record["task_path"] != task_path
+            or record["status"] != "consumed" or record["target_session_id"] != current_session
+            or record["generation"] <= original_generation):
+        raise ContinuityError("TASK_TRANSFER_WITHHELD", "historical settlement requires the current consumed owner of the original task")
+    return record["generation"]

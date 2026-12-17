@@ -64,6 +64,62 @@ export function teamworkOwnerGeneration(
   return generation;
 }
 
+export async function withHistoricalTeamworkOwner<T>(
+  taskRoot: string,
+  plan: TeamworkPlan,
+  run: (generation: number) => Promise<T>,
+): Promise<T> {
+  const root = teamworkTaskProject(taskRoot);
+  if (!root || process.platform === "win32")
+    throw new Error(
+      "Historical settlement requires a native task and POSIX task layout locking",
+    );
+  const fd = fs.openSync(
+    path.join(root, ".trellis", ".runtime", "task-layout.lock"),
+    fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    const result = spawnSync(
+      "python3",
+      [
+        fileURLToPath(
+          new URL(
+            "../../templates/trellis/scripts/teamwork_historical_owner.py",
+            import.meta.url,
+          ),
+        ),
+        path.relative(root, fs.realpathSync(taskRoot)),
+        plan.taskId,
+        String(plan.ownerGeneration ?? 0),
+      ],
+      {
+        cwd: root,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe", fd],
+        timeout: 10_000,
+        maxBuffer: 65_536,
+      },
+    );
+    if (result.error || result.status !== 0)
+      throw new Error(
+        result.stderr?.trim() ||
+          "Cannot lock and verify the current native task owner",
+      );
+    const { generation } = JSON.parse(result.stdout);
+    if (
+      !Number.isSafeInteger(generation) ||
+      generation <= (plan.ownerGeneration ?? 0)
+    )
+      throw new Error(
+        "Cannot verify the historical settlement owner generation",
+      );
+    return await run(generation);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function taskHoldLocation(
   taskRoot: string,
   plan: TeamworkPlan,
@@ -143,10 +199,18 @@ export function releaseTaskRelocation(
   taskRoot: string,
   plan: TeamworkPlan,
 ): void {
+  const file = matchingTaskRelocationHold(taskRoot, plan);
+  if (file) fs.unlinkSync(file);
+}
+
+export function matchingTaskRelocationHold(
+  taskRoot: string,
+  plan: TeamworkPlan,
+): string | undefined {
   const location = taskHoldLocation(taskRoot, plan);
   if (!location) return;
   const file = path.join(location.directory, location.name);
-  if (!fs.existsSync(file)) return;
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return;
   for (const folder of [
     location.runtime,
     path.dirname(location.directory),
@@ -165,5 +229,5 @@ export function releaseTaskRelocation(
   });
   if (fs.readFileSync(file, "utf8") !== expected)
     throw new Error("Teamwork task hold does not match the frozen plan");
-  fs.unlinkSync(file);
+  return file;
 }

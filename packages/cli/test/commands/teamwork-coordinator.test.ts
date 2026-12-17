@@ -3,7 +3,7 @@ import { readProcessIdentity } from "../../src/commands/teamwork/process-identit
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -11,6 +11,7 @@ import { createTeamworkSession } from "../../src/commands/teamwork/create.js";
 import {
   computeTeamworkPlanHash,
   validateTeamworkPlan,
+  writeTeammateDisposition,
   type TeammateReport,
 } from "../../src/commands/teamwork/artifact.js";
 import {
@@ -30,7 +31,12 @@ import {
   foregroundWaitFile,
 } from "../../src/commands/teamwork/foreground-wait.js";
 import { projectDir } from "../../src/commands/teamwork/store/paths.js";
-import { holdTaskRelocation } from "../../src/commands/teamwork/task-relocation.js";
+import {
+  holdTaskRelocation,
+  matchingTaskRelocationHold,
+  teamworkTaskProject,
+  withHistoricalTeamworkOwner,
+} from "../../src/commands/teamwork/task-relocation.js";
 import {
   runTeamworkCoordinator,
   reconcileTeamworkBatch,
@@ -184,7 +190,8 @@ function createPlan(
   contextFiles?: string[],
   deadline = new Date(Date.now() + 60 * 60 * 1000).toISOString(),
 ) {
-  const cwd = path.resolve(taskRoot, "../../..");
+  const cwd =
+    teamworkTaskProject(taskRoot) ?? path.resolve(taskRoot, "../../..");
   installTeammateAssets(cwd);
   const execution = frozenExecution(cwd, "codex", contextFiles);
   if (legacy) {
@@ -1846,6 +1853,465 @@ describe("TeamworkSession teammate coordinator", () => {
       report_sha256: review.reportSha256,
     });
   });
+
+  it.skipIf(process.platform === "win32")(
+    "settles a historical review after native handoff and lets native complete preserve the accepted no-go",
+    async () => {
+      const currentTask = path.join(
+        env.projectDir,
+        ".trellis/tasks/in_progress/task-1",
+      );
+      fs.mkdirSync(path.dirname(currentTask), { recursive: true });
+      fs.renameSync(env.taskRoot, currentTask);
+      env.taskRoot = currentTask;
+      const scripts = path.resolve(
+        __dirname,
+        "../../src/templates/trellis/scripts",
+      );
+      const taskPath = path.relative(env.projectDir, env.taskRoot);
+      const taskFile = path.join(env.taskRoot, "task.json");
+      const task = JSON.parse(fs.readFileSync(taskFile, "utf8"));
+      fs.writeFileSync(
+        taskFile,
+        JSON.stringify({ ...task, name: "task-1", meta: {} }),
+      );
+      fs.writeFileSync(
+        path.join(env.taskRoot, "prd.md"),
+        "# Analysis evidence\n",
+      );
+      const run = (session: string, ...args: string[]) =>
+        spawnSync("python3", [path.join(scripts, "task.py"), ...args], {
+          cwd: env.projectDir,
+          encoding: "utf8",
+          env: { ...process.env, TRELLIS_CONTEXT_ID: session },
+        });
+      const native = (session: string, ...args: string[]) => {
+        const result = run(session, ...args);
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        return result.stdout;
+      };
+      const git = (...args: string[]) =>
+        execFileSync("git", args, { cwd: env.projectDir, stdio: "ignore" });
+      git("init", "-q");
+      git("config", "user.email", "test@example.invalid");
+      git("config", "user.name", "Trellis fixture");
+      const source = "historical-source";
+      const target = "historical-target";
+      const requirements = "goal_exploration_and_requirements";
+      const decision = "decision_space_construction_and_merging";
+      const design = "solution_design_and_convergence";
+      const closeout = "delivery_review_and_closeout";
+      native(
+        source,
+        "phase",
+        "init",
+        "task-1",
+        "--task-kind",
+        "analysis",
+        "--complexity",
+        "standard",
+        "--project-context",
+        "existing",
+        "--phase-ids",
+        [requirements, decision, design, closeout].join(","),
+        "--route-reason",
+        "This task only assesses whether to proceed",
+        "--route-evidence-ref",
+        "prd.md",
+      );
+      const accept = (session: string, outcome: string, ...extra: string[]) => {
+        const revision = JSON.parse(
+          native(
+            session,
+            "phase",
+            "artifact",
+            "task-1",
+            "--expected-route-revision",
+            "1",
+            "--artifact-ref",
+            "prd.md",
+          ),
+        ).artifact_revision;
+        native(
+          session,
+          "phase",
+          "accept",
+          "task-1",
+          "--expected-route-revision",
+          "1",
+          "--artifact-revision",
+          revision,
+          "--result-ref",
+          "prd.md",
+          "--outcome-kind",
+          outcome,
+          "--evidence-ref",
+          "prd.md",
+          ...extra,
+        );
+      };
+      accept(
+        source,
+        "accepted",
+        "--evidence-ref",
+        "user-message:requirements-approved",
+      );
+      native(source, "start", "task-1");
+      const raw = createPlan(env.taskRoot, ["work-a", "work-b"]);
+      const workflow = JSON.parse(fs.readFileSync(taskFile, "utf8")).meta
+        .task_workflow;
+      raw.input_revision = workflow.input_revision;
+      raw.plan_hash = computeTeamworkPlanHash(raw);
+      const plan = validateTeamworkPlan(raw, env.taskRoot);
+      const planFile = path.join(env.taskRoot, "plan.json");
+      fs.writeFileSync(planFile, JSON.stringify(raw));
+      const processFact = (
+        context: TeammateDispatchContext,
+        action: "process_started" | "process_exited",
+      ) =>
+        recordCoordinationEvent({
+          sessionId: plan.sessionId,
+          cwd: env.projectDir,
+          batchId: plan.batchId,
+          entity: "attempt",
+          by: "main",
+          action,
+          attemptId: context.attemptId,
+          teammateId: context.teammateId,
+          payload: { pid: 3000 },
+        });
+      const collected = await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(context) {
+            await processFact(context, "process_started");
+            writeReport(env.taskRoot, context);
+          },
+          async wait(context) {
+            await processFact(context, "process_exited");
+            return { kind: "report", terminal: true };
+          },
+          async continue() {
+            throw new Error("no continuation expected");
+          },
+        },
+      });
+      expect(collected.status).toBe("AWAITING_REVIEW");
+      expect(raw).not.toHaveProperty("owner_generation");
+      const eventFile = path.join(
+        resolveTeamworkSession({
+          sessionId: plan.sessionId,
+          cwd: env.projectDir,
+        }).dir,
+        "events.jsonl",
+      );
+      const legacyEvents = fs
+        .readFileSync(eventFile, "utf8")
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const legacyDelivery = legacyEvents.find(
+        (event) =>
+          event.entity === "attempt" &&
+          event.state === "REPORT_SUBMITTED" &&
+          event.assignmentId === "work-a",
+      );
+      delete legacyDelivery.payload;
+      const writeEvents = (events: unknown[]) =>
+        fs.writeFileSync(
+          eventFile,
+          events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+        );
+      writeEvents(legacyEvents);
+      const opts = { task: env.taskRoot };
+      const reportA = path.join(
+        env.taskRoot,
+        "teammates/batch-1/work-a/attempts/work-a.attempt.0/report.json",
+      );
+      const reportB = path.join(
+        env.taskRoot,
+        "teammates/batch-1/work-b/attempts/work-b.attempt.0/report.json",
+      );
+      const submitted = JSON.parse(fs.readFileSync(reportB, "utf8"));
+      writeTeammateDisposition({
+        taskRoot: env.taskRoot,
+        briefPath: plan.assignments[1].briefPath,
+        identity: {
+          taskId: plan.taskId,
+          batchId: plan.batchId,
+          assignmentId: "work-b",
+          attemptId: submitted.attempt_id,
+          teammateId: submitted.teammate_id,
+        },
+        sourceDigest,
+        status: "accepted",
+        reason: "Original verdict recorded before handoff",
+        review: {
+          plan_hash: plan.planHash,
+          phase_id: plan.phaseId,
+          task_route_revision: plan.taskRouteRevision,
+          input_revision: plan.inputRevision,
+          report_sha256: crypto
+            .createHash("sha256")
+            .update(fs.readFileSync(reportB))
+            .digest("hex"),
+          acceptance: plan.assignments[1].acceptance,
+          by: "main",
+        },
+      });
+      const dispositionFile = path.join(
+        path.dirname(reportB),
+        "disposition.json",
+      );
+      const originalDisposition = fs.readFileSync(dispositionFile);
+      fs.writeFileSync(
+        path.join(env.projectDir, ".gitignore"),
+        ".trellis/.runtime/\n",
+      );
+      git("add", ".");
+      git("commit", "-qm", "Historical task fixture");
+      const transfer = (session: string, action: string, generation: number) =>
+        JSON.parse(
+          native(
+            session,
+            "transfer",
+            action,
+            "--task-id",
+            plan.taskId,
+            "--task-path",
+            taskPath,
+            "--package-id",
+            "historical-fixture",
+            "--package-digest",
+            "a".repeat(64),
+            "--expected-generation",
+            String(generation),
+            "--explicit-user-request",
+          ),
+        );
+      expect(transfer(source, "quiesce", 0).status).toBe("quiescing");
+      expect(transfer(source, "seal", 1).status).toBe("sealed");
+      expect(transfer(source, "retire", 2).status).toBe("ready");
+      native(target, "start", "task-1");
+      expect(transfer(target, "claim", 3).status).toBe("claimed");
+      expect(transfer(target, "consume", 4)).toMatchObject({
+        status: "consumed",
+        generation: 5,
+      });
+      // Legacy batches could leave this hold after the task had already been transferred.
+      holdTaskRelocation(env.taskRoot, plan);
+      accept(target, "accepted");
+      accept(target, "no_go");
+      accept(target, "no_go", "--closeout-disposition", "no_go");
+      const acceptedCloseout = JSON.parse(fs.readFileSync(taskFile, "utf8"))
+        .meta.task_workflow;
+      expect(run(target, "complete", "task-1").stderr).toContain(
+        "prevents task relocation",
+      );
+
+      const reason =
+        "Preserve the historical evidence; leave the accepted no-go unchanged";
+      vi.stubEnv("TRELLIS_CONTEXT_ID", source);
+      await expect(
+        teamworkReconcile(planFile, { ...opts, execute: true, reason }),
+      ).rejects.toThrow(/current native task owner/);
+      vi.stubEnv("TRELLIS_CONTEXT_ID", target);
+      const packagedCli = process.env.TRELLIS_CLI_UNDER_TEST;
+      const packagedReconcile = (...args: string[]) =>
+        JSON.parse(
+          execFileSync(
+            packagedCli!,
+            [
+              "teamwork",
+              "reconcile",
+              planFile,
+              "--task",
+              env.taskRoot,
+              ...args,
+            ],
+            { cwd: env.projectDir, encoding: "utf8" },
+          ),
+        );
+      await expect(
+        reviewTeamworkReport({
+          plan,
+          taskRoot: env.taskRoot,
+          cwd: env.projectDir,
+          assignmentId: "work-a",
+          reportSha256: crypto
+            .createHash("sha256")
+            .update(fs.readFileSync(reportA))
+            .digest("hex"),
+          decision: "accepted",
+          reason,
+        }),
+      ).rejects.toThrow(/another native task owner generation/);
+      await expect(
+        teamworkReconcile(planFile, { ...opts, execute: true, reason }),
+      ).rejects.toThrow(/explicit --retain/);
+      await expect(
+        teamworkReconcile(planFile, {
+          ...opts,
+          execute: true,
+          reason,
+          confirmUnknownProcessExit: true,
+        }),
+      ).rejects.toThrow(/durable exit evidence/);
+
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      writeEvents(
+        legacyEvents.filter(
+          (event) =>
+            event.action !== "process_exited" ||
+            event.attemptId !== "work-a.attempt.0",
+        ),
+      );
+      await expect(teamworkReconcile(planFile, opts)).rejects.toThrow(
+        /legacy process-exit evidence/,
+      );
+      writeEvents(legacyEvents);
+      await teamworkReconcile(planFile, opts);
+      const preview = JSON.parse(log.mock.lastCall?.[0] as string);
+      if (packagedCli) expect(packagedReconcile()).toEqual(preview);
+      expect(preview).toMatchObject({
+        disposition: "explicit_retention_required",
+        originalGeneration: 0,
+        ownerGeneration: 5,
+        reports: [
+          { assignmentId: "work-a", reportDigestSource: "legacy_preview" },
+          { assignmentId: "work-b", disposition: { decision: "accepted" } },
+        ],
+      });
+      const commit = {
+        ...opts,
+        execute: true,
+        reason,
+        retainHistoricalReports: preview.previewSha256,
+      };
+      await expect(
+        teamworkReconcile(planFile, {
+          ...commit,
+          retainHistoricalReports: "0".repeat(64),
+        }),
+      ).rejects.toThrow(/preview changed/);
+      const originalReport = fs.readFileSync(reportA);
+      fs.appendFileSync(reportA, "\n");
+      await expect(teamworkReconcile(planFile, commit)).rejects.toThrow(
+        /preview changed/,
+      );
+      fs.writeFileSync(reportA, originalReport);
+
+      await withHistoricalTeamworkOwner(env.taskRoot, plan, async () => {
+        const contender = spawnSync(
+          "python3",
+          [
+            "-c",
+            "import fcntl, sys; fcntl.flock(open(sys.argv[1], 'rb'), fcntl.LOCK_EX | fcntl.LOCK_NB)",
+            path.join(env.projectDir, ".trellis/.runtime/task-layout.lock"),
+          ],
+          { encoding: "utf8" },
+        );
+        expect(contender.stderr).toContain("BlockingIOError");
+      });
+      const hold = matchingTaskRelocationHold(env.taskRoot, plan);
+      expect(hold).toBeTruthy();
+      const unlink = fs.unlinkSync.bind(fs);
+      const failRelease = vi
+        .spyOn(fs, "unlinkSync")
+        .mockImplementation((file) => {
+          if (file === hold)
+            throw new Error("interrupted after durable receipt");
+          unlink(file);
+        });
+      await expect(teamworkReconcile(planFile, commit)).rejects.toThrow(
+        /interrupted/,
+      );
+      failRelease.mockRestore();
+      expect(run(target, "complete", "task-1").stderr).toContain(
+        "prevents task relocation",
+      );
+      const settled = (await readSettledTeamworkReceipt(plan, env.projectDir))!;
+      expect(settled.status).toBe("HISTORICAL_SETTLED");
+      const result = await buildBatchResult(
+        plan,
+        settled,
+        env.taskRoot,
+        env.projectDir,
+      );
+      expect(result.semanticValidation).toBe("not_run");
+      expect(result.reports.map((report) => report.disposition)).toEqual([
+        "historical_retained",
+        "historical_retained",
+      ]);
+      await expect(
+        teamworkReconcile(planFile, { ...commit, reason: "Another verdict" }),
+      ).rejects.toThrow(/different reason/);
+      if (packagedCli) {
+        expect(
+          packagedReconcile(
+            "--execute",
+            "--reason",
+            reason,
+            "--retain-historical-reports",
+            preview.previewSha256,
+          ),
+        ).toEqual(settled);
+      } else {
+        await teamworkReconcile(planFile, commit);
+      }
+      await teamworkReconcile(planFile, commit);
+      const history = await readTeamworkEvents({
+        sessionId: plan.sessionId,
+        cwd: env.projectDir,
+      });
+      expect(
+        history.filter(
+          (event) =>
+            event.kind === "coordination" &&
+            event.action === "historical_settled",
+        ),
+      ).toHaveLength(1);
+      expect(
+        history.some(
+          (event) =>
+            event.kind === "coordination" &&
+            event.entity === "assignment" &&
+            event.state === "ACCEPTED",
+        ),
+      ).toBe(false);
+      expect(matchingTaskRelocationHold(env.taskRoot, plan)).toBeUndefined();
+      expect(fs.readFileSync(reportA)).toEqual(originalReport);
+      expect(fs.readFileSync(dispositionFile)).toEqual(originalDisposition);
+      const other = { ...plan, batchId: "another-unsettled-batch" };
+      holdTaskRelocation(env.taskRoot, other);
+      expect(run(target, "complete", "task-1").stderr).toContain(other.batchId);
+      unlink(matchingTaskRelocationHold(env.taskRoot, other)!);
+      expect(JSON.parse(native(target, "complete", "task-1")).status).toBe(
+        "completed",
+      );
+      const completed = path.join(env.projectDir, ".trellis/tasks/completed");
+      const archived = path.join(
+        completed,
+        fs.readdirSync(completed)[0],
+        "task-1",
+      );
+      expect(
+        JSON.parse(fs.readFileSync(path.join(archived, "task.json"), "utf8"))
+          .meta.task_workflow,
+      ).toEqual(acceptedCloseout);
+      expect(
+        fs.readFileSync(
+          path.join(archived, path.relative(env.taskRoot, reportA)),
+        ),
+      ).toEqual(originalReport);
+    },
+    30_000,
+  );
 
   it.each(["changed", "missing"])(
     "fails historical and observed content when an accepted report is %s",

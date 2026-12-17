@@ -28,7 +28,7 @@ def require_settled_layout(root: Path) -> None:
 
 
 @contextlib.contextmanager
-def layout_lock(root: Path):
+def layout_lock(root: Path, *, inherited_fd: int | None = None):
     # Reentrant within one process; all task/pointer writers take this before record locks.
     global _LOCK_DEPTH
     from .task_continuity import _record_lock
@@ -40,7 +40,7 @@ def layout_lock(root: Path):
         finally:
             _LOCK_DEPTH -= 1
         return
-    with _record_lock(root / ".trellis/.runtime/task-layout.json"):
+    with _record_lock(root / ".trellis/.runtime/task-layout.json", inherited_fd=inherited_fd):
         _LOCK_DEPTH = 1
         try:
             yield

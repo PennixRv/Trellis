@@ -633,6 +633,10 @@ export function registerTeamworkCommand(program: Command): void {
       "--confirm-unknown-process-exit",
       "explicitly confirm retirement when a process birth identity cannot be verified (requires --execute and --reason)",
     )
+    .option(
+      "--retain-historical-reports <previewSha256>",
+      "preserve undecided reports without adopting them after task handoff; use the read-only preview digest with --execute and --reason",
+    )
     .action(teamworkReconcile);
 
   teamwork

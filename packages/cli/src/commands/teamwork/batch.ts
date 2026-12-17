@@ -65,6 +65,7 @@ import {
   teamworkOwnerGeneration,
 } from "./task-relocation.js";
 import { readProcessIdentity } from "./process-identity.js";
+import { settleHistoricalTeamwork } from "./historical-settlement.js";
 
 export async function teamworkBatch(
   planPath: string,
@@ -397,13 +398,15 @@ export async function teamworkReconcile(
     reason?: string;
     confirmUnknownProcessExit?: boolean;
     wait?: string;
+    retainHistoricalReports?: string;
   },
 ): Promise<void> {
   if (
     options.wait !== undefined &&
     (options.execute ||
       options.reason !== undefined ||
-      options.confirmUnknownProcessExit)
+      options.confirmUnknownProcessExit ||
+      options.retainHistoricalReports !== undefined)
   )
     throw new Error("--wait cannot be combined with disposition options");
   if (
@@ -413,6 +416,15 @@ export async function teamworkReconcile(
     throw new Error("--wait must be an integer from 1 to 60 seconds");
   if (options.confirmUnknownProcessExit && !options.execute)
     throw new Error("--confirm-unknown-process-exit requires --execute");
+  if (
+    options.retainHistoricalReports !== undefined &&
+    (!options.execute ||
+      options.confirmUnknownProcessExit ||
+      !/^[a-f0-9]{64}$/.test(options.retainHistoricalReports))
+  )
+    throw new Error(
+      "--retain-historical-reports requires --execute and a preview digest, without --confirm-unknown-process-exit",
+    );
   const cwd = teamworkTaskProject(path.resolve(options.task)) ?? process.cwd();
   const plan = validateTeamworkPlan(
     readPlanFile(path.resolve(planPath)),
@@ -423,14 +435,6 @@ export async function teamworkReconcile(
   if (plan.taskLocation && fs.realpathSync(options.task) !== plan.taskLocation)
     throw new Error(
       "Teamwork plan belongs to a different physical task directory",
-    );
-  if (
-    options.execute &&
-    teamworkOwnerGeneration(path.resolve(options.task), plan.taskId) !==
-      (plan.ownerGeneration ?? 0)
-  )
-    throw new Error(
-      "Teamwork reconciliation belongs to another native task owner generation",
     );
   const ref = await resolveTeamworkBatchSession({
     sessionId: plan.sessionId,
@@ -473,6 +477,59 @@ export async function teamworkReconcile(
       projectKey: ref.project,
       cwd,
     });
+    const batch = state.batches.find((entry) => entry.batchId === plan.batchId);
+    const historicalCandidate =
+      batch?.state === "AWAITING_REVIEW" ||
+      batch?.state === "HISTORICAL_SETTLED";
+    let changedOwner = false;
+    if (options.execute || historicalCandidate) {
+      try {
+        changedOwner =
+          teamworkOwnerGeneration(path.resolve(options.task), plan.taskId) !==
+          (plan.ownerGeneration ?? 0);
+      } catch (error) {
+        if (options.execute) throw error;
+      }
+    }
+    if (changedOwner && historicalCandidate) {
+      if (options.confirmUnknownProcessExit)
+        throw new Error(
+          "Historical settlement requires durable exit evidence, not manual confirmation",
+        );
+      console.log(
+        JSON.stringify(
+          await settleHistoricalTeamwork({
+            plan,
+            planFile: planPath,
+            taskRoot: path.resolve(options.task),
+            cwd,
+            projectKey: ref.project,
+            execute: options.execute,
+            reason: options.reason,
+            retainReports: options.retainHistoricalReports,
+            removeReservation: () => {
+              if (record) fs.unlinkSync(record.file);
+            },
+          }),
+        ),
+      );
+      return;
+    }
+    if (
+      options.retainHistoricalReports !== undefined ||
+      (options.execute && changedOwner)
+    )
+      throw new Error(
+        "Teamwork reconciliation belongs to another native task owner generation or is not a historical review batch",
+      );
+    if (batch?.state === "HISTORICAL_SETTLED") {
+      if (options.execute)
+        throw new Error(
+          "Only the current historical settlement owner can finish cleanup",
+        );
+      console.log(JSON.stringify(await readSettledTeamworkReceipt(plan, cwd)));
+      return;
+    }
     if (
       record &&
       coordinatorExited &&
@@ -628,9 +685,12 @@ async function observeTeamworkBatch(
     // A terminal transition can precede its receipt append; never repair it here.
     const terminal =
       batch &&
-      ["AWAITING_REVIEW", "ALL_ACCEPTED", "SETTLED_WITH_FAILURE"].includes(
-        batch.state,
-      );
+      [
+        "AWAITING_REVIEW",
+        "ALL_ACCEPTED",
+        "SETTLED_WITH_FAILURE",
+        "HISTORICAL_SETTLED",
+      ].includes(batch.state);
     if (terminal) {
       const receipt = await readSettledTeamworkReceipt(plan, cwd);
       if (receipt) {
@@ -714,6 +774,7 @@ async function observeTeamworkBatch(
                   "AWAITING_REVIEW",
                   "ALL_ACCEPTED",
                   "SETTLED_WITH_FAILURE",
+                  "HISTORICAL_SETTLED",
                 ].includes(batch.state)
               ? {
                   blockers: [
@@ -1050,6 +1111,16 @@ export async function buildBatchResult(
   )
     throw new Error("Batch does not match the frozen plan");
   const events = await readTeamworkEvents(plan.sessionId, projectKey);
+  const recordedHistorical = events.find(
+    (event) =>
+      event.kind === "coordination" &&
+      event.batchId === plan.batchId &&
+      event.action === "historical_settled",
+  );
+  const historicalReports =
+    recordedHistorical?.kind === "coordination"
+      ? recordedHistorical.payload?.pending
+      : undefined;
   const result: TeamworkResult = {
     schemaVersion: 1,
     kind: "trellis_result",
@@ -1118,8 +1189,19 @@ export async function buildBatchResult(
             typeof event.payload?.reportSha256 === "string",
         )
         .at(-1);
-      item.disposition =
-        review?.kind === "coordination"
+      const historical =
+        projected?.state === "HISTORICAL_SETTLED" &&
+        Array.isArray(historicalReports)
+          ? historicalReports.find(
+              (report) =>
+                report?.assignmentId === assignment.assignmentId &&
+                report?.attemptId === attempt?.attemptId &&
+                report?.teammateId === attempt?.teammateId,
+            )
+          : undefined;
+      item.disposition = historical
+        ? "historical_retained"
+        : review?.kind === "coordination"
           ? review.state === "ACCEPTED"
             ? "accepted"
             : "rejected"
@@ -1129,7 +1211,11 @@ export async function buildBatchResult(
             : projected?.state === "AWAITING_REVIEW"
               ? "pending"
               : "execution_failed";
-      if (review && receipt.status !== "ALL_ACCEPTED")
+      if (
+        review &&
+        receipt.status !== "ALL_ACCEPTED" &&
+        receipt.status !== "HISTORICAL_SETTLED"
+      )
         result.semanticValidation =
           receipt.status === "AWAITING_REVIEW" ? "partial" : "failed";
       const failure = events
@@ -1167,7 +1253,8 @@ export async function buildBatchResult(
       item.worklogPath = path.join(path.dirname(file), "worklog.md");
       const reviewable =
         attempt.terminal &&
-        (review !== undefined ||
+        (historical !== undefined ||
+          review !== undefined ||
           (projected?.attemptId === attempt.attemptId &&
             projected.state === "AWAITING_REVIEW"));
       if (!reviewable && fs.existsSync(file)) {
@@ -1200,10 +1287,12 @@ export async function buildBatchResult(
           },
           sourceDigest: assignment.sourceDigest,
           reportSha256:
-            review?.kind === "coordination" &&
-            typeof review.payload?.reportSha256 === "string"
-              ? review.payload.reportSha256
-              : undefined,
+            typeof historical?.reportSha256 === "string"
+              ? historical.reportSha256
+              : review?.kind === "coordination" &&
+                  typeof review.payload?.reportSha256 === "string"
+                ? review.payload.reportSha256
+                : undefined,
         });
         if (
           assignment.execution.launch.reportVersion === 2 &&

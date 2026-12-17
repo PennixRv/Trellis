@@ -133,10 +133,16 @@ export interface TeamworkReceipt {
     | "AWAITING_REVIEW"
     | "ALL_ACCEPTED"
     | "SETTLED_WITH_FAILURE"
+    | "HISTORICAL_SETTLED"
     | "RECONCILIATION_REQUIRED";
   assignments: {
     assignmentId: string;
-    status: "AWAITING_REVIEW" | "ACCEPTED" | "FINAL_FAILED" | "UNKNOWN";
+    status:
+      | "AWAITING_REVIEW"
+      | "ACCEPTED"
+      | "FINAL_FAILED"
+      | "HISTORICAL_SETTLED"
+      | "UNKNOWN";
   }[];
   capacity: number;
   retryCounts: Record<string, number>;
@@ -205,9 +211,10 @@ export function assertTeamworkPlanCurrent(
   }
 }
 
-function terminalReceiptFromProjection(
+export function terminalReceiptFromProjection(
   plan: TeamworkPlan,
   projection: Awaited<ReturnType<typeof readCoordinationState>>,
+  settleHistorical = false,
 ): TeamworkReceipt {
   const mismatch = (reason: string): never => {
     throw new Error(`batch '${plan.batchId}' ${reason}`);
@@ -224,9 +231,12 @@ function terminalReceiptFromProjection(
   if (batch.planHash !== plan.planHash)
     return mismatch("does not match the frozen plan");
   if (
-    !["AWAITING_REVIEW", "ALL_ACCEPTED", "SETTLED_WITH_FAILURE"].includes(
-      batch.state,
-    )
+    ![
+      "AWAITING_REVIEW",
+      "ALL_ACCEPTED",
+      "SETTLED_WITH_FAILURE",
+      "HISTORICAL_SETTLED",
+    ].includes(batch.state)
   )
     mismatch("is not terminal");
   const effectiveCapacity = batch.effectiveCapacity;
@@ -290,12 +300,18 @@ function terminalReceiptFromProjection(
     const projected = assignmentById.get(assignment.assignmentId);
     if (
       !projected ||
-      !["AWAITING_REVIEW", "ACCEPTED", "FINAL_FAILED"].includes(projected.state)
+      ![
+        "AWAITING_REVIEW",
+        "ACCEPTED",
+        "FINAL_FAILED",
+        "HISTORICAL_SETTLED",
+      ].includes(projected.state)
     )
       return mismatch(`assignment '${assignment.assignmentId}' is not settled`);
     if (
       projected.state === "ACCEPTED" ||
-      projected.state === "AWAITING_REVIEW"
+      projected.state === "AWAITING_REVIEW" ||
+      projected.state === "HISTORICAL_SETTLED"
     ) {
       const acceptedAttempt = attempts.find(
         (attempt) =>
@@ -309,19 +325,30 @@ function terminalReceiptFromProjection(
     }
     return {
       assignmentId: assignment.assignmentId,
-      status: projected.state as
-        | "AWAITING_REVIEW"
-        | "ACCEPTED"
-        | "FINAL_FAILED",
+      status: (settleHistorical && projected.state === "AWAITING_REVIEW"
+        ? "HISTORICAL_SETTLED"
+        : projected.state) as TeamworkReceipt["assignments"][number]["status"],
     };
   });
-  const status = assignments.some((item) => item.status === "AWAITING_REVIEW")
-    ? "AWAITING_REVIEW"
-    : assignments.every((item) => item.status === "ACCEPTED")
-      ? "ALL_ACCEPTED"
-      : "SETTLED_WITH_FAILURE";
-  if (batch.state !== status)
+  const status =
+    settleHistorical || batch.state === "HISTORICAL_SETTLED"
+      ? "HISTORICAL_SETTLED"
+      : assignments.some((item) => item.status === "AWAITING_REVIEW")
+        ? "AWAITING_REVIEW"
+        : assignments.every((item) => item.status === "ACCEPTED")
+          ? "ALL_ACCEPTED"
+          : "SETTLED_WITH_FAILURE";
+  if (
+    batch.state !== status &&
+    !(settleHistorical && batch.state === "AWAITING_REVIEW")
+  )
     mismatch("terminal state disagrees with its assignment dispositions");
+  if (
+    !settleHistorical &&
+    status === "HISTORICAL_SETTLED" &&
+    assignments.some((item) => item.status === "AWAITING_REVIEW")
+  )
+    mismatch("historical settlement has unreviewed assignments");
   const retryCounts = Object.fromEntries(
     plan.assignments.flatMap((assignment) => {
       const count = assignmentById.get(assignment.assignmentId)?.retryCount;
@@ -2209,16 +2236,22 @@ export async function assertTeamworkReceiptDurable(
       `batch '${plan.batchId}' receipt disagrees with durable facts`,
     );
   const receipts = events.filter(
-    (event) =>
+    (event): event is CoordinationTeamworkEvent =>
       event.kind === "coordination" &&
       event.batchId === plan.batchId &&
-      event.action === "receipt_recorded" &&
-      event.payload?.status === receipt.status &&
-      event.payload?.status !== "RECONCILIATION_REQUIRED",
+      (receipt.status === "HISTORICAL_SETTLED"
+        ? event.action === "historical_settled"
+        : event.action === "receipt_recorded" &&
+          event.payload?.status === receipt.status),
   );
   if (
     receipts.length === 0 ||
-    !isDeepStrictEqual(receipts.at(-1)?.payload, expected)
+    !isDeepStrictEqual(
+      receipt.status === "HISTORICAL_SETTLED"
+        ? receipts.at(-1)?.payload?.receipt
+        : receipts.at(-1)?.payload,
+      expected,
+    )
   )
     throw new Error(
       `batch '${plan.batchId}' has no matching durable receipt event`,
@@ -2867,9 +2900,12 @@ export async function readSettledTeamworkReceipt(
   const batch = state.batches.find((entry) => entry.batchId === plan.batchId);
   if (
     !batch ||
-    !["AWAITING_REVIEW", "ALL_ACCEPTED", "SETTLED_WITH_FAILURE"].includes(
-      batch.state,
-    )
+    ![
+      "AWAITING_REVIEW",
+      "ALL_ACCEPTED",
+      "SETTLED_WITH_FAILURE",
+      "HISTORICAL_SETTLED",
+    ].includes(batch.state)
   )
     return undefined;
   if (
@@ -2881,6 +2917,10 @@ export async function readSettledTeamworkReceipt(
   )
     return undefined;
   const receipt = terminalReceiptFromProjection(plan, state);
+  if (receipt.status === "HISTORICAL_SETTLED") {
+    await assertTeamworkReceiptDurable(plan, receipt, cwd);
+    return receipt;
+  }
   const latest = (
     await readTeamworkEvents({ sessionId: plan.sessionId, projectKey, cwd })
   )

@@ -281,6 +281,10 @@ settlement; all other malformed reservation failures remain errors.
 
 `reconcile` 自动路径以持久化进程终止事实或可核验进程出生身份为依据；身份未知或进程仍存活时保持 fail closed 并保留租约。用户只有通过原生 `reconcile --execute --reason ... --confirm-unknown-process-exit` 明确确认后，才能对身份未知的 attempt 释放租约；该确认与理由必须写入持久 reconciliation 事件。该确认不覆盖已核实仍存活的进程，也不绕过协调器 reservation 活跃检查。`retry` 只从已终结失败批次选取失败 assignment，生成带原计划关联的新冻结计划，复用原执行和输入合同，不重做已接受成员。
 
+交接已消费且原批次仍为 `AWAITING_REVIEW` 时，现所有者在 POSIX 环境用原计划和任务目录运行 `reconcile` 只读预览。写入须同时提供 `--execute --retain-historical-reports <previewSha256> --reason <text>`，不接受未知退出确认。旧 schema-2 计划未记录代次或送达摘要时，仅在原尝试有匹配的进程启动、退出、终止及报告提交记录后，校验原报告并以 `legacy_preview` 标记本次冻结的摘要；该摘要不证明历史字节未变。
+
+历史结清依次持有项目 worker 锁、批次 review 锁和 Task CLI 的布局锁，用同一文件描述锁住所有权与迁移。单条 `historical_settled` 事件一并记录原裁决或保留未采纳、理由及 `HISTORICAL_SETTLED` 回执；同步事件日志并回读后才解除匹配的占用。原报告、已有裁决、任务接受结果和未结的其他批次不变。历史终态不是当前接受或失败重试依据，自动或显式证据清理不得借该终态删除原报告。
+
 Codex 前台等待投影由 CLI 写入，在受支持的 PreToolUse 工具面阻止无关动作，允许原等待续接及有界原生恢复。Skill 要求静默续接同一宿主句柄。该组合不承诺阻止普通模型消息、未接入 Hook 的工具或宿主唤醒，也不把主代理变成 FIFO 调度者。
 
 - Update Core exports, CLI consumers, templates, tests, and this spec together when changing a public Teamwork contract. Keep `packages/cli/src/templates/trellis/scripts/` in parity with `.trellis/scripts/` where the same runtime script is shipped in both locations.

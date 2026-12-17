@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.62",
+  "description": "Settle historical Teamwork review batches after task handoff",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Preview and settle an original collected batch without adopting historical reports or rewriting task outcomes.",
+  "migrations": [],
+  "notes": "Linux and macOS, including WSL. Refresh managed project assets after upgrading."
+}

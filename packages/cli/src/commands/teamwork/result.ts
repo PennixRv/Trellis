@@ -45,7 +45,12 @@ export interface TeamworkResult {
     error?: string;
     artifact?: { path: string; sha256: string };
     worklogPath?: string;
-    disposition?: "pending" | "accepted" | "rejected" | "execution_failed";
+    disposition?:
+      | "pending"
+      | "accepted"
+      | "rejected"
+      | "execution_failed"
+      | "historical_retained";
   }[];
   attempts?: TeamworkResult["reports"];
   semanticValidation: "not_run" | "partial" | "passed" | "failed";

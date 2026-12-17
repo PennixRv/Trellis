@@ -311,6 +311,7 @@ export type CoordinationBatchState =
   | "AWAITING_REVIEW"
   | "ALL_ACCEPTED"
   | "SETTLED_WITH_FAILURE"
+  | "HISTORICAL_SETTLED"
   | "SUSPENDED"
   | "CANCEL_PENDING"
   | "RECONCILIATION_REQUIRED";
@@ -324,6 +325,7 @@ export type CoordinationAssignmentState =
   | "AWAITING_REVIEW"
   | "ACCEPTED"
   | "FINAL_FAILED"
+  | "HISTORICAL_SETTLED"
   | "WAITING_FOR_MAIN_COMMAND";
 
 export type CoordinationAttemptState =
@@ -355,6 +357,7 @@ export type CoordinationAction =
   | "claim_created"
   | "command_issued"
   | "receipt_recorded"
+  | "historical_settled"
   | "lease_acquired"
   | "lease_released"
   | "reconciliation_required"
@@ -513,7 +516,11 @@ export async function appendEvent(
   return withLock(lockPath(name, project), async () => {
     await truncateIncompleteTail(jsonl);
     const existing = await findIdempotentEvent(jsonl, partial);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      if (existing.kind === "coordination" && existing.action === "historical_settled")
+        await syncHistoricalSettlement(jsonl);
+      return existing;
+    }
 
     if (partial.kind === "session_bound") {
       await recordSessionBinding(readAllEvents(jsonl), partial);
@@ -532,6 +539,8 @@ export async function appendEvent(
       encoding: "utf-8",
       mode: 0o600,
     });
+    if (event.kind === "coordination" && event.action === "historical_settled")
+      await syncHistoricalSettlement(jsonl);
     await writeSidecar(sidecar, event.seq);
     try {
       recordTeamworkLifecycle(jsonl, prior);
@@ -540,6 +549,16 @@ export async function appendEvent(
     }
     return event;
   });
+}
+
+async function syncHistoricalSettlement(file: string): Promise<void> {
+  // Task relocation may proceed as soon as this receipt is returned.
+  const handle = await fsp.open(file, "r+");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
 }
 
 async function findIdempotentEvent(

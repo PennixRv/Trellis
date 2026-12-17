@@ -166,6 +166,27 @@ from RUNNING without writing a transition; explicit execute reuses the existing
 reconciliation bridge. A live or unverifiable owner cannot be taken over.
 `--wait` cannot be combined with execute, reason or unknown-exit confirmation.
 
+If a consumed task handoff leaves an older batch in `AWAITING_REVIEW`, the
+current task owner can preview that exact batch with the original `reconcile`
+command on Linux or macOS, including WSL. Check the original reports, per-attempt
+exit evidence and any existing dispositions. A `legacy_preview` digest identifies
+the report read now, not a digest recorded when the old report arrived.
+
+To keep undecided reports without adopting them, or to finish a matching
+existing disposition, use the preview's `previewSha256`:
+
+```sh
+trellis teamwork reconcile <original-plan> --task <task-dir> \
+  --execute --retain-historical-reports <previewSha256> --reason "<reason>"
+```
+
+Do not use unknown-exit confirmation for a historical batch. If the evidence
+changes, preview again; after an interruption, retry the same digest and reason.
+`HISTORICAL_SETTLED` is a durable historical disposition, not current-phase
+acceptance. It preserves the reports and any original decisions and removes
+only that batch's relocation hold. Run `task.py complete` separately if the
+task's accepted closeout and remaining blockers allow it.
+
 After a durable failed settlement and explicit bounded retry approval, construct
 `teamwork retry <original-plan> --task <task-dir> --output <new-plan> --batch <new-id>
 --assignments <failed-id,...> --approval-ref <approval>`. Add

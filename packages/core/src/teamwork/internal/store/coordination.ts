@@ -174,6 +174,7 @@ export function isCoordinationAction(
     value === "claim_created" ||
     value === "command_issued" ||
     value === "receipt_recorded" ||
+    value === "historical_settled" ||
     value === "lease_acquired" ||
     value === "lease_released" ||
     value === "reconciliation_required" ||
@@ -249,9 +250,12 @@ export function reduceCoordinationState(
   const receipts: string[] = [];
   const issues: string[] = [];
   const reconciliations = new Map<string, string>();
+  const batchSequences = new Map<string, number>();
 
   for (const event of events) {
     if (!isCoordinationEvent(event)) continue;
+    const priorSeq = batchSequences.get(event.batchId);
+    batchSequences.set(event.batchId, event.seq);
     if (!isCoordinationAction(event.action)) {
       issues.push(`${event.seq}: unknown coordination action`);
       continue;
@@ -272,6 +276,48 @@ export function reduceCoordinationState(
     if (event.action === "receipt_recorded") {
       if (event.receiptId && !receipts.includes(event.receiptId))
         receipts.push(event.receiptId);
+      continue;
+    }
+    if (event.action === "historical_settled") {
+      const batch = batches.get(event.batchId);
+      const members = [...work.values()].filter((entry) => entry.batchId === event.batchId);
+      const pending = members.filter((entry) => entry.state === "AWAITING_REVIEW");
+      const disposed: unknown = event.payload?.pending;
+      if (
+        event.entity !== "batch" ||
+        !event.receiptId ||
+        batch?.state !== "AWAITING_REVIEW" ||
+        batch.planHash !== event.planHash ||
+        priorSeq !== event.payload?.baseSeq ||
+        reconciliations.has(event.batchId) ||
+        [...leases.values()].some((entry) => entry.batchId === event.batchId) ||
+        [...attempts.values()].some((entry) => entry.batchId === event.batchId && entry.terminal !== true) ||
+        members.length === 0 ||
+        members.some((entry) => !["AWAITING_REVIEW", "ACCEPTED", "FINAL_FAILED"].includes(entry.state)) ||
+        !Array.isArray(disposed) ||
+        disposed.length !== pending.length ||
+        !pending.every((entry) => disposed.some((value: unknown) => {
+          if (!value || typeof value !== "object") return false;
+          const item = value as Record<string, unknown>;
+          return entry.attemptId !== undefined && entry.teammateId !== undefined &&
+            item.assignmentId === entry.assignmentId &&
+            item.attemptId === entry.attemptId && item.teammateId === entry.teammateId &&
+            typeof item.reportSha256 === "string" && /^[0-9a-f]{64}$/.test(item.reportSha256) &&
+            ["not_adopted", "accepted", "final_failed"].includes(String(item.decision));
+        }))
+      ) {
+        issues.push(`${event.seq}: historical settlement does not match the collected batch`);
+        continue;
+      }
+      for (const entry of pending) {
+        work.set(scopedId(event.batchId, entry.assignmentId), {
+          ...entry,
+          state: "HISTORICAL_SETTLED",
+          lastSeq: event.seq,
+        });
+      }
+      batches.set(event.batchId, { ...batch, state: "HISTORICAL_SETTLED", lastSeq: event.seq });
+      receipts.push(event.receiptId);
       continue;
     }
     if (

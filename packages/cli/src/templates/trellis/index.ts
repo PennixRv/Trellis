@@ -143,6 +143,10 @@ export function getAllScripts(): Map<string, string> {
   scripts.set("markdown_format.py", readTemplate("scripts/markdown_format.py"));
   scripts.set("common/task_continuity.py", commonTaskContinuity);
   scripts.set(
+    "teamwork_historical_owner.py",
+    readTemplate("scripts/teamwork_historical_owner.py"),
+  );
+  scripts.set(
     "common/worktree_delegation.py",
     readTemplate("scripts/common/worktree_delegation.py"),
   );
