@@ -760,17 +760,23 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         record["outcome_kind"] = args.outcome_kind
         record["acceptance"] = None
     elif action == "admission":
-        if current != PHASE_IDS[3]:
-            raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "route dependency admission is recorded at Task Implementation and Test Verification Phase")
         if args.admission_state is None:
             raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "--admission-state is required for dependency admission")
+        dependencies = _refs(args.dependency, "--dependency", required=True)
+        previous = state.get("route_dependency_admission")
+        # Delivery can refresh the existing gate without reopening an unchanged contract.
+        refreshing = (current == PHASE_IDS[4] and record["status"] == "active" and previous
+                      and set(dependencies) == set(previous["dependencies"]))
+        if current != PHASE_IDS[3] and not refreshing:
+            raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION",
+                                    "record dependency admission in implementation, or refresh the same dependencies in active delivery")
         refs = _refs(args.evidence_ref, "--evidence-ref", required=True)
         artifacts = []
         if args.admission_state == "ready":
             artifacts = [ref for ref in refs if ":" not in ref and (task_dir / ref).is_file()]
         state["route_dependency_admission"] = {
             "task_route_revision": state["task_route_revision"],
-            "dependencies": _refs(args.dependency, "--dependency", required=True),
+            "dependencies": dependencies,
             "admission_state": args.admission_state,
             "evidence_refs": refs,
             **({"artifact_refs": artifacts, "artifact_revision": _artifact_digest(task_dir, artifacts)} if artifacts else {}),

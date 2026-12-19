@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.64",
+  "description": "Refresh dependency admission during delivery",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Revalidate the same recorded dependencies at delivery without returning to implementation or requesting authorization again.",
+  "migrations": [],
+  "notes": "Linux and macOS, including WSL. Refresh managed project assets after upgrading."
+}

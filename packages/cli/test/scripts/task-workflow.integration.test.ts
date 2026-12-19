@@ -1192,6 +1192,28 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(runTask(root, "start", TASK).stderr).toContain("current ready dependency admission is required");
   });
 
+  it("refreshes the same dependency admission in active delivery without reauthorizing implementation", () => {
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    const originalAuthorization = readState(root).implementation_authorization;
+    const evidence = path.join(taskDirectory(root), "dependency.md");
+    fs.writeFileSync(evidence, "Original native probe.");
+    const admit = (dependency: string) => runTask(root, "phase", "admission", TASK, "--expected-route-revision", "1",
+      "--admission-state", "ready", "--dependency", dependency, "--evidence-ref", "dependency.md");
+    expect(admit("paseo").status).toBe(0);
+    accept(root, TASK_IMPLEMENTATION, "verified");
+    const revision = setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT);
+    const closeout = () => runTask(root, "phase", "accept", TASK, "--expected-route-revision", "1",
+      "--artifact-revision", revision, "--result-ref", "prd.md", "--outcome-kind", "delivery_ready",
+      "--evidence-ref", "fixture:review", "--closeout-disposition", "delivery_ready");
+    fs.appendFileSync(evidence, "\nRefreshed native probe.");
+    expect(closeout().stderr).toContain("dependency evidence changed");
+    expect(admit("git").stderr).toContain("refresh the same dependencies");
+    expect(admit("paseo").status).toBe(0);
+    expect(closeout().status).toBe(0);
+    expect(readState(root).implementation_authorization).toEqual(originalAuthorization);
+  });
+
   it("does not invoke Paseo when the selected route dependency admission is blocked", () => {
     const designPath = prepareImplementationContract(root);
     authorizeImplementation(
