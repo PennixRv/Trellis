@@ -4,13 +4,15 @@
 
 已启用覆盖校验的复杂路线，验收覆盖表逐项使用目标探索与需求核对阶段已接受的编号。`analysis_conclusion` 或 `no_go` 仍使用 `## 验收覆盖`，但只写 `接受条件 | 结论 | 证据`，证据指向任务内文件，不造实施工作包。整体请批前运行 `task.py phase preflight <task> --outcome-kind <结果> --result-ref <当前产物>`。该检查只读，不是接受或批准；另从未用于支持方案的实际失败或边界反查验证对象、预期、失败动作及关键子约束。区分当前论据和实施后才会有的回执，不要求提前执行。
 
-新建含整体验收的复杂路线，可在 `phase init` 启用 `--require-design-review`。冻结方案后，将 `phase preflight` 的完整输出作为候选，使用同一任务目录的 `design-review.json` 记录 `candidate`、具体复核发现 `finding` 及未处置的 `blockers`。不要把复核文件加入候选产物。仍有阻断时继续查证，不请批。同步请批前还要用 `task.py current --json` 核对当前会话绑定同一任务且设计阶段为 `active`；产物预检通过不代表会话已绑定。用 `trellis_design_accept` 单独提问，保留 `Accept this candidate` 和 `Keep reviewing` 两项；若同时征求同一实施合同的明确授权，在两项之前加上 `Accept and authorize implementation (Recommended)`，并说明授权范围。只有明确单选可进入对应路径：`Accept this candidate` 仅接受方案；合并选项可基于同一答复先 `phase accept` 再 `phase authorize`，不另问。接受时传入所展示候选的 `--expected-input-revision`。候选变化后旧答复失效。
+新建含整体验收的复杂路线，可在 `phase init` 启用 `--require-design-review`。冻结方案后，将 `phase preflight` 的完整输出作为候选，使用同一任务目录的 `design-review.json` 记录 `candidate`、具体复核发现 `finding` 和未处置的 `blockers`；不将复核文件加入候选产物。仍有阻断时继续查证。接受前核对当前会话绑定、展示的候选及其 `--expected-input-revision`；预检不等于展示、接受或授权。
 
-必须用正文请批并结束当前轮次时，以候选的结果引用、产物修订和结果类型登记 `waiting_authorization`，正文提出同一问题。收到明确同意后，使用 `--approval-text` 传入该次实际答复；遇到拒绝、疑问或仅表示了解时继续核对，不运行接受或授权命令。用户在同一条正文中明确接受并批准同一实施合同时，可在 `phase accept` 加上 `--includes-implementation-approval`，再用同一答复执行 `phase authorize`。否则需要单独绑定实施批准。CLI 核对话轮、候选和答复原文，授权语义仍由主控判断。
+收到对已展示且仍有效候选的明确正文批准，或用户在该候选的同步表单中自行填写明确批准时，直接以 `--approval-text` 传入该次实际答复。用户同时接受并批准同一实施合同时，使用 `phase accept --includes-implementation-approval`，然后用同一答复执行 `phase authorize`。仅接受就只登记接受；收到拒绝、追问、补充或撤回时不提交批准命令。CLI 核对话轮、候选和答复原文，主控判断授权语义。
 
-方案接受按工作流的共同提问规则：宿主允许同步询问时直接问一次，不预写等待。若宿主要求在普通文本请求整体批准，且已做完独立工作，只在确需以正文问题结束回合时声明 `waiting_authorization`，以 `--approval-result-ref`、`--approval-artifact-revision` 和适用的 `--approval-outcome` 显式绑定刚核验的候选。已经接受实施合同但只差实施批准时保留接受事实，不为等待而回流。若内容、路线或上游证据改变，旧批准不能授权新候选。
+缺少真实决定且允许同步询问时，只问一次。正在收敛方案时用 `trellis_design_accept`，保留 `Accept this candidate` 和 `Keep reviewing`；同时征求当前合同实施批准时，在前面加 `Accept and authorize implementation (Recommended)`。同一合并答复依次登记接受和授权。合同已接受，或合法省略设计进入已复核合同的实施入口时，若只缺实施批准，用 `trellis_implementation_authorize`，选项为 `Authorize implementation (Recommended)` 和 `Keep reviewing`，不再请用户接受方案。
 
-核对有效的目标基线、决策空间构造与归并阶段结果或跳过记录及其 revision。按依赖筛选会改变目标、范围、成功条件、用户偏好或风险承受的保留决定，用宿主允许的原生入口同步询问；`pennix-decision-grill` 是可选辅助。答复到达后核对权限、当前 revision 和影响范围：影响目标或范围时回到目标探索与需求核对阶段，影响候选、标准或依赖时回到决策空间构造与归并阶段，仅改变当前方案时继续本阶段评估。重要选择未定时不接受方案。
+用户要求本轮仅展示候选时，正文说明范围、结果引用和输入修订；用 `turn record --kind bounded_reply --scope candidate_review` 的 `--user-instruction` 传入该次用户指令原文，`--presentation` 传入正文中的候选标识，并以 `--approval-result-ref`、`--approval-artifact-revision`、`--approval-outcome` 绑定实际展示。无需 `phase wait`；下一条真实正文可直接作为当前候选的答复。只有宿主要求以正文问题结束当前轮次且没有独立工作时，才用 `waiting_authorization` 和 `--question` 绑定同一候选与真实问题。无关补证或元数据更新不使批准失效；候选、路线或被绑定的上游依据变了，旧批准不能用于新候选。
+
+核对有效的目标基线、决策结果或跳过记录。按依赖筛选会改变结果、风险或权限的未决选择，直接询问；`pennix-decision-grill` 是可选辅助。按公共工作流的影响分类处理答复：未改变已定上游的补充纳入当前方案和验证，不返回需求。重要选择未定时不接受方案。
 
 真实答复或解除证据先写回；当前阶段为 `waiting_user` 或 `blocked` 时，先原生 `phase resume`，再核对 revision、修订产物及接受。不能在等待态直接 accept／authorize，不能把普通设计答复当成实施批准；已有整体批准仍有效时沿原生接口继续，不重复索取。需要宿主规定的普通文本批准时，直接提出绑定当前合同的明确问题，而非只报告“等待确认”；独立且已授权的步骤继续。
 
@@ -20,7 +22,7 @@
 
 判断当前结果：分析交付形成 `analysis_conclusion`；不继续形成 `no_go`；延期形成带责任方、触发条件和恢复位置的 `deferred`，留在解决方案设计与收敛阶段；实施路线形成 `implementation_contract`，明确目标、范围和接受条件，并按路线需要补足实施与核验信息。只有交付物具有独立实施或集成边界时才拆分工作包，并说明推进和协作所需的依赖、顺序、责任或集成信息；单一交付不人为拆分工作包。解决方案设计与收敛阶段的结果接受与实施授权分开记录；只有合同及明确批准均有效时，Trellis CLI 才允许进入任务实施与测试验证阶段。
 
-合同结果已接受、实施尚未授权时，发现需要返修，应通过 `task.py phase return` 回到本阶段或更早受影响阶段，记录理由和证据。受影响的接受与授权随之失效；修订后重新接受当前产物，再核验实施授权。
+合同已接受、实施尚未授权时，同范围的执行细节和补证记在当前交付所需的记录，不修改冻结合同。只有合同或上游决定实质失效才用 `phase return` 回到受影响阶段；先修订、接受，再处理实际所缺的批准。
 
 接受 `implementation_contract` 前，在合同中建立 `## 验收覆盖` 表，表头为 `接受条件 | 工作包 | Owner | 验证入口 | 交付证据 | 停止条件`。逐条映射已接受条件，核对实际源码 owner、可运行验证、证据落点和停止条件；单一工作包可以覆盖多条条件。CLI 仅检查表结构及非空内容，不能代替语义审查。目标、合同、决策与执行记录分别使用明确的文件引用，执行细节追加到 execution 或 research，避免修改已接受的上游合同。
 
@@ -42,9 +44,9 @@ flowchart TD
   rescreen --> decisions{"存在尚待用户决定的实质取舍？"}
   decisions -->|"是"| grill["pennix-decision-grill 同步询问；留在解决方案设计与收敛阶段"]
   grill --> impact{"答复影响哪个范围？"}
-  impact -->|"目标或范围"| goal_exploration_and_requirements["回到目标探索与需求核对阶段"]
-  impact -->|"候选、标准或依赖"| decision_space_construction_and_merging["回到决策空间构造与归并阶段"]
-  impact -->|"当前候选中的选择；保存答复后重算"| rescreen
+  impact -->|"核心目标、交付对象或目标层验收改变"| goal_exploration_and_requirements["回到目标探索与需求核对阶段"]
+  impact -->|"已采用的比较依据或决定失效"| decision_space_construction_and_merging["回到决策空间构造与归并阶段"]
+  impact -->|"同范围补充或当前候选中的选择"| rescreen
   decisions -->|"否；必要证据和未知已有处置"| compare["比较方案和重要后果"]
   decisions -->|"前置或证据尚缺"| repair["补证或修订受影响方案"]
   repair --> rescreen
