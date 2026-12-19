@@ -359,7 +359,9 @@ describe("native Codex turn evidence", () => {
     expect(accept("design.md", "analysis_conclusion", updated).status).toBe(0);
   });
 
-  it.each(["separate", "text", "native"])("binds explicit implementation approval (%s)", (mode) => {
+  it.each([
+    "separate", "text", "native", "native-text", "presentation", "standalone", "omitted", "stale-presentation",
+  ])("binds explicit implementation approval (%s)", (mode) => {
     const dir = path.join(root, taskRef);
     const file = (name: string) => path.join(dir, name);
     fs.mkdirSync(dir, { recursive: true });
@@ -381,7 +383,13 @@ describe("native Codex turn evidence", () => {
         "--artifact-revision", value.artifact_revision, "--result-ref", ref, "--outcome-kind", outcome, "--evidence-ref", "fixture:user", ...args);
     expect(accept("prd.md", "accepted", bind("prd.md")).status).toBe(0);
     expect(accept("decisions.md", "decision_space", bind("decisions.md")).status).toBe(0);
-    bind("design.md");
+    if (mode === "omitted") {
+      fs.writeFileSync(file("omission.md"), "## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n| solution_design_and_convergence | Existing contract | design.md | Contract changes |\n");
+      taskOk("phase", "skip", taskRef, "--expected-route-revision", "1", "--reason", "Reuse reviewed contract",
+        "--contract-ref", "design.md", "--evidence-ref", "omission.md", "--evidence-ref", "design.md");
+    } else {
+      bind("design.md");
+    }
     const preview = () => JSON.parse(taskOk("phase", "preflight", taskRef, "--result-ref", "design.md",
       "--outcome-kind", "implementation_contract"));
     const candidate = preview();
@@ -397,7 +405,27 @@ describe("native Codex turn evidence", () => {
       expect(hook("Stop", { last_assistant_message: question })).toEqual({});
     };
     const approval = "I accept this candidate and authorize its implementation.";
-    if (mode === "native") {
+    const authorizeInNativeTool = () => {
+      const id = "trellis_implementation_authorize";
+      const label = "Authorize implementation (Recommended)";
+      const options = [{ label }, { label: "Keep reviewing" }];
+      const tool = { tool_name: "request_user_input", tool_use_id: "authorization", tool_input: {
+        questions: [{ id, question: "Authorize this contract?", options }],
+      } };
+      expect(hook("PreToolUse", tool).hookSpecificOutput?.permissionDecision).toBeUndefined();
+      hook("PostToolUse", { ...tool, tool_response: { answers: {} } });
+      expect(authorize().stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+      const retry = { ...tool, tool_use_id: "authorization-explicit" };
+      expect(hook("PreToolUse", retry).hookSpecificOutput?.permissionDecision).toBeUndefined();
+      hook("PostToolUse", { ...retry, tool_response: { answers: { [id]: { answers: [label] } } } });
+      const approved = authorize();
+      expect(approved.status, approved.stderr).toBe(0);
+    };
+    if (mode === "omitted") {
+      authorizeInNativeTool();
+      return;
+    }
+    if (mode === "native" || mode === "native-text") {
       const label = "Accept and authorize implementation (Recommended)";
       const tool = { tool_name: "request_user_input", tool_use_id: "combined", tool_input: {
         questions: [{ id: "trellis_design_accept", question: "Accept and authorize?",
@@ -405,12 +433,20 @@ describe("native Codex turn evidence", () => {
       } };
       expect(hook("PreToolUse", tool).hookSpecificOutput?.permissionDecision).toBeUndefined();
       expect(authorize().stderr).toContain("TASK_PHASE_CONTRACT_NOT_ACCEPTED");
+      const metadata = JSON.parse(fs.readFileSync(file("task.json"), "utf8"));
+      fs.writeFileSync(file("task.json"), JSON.stringify({ ...metadata, description: "Unrelated task metadata" }));
+      const explicitText = mode === "native-text";
       hook("PostToolUse", { ...tool, tool_response: { answers: {
-        trellis_design_accept: { answers: [label] },
+        trellis_design_accept: { answers: [explicitText ? approval : label] },
       } } });
-      const result = accept("design.md", "implementation_contract", candidate);
+      if (explicitText) {
+        expect(accept("design.md", "implementation_contract", candidate).stderr)
+          .toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+      }
+      const result = accept("design.md", "implementation_contract", candidate,
+        ...(explicitText ? ["--approval-text", approval, "--includes-implementation-approval"] : []));
       expect(result.status, result.stderr).toBe(0);
-      const approved = authorize();
+      const approved = authorize(explicitText ? approval : undefined);
       expect(approved.status, approved.stderr).toBe(0);
       expect(authorize().stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
       return;
@@ -423,6 +459,30 @@ describe("native Codex turn evidence", () => {
       const accepted = accept("design.md", "implementation_contract", preview(),
         "--approval-text", approval, "--includes-implementation-approval");
       expect(accepted.status, accepted.stderr).toBe(0);
+    } else if (mode === "presentation" || mode === "stale-presentation") {
+      const marker = `Candidate design.md, input revision ${candidate.input_revision}.`;
+      const show = `--kind bounded_reply --scope candidate_review --evidence-ref design.md --presentation '${marker}' --approval-result-ref design.md --approval-artifact-revision ${candidate.artifact_revision} --approval-outcome implementation_contract`;
+      expect(record(`${show} --user-instruction 'Different request.'`).status).not.toBe(0);
+      const evidence = record(`${show} --user-instruction 'Inspect this synthetic fixture.'`);
+      expect(evidence.status, evidence.stderr).toBe(0);
+      expect(hook("Stop", { last_assistant_message: "No candidate presented." }).decision).toBe("block");
+      expect(hook("Stop", { last_assistant_message: `${marker} Here is the scope.` })).toEqual({});
+      // Owner metadata changes neither the displayed candidate nor user intent.
+      const data = JSON.parse(fs.readFileSync(file("task.json"), "utf8"));
+      fs.writeFileSync(file("task.json"), JSON.stringify({ ...data, description: "Updated bookkeeping" }));
+      if (mode === "stale-presentation") {
+        fs.appendFileSync(file("design.md"), "\nA changed scope.\n");
+        bind("design.md");
+        fs.writeFileSync(file("design-review.json"), JSON.stringify({ candidate: preview(), blockers: [], finding: "Ready." }));
+      }
+      start({ prompt: approval, turn_id: "turn-2" });
+      const accepted = accept("design.md", "implementation_contract", preview(),
+        "--approval-text", approval, "--includes-implementation-approval");
+      if (mode === "stale-presentation") {
+        expect(accepted.stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+        return;
+      }
+      expect(accepted.status, accepted.stderr).toBe(0);
     } else {
       const tool_input = { questions: [{ id: "trellis_design_accept", question: "Accept?",
         options: [{ label: "Accept this candidate" }, { label: "Keep reviewing" }] }] };
@@ -434,6 +494,10 @@ describe("native Codex turn evidence", () => {
       const accepted = accept("design.md", "implementation_contract", preview());
       expect(accepted.status, accepted.stderr).toBe(0);
       expect(authorize(approval).stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+      if (mode === "standalone") {
+        authorizeInNativeTool();
+        return;
+      }
       askInText();
       start({ prompt: approval, turn_id: "turn-2" });
     }

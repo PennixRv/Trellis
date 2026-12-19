@@ -1150,7 +1150,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     },
   );
 
-  it("binds dependency admission to the current route and clears it when implementation artifacts change", () => {
+  it("retains current route admission through unrelated implementation and delivery artifacts", () => {
     const designPath = prepareImplementationContract(root);
     authorizeImplementation(
       root,
@@ -1168,7 +1168,28 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     });
 
     setArtifact(root, TASK_IMPLEMENTATION);
-    expect(readState(root).route_dependency_admission).toBeNull();
+    const admission = readState(root).route_dependency_admission;
+    expect(admission).toMatchObject({ admission_state: "ready", evidence_refs: ["prd.md"] });
+    accept(root, TASK_IMPLEMENTATION, "verified");
+    expect(readState(root).route_dependency_admission).toEqual(admission);
+    setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT);
+    expect(readState(root).route_dependency_admission).toEqual(admission);
+  });
+
+  it("does not release dependency admission when evidence is stale or blocked", () => {
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    const evidence = path.join(taskDirectory(root), "dependency.md");
+    fs.writeFileSync(evidence, "Probe current.");
+    const admit = (status: string) => runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1",
+      "--admission-state", status, "--dependency", "paseo", "--evidence-ref", "dependency.md");
+    admit("ready");
+    fs.appendFileSync(evidence, "\nProbe topology changed.");
+    setArtifact(root, TASK_IMPLEMENTATION);
+    expect(runTask(root, "start", TASK).stderr).toContain("dependency evidence changed");
+    admit("blocked");
+    setArtifact(root, TASK_IMPLEMENTATION);
+    expect(runTask(root, "start", TASK).stderr).toContain("current ready dependency admission is required");
   });
 
   it("does not invoke Paseo when the selected route dependency admission is blocked", () => {

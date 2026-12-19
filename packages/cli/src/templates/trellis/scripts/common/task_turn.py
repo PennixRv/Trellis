@@ -25,6 +25,7 @@ from .task_workflow import (
 KINDS = ("bounded_reply", "task_complete", "waiting_authorization",
          "waiting_input", "external_block", "user_stop")
 SCOPES = ("explanation", "inspection", "handoff_admission", "maintenance", "independent_task_intake")
+CANDIDATE_REVIEW_SCOPE = "candidate_review"
 TICKET_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_CORRECTIONS = 2
 TICKET_SECONDS = 30
@@ -32,6 +33,9 @@ DESIGN_QUESTION_ID = "trellis_design_accept"
 DESIGN_ACCEPT_CHOICE = "Accept this candidate"
 DESIGN_CONTINUE_CHOICE = "Keep reviewing"
 DESIGN_ACCEPT_AND_AUTHORIZE_CHOICE = "Accept and authorize implementation (Recommended)"
+IMPLEMENTATION_QUESTION_ID = "trellis_implementation_authorize"
+IMPLEMENTATION_AUTHORIZE_CHOICE = "Authorize implementation (Recommended)"
+APPROVAL_QUESTION_IDS = (DESIGN_QUESTION_ID, IMPLEMENTATION_QUESTION_ID)
 
 
 class TurnError(ValueError):
@@ -140,16 +144,25 @@ def _snapshot(root: Path, context: dict, turn: dict) -> dict | None:
         for phase, record in state["phases"].items():
             artifacts[phase] = _artifact_digest(directory, record["artifact_refs"])
     phase_id = state["current_phase_id"] if state else None
+    phase = state["phases"][phase_id] if state and phase_id else {}
+    accepted_contract = (phase_id == PHASE_IDS[2] and phase.get("status") == "accepted"
+                         and phase.get("outcome_kind") == "implementation_contract")
+    omitted_contract = state and phase_id == PHASE_IDS[3] and PHASE_IDS[2] in state["skip_records"]
     return {"id": task.get("id") or task.get("name"),
             "path": directory.relative_to(root).as_posix(), "status": task.get("status"),
             "record_digest": _digest(task), "artifacts": artifacts,
             "phase_id": phase_id,
-            "phase_status": state["phases"][phase_id]["status"] if state and phase_id else None,
+            "phase_status": phase.get("status"),
             "route_revision": state["task_route_revision"] if state else None,
             "input_revision": state["input_revision"] if state else None,
             "closeout": state.get("closeout_disposition") if state else None,
-            "accepted_contract": (state["phases"][phase_id].get("outcome_kind") == "implementation_contract"
-                                  and state.get("implementation_authorization") is None) if state and phase_id == PHASE_IDS[2] else False}
+            "accepted_contract": bool(accepted_contract and state and not state.get("implementation_authorization")),
+            "approval_purpose": (
+                "authorize" if state and (accepted_contract or omitted_contract)
+                and not state.get("implementation_authorization") and phase.get("status") in {"active", "accepted", "waiting_user"}
+                else "accept" if phase_id == PHASE_IDS[2] and phase.get("status") in {"active", "waiting_user"}
+                else None
+            )}
 
 
 def begin(root: Path, event: dict) -> dict:
@@ -180,7 +193,7 @@ def begin(root: Path, event: dict) -> dict:
         if (prompt.strip() and isinstance(waiting, dict) and snapshot
                 and waiting.get("session_id") == session and waiting.get("task_id") == snapshot["id"]
                 and waiting.get("task_path") == snapshot["path"]
-                and waiting.get("snapshot_digest") == _digest(snapshot)):
+                and waiting.get("purpose") == snapshot["approval_purpose"]):
             context["approval_answer"] = {**waiting, "answer_turn": turn_id, "answer_digest": prompt_digest}
         context["turn"] = turn
         _save(path, context)
@@ -296,6 +309,20 @@ def _check_ticket(ticket: dict, root: Path, argv: list[str], turn: dict) -> None
         raise TurnError("TASK_TURN_WITHHELD: expired, replayed or mismatched invocation")
 
 
+def _reviewed_candidate(root: Path, snapshot: dict, outcome: str | None = None,
+                        ref: str | None = None, revision: str | None = None) -> dict:
+    task_dir = root / snapshot["path"]
+    state = _state(_read(task_dir / "task.json")["meta"])
+    if snapshot["accepted_contract"]:
+        accepted_ref = state["phases"][PHASE_IDS[2]]["result_ref"]
+        if ref is not None and ref != accepted_ref:
+            raise TurnError("TASK_TURN_WITHHELD: only the accepted contract can be authorized")
+        return design_preflight(task_dir, state, "implementation_contract", accepted_ref, revision)
+    candidate = design_preflight(task_dir, state, outcome, ref, revision)
+    require_design_review(task_dir, state, candidate)
+    return candidate
+
+
 def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict | None) -> dict:
     refs = args.evidence_ref or []
     if not refs or any(not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,512}", ref) for ref in refs):
@@ -304,29 +331,35 @@ def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict |
     if kind not in KINDS:
         raise TurnError("TASK_TURN_INVALID: unsupported exit kind")
     result = {"kind": kind, "evidence_refs": refs, "snapshot_digest": _digest(snapshot)}
+    presentation = kind == "bounded_reply" and args.scope == CANDIDATE_REVIEW_SCOPE
+    text = ""
     if kind == "bounded_reply":
         result["scope"] = args.scope
-    elif kind in {"waiting_authorization", "waiting_input", "external_block"}:
+    if presentation or kind in {"waiting_authorization", "waiting_input", "external_block"}:
         result["no_independent_work"] = args.no_independent_work
         result["scope"] = args.scope
-        text = _text(args.blocker if kind == "external_block" else args.question,
-                     "explicit final blocker" if kind == "external_block" else "explicit final question")
+        if presentation:
+            text = _text(args.presentation, "visible candidate presentation")
+            result["user_prompt_digest"] = _digest(_text(args.user_instruction, "user instruction", 1024 * 1024))
+        elif kind == "external_block":
+            text = _text(args.blocker, "explicit final blocker")
+        else:
+            text = _text(args.question, "explicit final question")
         result.update(final_text_digest=_digest(text), final_text_length=len(text))
-        if any(value is not None for value in (args.approval_result_ref, args.approval_artifact_revision, args.approval_outcome)):
-            if kind != "waiting_authorization" or snapshot is None or args.scope is not None:
-                raise TurnError("TASK_TURN_WITHHELD: candidate markers require a task-bound authorization question")
-            ref = _text(args.approval_result_ref, "approval result reference")
-            revision = _text(args.approval_artifact_revision, "approval artifact revision")
-            task_dir = root / snapshot["path"]
-            try:
-                state = _state(_read(task_dir / "task.json")["meta"])
-                candidate = design_preflight(task_dir, state, args.approval_outcome, ref, revision)
-                if snapshot["phase_status"] != "accepted":
-                    require_design_review(task_dir, state, candidate)
-            except TaskWorkflowError as error:
-                raise TurnError(f"{error.code}: {error}") from error
-            result["approval_candidate"] = {"digest": _digest(candidate), "result_ref": ref,
-                                            "artifact_revision": revision, "outcome": args.approval_outcome}
+    if presentation or any(value is not None for value in (args.approval_result_ref, args.approval_artifact_revision, args.approval_outcome)):
+        if (snapshot is None or not snapshot["approval_purpose"]
+                or not (presentation or kind == "waiting_authorization" and args.scope is None)):
+            raise TurnError("TASK_TURN_WITHHELD: candidate markers need a current task-bound approval entry")
+        ref = _text(args.approval_result_ref, "approval result reference")
+        revision = _text(args.approval_artifact_revision, "approval artifact revision")
+        try:
+            candidate = _reviewed_candidate(root, snapshot, args.approval_outcome, ref, revision)
+        except TaskWorkflowError as error:
+            raise TurnError(f"{error.code}: {error}") from error
+        if presentation and (ref not in text or not re.search(r"(?<!\d)" + candidate["input_revision"] + r"(?!\d)", text)):
+            raise TurnError("TASK_TURN_WITHHELD: the presentation must identify the result reference and input revision")
+        result["approval_candidate"] = {"digest": _digest(candidate), "result_ref": ref,
+                                        "artifact_revision": revision, "outcome": args.approval_outcome}
     elif kind == "user_stop":
         result["user_prompt_digest"] = _digest(_text(args.user_instruction, "user instruction", 1024 * 1024))
     if kind == "task_complete" and snapshot is None:
@@ -344,6 +377,11 @@ def _valid_exit(evidence: object, snapshot: dict | None, turn: dict) -> bool:
         return False
     kind = evidence["kind"]
     if kind == "bounded_reply":
+        if evidence.get("scope") == CANDIDATE_REVIEW_SCOPE:
+            return (snapshot is not None and snapshot["approval_purpose"] is not None
+                    and snapshot["phase_status"] in {"active", "accepted"}
+                    and evidence.get("user_prompt_digest") == turn["prompt_digest"]
+                    and "approval_candidate" in evidence)
         return evidence.get("scope") in SCOPES
     if kind == "task_complete":
         return snapshot is not None and snapshot["status"] in {"completed", "cancelled"}
@@ -397,6 +435,9 @@ def cli(root: Path, args: argparse.Namespace, argv: list[str]) -> dict:
         if ticket.get("snapshot_digest") != _digest(snapshot):
             raise TurnError("TASK_TURN_WITHHELD: task or artifact revision changed")
         evidence = _evidence(root, args, turn, snapshot) if args.turn_action == "record" else None
+        if evidence and "approval_candidate" in evidence and (
+                snapshot is None or context.get("current_task") != snapshot["path"]):
+            raise TurnError("TASK_TURN_WITHHELD: bind the intended task before recording a candidate")
         # Burn first: a crash can withhold evidence, never reuse a successful call.
         ticket["used"] = True
         if not write_json(ticket_path, ticket):
@@ -463,20 +504,28 @@ def observe(root: Path, event: dict) -> dict:
                                    "status": "complete" if complete else "incomplete"}
         requested = context.get("design_acceptance")
         if isinstance(requested, dict) and requested.get("call_id") == call_id:
-            choice = (answers[DESIGN_QUESTION_ID]["answers"]
-                      if complete and ids == [DESIGN_QUESTION_ID] and isinstance(answers, dict) else [])
-            combined = (requested.get("offers_implementation_authorization") is True
+            question_id = requested.get("question_id", DESIGN_QUESTION_ID)
+            choice = answers[question_id]["answers"] if complete and ids == [question_id] and isinstance(answers, dict) else []
+            combined = (question_id == DESIGN_QUESTION_ID and requested.get("offers_implementation_authorization") is True
                         and choice == [DESIGN_ACCEPT_AND_AUTHORIZE_CHOICE])
-            if (ids == [DESIGN_QUESTION_ID] and (choice == [DESIGN_ACCEPT_CHOICE] or combined)
-                    and snapshot and requested.get("snapshot_digest") == _digest(snapshot)):
+            accepted = question_id == DESIGN_QUESTION_ID and (choice == [DESIGN_ACCEPT_CHOICE] or combined)
+            authorized = question_id == IMPLEMENTATION_QUESTION_ID and choice == [IMPLEMENTATION_AUTHORIZE_CHOICE]
+            # A native free-form reply carries provenance, not a choice's semantics.
+            free_text = (len(choice) == 1 and choice[0] not in {
+                DESIGN_ACCEPT_CHOICE, DESIGN_CONTINUE_CHOICE, DESIGN_ACCEPT_AND_AUTHORIZE_CHOICE,
+                IMPLEMENTATION_AUTHORIZE_CHOICE,
+            })
+            if (accepted or authorized or free_text) and snapshot and _native_task_matches(requested, snapshot):
                 requested["response_digest"] = response_digest
-                if combined:
+                if combined or authorized:
                     requested["implementation_authorized"] = True
+                if free_text:
+                    requested["text_digest"] = _digest(choice[0])
             else:
                 context.pop("design_acceptance", None)
         turn["evidence"] = None
         _save(path, context)
-        if answered and not complete and DESIGN_QUESTION_ID not in ids:
+        if answered and not complete and not any(question_id in ids for question_id in APPROVAL_QUESTION_IDS):
             positions = ", ".join(str(index) for index in answered)
             return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext":
                     f"Ordinary question batch incomplete; answer present at position(s) {positions}. "
@@ -486,6 +535,15 @@ def observe(root: Path, event: dict) -> dict:
                 "A real answer returned. Record its meaning and continue authorized work. "
                 "Resume only an existing phase wait that the answer actually resolves."
                 if complete else "No complete answer is established. Do not invent a choice; follow the host cancellation/empty-answer contract and continue independent authorized work."}}
+
+
+def _native_task_matches(approval: dict, snapshot: dict) -> bool:
+    if approval.get("task_path") != snapshot["path"]:
+        return False
+    if "task_id" in approval:
+        return approval["task_id"] == snapshot["id"]
+    previous_shape = {key: value for key, value in snapshot.items() if key != "approval_purpose"}
+    return approval.get("snapshot_digest") == _digest(previous_shape)
 
 
 def question_started(root: Path, event: dict) -> None:
@@ -498,15 +556,18 @@ def question_started(root: Path, event: dict) -> None:
         tool_input = event.get("tool_input")
         questions = tool_input.get("questions") if isinstance(tool_input, dict) else None
         if isinstance(questions, list) and any(
-                isinstance(q, dict) and q.get("id") == DESIGN_QUESTION_ID for q in questions):
+                isinstance(q, dict) and q.get("id") in APPROVAL_QUESTION_IDS for q in questions):
             if len(questions) != 1:
-                raise TurnError("TASK_TURN_WITHHELD: ask for formal design acceptance separately from ordinary choices")
+                raise TurnError("TASK_TURN_WITHHELD: ask for formal approval separately from ordinary choices")
             if not context.get("current_task"):
                 raise TurnError("TASK_TURN_WITHHELD: no task bound to this session; check task.py current --json "
                                 "and bind the intended planning task before asking")
+            question_id = questions[0]["id"]
+            purpose = "accept" if question_id == DESIGN_QUESTION_ID else "authorize"
             snapshot = _snapshot(root, context, turn)
-            if not snapshot or snapshot["phase_id"] != PHASE_IDS[2] or snapshot["phase_status"] != "active":
-                raise TurnError("TASK_TURN_WITHHELD: the bound task is not in active solution design; "
+            if (not snapshot or snapshot["approval_purpose"] != purpose
+                    or snapshot["phase_status"] not in {"active", "accepted"}):
+                raise TurnError("TASK_TURN_WITHHELD: the bound task is not at the required approval entry; "
                                 "check task.py current --json before asking")
             task_dir = root / snapshot["path"]
             state = _state(_read(task_dir / "task.json")["meta"])
@@ -516,22 +577,28 @@ def question_started(root: Path, event: dict) -> None:
                           for option in options] if isinstance(options, list) else []
                 offers_authorization = labels == [
                     DESIGN_ACCEPT_AND_AUTHORIZE_CHOICE, DESIGN_ACCEPT_CHOICE, DESIGN_CONTINUE_CHOICE]
-                if not offers_authorization and labels != [DESIGN_ACCEPT_CHOICE, DESIGN_CONTINUE_CHOICE]:
+                valid_choices = (offers_authorization or labels == [DESIGN_ACCEPT_CHOICE, DESIGN_CONTINUE_CHOICE]
+                                 if purpose == "accept"
+                                 else labels == [IMPLEMENTATION_AUTHORIZE_CHOICE, DESIGN_CONTINUE_CHOICE])
+                if not valid_choices:
                     raise TurnError("TASK_TURN_WITHHELD: use the declared formal design choices")
-                review = _read(task_dir / DESIGN_REVIEW_REF)
-                expected = review.get("candidate")
-                if not isinstance(expected, dict):
-                    raise TurnError("TASK_TURN_WITHHELD: complete the detached review before asking")
-                actual = design_preflight(task_dir, state, expected.get("outcome_kind"),
-                                          expected.get("result_ref"), expected.get("artifact_revision"))
-                require_design_review(task_dir, state, actual)
+                if snapshot["accepted_contract"]:
+                    actual = _reviewed_candidate(root, snapshot)
+                else:
+                    review = _read(task_dir / DESIGN_REVIEW_REF)
+                    expected = review.get("candidate")
+                    if not isinstance(expected, dict):
+                        raise TurnError("TASK_TURN_WITHHELD: complete the detached review before asking")
+                    actual = _reviewed_candidate(root, snapshot, expected.get("outcome_kind"),
+                                                 expected.get("result_ref"), expected.get("artifact_revision"))
                 if offers_authorization and actual["outcome_kind"] != "implementation_contract":
                     raise TurnError("TASK_TURN_WITHHELD: only an implementation contract can offer implementation authorization")
                 if call_id not in turn["answers"]:
                     context["design_acceptance"] = {
                         "call_id": call_id, "turn_id": turn_id, "session_id": session,
-                        "snapshot_digest": _digest(snapshot), "candidate_digest": _digest(actual),
-                        "task_path": snapshot["path"], "offers_implementation_authorization": offers_authorization,
+                        "question_id": question_id, "candidate_digest": _digest(actual),
+                        "task_id": snapshot["id"], "task_path": snapshot["path"],
+                        "offers_implementation_authorization": offers_authorization,
                     }
         prior = turn["answers"].get(call_id)
         if prior is not None:
@@ -567,28 +634,28 @@ def stop(root: Path, event: dict) -> dict:
             try:
                 task_dir = root / snapshot["path"]
                 state = _state(_read(task_dir / "task.json")["meta"])
-                candidate = design_preflight(task_dir, state, expected["outcome"], expected["result_ref"], expected["artifact_revision"])
-                if snapshot["phase_status"] != "accepted":
-                    require_design_review(task_dir, state, candidate)
-                valid = expected["digest"] == _digest(candidate)
+                candidate = _reviewed_candidate(root, snapshot, expected["outcome"], expected["result_ref"], expected["artifact_revision"])
+                valid = (expected["digest"] == _digest(candidate) and snapshot["approval_purpose"] is not None
+                         and snapshot["path"] == context.get("current_task"))
                 if valid and state.get("require_design_review"):
                     guarded_approval = {
                         "session_id": session, "task_id": snapshot["id"], "task_path": snapshot["path"],
-                        "snapshot_digest": _digest(snapshot), "candidate_digest": expected["digest"],
-                        "purpose": "authorize" if snapshot["accepted_contract"] else "accept",
+                        "candidate_digest": expected["digest"], "purpose": snapshot["approval_purpose"],
                     }
-            except (TaskWorkflowError, KeyError, TypeError):
+            except (TaskWorkflowError, TurnError, KeyError, TypeError):
                 valid = False
             if not valid:
                 problem = "The recorded approval candidate is no longer valid for this turn."
-        if valid and isinstance(evidence, dict) and evidence.get("kind") in {"waiting_authorization", "waiting_input", "external_block"}:
+        if valid and isinstance(evidence, dict) and "final_text_digest" in evidence:
             message = event.get("last_assistant_message")
             length = evidence.get("final_text_length")
             valid = (isinstance(message, str) and len(message) <= 65536 and type(length) is int
                      and 0 < length <= 512 and any(_digest(message[i:i + length]) == evidence["final_text_digest"]
                                                   for i in range(len(message) - length + 1)))
             if not valid:
-                problem = "The proposed final reply does not contain the recorded question or external blocker."
+                problem = ("The proposed final reply does not contain the recorded candidate presentation."
+                           if evidence.get("scope") == CANDIDATE_REVIEW_SCOPE
+                           else "The proposed final reply does not contain the recorded question or external blocker.")
         if valid:
             if guarded_approval is not None:
                 context["approval_wait"] = guarded_approval
@@ -631,7 +698,7 @@ def require_phase_answer(root: Path, task_dir: Path, candidate: dict, purpose: s
             observed = context.get("approval_answer")
             snapshot = _snapshot(root, context, turn)
             if (not turn["interrupted"] and snapshot
-                    and snapshot["path"] == task_dir.relative_to(root).as_posix()):
+                    and snapshot["path"] == context.get("current_task") == task_dir.relative_to(root).as_posix()):
                 if (isinstance(observed, dict) and isinstance(answer, str)
                         and answer.strip() and len(answer) <= 1024 * 1024
                         and observed.get("session_id") == turn["session_id"]
@@ -643,22 +710,36 @@ def require_phase_answer(root: Path, task_dir: Path, candidate: dict, purpose: s
                         and observed.get("candidate_digest") == _digest(candidate)):
                     return
                 native = context.get("design_acceptance")
-                if (not text_only and isinstance(native, dict)
-                        and native.get("session_id") == turn["session_id"] and native.get("turn_id") == turn["turn_id"]):
-                    accepting = (purpose == "accept" and native.get("snapshot_digest") == _digest(snapshot)
-                                 and native.get("candidate_digest") == _digest(candidate))
-                    authorizing = (purpose == "authorize" and accepted_candidate is not None
-                                   and snapshot["accepted_contract"] and native.get("task_path") == snapshot["path"]
-                                   and native.get("implementation_authorized") is True
-                                   and native.get("candidate_digest") == _digest(accepted_candidate))
-                    if accepting or authorizing:
-                        response = turn["answers"].get(native.get("call_id"), {})
-                        if response.get("status") == "complete" and response.get("response_digest") == native.get("response_digest"):
+                if (isinstance(native, dict)
+                        and native.get("session_id") == turn["session_id"] and native.get("turn_id") == turn["turn_id"]
+                        and (_native_task_matches(native, snapshot) or
+                             purpose == "authorize" and "task_id" not in native and native.get("task_path") == snapshot["path"])):
+                    question_id = native.get("question_id", DESIGN_QUESTION_ID)
+                    response = turn["answers"].get(native.get("call_id"), {})
+                    if response.get("status") != "complete" or response.get("response_digest") != native.get("response_digest"):
+                        raise TurnError("TASK_TURN_WITHHELD: no matching completed native answer")
+                    if "text_digest" in native:
+                        question_purpose = "accept" if question_id == DESIGN_QUESTION_ID else "authorize"
+                        if (purpose == question_purpose and native.get("candidate_digest") == _digest(candidate)
+                                and isinstance(answer, str) and answer.strip() and len(answer) <= 1024 * 1024
+                                and native["text_digest"] == _digest(answer)):
                             return
+                        raise TurnError("TASK_TURN_WITHHELD: no matching native text answer")
+                    accepting = (purpose == "accept" and question_id == DESIGN_QUESTION_ID
+                                 and native.get("candidate_digest") == _digest(candidate))
+                    authorizing = (purpose == "authorize" and snapshot["approval_purpose"] == "authorize"
+                                   and native.get("implementation_authorized") is True and (
+                                       question_id == IMPLEMENTATION_QUESTION_ID
+                                       and native.get("candidate_digest") == _digest(candidate)
+                                       or question_id == DESIGN_QUESTION_ID and accepted_candidate is not None
+                                       and native.get("candidate_digest") == _digest(accepted_candidate)))
+                    if not text_only and (accepting or authorizing):
+                        return
         except TurnError:
             pass
     raise TaskWorkflowError("TASK_PHASE_APPROVAL_ANSWER_REQUIRED",
-                            "use a matching native choice or the exact current human answer to the verified text question")
+                            "no matching approval for this candidate: use the exact current human answer to the verified "
+                            "presentation or text question, or ask only for the missing native decision")
 
 
 def add_turn_commands(subparsers: argparse._SubParsersAction) -> None:
@@ -669,10 +750,11 @@ def add_turn_commands(subparsers: argparse._SubParsersAction) -> None:
     record = actions.add_parser("record", help="Record exit evidence using the exact hook-issued invocation")
     record.add_argument("--invocation-ticket")
     record.add_argument("--kind", choices=KINDS, required=True)
-    record.add_argument("--scope", choices=SCOPES)
+    record.add_argument("--scope", choices=(*SCOPES, CANDIDATE_REVIEW_SCOPE))
     record.add_argument("--evidence-ref", action="append", required=True)
     record.add_argument("--no-independent-work", action="store_true")
     record.add_argument("--question")
+    record.add_argument("--presentation")
     record.add_argument("--blocker")
     record.add_argument("--approval-result-ref")
     record.add_argument("--approval-artifact-revision")

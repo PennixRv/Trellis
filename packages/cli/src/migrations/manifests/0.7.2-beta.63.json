@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.63",
+  "description": "Reuse verified approval and keep workflow changes in the affected phase",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Bind an explicit Codex reply to a displayed candidate, ask only for missing implementation authorization, and keep current dependency admission when unrelated evidence changes.",
+  "migrations": [],
+  "notes": "Linux and macOS, including WSL. Refresh managed project assets after upgrading and verify the active Codex hooks."
+}

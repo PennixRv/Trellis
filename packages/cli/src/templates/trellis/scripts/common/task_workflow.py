@@ -319,7 +319,6 @@ def _next_phase(state: dict, phase_id: str) -> str | None:
 
 
 def _advance(state: dict, phase_id: str) -> None:
-    state["route_dependency_admission"] = None
     following = _next_phase(state, phase_id)
     state["current_phase_id"] = following
     if following is not None:
@@ -745,7 +744,6 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         refs = _refs(args.artifact_ref, "--artifact-ref")
         revision = _artifact_digest(task_dir, refs)
         if revision != record["artifact_revision"] or refs != record["artifact_refs"]:
-            state["route_dependency_admission"] = None
             record["artifact_revision"] = revision
             record["artifact_refs"] = refs
             state["input_revision"] = _increment(state["input_revision"])
@@ -858,6 +856,8 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
                 raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "Delivery Review and On-Site Closeout Phase outcome must match --closeout-disposition")
             if _is_withdrawal_route(state) and args.closeout_disposition != "cancelled":
                 raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "a withdrawal route permits only cancellation closeout")
+            if args.closeout_disposition == "delivery_ready":
+                require_current_route_admission(task_dir, state)
             if args.closeout_disposition == "cancelled":
                 if not _is_withdrawal_route(state):
                     raise TaskWorkflowError("TASK_PHASE_USER_CONFIRMATION_REQUIRED", "cancellation closeout requires a user-confirmed route to Delivery Review and On-Site Closeout Phase")
@@ -1077,7 +1077,9 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             if state.get("require_design_review"):
                 from .task_turn import require_phase_answer
 
-                design = state["phases"][PHASE_IDS[2]]
+                if omitted_design is not None:
+                    require_design_review(task_dir, state, candidate)
+                design = state["phases"].get(PHASE_IDS[2], {})
                 acceptance = design.get("acceptance") or {}
                 combined = acceptance.get("combined_text_input_revision")
                 accepted_input = acceptance.get("input_revision")
