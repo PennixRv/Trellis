@@ -802,9 +802,10 @@ def main() -> int:
     p_phase = subparsers.add_parser("phase", help="Read or update task phase state")
     p_phase.add_argument(
         "phase_action",
-        choices=("init", "show", "preflight", "artifact", "accept", "skip", "wait", "block", "resume", "return", "route", "authorize", "admission"),
+        choices=("init", "show", "preflight", "assess", "artifact", "accept", "skip", "wait", "block", "resume", "return", "route", "authorize", "admission"),
     )
     p_phase.add_argument("task_dir", help="Task directory or task name")
+    p_phase.add_argument("--step", help="Read business coverage for this progression step (assess)")
     p_phase.add_argument("--expected-route-revision", help="Current task_route_revision required for mutation")
     p_phase.add_argument("--expected-input-revision", help="Input revision from the preflight shown for acceptance")
     p_phase.add_argument("--task-kind", help="analysis | implementation | combined (init / route)")

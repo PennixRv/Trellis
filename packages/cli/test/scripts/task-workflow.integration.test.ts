@@ -223,7 +223,7 @@ function accept(
   );
 }
 
-function prepareImplementationContract(root: string): string {
+function prepareImplementationContract(root: string, appendix = ""): string {
   runOk(
     root,
     "phase",
@@ -263,7 +263,7 @@ function prepareImplementationContract(root: string): string {
   const designPath = path.join(taskDirectory(root, TASK), "design.md");
   fs.writeFileSync(
     designPath,
-    "# Accepted implementation contract\n" + COVERAGE,
+    "# Accepted implementation contract\n" + COVERAGE + appendix,
   );
   accept(
     root,
@@ -1212,6 +1212,41 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(admit("paseo").status).toBe(0);
     expect(closeout().status).toBe(0);
     expect(readState(root).implementation_authorization).toEqual(originalAuthorization);
+  });
+
+  it.each([false, true])("requires the declared final proof and respects final reservations (%s)", (reserved) => {
+    const final = "现场回执.md";
+    prepareImplementationContract(root, "\n## 推进边界\n\n| 步骤 | 业务边界 | 目标与原生前提 | 终点证据 |\n| --- | --- | --- | --- |\n" +
+      `| sync | 范围内 | Existing repository | - |\n| field-check | ${reserved ? "保留" : "范围内"} | Confirm field behavior | ${final} |\n`);
+    authorizeImplementation(root, "design.md");
+    accept(root, TASK_IMPLEMENTATION, "verified");
+    const phaseArgs = ["--result-ref", "prd.md", "--outcome-kind", "delivery_ready"];
+    const preflight = () => runTask(root, "phase", "preflight", TASK, ...phaseArgs);
+    const closeout = (rev: string) => runTask(root, "phase", "accept", TASK, ...phaseArgs,
+      "--expected-route-revision", "1", "--artifact-revision", rev,
+      "--evidence-ref", final, "--closeout-disposition", "delivery_ready");
+    const interim = setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT);
+    expect(preflight().stderr).toContain(reserved ? "remains reserved" : "bind a nonempty final proof");
+    expect(closeout(interim).status).toBe(1);
+    const dir = taskDirectory(root);
+    fs.writeFileSync(path.join(dir, final), " \n");
+    const bindProof = () => JSON.parse(runOk(root, "phase", "artifact", TASK,
+      "--expected-route-revision", "1", "--artifact-ref", "prd.md", "--artifact-ref", final)).artifact_revision;
+    bindProof();
+    expect(preflight().status).toBe(1);
+    fs.writeFileSync(path.join(dir, final), "Actual fixture terminal result.\n");
+    const rev = bindProof();
+    if (reserved) {
+      expect(closeout(rev).stderr).toContain("remains reserved");
+      expect(runTask(root, "complete", TASK).status).toBe(1);
+      return;
+    }
+    expect(preflight().status).toBe(0);
+    expect(closeout(rev).status).toBe(0);
+    fs.appendFileSync(path.join(dir, final), "Unreviewed change.\n");
+    expect(runTask(root, "complete", TASK).stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
+    fs.writeFileSync(path.join(dir, final), "Actual fixture terminal result.\n");
+    expect(runTask(root, "complete", TASK).status).toBe(0);
   });
 
   it("does not invoke Paseo when the selected route dependency admission is blocked", () => {

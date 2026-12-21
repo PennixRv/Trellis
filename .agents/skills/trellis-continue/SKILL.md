@@ -22,6 +22,8 @@ Reuse existing confirmations; resume only the known unfinished action.
 
 Task lifecycle status, business phase and current implementation admission are separate. `in_progress` does not prove the current phase is implementation or that authorization survived a return. `task.py start` can bind the session without starting implementation. Read `phase show` and the lifecycle when the breadcrumb is absent or conflicts with the known task; an accepted closeout with no active phase still needs native `complete` or `cancel`. Resume from verified references without reloading unaffected history. `completed` and `cancelled` are terminal lifecycle states.
 
+When the contract records a progression boundary, use `task.py phase assess <task> --step <id>` to check its business scope. Reuse current authorization even if `start` has not run; then satisfy the native start or external admission requirements before acting. Resume independent steps, not a new round of approvals for the same scope.
+
 ## Phase operations
 
 Resume the known unfinished action first. Reassess auxiliary methods only when the problem, phase, or available capabilities have changed; reuse still-valid Skill bodies and decisions. Select relevant host-declared methods directly, or use an available workflow router for unclear combinations. Do not restart discovery, preload a collection, infer paths from old summaries, or repeat settled questions. Auxiliary methods do not change task state or action permissions.

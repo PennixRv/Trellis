@@ -6,9 +6,9 @@
 
 新建含整体验收的复杂路线，可在 `phase init` 启用 `--require-design-review`。冻结方案后，将 `phase preflight` 的完整输出作为候选，使用同一任务目录的 `design-review.json` 记录 `candidate`、具体复核发现 `finding` 和未处置的 `blockers`；不将复核文件加入候选产物。仍有阻断时继续查证。接受前核对当前会话绑定、展示的候选及其 `--expected-input-revision`；预检不等于展示、接受或授权。
 
-收到对已展示且仍有效候选的明确正文批准，或用户在该候选的同步表单中自行填写明确批准时，直接以 `--approval-text` 传入该次实际答复。用户同时接受并批准同一实施合同时，使用 `phase accept --includes-implementation-approval`，然后用同一答复执行 `phase authorize`。仅接受就只登记接受；收到拒绝、追问、补充或撤回时不提交批准命令。CLI 核对话轮、候选和答复原文，主控判断授权语义。
+收到对已展示且仍有效候选的明确正文批准，或用户在该候选的同步表单中自行填写明确批准时，直接以 `--approval-text` 传入该次实际答复。用户同时接受并批准同一实施合同时，使用 `phase accept --includes-implementation-approval --approval-ref <证据>`，一次原生写入登记两项事实，再按正常准入执行 `start`。仅接受就只登记接受；收到拒绝、追问、补充或撤回时不提交批准命令。CLI 核对话轮、候选和答复原文，主控判断授权语义。
 
-缺少真实决定且允许同步询问时，只问一次。正在收敛方案时用 `trellis_design_accept`，保留 `Accept this candidate` 和 `Keep reviewing`；同时征求当前合同实施批准时，在前面加 `Accept and authorize implementation (Recommended)`。同一合并答复依次登记接受和授权。合同已接受，或合法省略设计进入已复核合同的实施入口时，若只缺实施批准，用 `trellis_implementation_authorize`，选项为 `Authorize implementation (Recommended)` 和 `Keep reviewing`，不再请用户接受方案。
+缺少真实决定且允许同步询问时，只问一次。可执行的实施候选用 `trellis_design_accept`，选项为 `Accept and authorize implementation (Recommended)` 和 `Keep reviewing`；说明完整推进范围、终点及排除项。不例行询问仅接受。分析或不继续的结果仍使用 `Accept this candidate` 和 `Keep reviewing`，不提供实施选项。合同已接受，或合法省略设计进入已复核合同的实施入口时，若只缺实施批准，用 `trellis_implementation_authorize`，选项为 `Authorize implementation (Recommended)` 和 `Keep reviewing`，不再请用户接受方案。
 
 用户要求本轮仅展示候选时，正文说明范围、结果引用和输入修订；用 `turn record --kind bounded_reply --scope candidate_review` 的 `--user-instruction` 传入该次用户指令原文，`--presentation` 传入正文中的候选标识，并以 `--approval-result-ref`、`--approval-artifact-revision`、`--approval-outcome` 绑定实际展示。无需 `phase wait`；下一条真实正文可直接作为当前候选的答复。只有宿主要求以正文问题结束当前轮次且没有独立工作时，才用 `waiting_authorization` 和 `--question` 绑定同一候选与真实问题。无关补证或元数据更新不使批准失效；候选、路线或被绑定的上游依据变了，旧批准不能用于新候选。
 
@@ -37,6 +37,8 @@
 请求整体批准前，用已确认需求、真实用户取舍、任务范围内的审查项及未查清事实反查当前候选；会改变行为、范围、责任、验收或发布的缺口必须有明确处置。沿一条实际失败或边界路径核对责任人、可用资源、步骤、证据和停止条件。涉及发布安装时，核对本地验证、发布产物和实际运行身份的关系。充分的整体接受和实施授权不重复索取；没有新发现时不追加轮次。
 
 逐项区分实施停点：目前就能决定的业务取舍、到现场只需核验的条件，以及原生入口确实要求对实际对象取得的确认。推送范围、维护分支、发行渠道、版本策略、放行条件等可预见决定在移交实施前收敛；候选稍后生成，不成为推迟已就绪决定的理由。已有明确授权仍须核验实际对象，并履行不能前移的原生确认，不在实施时重问同一业务决定。
+
+当外部审批、保护目标、用户保留或现场验收决定能否继续时，在实施合同写 `## 推进边界` 表，列名依次是 `步骤`、`业务边界`、`目标与原生前提`、`终点证据`。只声明关键动作或共享同一范围的动作组，用唯一的小写 ASCII 字母、数字及连字符组成步骤 ID。业务边界填“范围内”或“保留”；终点证据填稳定的任务相对文件路径，或用 `-` 表示不是最终验收项。暂时保留但仍是终点的动作保留证据路径，明确不在终点范围内才用 `-`。至少绑定一个可观察终点；普通短任务不必加表。范围内的等价工程步骤不因未列在表中而增加审批。
 
 ```mermaid
 flowchart TD

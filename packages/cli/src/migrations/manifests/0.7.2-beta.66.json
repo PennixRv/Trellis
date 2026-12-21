@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.66",
+  "description": "Approve scoped implementation once",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Approve a reviewed implementation once, reuse authorization for covered steps, and verify the agreed stopping point before completion.",
+  "migrations": [],
+  "notes": "Refresh managed assets. Existing contracts remain valid; check Codex hook trust on each target."
+}

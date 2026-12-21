@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -360,7 +360,7 @@ describe("native Codex turn evidence", () => {
   });
 
   it.each([
-    "separate", "text", "native", "native-text", "presentation", "standalone", "omitted", "stale-presentation",
+    "separate", "text", "native", "native-text", "presentation", "standalone", "omitted", "stale-presentation", "legacy-combined",
   ])("binds explicit implementation approval (%s)", (mode) => {
     const dir = path.join(root, taskRef);
     const file = (name: string) => path.join(dir, name);
@@ -368,7 +368,8 @@ describe("native Codex turn evidence", () => {
     fs.writeFileSync(file("task.json"), JSON.stringify({ id: "turn-fixture", status: "planning", meta: {} }));
     fs.writeFileSync(file("prd.md"), "## 验收条件\n\n- [ ] A1: evidence\n");
     fs.writeFileSync(file("decisions.md"), "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | decided | prd.md |\n");
-    fs.writeFileSync(file("design.md"), "## 验收覆盖\n\n| 接受条件 | 工作包 | Owner | 验证入口 | 交付证据 | 停止条件 |\n| --- | --- | --- | --- | --- | --- |\n| A1 | 1.1 | owner | test | log | stop |\n");
+    fs.writeFileSync(file("design.md"), "## 验收覆盖\n\n| 接受条件 | 工作包 | Owner | 验证入口 | 交付证据 | 停止条件 |\n| --- | --- | --- | --- | --- | --- |\n| A1 | 1.1 | owner | test | log | stop |\n" +
+      "\n## 推进边界\n\n| 步骤 | 业务边界 | 目标与原生前提 | 终点证据 |\n| --- | --- | --- | --- |\n| sync | 范围内 | Sync the fixture repository | - |\n| board | 保留 | Requires a separate decision | - |\n| verify | 范围内 | Verify the fixture | final.txt |\n");
     taskOk("phase", "init", taskRef, "--task-kind", "implementation", "--complexity", "complex",
       "--project-context", "existing", "--phase-ids",
       ["goal_exploration_and_requirements", "decision_space_construction_and_merging",
@@ -425,12 +426,16 @@ describe("native Codex turn evidence", () => {
       authorizeInNativeTool();
       return;
     }
-    if (mode === "native" || mode === "native-text") {
+    if (mode === "native" || mode === "native-text" || mode === "legacy-combined") {
       const label = "Accept and authorize implementation (Recommended)";
       const tool = { tool_name: "request_user_input", tool_use_id: "combined", tool_input: {
         questions: [{ id: "trellis_design_accept", question: "Accept and authorize?",
-          options: [{ label }, { label: "Accept this candidate" }, { label: "Keep reviewing" }] }],
+          options: [{ label }, ...(mode === "legacy-combined" ? [{ label: "Accept this candidate" }] : []), { label: "Keep reviewing" }] }],
       } };
+      if (mode === "legacy-combined") {
+        seedInFlightDesign(tool, candidate, true);
+        expect(hook("PreToolUse", { ...tool, tool_use_id: "new-old-form" }).hookSpecificOutput?.permissionDecision).toBe("deny");
+      }
       expect(hook("PreToolUse", tool).hookSpecificOutput?.permissionDecision).toBeUndefined();
       expect(authorize().stderr).toContain("TASK_PHASE_CONTRACT_NOT_ACCEPTED");
       const metadata = JSON.parse(fs.readFileSync(file("task.json"), "utf8"));
@@ -443,12 +448,83 @@ describe("native Codex turn evidence", () => {
         expect(accept("design.md", "implementation_contract", candidate).stderr)
           .toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
       }
+      if (mode === "native") {
+        const before = fs.readFileSync(file("task.json"), "utf8");
+        const original = path.join(root, ".trellis/scripts/task.py");
+        const failWrite = spawnSync("python3", ["-c", `
+import sys
+from unittest.mock import patch
+from runpy import run_path
+sys.path.insert(0, ".trellis/scripts")
+sys.argv = sys.argv[1:]
+with patch("common.task_workflow.write_json", return_value=False):
+    run_path(sys.argv[0], run_name="__main__")
+`, original, "phase", "accept", taskRef, "--expected-route-revision", "1",
+        "--expected-input-revision", candidate.input_revision, "--artifact-revision", candidate.artifact_revision,
+        "--outcome-kind", "implementation_contract", "--result-ref", "design.md",
+        "--includes-implementation-approval", "--approval-ref", "fixture:user", "--evidence-ref", "fixture:user"
+        ], { cwd: root, env: { ...env, TRELLIS_CONTEXT_ID: "codex_source" }, encoding: "utf8" });
+        expect(failWrite.stderr).toContain("TASK_PHASE_WRITE_FAILED");
+        expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
+      }
       const result = accept("design.md", "implementation_contract", candidate,
-        ...(explicitText ? ["--approval-text", approval, "--includes-implementation-approval"] : []));
+        "--includes-implementation-approval", "--approval-ref", "fixture:user",
+        ...(explicitText ? ["--approval-text", approval] : []));
       expect(result.status, result.stderr).toBe(0);
-      const approved = authorize(explicitText ? approval : undefined);
-      expect(approved.status, approved.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        current_phase_id: "task_implementation",
+        implementation_authorization: { approval_ref: "fixture:user" },
+      });
       expect(authorize().stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+      start({ turn_id: "turn-2" });
+      const assess = (id: string) => JSON.parse(taskOk("phase", "assess", taskRef, "--step", id)).status;
+      expect(assess("sync")).toBe("covered");
+      expect(assess("board")).toBe("reserved");
+      expect(assess("unknown")).toBe("unlisted");
+      const question = (ref: string) => ({
+        turn_id: "turn-2", tool_name: "request_user_input", tool_use_id: ref,
+        tool_input: { questions: [{ id: `trellis_step_approval:${ref}`, question: "Change this step?" }] },
+      });
+      for (const ref of [`${taskRef}:sync`, `${taskRef}:missing`, `${taskRef}:`, `${taskRef}-other:board`]) {
+        expect(hook("PreToolUse", question(ref)).hookSpecificOutput?.permissionDecision).toBe("deny");
+      }
+      expect(hook("PreToolUse", question(`${taskRef}:board`)).hookSpecificOutput?.permissionDecision).toBeUndefined();
+      expect(hook("PreToolUse", { ...question(`${taskRef}:board`),
+        tool_input: { questions: [{ id: `trellis_step_approval:${taskRef}:board`, question: "Changed" }] },
+      }).hookSpecificOutput?.permissionDecision).toBe("deny");
+      taskOk("start", taskRef);
+      if (mode === "native") {
+        // A local remote is a real Git endpoint; no live service or hardware is involved.
+        const git = (...args: string[]) =>
+          execFileSync("git", args, { cwd: root, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+        git("init", "-q", "--initial-branch=main");
+        git("init", "-q", "--bare", "remote.git");
+        fs.writeFileSync(path.join(root, "payload.txt"), "approved sync");
+        git("add", "--", "payload.txt");
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+          "-c", "commit.gpgsign=false", "commit", "-qm", "fixture");
+        git("push", "remote.git", "HEAD:refs/heads/main");
+        expect(git("--git-dir=remote.git", "show", "main:payload.txt")).toBe("approved sync");
+
+        // Another owner refuses its native operation. That does not invalidate
+        // the task approval or stop independent local verification.
+        const nativeGate = path.join(root, "native-gate.py");
+        fs.writeFileSync(nativeGate, "from pathlib import Path\nimport sys\n"
+          + "if not Path('owner-clearance').is_file(): sys.exit(7)\n"
+          + "Path('external-result').write_text('native operation')\n");
+        const invoke = () => spawnSync("python3", [nativeGate], { cwd: root, env });
+        expect(invoke().status).toBe(7);
+        expect(fs.existsSync(path.join(root, "external-result"))).toBe(false);
+        expect(JSON.parse(taskOk("phase", "assess", "turn-fixture", "--step", "verify")).status).toBe("covered");
+        fs.writeFileSync(path.join(root, "verified.txt"), git("show", "HEAD:payload.txt"));
+        taskOk("phase", "block", "turn-fixture", "--expected-route-revision", "1",
+          "--reason", "Native owner has not cleared fixture", "--evidence-ref", "verified.txt");
+        fs.writeFileSync(path.join(root, "owner-clearance"), "native fixture clearance");
+        taskOk("phase", "resume", "turn-fixture", "--expected-route-revision", "1");
+        expect(invoke().status).toBe(0);
+        expect(fs.readFileSync(path.join(root, "verified.txt"), "utf8")).toBe("approved sync");
+        expect(JSON.parse(taskOk("phase", "assess", "turn-fixture", "--step", "board")).status).toBe("reserved");
+      }
       return;
     }
     if (mode === "text") {
@@ -487,10 +563,15 @@ describe("native Codex turn evidence", () => {
       const tool_input = { questions: [{ id: "trellis_design_accept", question: "Accept?",
         options: [{ label: "Accept this candidate" }, { label: "Keep reviewing" }] }] };
       const tool = { tool_name: "request_user_input", tool_use_id: "formal", tool_input };
-      hook("PreToolUse", tool);
+      expect(hook("PreToolUse", tool).hookSpecificOutput?.permissionDecision).toBe("deny");
+      seedInFlightDesign(tool, candidate, false);
+      expect(hook("PreToolUse", tool).hookSpecificOutput?.permissionDecision).toBeUndefined();
       hook("PostToolUse", { ...tool, tool_response: { answers: {
         trellis_design_accept: { answers: ["Accept this candidate"] },
       } } });
+      expect(accept("design.md", "implementation_contract", preview(),
+        "--includes-implementation-approval", "--approval-ref", "fixture:user").stderr)
+        .toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
       const accepted = accept("design.md", "implementation_contract", preview());
       expect(accepted.status, accepted.stderr).toBe(0);
       expect(authorize(approval).stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
@@ -505,6 +586,25 @@ describe("native Codex turn evidence", () => {
     const approved = authorize(approval);
     expect(approved.status, approved.stderr).toBe(0);
     expect(authorize(approval).stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+
+    function seedInFlightDesign(tool: {tool_use_id: string; tool_input: object},
+                              oldCandidate: object, offered: boolean): void {
+      // Fixture for a tool already displayed by the previous release. Compute the
+      // old receipt with the real format, not by asking the new guard to display it.
+      const script = "import json,sys; from pathlib import Path; from common.task_turn import _digest\n" +
+        "p=Path(sys.argv[1]); context=json.loads(p.read_text()); turn=context['turn'];\n" +
+        "tool,candidate,offered=json.load(sys.stdin); call=tool['tool_use_id'];\n" +
+        "turn['answers'][call]=dict(input_digest=_digest(tool['tool_input']),response_digest=None,status='pending');\n" +
+        "context['design_acceptance']=dict(call_id=call,turn_id=turn['turn_id'],session_id=turn['session_id']," +
+        "question_id='trellis_design_accept',candidate_digest=_digest(candidate),task_id='turn-fixture'," +
+        "task_path=context['current_task'],offers_implementation_authorization=offered);\n" +
+        "p.write_text(json.dumps(context))";
+      const seeded = spawnSync("python3", ["-c", script, session()], {
+        cwd: root, env: { ...env, PYTHONPATH: path.join(root, ".trellis/scripts") },
+        input: JSON.stringify([tool, oldCandidate, offered]), encoding: "utf8",
+      });
+      expect(seeded.status, seeded.stderr).toBe(0);
+    }
   });
 
   it("deduplicates real answers, invalidates waits and never treats empty answers as complete", () => {

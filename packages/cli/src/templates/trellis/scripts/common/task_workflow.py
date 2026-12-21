@@ -201,6 +201,13 @@ def implementation_start_ready(data: dict, task_dir: Path) -> bool:
         return False
     if state.get("task_kind") not in {"implementation", "combined"}:
         return False
+    if not _has_current_implementation_authorization(task_dir, state):
+        return False
+    require_current_route_admission(task_dir, state)
+    return True
+
+
+def _has_current_implementation_authorization(task_dir: Path, state: dict) -> bool:
     authorization = state.get("implementation_authorization")
     contract_ref = authorization.get("contract_ref") if isinstance(authorization, dict) else None
     approval_ref = authorization.get("approval_ref") if isinstance(authorization, dict) else None
@@ -216,7 +223,6 @@ def implementation_start_ready(data: dict, task_dir: Path) -> bool:
     _require_current_requirements_confirmation(task_dir, state)
     _require_current_accepted_artifacts(task_dir, state)
     _require_current_omissions(task_dir, state)
-    require_current_route_admission(task_dir, state)
     return _matches_contract(state, contract_ref)
 
 
@@ -356,24 +362,28 @@ def _invalidate_from(state: dict, first_phase: str, keep_first: bool = False) ->
     state["closeout_disposition"] = None
 
 
+def _artifact_bytes(task_dir: Path, ref: str) -> bytes:
+    candidate = Path(ref)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", f"artifact path must stay inside the task: {ref}")
+    full_path = task_dir / candidate
+    try:
+        resolved = full_path.resolve(strict=True)
+        resolved.relative_to(task_dir.resolve())
+        if full_path.is_symlink() or not resolved.is_file():
+            raise OSError("not a regular file")
+        return resolved.read_bytes()
+    except (OSError, ValueError) as error:
+        raise TaskWorkflowError("TASK_PHASE_ARTIFACT_INVALID", f"cannot read task artifact {ref}: {error}") from error
+
+
 def _artifact_digest(task_dir: Path, refs: list[str], *, format_errors: list[str] | None = None) -> str:
     if not refs:
         return EMPTY_ARTIFACT_REVISION
     digest = hashlib.sha256()
     for value in sorted(refs):
-        candidate = Path(value)
-        if candidate.is_absolute() or ".." in candidate.parts:
-            raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", f"artifact path must stay inside the task: {value}")
-        full_path = task_dir / candidate
-        try:
-            resolved = full_path.resolve(strict=True)
-            resolved.relative_to(task_dir.resolve())
-            if full_path.is_symlink() or not resolved.is_file():
-                raise OSError("not a regular file")
-            content = resolved.read_bytes()
-        except (OSError, ValueError) as error:
-            raise TaskWorkflowError("TASK_PHASE_ARTIFACT_INVALID", f"cannot read task artifact {value}: {error}") from error
-        if format_errors is not None and candidate.suffix.lower() in {".md", ".markdown"}:
+        content = _artifact_bytes(task_dir, value)
+        if format_errors is not None and Path(value).suffix.lower() in {".md", ".markdown"}:
             try:
                 text = content.decode("utf-8")
             except UnicodeError as error:
@@ -524,10 +534,9 @@ def _show(state: dict) -> int:
 
 
 def _read_phase_text(task_dir: Path, ref: str) -> str:
-    _artifact_digest(task_dir, [ref])
     try:
-        return (task_dir / ref).read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
+        return _artifact_bytes(task_dir, ref).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeError as error:
         raise TaskWorkflowError("TASK_PHASE_ARTIFACT_INVALID", f"cannot read {ref}: {error}") from error
 
 
@@ -542,6 +551,86 @@ def _table(text: str, heading: str, headers: list[str]) -> list[list[str]]:
             and all(len(row) == len(headers) and all(row) for row in rows[2:])):
         return rows[2:]
     raise TaskWorkflowError("TASK_PHASE_COVERAGE_REQUIRED", f"## {heading} requires nonempty rows: " + " | ".join(headers))
+
+
+_PROGRESSION_HEADING = "推进边界"
+_STEP_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def _progression_steps(task_dir: Path, contract_ref: str) -> dict[str, dict]:
+    text = _read_phase_text(task_dir, contract_ref)
+    if not re.search(r"(?m)^##[ \t]+推进边界[ \t]*$", text):
+        return {}
+    steps = {}
+    for step, status, target, proof in _table(
+        text, _PROGRESSION_HEADING, ["步骤", "业务边界", "目标与原生前提", "终点证据"]
+    ):
+        path = Path(proof)
+        if (not _STEP_ID.fullmatch(step) or step in steps or status not in {"范围内", "保留"}
+                or proof != "-" and (path.is_absolute() or path.as_posix() != proof
+                                      or proof == "." or ".." in path.parts or "\\" in proof or "\0" in proof)):
+            raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", f"invalid progression step or proof path: {step}")
+        steps[step] = {"reserved": status == "保留", "target": target, "proof_ref": None if proof == "-" else proof}
+    if not any(step["proof_ref"] for step in steps.values()):
+        raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "the progression boundary requires a final proof reference")
+    return steps
+
+
+def _implementation_contract_ref(state: dict) -> str | None:
+    design = state["phases"].get(PHASE_IDS[2], {})
+    ref = (design.get("result_ref") if design.get("status") == "accepted"
+           else state["skip_records"].get(PHASE_IDS[2], {}).get("contract_ref"))
+    if isinstance(ref, str) and _matches_contract(state, ref):
+        return ref
+    return None
+
+
+def assess_step(root: Path, task_dir: Path, data: dict, state: dict, step: str | None) -> dict:
+    if not isinstance(step, str) or not _STEP_ID.fullmatch(step):
+        raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "--step requires a valid progression step ID")
+    ref = _implementation_contract_ref(state)
+    authorization = state.get("implementation_authorization")
+    result = {"task": task_dir.relative_to(root).as_posix(), "step": step,
+              "route_revision": state["task_route_revision"], "contract_ref": ref,
+              "contract_revision": None, "status": "not_authorized"}
+    if data.get("status") not in {"planning", "in_progress"}:
+        return result
+    try:
+        _require_current_accepted_artifacts(task_dir, state)
+        _require_current_omissions(task_dir, state)
+    except TaskWorkflowError as error:
+        result.update(status="stale", reason=error.code)
+        return result
+    if not ref:
+        if authorization:
+            result.update(status="stale", reason="TASK_PHASE_CONTRACT_NOT_ACCEPTED")
+        return result
+    result["contract_revision"] = _artifact_digest(task_dir, [ref])
+    boundary = _progression_steps(task_dir, ref).get(step)
+    if boundary is None:
+        result["status"] = "unlisted"
+    else:
+        result.update(target=boundary["target"], proof_ref=boundary["proof_ref"])
+        if boundary["reserved"]:
+            result["status"] = "reserved"
+        elif authorization:
+            result["status"] = "covered" if _has_current_implementation_authorization(task_dir, state) else "stale"
+    return result
+
+
+def _require_progression_proof(task_dir: Path, state: dict) -> None:
+    ref = _implementation_contract_ref(state)
+    if ref is None:
+        return
+    bound = set(state["phases"][PHASE_IDS[4]]["artifact_refs"])
+    for step, boundary in _progression_steps(task_dir, ref).items():
+        proof = boundary["proof_ref"]
+        if proof is None:
+            continue
+        if boundary["reserved"]:
+            raise TaskWorkflowError("TASK_PHASE_CLOSEOUT_REQUIRED", f"final step remains reserved: {step}")
+        if proof not in bound or not _artifact_bytes(task_dir, proof).strip():
+            raise TaskWorkflowError("TASK_PHASE_CLOSEOUT_REQUIRED", f"bind a nonempty final proof for {step}: {proof}")
 
 
 def _require_acceptance_coverage(task_dir: Path, contract_ref: str) -> list[list[str]]:
@@ -578,6 +667,7 @@ def _requirements_ids(task_dir: Path, ref: str) -> set[str]:
 
 def _check_coverage(task_dir: Path, state: dict, phase: str, outcome: str, ref: str) -> None:
     if phase == PHASE_IDS[2] and outcome == "implementation_contract":
+        _progression_steps(task_dir, ref)
         rows = _require_acceptance_coverage(task_dir, ref)
     elif not _coverage_enabled(state):
         return
@@ -705,6 +795,9 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
     child_dispositions: dict[str, str] = {}
     if action == "show":
         return _show(state)
+    if action == "assess":
+        print(json.dumps(assess_step(get_repo_root(task_dir), task_dir, data, state, args.step), ensure_ascii=False))
+        return 0
 
     if data.get("status") in {"completed", "cancelled"}:
         raise TaskWorkflowError("TASK_PHASE_TASK_TERMINAL", f"task is already {data['status']}")
@@ -816,6 +909,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         if current != PHASE_IDS[0]:
             _require_current_omissions(task_dir, state)
         guarded_design = current == PHASE_IDS[2] and state.get("require_design_review")
+        atomic_approval = args.includes_implementation_approval and args.approval_ref is not None
         if args.includes_implementation_approval and (not guarded_design or args.outcome_kind != "implementation_contract"):
             raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "only a reviewed implementation contract can use combined acceptance and approval")
         if (args.expected_input_revision is not None or guarded_design) and args.expected_input_revision != state["input_revision"]:
@@ -843,8 +937,16 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
 
                 candidate = design_preflight(task_dir, state, outcome, result_ref, artifact_revision)
                 require_design_review(task_dir, state, candidate)
-                require_phase_answer(get_repo_root(), task_dir, candidate, "accept",
-                                     args.approval_text, text_only=args.includes_implementation_approval)
+                require_phase_answer(get_repo_root(), task_dir, candidate, "accept", args.approval_text,
+                                     text_only=args.includes_implementation_approval and not atomic_approval,
+                                     require_combined=atomic_approval)
+                if atomic_approval:
+                    state["implementation_authorization"] = {
+                        "contract_ref": result_ref,
+                        "contract_revision": _artifact_digest(task_dir, [result_ref]),
+                        "approval_ref": _required_text(args.approval_ref, "--approval-ref"),
+                        "task_route_revision": state["task_route_revision"],
+                    }
         if current == PHASE_IDS[3]:
             if not implementation_start_ready(data, task_dir):
                 raise TaskWorkflowError("TASK_PHASE_IMPLEMENTATION_NOT_AUTHORIZED", "Task Implementation and Test Verification Phase requires a current implementation authorization")
@@ -864,6 +966,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
                 raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "a withdrawal route permits only cancellation closeout")
             if args.closeout_disposition == "delivery_ready":
                 require_current_route_admission(task_dir, state)
+                _require_progression_proof(task_dir, state)
             if args.closeout_disposition == "cancelled":
                 if not _is_withdrawal_route(state):
                     raise TaskWorkflowError("TASK_PHASE_USER_CONFIRMATION_REQUIRED", "cancellation closeout requires a user-confirmed route to Delivery Review and On-Site Closeout Phase")
@@ -886,7 +989,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         }
         state["input_revision"] = _increment(state["input_revision"])
         # The authorization is the explicit boundary into implementation.
-        if not (
+        if atomic_approval or not (
             current == PHASE_IDS[2]
             and outcome == "implementation_contract"
             and PHASE_IDS[3] in state["phase_ids"]
@@ -1157,6 +1260,8 @@ def phase_preflight(task_dir: Path, state: dict, outcome: str | None, ref: str |
         _check_requirements_candidate(task_dir, copy.deepcopy(state), ref)
     elif current == PHASE_IDS[1] or (current == PHASE_IDS[4] and _needs_analysis_closeout_coverage(state)):
         _check_coverage(task_dir, state, current, outcome, ref)
+    if current == PHASE_IDS[4] and outcome == "delivery_ready":
+        _require_progression_proof(task_dir, state)
     return {
         "status": "ready", "task": task_dir.name, "phase_id": current,
         "route_revision": state["task_route_revision"], "input_revision": state["input_revision"],
@@ -1555,6 +1660,8 @@ def cmd_complete_task(args: argparse.Namespace) -> int:
                 raise TaskWorkflowError("TASK_PHASE_CLOSEOUT_REQUIRED", readiness_error)
             _validate_child_dispositions(task_dir, data, disposition, None, from_acceptance=True)
             _assert_delegated_resources_closed(task_dir, data)
+            if disposition == "delivery_ready":
+                _require_progression_proof(task_dir, state)
             implementation = state["phases"].get(PHASE_IDS[3])
             if isinstance(implementation, dict) and implementation.get("status") == "accepted" and data.get("status") != "in_progress":
                 raise TaskWorkflowError("TASK_PHASE_IMPLEMENTATION_NOT_STARTED", "implementation tasks must enter in_progress before complete")

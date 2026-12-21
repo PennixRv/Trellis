@@ -19,7 +19,7 @@ from .task_move import layout_lock, require_settled_layout
 from .task_utils import resolve_task_dir
 from .task_workflow import (
     DESIGN_REVIEW_REF, PHASE_IDS, TaskWorkflowError, _artifact_digest, _state,
-    design_preflight, require_design_review,
+    assess_step, design_preflight, require_design_review,
 )
 
 KINDS = ("bounded_reply", "task_complete", "waiting_authorization",
@@ -36,10 +36,37 @@ DESIGN_ACCEPT_AND_AUTHORIZE_CHOICE = "Accept and authorize implementation (Recom
 IMPLEMENTATION_QUESTION_ID = "trellis_implementation_authorize"
 IMPLEMENTATION_AUTHORIZE_CHOICE = "Authorize implementation (Recommended)"
 APPROVAL_QUESTION_IDS = (DESIGN_QUESTION_ID, IMPLEMENTATION_QUESTION_ID)
+STEP_APPROVAL_PREFIX = "trellis_step_approval:"
 
 
 class TurnError(ValueError):
     pass
+
+
+def is_guarded_question(question: object) -> bool:
+    if not isinstance(question, dict):
+        return False
+    question_id = question.get("id")
+    return isinstance(question_id, str) and (
+        question_id in APPROVAL_QUESTION_IDS or question_id.startswith(STEP_APPROVAL_PREFIX)
+    )
+
+
+def _require_reserved_step(root: Path, current_task: str | None, ref: str) -> None:
+    task_path, sep, step = ref.rpartition(":")
+    if not sep or not current_task or task_path != current_task:
+        raise TurnError("TASK_TURN_WITHHELD: step approval requires the exact session-bound task path")
+    task_dir = resolve_task_dir(task_path, root)
+    if task_dir is None or task_dir.relative_to(root).as_posix() != task_path:
+        raise TurnError("TASK_TURN_WITHHELD: verify the current task before asking about a step")
+    data = _read(task_dir / "task.json")
+    try:
+        result = assess_step(root, task_dir, data, _state(data["meta"]), step)
+    except (TaskWorkflowError, KeyError, TypeError) as error:
+        raise TurnError(f"TASK_TURN_WITHHELD: invalid step approval reference: {ref}") from error
+    status = result["status"]
+    if status != "reserved":
+        raise TurnError(f"TASK_TURN_WITHHELD: step {step} is {status}; do not request step approval")
 
 
 def _digest(value: object) -> str:
@@ -323,7 +350,8 @@ def _reviewed_candidate(root: Path, snapshot: dict, outcome: str | None = None,
     return candidate
 
 
-def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict | None) -> dict:
+def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict | None,
+              current_task: str | None) -> dict:
     refs = args.evidence_ref or []
     if not refs or any(not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,512}", ref) for ref in refs):
         raise TurnError("TASK_TURN_INVALID: nonempty evidence references are required")
@@ -331,6 +359,11 @@ def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict |
     if kind not in KINDS:
         raise TurnError("TASK_TURN_INVALID: unsupported exit kind")
     result = {"kind": kind, "evidence_refs": refs, "snapshot_digest": _digest(snapshot)}
+    if args.step is not None:
+        if kind != "waiting_authorization" or args.scope is not None:
+            raise TurnError("TASK_TURN_INVALID: --step requires a task-bound authorization wait")
+        _require_reserved_step(root, current_task, args.step)
+        result["step"] = args.step
     presentation = kind == "bounded_reply" and args.scope == CANDIDATE_REVIEW_SCOPE
     text = ""
     if kind == "bounded_reply":
@@ -434,7 +467,7 @@ def cli(root: Path, args: argparse.Namespace, argv: list[str]) -> dict:
         snapshot = _snapshot(root, context, turn)
         if ticket.get("snapshot_digest") != _digest(snapshot):
             raise TurnError("TASK_TURN_WITHHELD: task or artifact revision changed")
-        evidence = _evidence(root, args, turn, snapshot) if args.turn_action == "record" else None
+        evidence = _evidence(root, args, turn, snapshot, context.get("current_task")) if args.turn_action == "record" else None
         if evidence and "approval_candidate" in evidence and (
                 snapshot is None or context.get("current_task") != snapshot["path"]):
             raise TurnError("TASK_TURN_WITHHELD: bind the intended task before recording a candidate")
@@ -555,61 +588,75 @@ def question_started(root: Path, event: dict) -> None:
         turn = _turn(context, session, turn_id)
         tool_input = event.get("tool_input")
         questions = tool_input.get("questions") if isinstance(tool_input, dict) else None
-        if isinstance(questions, list) and any(
-                isinstance(q, dict) and q.get("id") in APPROVAL_QUESTION_IDS for q in questions):
-            if len(questions) != 1:
-                raise TurnError("TASK_TURN_WITHHELD: ask for formal approval separately from ordinary choices")
-            if not context.get("current_task"):
-                raise TurnError("TASK_TURN_WITHHELD: no task bound to this session; check task.py current --json "
-                                "and bind the intended planning task before asking")
-            question_id = questions[0]["id"]
-            purpose = "accept" if question_id == DESIGN_QUESTION_ID else "authorize"
-            snapshot = _snapshot(root, context, turn)
-            if (not snapshot or snapshot["approval_purpose"] != purpose
-                    or snapshot["phase_status"] not in {"active", "accepted"}):
-                raise TurnError("TASK_TURN_WITHHELD: the bound task is not at the required approval entry; "
-                                "check task.py current --json before asking")
-            task_dir = root / snapshot["path"]
-            state = _state(_read(task_dir / "task.json")["meta"])
-            if state.get("require_design_review"):
-                options = questions[0].get("options")
-                labels = [option.get("label") if isinstance(option, dict) else None
-                          for option in options] if isinstance(options, list) else []
-                offers_authorization = labels == [
-                    DESIGN_ACCEPT_AND_AUTHORIZE_CHOICE, DESIGN_ACCEPT_CHOICE, DESIGN_CONTINUE_CHOICE]
-                valid_choices = (offers_authorization or labels == [DESIGN_ACCEPT_CHOICE, DESIGN_CONTINUE_CHOICE]
-                                 if purpose == "accept"
-                                 else labels == [IMPLEMENTATION_AUTHORIZE_CHOICE, DESIGN_CONTINUE_CHOICE])
-                if not valid_choices:
-                    raise TurnError("TASK_TURN_WITHHELD: use the declared formal design choices")
-                if snapshot["accepted_contract"]:
-                    actual = _reviewed_candidate(root, snapshot)
-                else:
-                    review = _read(task_dir / DESIGN_REVIEW_REF)
-                    expected = review.get("candidate")
-                    if not isinstance(expected, dict):
-                        raise TurnError("TASK_TURN_WITHHELD: complete the detached review before asking")
-                    actual = _reviewed_candidate(root, snapshot, expected.get("outcome_kind"),
-                                                 expected.get("result_ref"), expected.get("artifact_revision"))
-                if offers_authorization and actual["outcome_kind"] != "implementation_contract":
-                    raise TurnError("TASK_TURN_WITHHELD: only an implementation contract can offer implementation authorization")
-                if call_id not in turn["answers"]:
-                    context["design_acceptance"] = {
-                        "call_id": call_id, "turn_id": turn_id, "session_id": session,
-                        "question_id": question_id, "candidate_digest": _digest(actual),
-                        "task_id": snapshot["id"], "task_path": snapshot["path"],
-                        "offers_implementation_authorization": offers_authorization,
-                    }
         prior = turn["answers"].get(call_id)
         if prior is not None:
             if not isinstance(prior, dict) or prior.get("input_digest") != input_digest:
                 turn["evidence"] = None
                 _save(path, context)
                 raise TurnError("TASK_TURN_WITHHELD: question invocation identity changed")
+            if isinstance(questions, list) and len(questions) == 1 and is_guarded_question(questions[0]):
+                question_id = questions[0]["id"]
+                if question_id.startswith(STEP_APPROVAL_PREFIX):
+                    _require_reserved_step(root, context.get("current_task"), question_id[len(STEP_APPROVAL_PREFIX):])
+                else:
+                    formal = context.get("design_acceptance")
+                    if isinstance(formal, dict) and formal.get("call_id") == call_id:
+                        snapshot = _snapshot(root, context, turn)
+                        if not snapshot or formal.get("task_path") != context.get("current_task") or (
+                                "task_id" in formal and not _native_task_matches(formal, snapshot)):
+                            raise TurnError("TASK_TURN_WITHHELD: in-flight question belongs to a different task")
             return
+        if isinstance(questions, list) and any(is_guarded_question(q) for q in questions):
+            if len(questions) != 1:
+                raise TurnError("TASK_TURN_WITHHELD: ask for formal approval separately from ordinary choices")
+            question_id = questions[0]["id"]
+            if question_id.startswith(STEP_APPROVAL_PREFIX):
+                _require_reserved_step(root, context.get("current_task"), question_id[len(STEP_APPROVAL_PREFIX):])
+            else:
+                _start_formal_question(root, context, turn, questions[0], call_id)
         turn["answers"][call_id] = {"input_digest": input_digest, "response_digest": None, "status": "pending"}
         turn["evidence"] = None
         _save(path, context)
+
+
+def _start_formal_question(root: Path, context: dict, turn: dict, question: dict, call_id: str) -> None:
+    question_id = question["id"]
+    purpose = "accept" if question_id == DESIGN_QUESTION_ID else "authorize"
+    if not context.get("current_task"):
+        raise TurnError("TASK_TURN_WITHHELD: no task bound to this session; check task.py current --json "
+                        "and bind the intended planning task before asking")
+    snapshot = _snapshot(root, context, turn)
+    if (not snapshot or snapshot["approval_purpose"] != purpose
+            or snapshot["phase_status"] not in {"active", "accepted"}):
+        raise TurnError("TASK_TURN_WITHHELD: the bound task is not at the required approval entry; "
+                        "check task.py current --json before asking")
+    task_dir = root / snapshot["path"]
+    state = _state(_read(task_dir / "task.json")["meta"])
+    if not state.get("require_design_review"):
+        return
+    if snapshot["accepted_contract"]:
+        actual = _reviewed_candidate(root, snapshot)
+    else:
+        review = _read(task_dir / DESIGN_REVIEW_REF)
+        expected = review.get("candidate")
+        if not isinstance(expected, dict):
+            raise TurnError("TASK_TURN_WITHHELD: complete the detached review before asking")
+        actual = _reviewed_candidate(root, snapshot, expected.get("outcome_kind"),
+                                     expected.get("result_ref"), expected.get("artifact_revision"))
+    options = question.get("options")
+    labels = [option.get("label") if isinstance(option, dict) else None
+              for option in options] if isinstance(options, list) else []
+    offers_authorization = purpose == "accept" and actual["outcome_kind"] == "implementation_contract"
+    affirmative = (IMPLEMENTATION_AUTHORIZE_CHOICE if purpose == "authorize"
+                   else DESIGN_ACCEPT_AND_AUTHORIZE_CHOICE if offers_authorization else DESIGN_ACCEPT_CHOICE)
+    if labels != [affirmative, DESIGN_CONTINUE_CHOICE]:
+        raise TurnError("TASK_TURN_WITHHELD: use the declared formal choices for this candidate")
+    context["design_acceptance"] = {
+        "call_id": call_id, "turn_id": turn["turn_id"], "session_id": turn["session_id"],
+        "question_id": question_id, "candidate_digest": _digest(actual),
+        "task_id": snapshot["id"], "task_path": snapshot["path"],
+        "offers_implementation_authorization": offers_authorization,
+    }
 
 
 def stop(root: Path, event: dict) -> dict:
@@ -628,6 +675,12 @@ def stop(root: Path, event: dict) -> dict:
             problem = "Task state or bound artifacts changed after exit evidence was recorded."
         else:
             problem = "Recorded exit evidence no longer matches the current turn."
+        if valid and isinstance(evidence, dict) and isinstance(evidence.get("step"), str):
+            try:
+                _require_reserved_step(root, context.get("current_task"), evidence["step"])
+            except TurnError as error:
+                valid = False
+                problem = str(error)
         guarded_approval = None
         if valid and snapshot is not None and isinstance(evidence, dict) and "approval_candidate" in evidence:
             expected = evidence["approval_candidate"]
@@ -687,7 +740,8 @@ def interrupt(root: Path, event: dict) -> None:
 
 
 def require_phase_answer(root: Path, task_dir: Path, candidate: dict, purpose: str, answer: str | None,
-                         *, text_only: bool = False, accepted_candidate: dict | None = None) -> None:
+                         *, text_only: bool = False, accepted_candidate: dict | None = None,
+                         require_combined: bool = False) -> None:
     # Phase holds the same layout lock. A successful transition invalidates
     # the candidate without a second transactional write.
     key = resolve_context_key()
@@ -726,7 +780,8 @@ def require_phase_answer(root: Path, task_dir: Path, candidate: dict, purpose: s
                             return
                         raise TurnError("TASK_TURN_WITHHELD: no matching native text answer")
                     accepting = (purpose == "accept" and question_id == DESIGN_QUESTION_ID
-                                 and native.get("candidate_digest") == _digest(candidate))
+                                 and native.get("candidate_digest") == _digest(candidate)
+                                 and (not require_combined or native.get("implementation_authorized") is True))
                     authorizing = (purpose == "authorize" and snapshot["approval_purpose"] == "authorize"
                                    and native.get("implementation_authorized") is True and (
                                        question_id == IMPLEMENTATION_QUESTION_ID
@@ -754,6 +809,7 @@ def add_turn_commands(subparsers: argparse._SubParsersAction) -> None:
     record.add_argument("--evidence-ref", action="append", required=True)
     record.add_argument("--no-independent-work", action="store_true")
     record.add_argument("--question")
+    record.add_argument("--step", help="Current task-relative path and step ID separated by a colon")
     record.add_argument("--presentation")
     record.add_argument("--blocker")
     record.add_argument("--approval-result-ref")

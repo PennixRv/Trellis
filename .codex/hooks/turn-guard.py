@@ -33,7 +33,7 @@ def main() -> int:
             os.chdir(cwd)
             node_context()
             return 0
-        from common.task_turn import APPROVAL_QUESTION_IDS, begin, interrupt, observe, question_started, stop  # type: ignore[import-not-found]
+        from common.task_turn import begin, interrupt, is_guarded_question, observe, question_started, stop  # type: ignore[import-not-found]
 
         name = event.get("hook_event_name")
         if name == "UserPromptSubmit":
@@ -59,8 +59,7 @@ def main() -> int:
             except Exception as error:
                 tool_input = event.get("tool_input")
                 questions = tool_input.get("questions") if isinstance(tool_input, dict) else None
-                if not isinstance(questions, list) or not any(
-                        isinstance(q, dict) and q.get("id") in APPROVAL_QUESTION_IDS for q in questions):
+                if not isinstance(questions, list) or not any(is_guarded_question(q) for q in questions):
                     raise
                 reason = str(error) if str(error).startswith("TASK_TURN_") else "The current design review is missing, out of date, or blocked."
                 result = {"hookSpecificOutput": {"hookEventName": name, "permissionDecision": "deny",
