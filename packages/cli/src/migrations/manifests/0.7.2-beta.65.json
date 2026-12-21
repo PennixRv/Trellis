@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.65",
+  "description": "Separate common workflow rules from project engineering specs",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Find common workflow rules through their owning phase or Skill. Use existing project indexes across startup and pull entry points without imposing frontend/backend categories. Preserve configured registry refreshes and local spec contents.",
+  "migrations": [],
+  "notes": "Refresh managed project assets after upgrading. Existing project specs are not renamed by this release."
+}

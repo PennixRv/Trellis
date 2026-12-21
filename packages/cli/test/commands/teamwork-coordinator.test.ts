@@ -2122,10 +2122,11 @@ describe("TeamworkSession teammate coordinator", () => {
       ).rejects.toThrow(/current native task owner/);
       vi.stubEnv("TRELLIS_CONTEXT_ID", target);
       const packagedCli = process.env.TRELLIS_CLI_UNDER_TEST;
-      const packagedReconcile = (...args: string[]) =>
-        JSON.parse(
+      function packagedReconcile(...args: string[]) {
+        if (!packagedCli) throw new Error("Packaged Trellis CLI fixture is missing");
+        return JSON.parse(
           execFileSync(
-            packagedCli!,
+            packagedCli,
             [
               "teamwork",
               "reconcile",
@@ -2137,6 +2138,7 @@ describe("TeamworkSession teammate coordinator", () => {
             { cwd: env.projectDir, encoding: "utf8" },
           ),
         );
+      }
       await expect(
         reviewTeamworkReport({
           plan,
@@ -2163,7 +2165,7 @@ describe("TeamworkSession teammate coordinator", () => {
         }),
       ).rejects.toThrow(/durable exit evidence/);
 
-      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
       writeEvents(
         legacyEvents.filter(
           (event) =>
@@ -2235,7 +2237,8 @@ describe("TeamworkSession teammate coordinator", () => {
       expect(run(target, "complete", "task-1").stderr).toContain(
         "prevents task relocation",
       );
-      const settled = (await readSettledTeamworkReceipt(plan, env.projectDir))!;
+      const settled = await readSettledTeamworkReceipt(plan, env.projectDir);
+      if (!settled) throw new Error("Expected the durable historical receipt");
       expect(settled.status).toBe("HISTORICAL_SETTLED");
       const result = await buildBatchResult(
         plan,
@@ -2290,7 +2293,9 @@ describe("TeamworkSession teammate coordinator", () => {
       const other = { ...plan, batchId: "another-unsettled-batch" };
       holdTaskRelocation(env.taskRoot, other);
       expect(run(target, "complete", "task-1").stderr).toContain(other.batchId);
-      unlink(matchingTaskRelocationHold(env.taskRoot, other)!);
+      const otherHold = matchingTaskRelocationHold(env.taskRoot, other);
+      if (!otherHold) throw new Error("Expected the second batch relocation hold");
+      unlink(otherHold);
       expect(JSON.parse(native(target, "complete", "task-1")).status).toBe(
         "completed",
       );

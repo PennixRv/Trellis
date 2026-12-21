@@ -64,7 +64,7 @@ def controller_transaction(root: Path):
     lock = layout_lock(root)
     lock.__enter__()
 
-    def rpc(record, operation, payload, *, native_record=None):
+    def rpc(record, operation, payload, *, native_record=None) -> dict:
         nonlocal lock
         path = runtime_path(root, record["control_task_name"])
         safety = operation in {"inspect", "observe", "interrupt", "queue", "withdraw", "timeline",
@@ -113,6 +113,7 @@ def controller_transaction(root: Path):
                 record[key] = value
         if rpc_error is not None:
             raise rpc_error
+        assert observed is not None  # The adapter validates an observation object or raises.
         record["last_rpc_receipt"] = {"operation": operation, "observation": evidence}
         save(path, record)
         return observed
@@ -728,6 +729,7 @@ def run(args):
                          f"--expected-agent {record['agent_id']} --expected-attempt {record['attempt_id']} "
                          f"--expected-binding {b['binding_revision']}")
                 preview_closed = None
+                input_candidates: list[dict] | None = None
                 if b.get("format_version") == 3:
                     if not args.execute:
                         preview_closed = close_native(record, path, cancel=False, retain=args.disposition == "retained",
@@ -797,7 +799,7 @@ def run(args):
                         final_result = candidate(record, "result")
                         if final_result != result:
                             fail("source candidate changed during native closure; preserve its claim for owner review")
-                        if _validated_input_candidates(record, path) != input_candidates:
+                        if input_candidates is None or _validated_input_candidates(record, path) != input_candidates:
                             fail("input candidates changed during native closure; preserve the checkout claim")
                         clean_result(record, result, path)
                         git(Path(b["target_locator"]), "merge-base", "--is-ancestor",
