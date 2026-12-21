@@ -109,7 +109,7 @@ export async function configureCodex(cwd: string): Promise<void> {
   // installed hook behind a one-time `/hooks` review — until the user approves
   // it the workflow breadcrumb won't auto-inject (the trellis-bootstrap
   // fallback in inject-workflow-state.py covers this case). Documented in
-  // spec/cli/backend/platform-integration.md.
+  // spec/cli/platform-integration.md.
   if (!process.env.VITEST && !process.env.TRELLIS_QUIET) {
     process.stderr.write(
       "⚠️  Codex hooks require `features.hooks = true` in your " +

@@ -285,7 +285,7 @@ async function writeWorkflow(
 
 /**
  * Lifecycle breadcrumbs used by the bundled native template. Kept in
- * sync with `.trellis/spec/cli/backend/workflow-state-contract.md` (status
+ * sync with `.trellis/spec/cli/workflow-state-contract.md` (status
  * writer + reachability tables) — update both together.
  */
 const REQUIRED_WORKFLOW_STATE_IDS = ["no_task", "planning", "in_progress"];

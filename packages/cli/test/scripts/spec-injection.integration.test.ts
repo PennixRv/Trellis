@@ -2333,7 +2333,7 @@ print(f"v={rec['v']} version={STATE_VERSION} reset={rec['reset']}")
       );
       expect(r.status, r.stderr).toBe(0);
       expect(r.stdout).toContain(
-        ".trellis/spec/cli/backend/commands-workflow.md — ",
+        ".trellis/spec/cli/commands-workflow.md — ",
       );
     });
 

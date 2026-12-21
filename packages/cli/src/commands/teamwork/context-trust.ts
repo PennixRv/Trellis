@@ -9,7 +9,7 @@
  * narrow auto-trust of `.trellis/tasks` / `.trellis/workspace` when either is
  * itself a top-level symlink — so those roots can be accepted alongside cwd
  * without weakening the containment check to lexical matching (see
- * spec/cli/backend/filesystem-safety.md §2).
+ * spec/cli/filesystem-safety.md §2).
  */
 
 import fs from "node:fs";

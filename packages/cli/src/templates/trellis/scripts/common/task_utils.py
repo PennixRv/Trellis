@@ -292,8 +292,7 @@ def run_task_hooks(event: str, task_json_path: Path, repo_root: Path) -> None:
     """Run lifecycle hooks for a task event.
 
     Hooks are shell commands read from ``.trellis/config.yaml`` and executed
-    with ``shell=True`` from the repo root — see the trust boundary note in
-    ``.trellis/spec/cli/backend/script-conventions.md``.
+    with ``shell=True`` from the repo root. Only use trusted project configuration.
 
     Fail-open by design: a broken hook warns and the lifecycle command
     continues. The warning names the event, command, exit status, and both

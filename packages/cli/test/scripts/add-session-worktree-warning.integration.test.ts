@@ -138,7 +138,7 @@ describe.skipIf(!hasPython())("add_session.py worktree warning", () => {
     );
 
     expect(r.stderr).toContain("[NOTE]");
-    expect(r.stderr).toContain("directory-structure.md");
+    expect(r.stderr).toContain("task state lives in task.json, not index.md");
   });
 
   it("stays silent in a linked worktree when session_auto_commit is false", () => {

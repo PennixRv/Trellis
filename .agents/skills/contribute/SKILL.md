@@ -36,6 +36,6 @@ description: "维护 PennixRv/Trellis fork 的源码、内置工作流、Skill �
 
 文档验证按 docs-site/package.json 的现有脚本和文档规范执行，检查对应双语页面及导航；需要渲染验收时运行文档预览。文档提交先推送其已选远端分支，再提交父仓库 gitlink，确保该提交可被新检出取得。
 
-发布迁移清单时使用仓库 create-manifest 辅助入口，并读取 .trellis/spec/cli/backend/release-process.md。CLI 与 Core 均使用 @pennixrv 作用域、保持版本一致，正式 npm 发布由标签触发的 CI 完成。
+发布迁移清单时使用仓库 create-manifest 辅助入口，并读取 .trellis/spec/release-process.md。CLI、Core 和 Paseo adapter 使用 @pennixrv 作用域并保持同版，正式 npm 发布由标签触发的 CI 完成。
 
 提交前核对差异和影响，保留无关用户修改。交付说明列出真实修改、验证结果和未运行检查；创建 PR 或执行发布以当前用户授权为准。

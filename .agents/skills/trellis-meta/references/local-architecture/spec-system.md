@@ -22,9 +22,7 @@ A common monorepo structure:
 ├── index.md
 ├── cli/
 │   ├── index.md
-│   ├── backend/
-│   │   ├── index.md
-│   │   └── ...
+│   ├── command-conventions.md
 │   └── unit-test/
 │       ├── index.md
 │       └── ...
@@ -37,7 +35,7 @@ A common monorepo structure:
     └── ...
 ```
 
-The root `index.md` is the common entry, followed by configured package and actual topic/layer indexes. Keep the Pre-Development Checklist and Quality Check. Existing frontend/backend or other layers remain valid when they match the project; the examples do not require those layers.
+Use the root index if available, followed by applicable package and topic indexes. Keep the Pre-Development Checklist and Quality Check where applicable. Existing engineering layouts remain valid; neither a topic directory nor a separate index for every package is required.
 
 ## Package Configuration
 
@@ -59,14 +57,14 @@ The AI can run:
 python3 ./.trellis/scripts/get_context.py --mode packages
 ```
 
-This command lists packages and spec layers for the current project. Use this output as the reference when configuring context JSONL.
+Text output lists existing indexes for the current project. `session.spec_scope` limits configured package navigation without filtering shared topics or per-file `paths` injection. The scope also does not grant or remove authorization. Use an explicit reference when the task needs a spec outside the displayed navigation.
 
 ## How Specs Enter Tasks
 
 Before a task enters implementation, planning may write relevant specs into `implement.jsonl` / `check.jsonl` when the task needs spec or research context beyond the task artifacts:
 
 ```jsonl
-{"file": ".trellis/spec/cli/backend/index.md", "reason": "CLI backend conventions"}
+{"file": ".trellis/spec/cli/command-conventions.md", "reason": "CLI command conventions"}
 {"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Test expectations"}
 ```
 
@@ -83,16 +81,15 @@ Specs should contain executable engineering conventions for the project, not gen
 - Cases that require tests.
 - Project-specific pitfalls and how to avoid them.
 
-When the AI learns a new rule during implementation or debugging, it should update `.trellis/spec/` rather than only summarizing it in chat.
+Update a project rule at its owner when authorized. Route changes to common workflow behavior to the selected workflow or applicable Skill's source, not to `.trellis/spec/`. Project-selected `registry.spec` content keeps its own owner and refresh behavior.
 
 ## Local Customization Points
 
 | Need | Edit location |
 | --- | --- |
-| Add a new spec layer | `.trellis/spec/<package>/<layer>/index.md` and corresponding guideline files. |
-| Change monorepo spec mapping | `packages` / `default_package` / `spec_scope` in `.trellis/config.yaml`. |
-| Change which specs AI reads before implementation | The task's `implement.jsonl`. |
-| Change which specs AI reads during checking | The task's `check.jsonl`. |
+| Add a project topic | An owner topic under `.trellis/spec/` and a link from the applicable existing index. |
+| Change monorepo spec mapping | `packages`, `default_package`, or `session.spec_scope` in `.trellis/config.yaml`. |
+| Supply references to a dispatched agent | The task's `implement.jsonl` or `check.jsonl` if that agent consumes it. |
 | Change when specs should be updated | Solution Design and Convergence Phase guidance in `.trellis/workflow.md` and the `trellis-update-spec` skill. |
 
 ## Boundaries

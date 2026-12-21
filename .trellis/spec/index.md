@@ -9,6 +9,8 @@ Historical tasks retain their stored package bindings.
 - [Documentation site](./docs-site/index.md) — independently managed submodule.
 - [Repository package map](./tech/repo/index.md).
 - [Shared thinking guides](./guides/index.md).
+- [Teamwork engineering contract](teamwork.md) — shared by CLI and Core.
+- [Release process](release-process.md) — repository-wide publication contract.
 
 ## Pre-Development Checklist
 

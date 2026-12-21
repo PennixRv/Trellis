@@ -277,9 +277,7 @@ hook scripts (`.py` and `.js`) contain only the parser, no fallback text.
 a `_FALLBACK_BREADCRUMBS` / `FALLBACK_BREADCRUMBS` dict mirroring the
 workflow.md content. The mirror inevitably drifted (different word polish in
 each file), and the architecture invited copy-paste skew. Removing the
-fallback collapses three sources to one. When `workflow.md` is missing or a
-tag is absent, the hook degrades to the generic line — visible to the user as
-an obvious bug they can fix, rather than being silently masked.
+fallback collapses the copies to one. An unavailable or rejected selected source produces a diagnostic without loading another policy. With a readable source but no matching tag, the generic line is diagnostic, not proof that the selected source covers the current task.
 
 To customize breadcrumb wording, edit the `[workflow-state:STATUS]` block in
 `.trellis/workflow.md` (or in the task's selected variant file). No script
@@ -357,17 +355,9 @@ Which breadcrumbs actually fire in normal flow:
 
 ---
 
-## Custom statuses
+## Lifecycle versus guidance tags
 
-Forks can define custom statuses. To do so:
-
-1. Add a `[workflow-state:my-status]...[/workflow-state:my-status]` block to
-   `.trellis/workflow.md` (STATUS charset: `[A-Za-z0-9_-]+`).
-2. Add a lifecycle hook (`task.json.hooks.after_*`) that writes
-   `task.json.status = "my-status"` at the appropriate event. Without a
-   writer, the tag is never read because no task ever carries that status.
-3. (Optional) Add the status to `.trellis/spec/cli/backend/workflow-state-contract.md`'s
-   writer table when shipping the customization to other repos.
+Guidance tags do not extend the task lifecycle. Customize wording for the existing states and phases; do not use task hooks to write a fifth lifecycle state.
 
 ---
 
@@ -422,6 +412,6 @@ Startup Hooks, per-turn workflow state and path-scoped specs are separate main-s
 - Reachability changes (e.g. wiring a new status transition that makes
   `completed` reachable)
 
-Cross-reference: `cli/backend/quality-guidelines.md` "Routing Fixes: Audit
+Cross-reference: `cli/quality-guidelines.md` "Routing Fixes: Audit
 ALL Entry Paths" — that audit pattern is what this contract enforces for
 the breadcrumb subsystem.

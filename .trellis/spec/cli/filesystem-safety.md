@@ -147,7 +147,7 @@ without the guard**:
 
 - [`trellis update` Command](./commands-update.md) — migration classification/apply
 - [`trellis uninstall` Command](./commands-uninstall.md) — plan/execute phases
-- [`trellis teamwork` Command](./commands-teamwork.md) — store paths, project buckets
+- [`trellis teamwork` Command](../teamwork.md) — store paths, project buckets
 - [Script Conventions](./script-conventions.md) — Python `io.py` contract
 - [Migrations](./migrations.md) — rename/rename-dir/delete semantics
 

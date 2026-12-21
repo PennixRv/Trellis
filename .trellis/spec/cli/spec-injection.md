@@ -860,7 +860,7 @@ Template shape:
 - New config key under `spec_injection:` (the `tools` filter included)
 - Hook registration on any additional platform (update the matrix in §8)
 
-Cross-reference: `cli/backend/script-conventions.md` (hook script standards),
-`cli/backend/error-handling.md` (never-crash hook posture),
-`cli/backend/configurator-shared.md` (distribution table conventions),
+Cross-reference: [script conventions](script-conventions.md) (hook script standards),
+[error handling](error-handling.md) (never-crash hook posture),
+[configurator helpers](configurator-shared.md) (distribution table conventions),
 `guides/cross-platform-thinking-guide.md` (degradation posture).

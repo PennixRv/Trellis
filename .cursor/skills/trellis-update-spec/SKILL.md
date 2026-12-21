@@ -61,27 +61,21 @@ For triggered tasks, cover the applicable contracts below in the existing docume
 
 ## Spec Structure Overview
 
-```
-.trellis/spec/
-├── <layer>/           # Per-layer coding standards (e.g., backend/, frontend/, api/)
-│   ├── index.md       # Overview and links
-│   └── *.md           # Topic-specific guidelines
-└── guides/            # Thinking checklists (NOT coding specs!)
-    ├── index.md       # Guide index
-    └── *.md           # Topic-specific guides
-```
+Use the existing project index and the package or topic that owns the contract. A single-repository project may keep topics next to `.trellis/spec/index.md`; a shared project contract can have one file linked from several package indexes. Neither layout requires a prescribed layer.
+
+Workflow rules that apply beyond the project belong at the selected workflow or applicable Skill's source. A team standard shared by selected projects remains with its existing owner. If the source change is outside scope, record the finding and the owner in the task; do not copy the rule into a local spec or a generated asset.
 
 ### CRITICAL: Code-Spec vs Guide - Know the Difference
 
 | Type | Location | Purpose | Content Style |
 |------|----------|---------|---------------|
-| **Code-Spec** | `<layer>/*.md` | Tell AI "how to implement safely" | Signatures, contracts, matrices, cases, test points |
-| **Guide** | `guides/*.md` | Help AI "what to think about" | Checklists, questions, pointers to specs |
+| **Code-Spec** | Relevant project topic | Tell AI "how to implement safely" | Signatures, contracts, matrices, cases, test points |
+| **Guide** | Applicable project guide, if maintained | Help AI "what to think about" | Checklists, questions, pointers to specs |
 
 **Decision Rule**: Ask yourself:
 
-- "This is **how to write** the code" → Put in a spec layer directory
-- "This is **what to consider** before writing" → Put in `guides/`
+- "This is **how to write** code in this project" → Update the relevant project topic
+- "This is **what to consider** before writing" → Update the applicable project guide
 
 **Example**:
 
@@ -124,7 +118,7 @@ Before editing, read the current code-spec to:
 - Find the right section for your update
 
 ```bash
-cat .trellis/spec/<category>/<file>.md
+cat <actual-spec-path>
 ```
 
 ### Step 4: Make the Update
@@ -139,7 +133,7 @@ Follow these principles:
 
 ### Step 5: Update the Index (if needed)
 
-If you added a new section or the code-spec status changed, update the category's `index.md`.
+If discoverability changes, update the existing index that points to the rule.
 
 ---
 

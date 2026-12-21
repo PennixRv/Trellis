@@ -186,7 +186,7 @@ Scope: any edit to `implement.jsonl` / `check.jsonl` seed format, `task.json` sc
 - **Legacy placeholder row** `{"_example": "..."}`: rejected by `task.py validate` and by PR preflight — delete it
 - **READY gate**: jsonl with no curated rows → NOT ready (must have at least one curated row)
 
-See `.trellis/spec/cli/backend/platform-integration.md` → "Agent-Curated JSONL Contract (Phase 1.3)" for the code-side contract.
+See [Planning artifacts and optional context manifests](../../cli/platform-integration.md#planning-artifacts-and-optional-context-manifests) for the code-side contract.
 
 ---
 

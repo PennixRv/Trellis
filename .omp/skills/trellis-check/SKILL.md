@@ -24,13 +24,8 @@ Read the current native phase, accepted contract and its actual artifact referen
 python3 ./.trellis/scripts/get_context.py --mode packages
 ```
 
-Read the available `.trellis/spec/index.md`, affected configured package
-indexes (`.trellis/spec/<package>/index.md`), and existing layer indexes.
-Follow their **Quality Check** sections; older projects need no migration:
-
-```bash
-cat .trellis/spec/<package>/<layer>/index.md
-```
+Read the applicable project, package and topic indexes that exist. Follow their
+**Quality Check** sections. No particular layout or optional index is required.
 
 Read the specific guideline files referenced — the index is a pointer, not the goal.
 

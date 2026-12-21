@@ -390,11 +390,10 @@ non-standard layouts should still configure `packages:` explicitly.
 
 ### Per-Package Spec Directory Creation
 
-For each detected package, `createWorkflowStructure()` creates spec directories based on the package's detected `ProjectType`:
-
-- `backend` → `.trellis/spec/<name>/backend/*.md`
-- `frontend` → `.trellis/spec/<name>/frontend/*.md`
-- `fullstack` / `unknown` → both backend and frontend directories
+For each detected package, `createWorkflowStructure()` prepares a neutral
+`.trellis/spec/<name>/index.md`. The sanitized package names must be distinct
+and must not occupy the project-wide `guides` location. Init checks this
+before either the local writer or an external package template writes there.
 
 Packages that received a remote template download (tracked via `remoteSpecPackages` set) skip blank spec template creation.
 

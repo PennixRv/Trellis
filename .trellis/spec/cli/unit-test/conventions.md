@@ -412,7 +412,7 @@ it("#2c issue #204: empty tasks/ + --yes --force → bootstrap", async () => {
 
 **Detection**: For any bug-fix test, line up the args against the issue reporter's exact command. Each extra flag must justify itself: is it required to reach the reproduction state, or did you add it because the test "wouldn't run without it"? If the latter, the test is testing the bypass, not the fix.
 
-**Related**: `cli/backend/quality-guidelines.md` → "Routing Fixes: Audit ALL Entry Paths" — the structural side of the same lesson. Every convenience flag in tests typically corresponds to an unfixed entry path in production code.
+**Related**: [Routing Fixes: Audit ALL Entry Paths](../quality-guidelines.md#routing-fixes-audit-all-entry-paths-before-claiming-a-fix-is-complete) — the structural side of the same lesson. Every convenience flag in tests typically corresponds to an unfixed entry path in production code.
 
 ### Helper Setup Functions Are Load-Bearing — Audit Their Dependents Before Changing
 

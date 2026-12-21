@@ -192,7 +192,7 @@ async function main() {
     // Breaking releases MUST include a migrationGuide — without it, the
     // generated migration task PRD pulls only older guides from between
     // fromVersion and toVersion, leaving users to migrate blind. See
-    // `spec/cli/backend/migrations.md` § "Migration guides are mandatory
+    // `spec/cli/migrations.md` § "Migration guides are mandatory
     // on breaking releases".
     if (breaking && recommendMigrate && !data.migrationGuide) {
       console.error(

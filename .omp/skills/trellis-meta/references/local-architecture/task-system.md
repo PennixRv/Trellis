@@ -10,7 +10,7 @@ task.json records identity, lifecycle status, ownership, and parent/child relati
 
 ## Parent and child tasks
 
-A parent groups related deliverables and records cross-task acceptance. Each child has its own task record and lifecycle. Record dependencies explicitly in task artifacts; tree position does not imply execution order.
+See “Task records” (`任务记录` in the bundled native workflow) in the selected workflow for responsibilities and when to split work. The parent and child records identify the relation, not dependency scheduling. A child's missing or cancelled record does not count as completed.
 
 ## Active task context
 
