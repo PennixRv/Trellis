@@ -28,7 +28,7 @@
 
 ### 项目规范
 
-`.trellis/spec/` 保存项目和 package 规范。修改代码前，读取适用的 `AGENTS.md` 和规范文件。使用 `get_context.py --mode packages` 查找 package 与规范层级。
+工作流、阶段 Skill 和可选能力 Skill 分别维护适用于其使用范围的通用规则。`.trellis/spec/` 只保存项目或 package 的工程约定；可按真实职责组织，无需前后端分类。项目可以加严本地检查，但项目规范、`paths` 和任务清单不授予实施权限。多项目共享的团队工程约定仍由原维护方管理，按项目显式选择或引用。修改代码前读取适用的 `AGENTS.md` 和项目规范；没有可选规范时继续适用的流程，有必需规范缺失时只暂停依赖它的动作。
 
 ```bash
 python3 ./.trellis/scripts/get_context.py --mode packages
@@ -36,6 +36,8 @@ python3 ./.trellis/scripts/get_context.py --mode spec --file <path>
 ```
 
 ### 任务记录
+
+多个交付对象各有独立实现或集成边界时，可按其交付与验收职责拆分子任务。子任务负责自己的结果和验证，父任务负责跨任务约束、集成和最终验收。父子关系不表示执行顺序；真正依赖要明确记录并核验。进度计数不是完成证据，收尾以各子任务实际状态和原生接受为准。
 
 Trellis task 按 `task.json.status` 存放在 `.trellis/tasks/planning/<task>`、`in_progress/<task>`、`completed/YYYY-MM/<task>` 或 `cancelled/<task>`。创建进入 `planning`，获准实施后启动进入 `in_progress`；目录仅是状态的投影。每个任务包含 `task.json`、需求以及任务所需的设计、实施、研究或上下文资产。使用 Trellis CLI 创建和启动任务、初始化和推进阶段路线，以及完成或取消任务。不得手工修改任务状态或阶段状态。
 

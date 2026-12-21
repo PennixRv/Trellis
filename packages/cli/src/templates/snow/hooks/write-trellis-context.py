@@ -385,11 +385,16 @@ def _workflow_phase_summary(
     stdin_ctx: dict[str, Any] | None = None,
 ) -> list[str]:
     lines: list[str] = []
-    workflow = repo / ".trellis" / "workflow.md"
-    if workflow.is_file():
-        body = _read_text(workflow, 900)
-        if body:
-            lines.extend(["## workflow.md excerpt", body, ""])
+    scripts_dir = str(repo / ".trellis" / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        from common.workflow_selection import resolve_workflow  # type: ignore[import-not-found]
+
+        workflow, content = resolve_workflow(repo, stdin_ctx, "snow")
+        lines.extend([f"## Selected workflow: {workflow.relative_to(repo).as_posix()}", content[:900].strip(), ""])
+    except (ImportError, OSError, ValueError) as error:
+        lines.extend([f"Workflow source unavailable: {error}. No fallback guidance was loaded.", ""])
 
     # Prefer classic path; fall back only to the *current* runtime session file.
     session_md = repo / ".trellis" / "session" / "current.md"

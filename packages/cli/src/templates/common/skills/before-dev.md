@@ -4,30 +4,21 @@ Execute these steps:
 
 1. **Read the current native phase and its accepted implementation contract**, including referenced requirements, design, execution and validation artifacts. Use the actual references; `prd.md`, `design.md` and `implement.md` are common filenames, not proof of acceptance, freshness or implementation authorization. For the authorized taskless route, use its bounded request and applicable specs.
 
-2. **Discover packages and their spec layers**:
+2. **Discover packages and available spec indexes**:
    ```bash
    python3 ./.trellis/scripts/get_context.py --mode packages
    ```
 
 3. **Identify which specs apply** to your task based on:
    - Which package you're modifying (e.g., `cli/`, `docs-site/`)
-   - What type of work (backend, frontend, unit-test, docs, etc.)
+   - The actual code, topics and engineering responsibilities involved.
    - Any spec/research paths referenced by the task artifacts
 
-4. **Read the available spec indexes**: `.trellis/spec/index.md`, then
-   `.trellis/spec/<package>/index.md` for the affected configured packages,
-   and existing layer indexes where applicable. Older projects need no migration:
-   ```bash
-   cat .trellis/spec/<package>/<layer>/index.md
-   ```
-   Follow the **"Pre-Development Checklist"** section in the index.
+4. **Read the applicable indexes that actually exist**, including project, package, topic or shared guides when relevant. Follow their pre-development checklists. Do not infer missing rules or migration from a directory name.
 
 5. **Read the specific guideline files** listed in the Pre-Development Checklist that are relevant to your task. The index is NOT the goal — it points you to the actual guideline files (e.g., `error-handling.md`, `conventions.md`, `mock-strategies.md`). Read those files to understand the coding standards and patterns.
 
-6. **Always read shared guides**:
-   ```bash
-   cat .trellis/spec/guides/index.md
-   ```
+6. Missing optional indexes and guides do not block the selected workflow. If the task actually depends on a missing rule, report the specific dependency and pause only the affected action.
 
 7. **For a non-trivial task, state the change boundary before writing code.** Non-trivial means it touches more than one file, crosses a layer, changes a public interface, or edits code you did not just write. Write down:
    - the smallest behavior gap between what happens now and what should happen

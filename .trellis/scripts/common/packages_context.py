@@ -12,6 +12,7 @@ Provides:
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 from .config import _is_true_config_value, get_default_package, get_packages, get_spec_scope
 from .paths import (
@@ -55,6 +56,8 @@ def _resolve_scope_set(
     spec_scope,
     task_pkg: str | None,
     default_pkg: str | None,
+    *,
+    diagnostics: bool = False,
 ) -> set | None:
     """Resolve spec_scope to a set of allowed package names, or None for full scan."""
     if not packages:
@@ -72,6 +75,14 @@ def _resolve_scope_set(
 
     if isinstance(spec_scope, list):
         valid = {e for e in spec_scope if e in packages}
+        if diagnostics:
+            for entry in spec_scope:
+                if entry not in valid:
+                    print(f"Warning: spec_scope contains unknown package: {entry}, ignoring", file=sys.stderr)
+            if valid and task_pkg and task_pkg not in valid:
+                print(f"Warning: active task package '{task_pkg}' is out of configured spec_scope", file=sys.stderr)
+            if not valid:
+                print("Warning: all spec_scope entries invalid, falling back to task/default/full", file=sys.stderr)
         if valid:
             return valid
         # All invalid: fallback
@@ -122,21 +133,33 @@ def get_packages_info(repo_root: Path) -> list[dict]:
     return result
 
 
-def collect_spec_index_paths(repo_root: Path, input_data: dict | None = None, platform: str | None = None) -> list[str]:
-    """Discover root, shared, package and legacy indexes under configured scope."""
+def collect_spec_index_paths(
+    repo_root: Path, input_data: dict | None = None, platform: str | None = None,
+    *, diagnostics: bool = False,
+) -> list[str]:
+    """Discover existing project, shared, and package indexes."""
     spec_dir = repo_root / DIR_WORKFLOW / DIR_SPEC
-    if not spec_dir.is_dir():
-        return []
     packages = get_packages(repo_root) or {}
     current = get_current_task(repo_root, input_data, platform=platform)
     task = load_task(repo_root / current) if current else None
-    allowed = _resolve_scope_set(packages, get_spec_scope(repo_root), task.package if task else None, get_default_package(repo_root))
+    allowed = _resolve_scope_set(
+        packages, get_spec_scope(repo_root), task.package if task else None,
+        get_default_package(repo_root), diagnostics=diagnostics,
+    )
+    candidates = [spec_dir / "index.md"]
+    if "guides" in packages:
+        if diagnostics:
+            print("Warning: package 'guides' conflicts with the shared spec location; treating it only as a package", file=sys.stderr)
+    else:
+        candidates.append(spec_dir / "guides" / "index.md")
+    if not spec_dir.is_dir():
+        return []
     paths: list[Path] = []
-    for candidate in [spec_dir / "index.md", spec_dir / "guides" / "index.md"]:
+    for candidate in candidates:
         if candidate.is_file():
             paths.append(candidate)
     for sub in sorted(spec_dir.iterdir()):
-        if not sub.is_dir() or sub.name.startswith(".") or sub.name == "guides":
+        if not sub.is_dir() or sub.name.startswith(".") or sub.name == "guides" and "guides" not in packages:
             continue
         if sub.name in packages and allowed is not None and sub.name not in allowed:
             continue
@@ -144,6 +167,12 @@ def collect_spec_index_paths(repo_root: Path, input_data: dict | None = None, pl
             paths.append(sub / "index.md")
         paths.extend(candidate for candidate in sorted(sub.glob("*/index.md")) if candidate.is_file())
     return [candidate.relative_to(repo_root).as_posix() for candidate in paths]
+
+
+def _append_spec_indexes(lines: list[str], repo_root: Path) -> None:
+    indexes = collect_spec_index_paths(repo_root)
+    if indexes:
+        lines.extend(["Available spec indexes:", *(f"  - {index}" for index in indexes)])
 
 
 def get_packages_section(repo_root: Path) -> str:
@@ -159,6 +188,7 @@ def get_packages_section(repo_root: Path) -> str:
         layers = _scan_spec_layers(spec_dir)
         if layers:
             lines.append(f"Spec layers: {', '.join(layers)}")
+        _append_spec_indexes(lines, repo_root)
         return "\n".join(lines)
 
     default_pkg = get_default_package(repo_root)
@@ -175,6 +205,7 @@ def get_packages_section(repo_root: Path) -> str:
     if default_pkg:
         lines.append(f"Default package: {default_pkg}")
 
+    _append_spec_indexes(lines, repo_root)
     return "\n".join(lines)
 
 
@@ -190,11 +221,10 @@ def get_context_packages_text(repo_root: Path | None = None) -> str:
         spec_dir = repo_root / DIR_WORKFLOW / DIR_SPEC
         lines.append("Single-repo project (no packages configured)")
         lines.append("")
-        if (spec_dir / "index.md").is_file():
-            lines.append("Spec index: .trellis/spec/index.md")
         layers = _scan_spec_layers(spec_dir)
         if layers:
             lines.append(f"Spec layers: {', '.join(layers)}")
+        _append_spec_indexes(lines, repo_root)
         return "\n".join(lines)
 
     # Resolve scope for annotations
@@ -218,23 +248,11 @@ def get_context_packages_text(repo_root: Path | None = None) -> str:
 
         lines.append(f"### {pkg['name']}{default_tag}{type_tag}{git_tag}{scope_tag}")
         lines.append(f"Path: {pkg['path']}")
-        if (repo_root / DIR_WORKFLOW / DIR_SPEC / pkg["name"] / "index.md").is_file():
-            lines.append(f"Spec index: .trellis/spec/{pkg['name']}/index.md")
         if pkg["specLayers"]:
             lines.append(f"Spec layers: {', '.join(pkg['specLayers'])}")
-            for layer in pkg["specLayers"]:
-                lines.append(f"  - .trellis/spec/{pkg['name']}/{layer}/index.md")
-        elif not (repo_root / DIR_WORKFLOW / DIR_SPEC / pkg["name"] / "index.md").is_file():
-            lines.append("Spec: not configured")
         lines.append("")
 
-    # Also show shared guides
-    guides_dir = repo_root / DIR_WORKFLOW / DIR_SPEC / "guides"
-    if guides_dir.is_dir():
-        lines.append("### Shared Guides (always included)")
-        lines.append("Path: .trellis/spec/guides/index.md")
-        lines.append("")
-
+    _append_spec_indexes(lines, repo_root)
     return "\n".join(lines)
 
 

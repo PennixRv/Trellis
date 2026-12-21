@@ -24,4 +24,4 @@ Task lifecycle status does not replace the business phase route. Use Trellis CLI
 
 ## Spec context
 
-Before editing, read `.trellis/spec/guides/index.md` and the relevant package and layer indexes. If the package scope is not established, use `{{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode packages` once to locate those indexes.
+Before editing, read the applicable project indexes if they exist. Use `{{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode packages` if the scope or available indexes are unclear. Missing optional indexes do not prevent working with the selected workflow.

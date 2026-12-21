@@ -6,7 +6,7 @@ Often the user does not need to change Trellis mechanics; they need local AI to 
 
 | Content type | Location |
 | --- | --- |
-| Rules code must follow | `.trellis/spec/<layer>/` |
+| Rules code in this project must follow | Existing owner topic in `.trellis/spec/` |
 | Cross-layer thinking methods | `.trellis/spec/guides/` |
 | AI capability for a project-specific flow | Platform-local skill |
 | One-off task material | `.trellis/tasks/<task-dir>/` |
@@ -55,8 +55,8 @@ For multi-platform projects, place equivalent versions in other platform skill d
 If the content is a coding convention, write it to spec. Examples:
 
 ```text
-.trellis/spec/backend/error-handling.md
-.trellis/spec/frontend/components.md
+.trellis/spec/error-handling.md
+.trellis/spec/cli/command-conventions.md
 .trellis/spec/guides/cross-platform-thinking-guide.md
 ```
 
@@ -64,11 +64,11 @@ After writing it, update the corresponding `index.md` so AI can find the new rul
 
 ## Make The Current Task Use New Conventions
 
-After writing a spec, add it to the current task context:
+When an implementation or checking agent actually reads a task manifest and needs this spec, add the relevant reference:
 
 ```bash
-python3 ./.trellis/scripts/task.py add-context <task> implement ".trellis/spec/backend/error-handling.md" "Error handling conventions"
-python3 ./.trellis/scripts/task.py add-context <task> check ".trellis/spec/backend/error-handling.md" "Review error handling"
+python3 ./.trellis/scripts/task.py add-context <task> implement ".trellis/spec/error-handling.md" "Error handling conventions"
+python3 ./.trellis/scripts/task.py add-context <task> check ".trellis/spec/error-handling.md" "Review error handling"
 ```
 
 ## Do Not Store Project-Private Rules In `trellis-meta`

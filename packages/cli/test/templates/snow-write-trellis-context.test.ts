@@ -187,6 +187,28 @@ describe("snow write-trellis-context.py execution", () => {
     return root;
   }
 
+  it.skipIf(!PYTHON)("uses the selected source and does not substitute the global workflow", () => {
+    const repo = makeRepo();
+    fs.cpSync(
+      path.resolve(__dirname, "../../src/templates/trellis/scripts/common"),
+      path.join(repo, ".trellis/scripts/common"),
+      { recursive: true },
+    );
+    const library = path.join(repo, ".trellis/workflows");
+    fs.mkdirSync(library);
+    const selected = path.join(library, "custom.md");
+    fs.writeFileSync(selected, "# Selected fixture workflow\n");
+    fs.writeFileSync(path.join(repo, ".trellis/config.yaml"), "default_workflow: custom\n");
+    const loaded = runHook(repo, "session");
+    expect(loaded.payload?.additionalContext).toContain("# Selected fixture workflow");
+    expect(loaded.payload?.additionalContext).not.toContain("Phase 1 Plan");
+
+    fs.unlinkSync(selected);
+    const missing = runHook(repo, "session");
+    expect(missing.payload?.additionalContext).toContain("No fallback guidance was loaded");
+    expect(missing.payload?.additionalContext).not.toContain("Phase 1 Plan");
+  });
+
   it.skipIf(!PYTHON)(
     "session mode emits full inject JSON and writes full log",
     () => {

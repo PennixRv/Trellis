@@ -7,6 +7,7 @@ import chalk from "chalk";
 import figlet from "figlet";
 import inquirer from "inquirer";
 import {
+  assertUniqueSpecPackagePaths,
   createWorkflowStructure,
   ensureSpecIndex,
 } from "../configurators/workflow.js";
@@ -1327,13 +1328,13 @@ export async function init(options: InitOptions): Promise<void> {
         console.log("To configure manually, add to .trellis/config.yaml:");
         console.log("");
         console.log(chalk.cyan("  packages:"));
-        console.log(chalk.cyan("    frontend:"));
-        console.log(chalk.cyan("      path: ./frontend"));
+        console.log(chalk.cyan("    cli:"));
+        console.log(chalk.cyan("      path: ./packages/cli"));
         console.log(
           chalk.cyan("      git: true       # if it has its own .git"),
         );
-        console.log(chalk.cyan("    backend:"));
-        console.log(chalk.cyan("      path: ./backend"));
+        console.log(chalk.cyan("    docs:"));
+        console.log(chalk.cyan("      path: ./docs"));
         console.log(chalk.cyan("      git: true"));
         return;
       }
@@ -1375,6 +1376,7 @@ export async function init(options: InitOptions): Promise<void> {
         }
 
         if (enableMonorepo) {
+          assertUniqueSpecPackagePaths(detected);
           monorepoPackages = detected;
           remoteSpecPackages = new Set<string>();
 

@@ -272,6 +272,8 @@ describe("opencode session-start history detection", () => {
         "other/index.md",
         "other/custom/index.md",
         "legacy/index.md",
+        "ops/deploy/index.md",
+        "frontend/index.md",
       ]) {
         const file = join(dir, ".trellis/spec", index);
         mkdirSync(join(file, ".."), { recursive: true });
@@ -293,9 +295,12 @@ describe("opencode session-start history detection", () => {
         "cli/index.md",
         "cli/custom/index.md",
         "legacy/index.md",
+        "ops/deploy/index.md",
+        "frontend/index.md",
       ])
         expect(context).toContain(`.trellis/spec/${index}`);
       expect(context).not.toContain(".trellis/spec/other/index.md");
+      expect(context).not.toContain("Partial spec migration");
       expect(context).not.toContain(".trellis/spec/other/custom/index.md");
     } finally {
       rmSync(dir, { recursive: true, force: true });

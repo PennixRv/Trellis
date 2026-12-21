@@ -55,8 +55,7 @@ What broader problems does this bug reveal?
 
 Solidify insights into the system:
 
-- [ ] Update `.trellis/spec/guides/` thinking guides
-- [ ] Update relevant `.trellis/spec/` docs
+- [ ] Record the finding at its actual rule owner if authorized
 - [ ] Create issue record (if applicable)
 - [ ] Create feature ticket for root fix
 - [ ] Update check guidelines if needed
@@ -159,13 +158,9 @@ Never express binary certainty when evidence is incomplete. Use "most likely", "
 
 After analysis, preserve the reusable finding at its natural owner:
 
-1. **Update applicable spec/guides** when the finding establishes a reusable executable contract or thinking trigger within the task's authority:
-   - If it's a cross-platform issue → update `cross-platform-thinking-guide.md`
-   - If it's a cross-layer issue → update `cross-layer-thinking-guide.md`
-   - If it's a code reuse issue → update `code-reuse-thinking-guide.md`
-   - If it's domain-specific → update `backend/*.md` or `frontend/*.md`
+1. **Update the applicable project topic or guide** when the finding establishes a reusable project contract or thinking trigger within the task's authority. Use the actual package and existing indexes; a problem spanning packages can belong to one shared project topic. Do not create a directory just to match an example.
 
-2. **Respect the source owner** — project specs do not automatically belong in Trellis's bundled templates. Update a component template only when that component owns the rule and the task authorizes that source change; use its native generation path for installed assets.
+2. **Respect the source owner.** A change to general workflow behavior belongs at the workflow or Skill that owns the action, not in project specs or installed copies. Make the source change only with authorization; otherwise record the finding and its owner in the task.
 
 3. **Record evidence and verification** in the current task or journal when no reusable spec change is justified. Commit only under the project's existing authorization; analysis does not grant commit, publication or installation authority.
 

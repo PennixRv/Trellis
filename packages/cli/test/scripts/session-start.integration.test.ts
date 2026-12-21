@@ -61,7 +61,7 @@ describe.each(["shared-hooks", "codex/hooks", "copilot/hooks"])(
       );
       fs.writeFileSync(
         path.join(repo, ".trellis/config.yaml"),
-        "packages:\n  cli:\n    path: packages/cli\n  other:\n    path: packages/other\ndefault_package: cli\nsession:\n  spec_scope: active_task\n",
+        "packages:\n  cli:\n    path: packages/cli\n  other:\n    path: packages/other\n  unset:\n    path: packages/unset\ndefault_package: cli\nsession:\n  spec_scope: active_task\n",
       );
       for (const relative of [
         "index.md",
@@ -71,6 +71,8 @@ describe.each(["shared-hooks", "codex/hooks", "copilot/hooks"])(
         "other/index.md",
         "other/custom/index.md",
         "legacy/index.md",
+        "ops/deploy/index.md",
+        "frontend/index.md",
       ]) {
         const file = path.join(repo, ".trellis/spec", relative);
         fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -84,9 +86,21 @@ describe.each(["shared-hooks", "codex/hooks", "copilot/hooks"])(
         "cli/index.md",
         "cli/custom/index.md",
         "legacy/index.md",
+        "ops/deploy/index.md",
+        "frontend/index.md",
       ])
         expect(result.stdout).toContain(`.trellis/spec/${index}`);
       expect(result.stdout).not.toContain(".trellis/spec/other/index.md");
+      expect(result.stdout).not.toContain("Partial spec migration");
+      if (owner === "shared-hooks") {
+        execFileSync("python3", [".trellis/scripts/init_developer.py", "fixture"], { cwd: repo, env: environment });
+        for (const args of [[], ["--mode", "packages"]]) {
+          const pull = execFileSync("python3", [".trellis/scripts/get_context.py", ...args], { cwd: repo, env: environment, encoding: "utf-8" });
+          expect(pull).toContain(".trellis/spec/ops/deploy/index.md");
+          expect(pull).not.toContain(".trellis/spec/unset/index.md");
+          expect(pull).not.toContain(".trellis/spec/other/index.md");
+        }
+      }
       expect(result.stdout).not.toContain(
         ".trellis/spec/other/custom/index.md",
       );

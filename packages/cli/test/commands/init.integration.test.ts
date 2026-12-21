@@ -1286,6 +1286,18 @@ describe("init() integration", () => {
     expect(fs.existsSync(path.join(specDir, "frontend"))).toBe(false);
   });
 
+  it.each([
+    ["@org/guides", "@org/cli"],
+    ["@first/cli", "@second/cli"],
+  ])("rejects colliding spec paths for %s and %s before creating specs", async (first, second) => {
+    setupPnpmWorkspace(tmpDir, [
+      { rel: "packages/first", name: first },
+      { rel: "packages/second", name: second },
+    ]);
+    await expect(init({ yes: true })).rejects.toThrow("Spec location conflict");
+    expect(fs.existsSync(path.join(tmpDir, PATHS.SPEC))).toBe(false);
+  });
+
   it("#14 monorepo: writes packages section to config.yaml", async () => {
     setupPnpmWorkspace(tmpDir, [
       { rel: "packages/cli", name: "@trellis/cli" },

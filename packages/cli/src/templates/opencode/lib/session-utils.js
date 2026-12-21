@@ -178,43 +178,6 @@ function loadTrellisConfig(directory, contextKey = null) {
   }
 }
 
-function checkLegacySpec(directory, config) {
-  if (!config.isMonorepo || Object.keys(config.packages).length === 0) {
-    return null;
-  }
-
-  const specDir = join(directory, ".trellis", "spec");
-  if (!existsSync(specDir)) return null;
-
-  let hasLegacy = false;
-  for (const name of ["backend", "frontend"]) {
-    if (existsSync(join(specDir, name, "index.md"))) {
-      hasLegacy = true;
-      break;
-    }
-  }
-  if (!hasLegacy) return null;
-
-  const pkgNames = Object.keys(config.packages).sort();
-  const missing = pkgNames.filter((name) => !existsSync(join(specDir, name)));
-
-  if (missing.length === 0) return null;
-
-  if (missing.length === pkgNames.length) {
-    return (
-      `[!] Legacy spec structure detected: found \`spec/backend/\` or \`spec/frontend/\` ` +
-      `but no package-scoped \`spec/<package>/\` directories.\n` +
-      `Monorepo packages: ${pkgNames.join(", ")}\n` +
-      `Please reorganize: \`spec/backend/\` -> \`spec/<package>/backend/\``
-    );
-  }
-  return (
-    `[!] Partial spec migration detected: packages ${missing.join(", ")} ` +
-    `still missing \`spec/<pkg>/\` directory.\n` +
-    `Please complete migration for all packages.`
-  );
-}
-
 function resolveSpecScope(config) {
   if (!config.isMonorepo || Object.keys(config.packages).length === 0) {
     return null;
@@ -252,20 +215,21 @@ function resolveSpecScope(config) {
 function collectSpecIndexPaths(directory, allowedPkgs, packageNames) {
   const specDir = join(directory, ".trellis", "spec");
   const paths = [];
+  const isFile = (path) => statSync(path, { throwIfNoEntry: false })?.isFile();
 
   const guidesIndex = join(specDir, "guides", "index.md");
-  if (existsSync(guidesIndex)) {
+  if (!packageNames.has("guides") && isFile(guidesIndex)) {
     paths.push(".trellis/spec/guides/index.md");
   }
 
   if (!existsSync(specDir)) return paths;
-  if (existsSync(join(specDir, "index.md")))
+  if (isFile(join(specDir, "index.md")))
     paths.unshift(".trellis/spec/index.md");
 
   try {
     const subs = readdirSync(specDir)
       .filter((name) => {
-        if (name.startsWith(".") || name === "guides") return false;
+        if (name.startsWith(".") || (name === "guides" && !packageNames.has("guides"))) return false;
         try {
           return statSync(join(specDir, name)).isDirectory();
         } catch {
@@ -282,7 +246,7 @@ function collectSpecIndexPaths(directory, allowedPkgs, packageNames) {
       )
         continue;
       const indexFile = join(specDir, sub, "index.md");
-      if (existsSync(indexFile)) {
+      if (isFile(indexFile)) {
         paths.push(`.trellis/spec/${sub}/index.md`);
       }
       {
@@ -298,7 +262,7 @@ function collectSpecIndexPaths(directory, allowedPkgs, packageNames) {
             .sort();
           for (const layer of nested) {
             const nestedIndex = join(specDir, sub, layer, "index.md");
-            if (existsSync(nestedIndex)) {
+            if (isFile(nestedIndex)) {
               paths.push(`.trellis/spec/${sub}/${layer}/index.md`);
             }
           }
@@ -555,9 +519,8 @@ Trellis compact SessionStart context. Use it to orient the session; load details
 </session-context>`);
   parts.push(FIRST_REPLY_NOTICE);
 
-  const legacyWarning = checkLegacySpec(directory, config);
-  if (legacyWarning) {
-    parts.push(`<migration-warning>\n${legacyWarning}\n</migration-warning>`);
+  if (Object.hasOwn(config.packages, "guides")) {
+    parts.push("Package 'guides' conflicts with the shared spec location; treating it only as a package.");
   }
 
   parts.push("<current-state>");

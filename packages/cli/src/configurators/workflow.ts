@@ -144,6 +144,7 @@ export async function createWorkflowStructure(
   const skipSpecTemplates =
     (options?.skipSpecTemplates ?? false) || specHasExternalSource(cwd);
   const packages = options?.packages;
+  if (!skipSpecTemplates && packages) assertUniqueSpecPackagePaths(packages);
   const remoteSpecPackages = options?.remoteSpecPackages;
   const workflowMd = options?.workflowMdOverride ?? workflowMdTemplate;
   const config = withMarkdownFormatGate(
@@ -292,6 +293,22 @@ export function ensureSpecIndex(
 ): "created" | "preserved" | "external" {
   if (specHasExternalSource(cwd)) return "external";
   return writeMissingSpecFile(cwd, `${PATHS.SPEC}/index.md`, content);
+}
+
+export function assertUniqueSpecPackagePaths(
+  packages: readonly DetectedPackage[],
+): void {
+  const owners = new Map([["guides", "shared project guides"]]);
+  for (const pkg of packages) {
+    const key = sanitizePkgName(pkg.name).toLowerCase();
+    const owner = owners.get(key);
+    if (owner !== undefined) {
+      throw new Error(
+        `Spec location conflict: ${pkg.name} and ${owner} both use ${PATHS.SPEC}/${key}/. Choose distinct package names or initialize without detected packages.`,
+      );
+    }
+    owners.set(key, pkg.name);
+  }
 }
 
 async function createSpecTemplates(
