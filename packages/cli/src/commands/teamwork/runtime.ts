@@ -30,6 +30,7 @@ import {
 import { assertFrozenCoordination } from "./coordination.js";
 import { resolveTeammateRuntimeConfig } from "./teammate-config.js";
 import {
+  EXECUTION_BUDGET_ELAPSED,
   attemptArtifactPath,
   batchDeadline,
   readTeammateReport,
@@ -249,7 +250,8 @@ export function createCliCoordinatorRuntime(
             outcome = {
               kind: "failed",
               terminal: true,
-              reason: "member execution budget elapsed",
+              reason: EXECUTION_BUDGET_ELAPSED,
+              termination: "execution_budget_elapsed",
             };
         }
         if (
@@ -429,7 +431,8 @@ export function createCliCoordinatorRuntime(
             void finish({
               kind: "failed",
               terminal: true,
-              reason: "member execution budget elapsed",
+              reason: EXECUTION_BUDGET_ELAPSED,
+              termination: "execution_budget_elapsed",
             }),
           Math.max(0, remaining),
         );

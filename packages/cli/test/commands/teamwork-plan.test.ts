@@ -98,7 +98,7 @@ describe("configurable professional roles and immutable plans", () => {
     };
   }
 
-  it("freezes the member budget, permits overrides and rejects a batch deadline", () => {
+  it("freezes the budget floor, reports its source and rejects low overrides before writing", () => {
     const raw = draft();
     const input = {
       cwd,
@@ -110,21 +110,67 @@ describe("configurable professional roles and immutable plans", () => {
     const budget = (result: Record<string, unknown>) =>
       (result.assignments as { execution_budget_seconds: number }[])[0]
         .execution_budget_seconds;
-    expect(budget(constructTeamworkPlan({ ...input, draft: raw }))).toBe(2400);
+    const observed: [string, number, string][] = [];
+    const onBudget = (...entry: [string, number, string]) => {
+      observed.push(entry);
+    };
+    expect(
+      budget(constructTeamworkPlan({ ...input, draft: raw, onBudget })),
+    ).toBe(2400);
     expect(
       budget(
         constructTeamworkPlan({
           ...input,
+          onBudget,
           draft: {
             ...raw,
-            default_execution_budget_seconds: 300,
+            default_execution_budget_seconds: 2600,
             assignments: [
-              { ...raw.assignments[0], execution_budget_seconds: 25 },
+              { ...raw.assignments[0], execution_budget_seconds: 2400 },
             ],
           },
         }),
       ),
-    ).toBe(25);
+    ).toBe(2400);
+    expect(
+      budget(
+        constructTeamworkPlan({
+          ...input,
+          draft: { ...raw, default_execution_budget_seconds: 2600 },
+          onBudget,
+        }),
+      ),
+    ).toBe(2600);
+    expect(observed.map(([, seconds, source]) => [seconds, source])).toEqual([
+      [2400, "default"],
+      [2400, "assignment"],
+      [2600, "batch"],
+    ]);
+    for (const [draft, field] of [
+      [
+        { ...raw, default_execution_budget_seconds: 2399 },
+        "default_execution_budget_seconds",
+      ],
+      [
+        {
+          ...raw,
+          assignments: [
+            { ...raw.assignments[0], execution_budget_seconds: 2399 },
+          ],
+        },
+        ".execution_budget_seconds",
+      ],
+    ] as const) {
+      expect(() =>
+        constructTeamworkPlan({ ...input, dryRun: false, draft }),
+      ).toThrow(
+        expect.objectContaining({
+          message: expect.stringContaining(`${field} is 2399s`),
+        }),
+      );
+    }
+    expect(fs.existsSync(input.output)).toBe(false);
+    expect(fs.existsSync(path.join(taskRoot, "teammates"))).toBe(false);
     expect(() =>
       constructTeamworkPlan({
         ...input,

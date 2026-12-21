@@ -3,11 +3,13 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 import {
+  eventsPath,
   resolveTeamworkSession,
   readCoordinationState,
   resolveTeamworkBatchSession,
 } from "@pennixrv/trellis-core/teamwork";
 import {
+  assertAdmissionBudget,
   batchDeadline,
   readTeammateReport,
   validateTeamworkPlan,
@@ -193,6 +195,25 @@ export async function teamworkBatch(
       assignment.execution.profile.options,
     );
   if (options.preflight) {
+    try {
+      assertAdmissionBudget(plan);
+    } catch (error) {
+      const ref = await resolveTeamworkBatchSession({ ...plan, cwd });
+      if (!fs.existsSync(eventsPath(plan.sessionId, ref.project))) throw error;
+      const state = await readCoordinationState({
+        sessionId: plan.sessionId,
+        batchId: plan.batchId,
+        projectKey: ref.project,
+      });
+      if (
+        state.issues.length ||
+        !state.batches.some(
+          (batch) =>
+            batch.batchId === plan.batchId && batch.planHash === plan.planHash,
+        )
+      )
+        throw error;
+    }
     for (const assignment of plan.assignments)
       assertTeammateContextCurrent(assignment.execution.launch, cwd);
     console.log(

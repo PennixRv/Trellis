@@ -42,6 +42,26 @@ export interface TeammateAssignment {
 
 export const DEFAULT_EXECUTION_BUDGET_SECONDS = 40 * 60;
 export const MAX_EXECUTION_BUDGET_SECONDS = Math.floor(2_147_483_647 / 1000);
+export const EXECUTION_BUDGET_ELAPSED = "member execution budget elapsed";
+
+export function assertExecutionBudgetMinimum(
+  seconds: number,
+  field: string,
+): void {
+  if (seconds < DEFAULT_EXECUTION_BUDGET_SECONDS)
+    throw new Error(
+      `${field} is ${seconds}s; new managed Teamwork requires at least ${DEFAULT_EXECUTION_BUDGET_SECONDS}s. Remove the low override and freeze a new plan, or use teamwork run --timeout for an independent short probe.`,
+    );
+}
+
+export function assertAdmissionBudget(plan: TeamworkPlan): void {
+  for (const assignment of plan.assignments)
+    if (assignment.executionBudgetSeconds !== undefined)
+      assertExecutionBudgetMinimum(
+        assignment.executionBudgetSeconds,
+        `${assignment.assignmentId}.execution_budget_seconds`,
+      );
+}
 
 export interface TeamworkPlan {
   schemaVersion: 2 | 3;

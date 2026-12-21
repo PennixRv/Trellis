@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.67",
+  "description": "Managed Teamwork budget and timeout reporting",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Enforce the default minimum for new managed plans and show verified execution timeouts.",
+  "migrations": [],
+  "notes": "No migration required."
+}

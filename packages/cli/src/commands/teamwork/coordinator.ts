@@ -18,6 +18,7 @@ import {
 } from "@pennixrv/trellis-core/teamwork";
 
 import {
+  assertAdmissionBudget,
   attemptArtifactPath,
   batchDeadline,
   type TeamworkPlan,
@@ -65,6 +66,7 @@ export type AttemptWaitResult =
       terminal: true;
       providerSessionId?: string;
       failure?: NonNullable<AdapterEvent["failure"]>;
+      termination?: "execution_budget_elapsed";
     }
   | {
       kind: "cancelled";
@@ -875,6 +877,7 @@ export async function runTeamworkCoordinator(
   const settled = existing.batches.find(
     (batch) => batch.batchId === plan.batchId,
   );
+  if (!settled) assertAdmissionBudget(plan);
   if (
     settled &&
     ["AWAITING_REVIEW", "ALL_ACCEPTED", "SETTLED_WITH_FAILURE"].includes(
@@ -1511,6 +1514,7 @@ export async function runTeamworkCoordinator(
     reason: string,
     failure?: NonNullable<AdapterEvent["failure"]>,
     report?: "missing" | "invalid" | "unknown",
+    termination?: "execution_budget_elapsed",
   ): Promise<void> {
     const { assignment, context, retryCount } = activeWork;
     let reportState = report ?? "unknown";
@@ -1529,6 +1533,12 @@ export async function runTeamworkCoordinator(
           reportState = "missing";
       }
     }
+    const failureFacts = {
+      reason,
+      reportState,
+      ...(failure ? { failureCategory: failure.category } : {}),
+      ...(termination ? { termination } : {}),
+    };
     await appendTransition({
       sessionId: plan.sessionId,
       projectKey,
@@ -1546,11 +1556,7 @@ export async function runTeamworkCoordinator(
         ? { providerSessionId: activeWork.providerSessionId }
         : {}),
       terminal: true,
-      payload: {
-        reason,
-        reportState,
-        ...(failure ? { failureCategory: failure.category } : {}),
-      },
+      payload: failureFacts,
     });
     await appendTransition({
       sessionId: plan.sessionId,
@@ -1614,11 +1620,7 @@ export async function runTeamworkCoordinator(
       attemptId: context.attemptId,
       teammateId: context.teammateId,
       retryCount,
-      payload: {
-        reason,
-        reportState,
-        ...(failure ? { failureCategory: failure.category } : {}),
-      },
+      payload: failureFacts,
     });
     await appendTransition({
       sessionId: plan.sessionId,
@@ -1633,11 +1635,7 @@ export async function runTeamworkCoordinator(
       attemptId: context.attemptId,
       teammateId: context.teammateId,
       retryCount,
-      payload: {
-        reason,
-        reportState,
-        ...(failure ? { failureCategory: failure.category } : {}),
-      },
+      payload: failureFacts,
     });
     await release(activeWork);
     final.set(assignment.assignmentId, "FINAL_FAILED");
@@ -2181,7 +2179,13 @@ export async function runTeamworkCoordinator(
       }
     } else {
       try {
-        await fail(current, next.result.reason, next.result.failure);
+        await fail(
+          current,
+          next.result.reason,
+          next.result.failure,
+          undefined,
+          next.result.termination,
+        );
       } catch (error) {
         return reconcile(
           error instanceof Error ? error.message : String(error),

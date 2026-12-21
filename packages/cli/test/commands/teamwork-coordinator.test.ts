@@ -2123,7 +2123,8 @@ describe("TeamworkSession teammate coordinator", () => {
       vi.stubEnv("TRELLIS_CONTEXT_ID", target);
       const packagedCli = process.env.TRELLIS_CLI_UNDER_TEST;
       function packagedReconcile(...args: string[]) {
-        if (!packagedCli) throw new Error("Packaged Trellis CLI fixture is missing");
+        if (!packagedCli)
+          throw new Error("Packaged Trellis CLI fixture is missing");
         return JSON.parse(
           execFileSync(
             packagedCli,
@@ -2294,7 +2295,8 @@ describe("TeamworkSession teammate coordinator", () => {
       holdTaskRelocation(env.taskRoot, other);
       expect(run(target, "complete", "task-1").stderr).toContain(other.batchId);
       const otherHold = matchingTaskRelocationHold(env.taskRoot, other);
-      if (!otherHold) throw new Error("Expected the second batch relocation hold");
+      if (!otherHold)
+        throw new Error("Expected the second batch relocation hold");
       unlink(otherHold);
       expect(JSON.parse(native(target, "complete", "task-1")).status).toBe(
         "completed",
@@ -3051,6 +3053,88 @@ describe("TeamworkSession teammate coordinator", () => {
     }
   });
 
+  it("refuses first admission of an old short plan but keeps its original admitted identity readable", async () => {
+    installTeammateAssets(env.projectDir);
+    const output = path.join(env.taskRoot, "historical.json");
+    const raw = constructTeamworkPlan({
+      cwd: env.projectDir,
+      taskRoot: env.taskRoot,
+      output,
+      host,
+      draft: {
+        schema_version: 3,
+        task_id: "task-1",
+        batch_id: "old-v3",
+        session_id: "parallel",
+        phase_id: "decision_space_construction_and_merging",
+        task_route_revision: "1",
+        input_revision: "1",
+        plan_summary: "Historical short plan",
+        assignments: [
+          {
+            assignment_id: "work",
+            summary: "Review",
+            scope: "fixture",
+            input: "Report a finding.",
+            selection_reason: "Fixed role",
+            source_digest: sourceDigest,
+            acceptance: ["Cite a source"],
+            max_retries: 0,
+          },
+        ],
+      },
+    });
+    const [member] = raw.assignments as Record<string, unknown>[];
+    const briefPath = path.join(env.taskRoot, String(member.brief_path));
+    const brief = JSON.parse(fs.readFileSync(briefPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    brief.execution_budget_seconds = member.execution_budget_seconds = 300;
+    member.brief_digest = computeTeamworkPlanHash(brief);
+    raw.plan_hash = computeTeamworkPlanHash(raw);
+    fs.writeFileSync(briefPath, JSON.stringify(brief));
+    fs.writeFileSync(output, JSON.stringify(raw));
+    const acquire = vi.fn();
+    const dispatch = vi.fn();
+    const request = {
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      config,
+      guard: { ...guard, acquire },
+      runtime: { dispatch, wait: vi.fn(), continue: vi.fn() },
+    };
+    await expect(
+      teamworkBatch(output, { task: env.taskRoot, preflight: true }),
+    ).rejects.toThrow("work.execution_budget_seconds is 300s");
+    await expect(runTeamworkCoordinator(request)).rejects.toThrow(
+      "at least 2400s",
+    );
+    expect(acquire).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+
+    await recordCoordinationEvent({
+      cwd: env.projectDir,
+      sessionId: "parallel",
+      by: "main",
+      batchId: "old-v3",
+      entity: "batch",
+      action: "state_transition",
+      state: "PREPARED",
+      planHash: String(raw.plan_hash),
+      idempotencyKey: "old-prepared",
+    });
+    await expect(
+      teamworkBatch(output, { task: env.taskRoot, preflight: true }),
+    ).resolves.toBeUndefined();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(JSON.parse(fs.readFileSync(briefPath, "utf8"))).toMatchObject({
+      execution_budget_seconds: 300,
+    });
+  });
+
   it("settles a member deadline separately and runs the entire 13-package queue at capacity eight", async () => {
     installTeammateAssets(env.projectDir);
     const jobs = Array.from({ length: 13 }, (_, index) => ({
@@ -3111,6 +3195,7 @@ describe("TeamworkSession teammate coordinator", () => {
                 kind: "failed",
                 terminal: true,
                 reason: "member execution budget elapsed",
+                termination: "execution_budget_elapsed",
               }
             : { kind: "report", terminal: true };
         },
@@ -3127,6 +3212,22 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(
       receipt.assignments.filter((item) => item.status === "AWAITING_REVIEW"),
     ).toHaveLength(12);
+    const events = await readTeamworkEvents({
+      sessionId: "parallel",
+      projectKey: projectKey(env.projectDir),
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: "coordination",
+        entity: "assignment",
+        assignmentId: "work-0",
+        state: "FINAL_FAILED",
+        payload: expect.objectContaining({
+          termination: "execution_budget_elapsed",
+          reportState: "missing",
+        }),
+      }),
+    );
   });
 
   it("binds a managed resume to one confirmed old process exit and Codex thread", async () => {

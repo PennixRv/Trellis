@@ -63,6 +63,81 @@ const assignment = (state: string) => ({
   state,
 });
 
+it("projects new timeout facts and corroborated historical budget expiry, not similar failures", () => {
+  const hash = "a".repeat(64);
+  const admitted = {
+    ...assignment("PREPARED"),
+    entity: "batch",
+    planHash: hash,
+    assignmentId: undefined,
+    attemptId: undefined,
+    teammateId: undefined,
+  };
+  const active = ["QUEUED", "ASSIGNED", "EXECUTING"].map(assignment);
+  const confirmedAt = Date.parse("2026-12-14T02:00:00Z");
+  const start = {
+    ...assignment("RUNNING"),
+    state: undefined,
+    entity: "attempt",
+    action: "execution_started",
+    planHash: hash,
+    payload: { confirmedAt, remainingMs: 300_000 },
+  };
+  const exit = {
+    ...start,
+    action: "process_exited",
+    assignmentId: undefined,
+    payload: { pid: 1 },
+    ts: "2026-12-14T02:05:00.065Z",
+  };
+  const failed = {
+    ...assignment("FINAL_FAILED"),
+    payload: {
+      reason: "member execution budget elapsed",
+      reportState: "missing",
+    },
+  };
+  for (const [channel, history] of [
+    ["legacy", [start, exit, failed]],
+    ["wrong-plan", [start, { ...exit, planHash: "b".repeat(64) }, failed]],
+    ["early", [start, { ...exit, ts: "2026-12-14T02:04:59.999Z" }, failed]],
+    ["no-exit", [start, failed]],
+    [
+      "provider",
+      [
+        start,
+        exit,
+        {
+          ...failed,
+          payload: { ...failed.payload, failureCategory: "transport" },
+        },
+      ],
+    ],
+    [
+      "native",
+      [
+        {
+          ...failed,
+          payload: {
+            ...failed.payload,
+            termination: "execution_budget_elapsed",
+          },
+        },
+      ],
+    ],
+  ] as const) {
+    log(projectKey(cwd), channel, "thread", [admitted, ...active, ...history]);
+  }
+  const rows = readTeamworkActivity(cwd, "thread", 2).history;
+  expect(rows?.filter((row) => row.assignment === "work")).toHaveLength(6);
+  expect(
+    rows
+      ?.filter((row) => row.termination)
+      .map((row) => row.channel)
+      .sort(),
+  ).toEqual(["legacy", "native"]);
+});
+
 it("projects only the exact unambiguous Codex binding for a teammate attempt", () => {
   const active = ["QUEUED", "ASSIGNED", "EXECUTING"].map(assignment);
   const agent = {

@@ -53,7 +53,7 @@ using the same native adapter support set before starting a provider process.
 | `context add|delete|list <name>` | Add, remove, or project session- or thread-level context entries. |
 | `title set|clear <name>` | Set or clear the display title without changing the session address. |
 | `config` | Resolve the project professional profile, named configuration and mode defaults without launching a process. |
-| `plan <draft>` | Validate and freeze schema-2 execution inputs and immutable briefs under the selected task; `--dry-run` writes nothing. |
+| `plan <draft>` | Validate and freeze schema-3 execution inputs and immutable briefs under the selected task; `--dry-run` shows resolved budgets and writes nothing. |
 | `batch <plan> --task <path>` | Run the foreground managed coordinator; `--preflight` checks inputs without provider calls. |
 
 The hidden `__supervisor` command is an internal child-process entry point. `__parse-trace` is a development command for exercising a registered adapter against a recorded trace. Neither is a user workflow surface.
@@ -179,11 +179,15 @@ Core 在写入 `error`、`progress` 事件前脱敏已知凭据格式；CLI 渲�
 
 `coordinator.ts` owns plan-currentness checks, capacity and leases, FIFO dispatch, provider-process waits, cancellation, report review, retries, reconciliation, and the terminal receipt. One foreground `teamwork batch` call owns the full batch. Schema-3 plans freeze an execution budget per assignment, starting on the provider's positive input-start evidence. Its expiry stops and drains only that attempt; other members continue. Legacy frozen schema-2 plans keep their batch deadline. The coordinator does not change task or phase state.
 
+The component default is the minimum for new schema-3 plans and first admission; a low override fails rather than being silently rewritten. Existing admitted batches and their receipts remain readable without a budget rewrite. A new linked retry or resume of historical work gets at least the current default and reports any increase before dispatch. Independent `run --timeout` remains separate.
+
 The runtime state machine is event-sourced through Core `coordination` events. The batch ends with `ALL_ACCEPTED`, `SETTLED_WITH_FAILURE`, or `RECONCILIATION_REQUIRED`. A valid `blocked` report with evidence is eligible for review and leaves FIFO admission open. Legacy deadline, stale plan or explicit cancellation closes admission; uncertainty preserves the slot until process exit is confirmed. Mechanical retries require a verified transient provider failure, no report, and remaining allowance. Review checks the terminal/delivery fact and digest rather than the review clock. Reconciliation prefers a valid durable delivered report before approving any further execution.
 
 `teamwork resume` requires the original frozen plan and exact failed attempt, owner approval, a matching process exit and original Codex binding, and no usable old report. It creates a deterministic linked execution lane of one member, preserving the historical receipt, input, role and model. The ordinary reservation path serializes dispatch, and the Codex adapter rejects a different `thread/resume` identity before sending input. A new recovery attempt has its own funded budget and waits in the original foreground invocation. An unverified exit or directly supplied recovery plan cannot start a provider.
 
 Activity v2 has separate active and history coverage indicators. The canonical event writer keeps a cursor over an optional lifecycle-only sidecar under the existing session lock. Only the sidecar is rebuilt by `teamwork activity-rebuild`; it does not modify events. Legacy logs are read in bounded pages, and a source/cursor mismatch yields partial coverage if the available scan cannot establish a complete result. Progress remains in the log and does not occupy the compact lifecycle stream.
+
+Activity v2 keeps report status and provider failure separate from the optional `termination: "execution_budget_elapsed"`. Old rows receive that value only when the original timeout disposition agrees with start and process-exit evidence for the same attempt.
 
 Before returning a terminal receipt, the CLI verifies the frozen plan, exact assignment set and dispositions, terminal attempt/teammate facts, absence of capacity leases and projection issues, and a unique matching receipt event. Recovery may recreate a missing receipt only from those consistent durable facts. A conflicting receipt or projection remains in reconciliation and cannot release an unresolved reservation.
 

@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   DEFAULT_EXECUTION_BUDGET_SECONDS,
   MAX_EXECUTION_BUDGET_SECONDS,
+  assertExecutionBudgetMinimum,
   computeTeamworkPlanHash,
   readTeammateReport,
   safePath,
@@ -100,8 +101,24 @@ export function constructTeamworkPlan(input: {
   output: string;
   host: TeammateHostCapabilities;
   dryRun?: boolean;
+  onBudget?: (assignment: string, seconds: number, source: string) => void;
 }): Record<string, unknown> {
   const draft = draftSchema.parse(input.draft);
+  const batchOverride = Object.hasOwn(
+    input.draft as object,
+    "default_execution_budget_seconds",
+  );
+  assertExecutionBudgetMinimum(
+    draft.default_execution_budget_seconds,
+    "default_execution_budget_seconds",
+  );
+  for (const assignment of draft.assignments) {
+    if (assignment.execution_budget_seconds !== undefined)
+      assertExecutionBudgetMinimum(
+        assignment.execution_budget_seconds,
+        `${assignment.assignment_id}.execution_budget_seconds`,
+      );
+  }
   const taskRelative = path.relative(
     path.resolve(input.cwd, ".trellis/tasks"),
     path.resolve(input.taskRoot),
@@ -222,7 +239,32 @@ export function constructTeamworkPlan(input: {
     },
     input.taskRoot,
   );
-  return publishTeamworkPlan(plan, pending, input);
+  const published = publishTeamworkPlan(plan, pending, input);
+  for (const assignment of draft.assignments) {
+    const memberOverride = assignment.execution_budget_seconds;
+    input.onBudget?.(
+      assignment.assignment_id,
+      memberOverride ?? draft.default_execution_budget_seconds,
+      memberOverride !== undefined
+        ? "assignment"
+        : batchOverride
+          ? "batch"
+          : "default",
+    );
+  }
+  return published;
+}
+
+function recoveryExecutionBudget(
+  assignmentId: string,
+  previous: number | undefined,
+): number {
+  const seconds = Math.max(previous ?? 0, DEFAULT_EXECUTION_BUDGET_SECONDS);
+  if (previous !== undefined && previous < seconds)
+    console.error(
+      `[teamwork] ${assignmentId}: new recovery execution budget ${previous}s → ${seconds}s (current managed minimum); original plan unchanged.`,
+    );
+  return seconds;
 }
 
 function publishTeamworkPlan(
@@ -433,6 +475,14 @@ export async function constructTeamworkRetry(input: {
       ) as Record<string, unknown>;
       brief.batch_id = input.batch;
       if (input.deadline !== undefined) brief.deadline = input.deadline;
+      const seconds =
+        plan.schemaVersion === 3
+          ? recoveryExecutionBudget(
+              assignment.assignmentId,
+              assignment.executionBudgetSeconds,
+            )
+          : undefined;
+      if (seconds !== undefined) brief.execution_budget_seconds = seconds;
       const briefPath = path.join(
         "teammates",
         input.batch,
@@ -446,6 +496,7 @@ export async function constructTeamworkRetry(input: {
       const { evaluation_group: _group, ...fields } = entry;
       return {
         ...fields,
+        ...(seconds === undefined ? {} : { execution_budget_seconds: seconds }),
         brief_path: briefPath,
         brief_digest: computeTeamworkPlanHash(brief),
       };
@@ -705,8 +756,10 @@ export async function prepareTeamworkResume(input: {
         path.join(taskRoot, assignment.briefPath),
       ) as Record<string, unknown>;
       const { deadline: _deadline, ...briefFields } = brief;
-      const seconds =
-        assignment.executionBudgetSeconds ?? DEFAULT_EXECUTION_BUDGET_SECONDS;
+      const seconds = recoveryExecutionBudget(
+        assignmentId,
+        assignment.executionBudgetSeconds,
+      );
       const resumed = {
         ...briefFields,
         schema_version: 3,

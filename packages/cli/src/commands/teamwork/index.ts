@@ -529,6 +529,12 @@ export function registerTeamworkCommand(program: Command): void {
           output: path.resolve(opts.output),
           host: CLI_TEAMMATE_HOST,
           dryRun: opts.dryRun,
+          onBudget: opts.dryRun
+            ? (assignment, seconds, source) =>
+                console.error(
+                  `[teamwork] ${assignment}: execution budget ${seconds}s (${source})`,
+                )
+            : undefined,
         });
         console.log(JSON.stringify(plan));
       },

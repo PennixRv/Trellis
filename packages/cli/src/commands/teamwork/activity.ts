@@ -14,9 +14,11 @@ import {
   reduceCoordinationState,
   reduceWorkerRegistry,
   type CoordinationBatchState,
+  type CoordinationTeamworkEvent,
   type TeamworkEvent,
 } from "@pennixrv/trellis-core/teamwork";
 import { batchOwnerState, readBatchReservations } from "./batch-reservation.js";
+import { EXECUTION_BUDGET_ELAPSED } from "./artifact.js";
 
 const assignmentStatus = {
   QUEUED: "queued",
@@ -63,6 +65,7 @@ interface Row {
   resumedFrom?: { batch: string; attempt: string };
   report?: "missing" | "invalid" | "awaiting_review" | "accepted" | "unknown";
   failure?: string;
+  termination?: "execution_budget_elapsed";
   endedAt?: number;
 }
 
@@ -87,6 +90,36 @@ const maxChannels = 512;
 const maxRows = 128;
 const isFinished = (state: Status): boolean =>
   state === "settled" || state === "settled_failed";
+
+function isExecutionBudgetTimeout(
+  disposition: CoordinationTeamworkEvent,
+  start: CoordinationTeamworkEvent | null | undefined,
+  exit: CoordinationTeamworkEvent | null | undefined,
+): boolean {
+  const detail = disposition.payload;
+  if (detail?.failureCategory !== undefined) return false;
+  if (detail?.termination !== undefined)
+    return detail.termination === "execution_budget_elapsed";
+  if (
+    detail?.reason !== EXECUTION_BUDGET_ELAPSED ||
+    !start ||
+    !exit ||
+    start.seq >= exit.seq ||
+    exit.seq >= disposition.seq
+  )
+    return false;
+  const confirmed = start.payload?.confirmedAt;
+  const remaining = start.payload?.remainingMs;
+  return (
+    typeof confirmed === "number" &&
+    Number.isSafeInteger(confirmed) &&
+    confirmed > 0 &&
+    typeof remaining === "number" &&
+    Number.isSafeInteger(remaining) &&
+    remaining > 0 &&
+    Date.parse(exit.ts) >= confirmed + remaining
+  );
+}
 
 function* channelEntries(
   entries: fs.Dir,
@@ -323,7 +356,26 @@ export function readTeamworkActivity(
                     : batch.state,
                 ]),
               );
-              const dispositions = new Map<string, Record<string, unknown>>();
+              const plans = new Map(
+                coordination.batches.map((batch) => [
+                  batch.batchId,
+                  batch.planHash,
+                ]),
+              );
+              const dispositions = new Map<string, CoordinationTeamworkEvent>();
+              const executionStarts = new Map<
+                string,
+                CoordinationTeamworkEvent | null
+              >();
+              const processExits = new Map<
+                string,
+                CoordinationTeamworkEvent | null
+              >();
+              const attemptKey = (
+                batch: string,
+                plan: string,
+                attempt: string,
+              ): string => JSON.stringify([batch, plan, attempt]);
               const eventTimes = new Map<number, number>();
               const resumeOrigins = new Map<
                 string,
@@ -378,27 +430,65 @@ export function readTeamworkActivity(
                         : null,
                     );
                   }
-                  if (
-                    event.kind === "coordination" &&
-                    event.entity === "assignment" &&
-                    event.action === "state_transition" &&
-                    event.state === "FINAL_FAILED" &&
-                    event.assignmentId
-                  )
-                    dispositions.set(
-                      JSON.stringify([event.batchId, event.assignmentId]),
-                      event.payload ?? {},
-                    );
+                  if (event.kind === "coordination") {
+                    if (
+                      event.entity === "assignment" &&
+                      event.action === "state_transition" &&
+                      event.state === "FINAL_FAILED" &&
+                      event.assignmentId
+                    )
+                      dispositions.set(
+                        JSON.stringify([event.batchId, event.assignmentId]),
+                        event,
+                      );
+                    if (
+                      event.entity === "attempt" &&
+                      event.attemptId &&
+                      event.planHash
+                    ) {
+                      const facts =
+                        event.action === "execution_started"
+                          ? executionStarts
+                          : event.action === "process_exited"
+                            ? processExits
+                            : undefined;
+                      if (facts) {
+                        const key = attemptKey(
+                          event.batchId,
+                          event.planHash,
+                          event.attemptId,
+                        );
+                        facts.set(key, facts.has(key) ? null : event);
+                      }
+                    }
+                  }
                 }
               for (const item of coordination.assignments) {
                 const { batchId, assignmentId, teammateId } = item;
                 const batchState = batches.get(batchId);
                 const state = assignmentStatus[item.state];
-                const detail = dispositions.get(
+                const disposition = dispositions.get(
                   JSON.stringify([batchId, assignmentId]),
                 );
+                const detail = disposition?.payload;
                 const failure = detail?.failureCategory;
                 const report = detail?.reportState;
+                const plan = plans.get(batchId);
+                const attempt =
+                  plan &&
+                  item.attemptId &&
+                  attemptKey(batchId, plan, item.attemptId);
+                const timedOut =
+                  state === "settled_failed" &&
+                  attempt &&
+                  disposition &&
+                  item.attemptId === disposition.attemptId &&
+                  (!disposition.planHash || disposition.planHash === plan) &&
+                  isExecutionBudgetTimeout(
+                    disposition,
+                    executionStarts.get(attempt),
+                    processExits.get(attempt),
+                  );
                 const endedAt = isFinished(state)
                   ? eventTimes.get(item.lastSeq)
                   : undefined;
@@ -421,6 +511,9 @@ export function readTeamworkActivity(
                     ? { resumedFrom: resumeOrigins.get(batchId) }
                     : {}),
                   ...(endedAt === undefined ? {} : { endedAt }),
+                  ...(timedOut
+                    ? { termination: "execution_budget_elapsed" as const }
+                    : {}),
                   ...(version === 2 && item.state === "ACCEPTED"
                     ? { report: "accepted" as const }
                     : {}),
