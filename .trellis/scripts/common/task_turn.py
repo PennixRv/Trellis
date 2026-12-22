@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import sys
 import time
 import uuid
@@ -24,8 +25,9 @@ from .task_workflow import (
 
 KINDS = ("bounded_reply", "task_complete", "waiting_authorization",
          "waiting_input", "external_block", "user_stop")
-SCOPES = ("explanation", "inspection", "handoff_admission", "maintenance", "independent_task_intake")
+SCOPES = ("independent_task_intake",)
 CANDIDATE_REVIEW_SCOPE = "candidate_review"
+MAX_PROMPT_CHARS = 1024 * 1024
 TICKET_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_CORRECTIONS = 2
 TICKET_SECONDS = 30
@@ -78,6 +80,37 @@ def _text(value: object, name: str, limit: int = 512) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise TurnError(f"TASK_TURN_INVALID: missing or invalid {name}")
     return value
+
+
+def _instruction_digest(args: argparse.Namespace, turn: dict, *, allow_empty: bool = False) -> str:
+    instruction = args.user_instruction
+    if args.user_instruction_file is not None:
+        path = Path(args.user_instruction_file)
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise TurnError("TASK_TURN_INVALID: user instruction must be a regular UTF-8 file")
+            with path.open("rb") as stream:
+                data = stream.read(4 * MAX_PROMPT_CHARS + 1)
+            if len(data) > 4 * MAX_PROMPT_CHARS:
+                raise TurnError("TASK_TURN_INVALID: user instruction file is too large")
+            instruction = data.decode("utf-8")
+        except (OSError, UnicodeError) as error:
+            raise TurnError("TASK_TURN_INVALID: cannot read user instruction UTF-8 file") from error
+    if (not isinstance(instruction, str) or len(instruction) > MAX_PROMPT_CHARS
+            or not allow_empty and not instruction.strip()):
+        raise TurnError("TASK_TURN_INVALID: provide the complete current user instruction")
+    digest = _digest(instruction)
+    if digest != turn["prompt_digest"]:
+        raise TurnError("TASK_TURN_WITHHELD: user instruction does not match this native turn")
+    return digest
+
+
+def _request_bound(evidence: dict, turn: dict) -> bool:
+    length = evidence.get("final_text_length")
+    return (evidence.get("user_prompt_digest") == turn["prompt_digest"]
+            and isinstance(evidence.get("final_text_digest"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", evidence["final_text_digest"]) is not None
+            and type(length) is int and 0 < length <= 512)
 
 
 def _runtime_path(root: Path, path: Path) -> Path:
@@ -197,7 +230,7 @@ def begin(root: Path, event: dict) -> dict:
     prompt = event.get("prompt")
     # Codex projects only text parts here; an attachment-only UserPromptSubmit
     # has a real session and turn but can carry an empty prompt.
-    if not isinstance(prompt, str) or len(prompt) > 1024 * 1024:
+    if not isinstance(prompt, str) or len(prompt) > MAX_PROMPT_CHARS:
         raise TurnError("TASK_TURN_INVALID: missing or invalid prompt")
     prompt_digest = _digest(prompt)
     with layout_lock(root):
@@ -358,7 +391,17 @@ def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict |
     kind = args.kind
     if kind not in KINDS:
         raise TurnError("TASK_TURN_INVALID: unsupported exit kind")
+    if args.scope is not None and not (
+            kind == "bounded_reply" and args.scope == CANDIDATE_REVIEW_SCOPE
+            or kind == "waiting_authorization" and args.scope == "independent_task_intake"):
+        raise TurnError("TASK_TURN_INVALID: scope is only for candidate review or independent task intake")
     result = {"kind": kind, "evidence_refs": refs, "snapshot_digest": _digest(snapshot)}
+    bounded = kind == "bounded_reply" and args.scope is None
+    if args.result is not None and not bounded:
+        raise TurnError("TASK_TURN_INVALID: --result requires an ordinary bounded reply")
+    supplied_instruction = args.user_instruction is not None or args.user_instruction_file is not None
+    if supplied_instruction and kind == "task_complete":
+        raise TurnError("TASK_TURN_INVALID: task completion is verified from native terminal state")
     if args.step is not None:
         if kind != "waiting_authorization" or args.scope is not None:
             raise TurnError("TASK_TURN_INVALID: --step requires a task-bound authorization wait")
@@ -368,16 +411,22 @@ def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict |
     text = ""
     if kind == "bounded_reply":
         result["scope"] = args.scope
-    if presentation or kind in {"waiting_authorization", "waiting_input", "external_block"}:
-        result["no_independent_work"] = args.no_independent_work
+    if bounded or presentation or kind in {"waiting_authorization", "waiting_input", "external_block"}:
+        if not bounded:
+            result["no_independent_work"] = args.no_independent_work
         result["scope"] = args.scope
-        if presentation:
+        if bounded:
+            text = _text(args.result, "visible bounded result")
+            result["user_prompt_digest"] = _instruction_digest(args, turn, allow_empty=True)
+        elif presentation:
             text = _text(args.presentation, "visible candidate presentation")
-            result["user_prompt_digest"] = _digest(_text(args.user_instruction, "user instruction", 1024 * 1024))
+            result["user_prompt_digest"] = _instruction_digest(args, turn)
         elif kind == "external_block":
             text = _text(args.blocker, "explicit final blocker")
         else:
             text = _text(args.question, "explicit final question")
+        if not bounded and not presentation and (supplied_instruction or args.scope == "independent_task_intake"):
+            result["user_prompt_digest"] = _instruction_digest(args, turn, allow_empty=True)
         result.update(final_text_digest=_digest(text), final_text_length=len(text))
     if presentation or any(value is not None for value in (args.approval_result_ref, args.approval_artifact_revision, args.approval_outcome)):
         if (snapshot is None or not snapshot["approval_purpose"]
@@ -394,7 +443,7 @@ def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict |
         result["approval_candidate"] = {"digest": _digest(candidate), "result_ref": ref,
                                         "artifact_revision": revision, "outcome": args.approval_outcome}
     elif kind == "user_stop":
-        result["user_prompt_digest"] = _digest(_text(args.user_instruction, "user instruction", 1024 * 1024))
+        result["user_prompt_digest"] = _instruction_digest(args, turn)
     if kind == "task_complete" and snapshot is None:
         raise TurnError("TASK_TURN_WITHHELD: no task was observed for this turn; completion cannot be recorded")
     if not _valid_exit(result, snapshot, turn):
@@ -413,9 +462,9 @@ def _valid_exit(evidence: object, snapshot: dict | None, turn: dict) -> bool:
         if evidence.get("scope") == CANDIDATE_REVIEW_SCOPE:
             return (snapshot is not None and snapshot["approval_purpose"] is not None
                     and snapshot["phase_status"] in {"active", "accepted"}
-                    and evidence.get("user_prompt_digest") == turn["prompt_digest"]
+                    and _request_bound(evidence, turn)
                     and "approval_candidate" in evidence)
-        return evidence.get("scope") in SCOPES
+        return evidence.get("scope") is None and _request_bound(evidence, turn)
     if kind == "task_complete":
         return snapshot is not None and snapshot["status"] in {"completed", "cancelled"}
     if kind == "user_stop":
@@ -424,9 +473,12 @@ def _valid_exit(evidence: object, snapshot: dict | None, turn: dict) -> bool:
         return False
     scope = evidence.get("scope")
     if scope is not None:
-        if scope == "independent_task_intake":
-            return kind == "waiting_authorization"
-        return kind in {"waiting_input", "external_block"} and scope in SCOPES
+        return (scope == "independent_task_intake" and kind == "waiting_authorization"
+                and _request_bound(evidence, turn))
+    if ("approval_candidate" not in evidence and "step" not in evidence
+            and _request_bound(evidence, turn)):
+        # A separate bounded request must not freeze the session's unrelated task.
+        return True
     if snapshot is None:
         return kind in {"waiting_input", "waiting_authorization", "external_block"}
     if snapshot["status"] in {"completed", "cancelled"}:
@@ -708,6 +760,8 @@ def stop(root: Path, event: dict) -> dict:
             if not valid:
                 problem = ("The proposed final reply does not contain the recorded candidate presentation."
                            if evidence.get("scope") == CANDIDATE_REVIEW_SCOPE
+                           else "The proposed final reply does not contain the recorded bounded result."
+                           if evidence.get("kind") == "bounded_reply"
                            else "The proposed final reply does not contain the recorded question or external blocker.")
         if valid:
             if guarded_approval is not None:
@@ -720,6 +774,8 @@ def stop(root: Path, event: dict) -> dict:
                   "and native synchronous input is allowed, ask directly without recording a wait. "
                   "Use native task.py turn evidence only when ending the turn; for a required text fallback "
                   "with no independent work left, record the wait and ask once in the final response. "
+                  "Ordinary bounded replies require the complete current instruction and final result, not a scope label. "
+                  "Do not treat a local batch, status answer or matching digest as the agreed endpoint. "
                   "This feedback is not a user answer or approval. "
                   "Correction " + str(turn["corrections"] + 1) + " of " + str(MAX_CORRECTIONS) + ".")
         turn["corrections"] += 1
@@ -811,8 +867,11 @@ def add_turn_commands(subparsers: argparse._SubParsersAction) -> None:
     record.add_argument("--question")
     record.add_argument("--step", help="Current task-relative path and step ID separated by a colon")
     record.add_argument("--presentation")
+    record.add_argument("--result", help="Exact bounded-result text that will appear in the final reply")
     record.add_argument("--blocker")
     record.add_argument("--approval-result-ref")
     record.add_argument("--approval-artifact-revision")
     record.add_argument("--approval-outcome", choices=("implementation_contract", "analysis_conclusion", "no_go"))
-    record.add_argument("--user-instruction")
+    instruction = record.add_mutually_exclusive_group()
+    instruction.add_argument("--user-instruction", help="Complete current native user instruction")
+    instruction.add_argument("--user-instruction-file", help="UTF-8 file containing the complete instruction, including newlines")

@@ -50,6 +50,9 @@ def main() -> int:
                       ".trellis/scripts/task.py turn record command from the project root "
                       "(see turn record --help), and check that it succeeded before sending the final reply. "
                       "If it is rejected, resolve the reason before replying. "
+                      "Ordinary bounded_reply has no scope: bind the complete current instruction "
+                      "(--user-instruction-file for multiline text) and --result. "
+                      "A matching instruction and result do not justify dropping unfinished authorized work. "
                       "This guard grants no permission or task-phase acceptance."}}
         elif name == "PostToolUse":
             result = observe(root, event)

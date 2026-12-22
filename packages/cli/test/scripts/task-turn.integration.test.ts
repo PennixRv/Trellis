@@ -6,16 +6,19 @@ import path from "node:path";
 
 const templates = path.resolve(__dirname, "../../src/templates");
 const taskRef = ".trellis/tasks/planning/11-28-turn-fixture";
-const recordCommand = "python3 .trellis/scripts/task.py turn record --kind bounded_reply --scope inspection --evidence-ref fixture:inspection";
+const boundedArgs = "--kind bounded_reply --user-instruction-file user-instruction.txt --result 'Inspection complete.' --evidence-ref fixture:inspection";
+const recordCommand = `python3 .trellis/scripts/task.py turn record ${boundedArgs}`;
 
 describe("native Codex turn evidence", () => {
   let root: string;
   let call: number;
   let env: NodeJS.ProcessEnv;
+  let prompt: string;
 
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-turn-"));
     call = 0;
+    prompt = "Inspect this synthetic fixture.";
     fs.mkdirSync(path.join(root, ".trellis"), { recursive: true });
     fs.cpSync(path.join(templates, "trellis/scripts"), path.join(root, ".trellis/scripts"), { recursive: true });
     fs.mkdirSync(path.join(root, ".codex/hooks"), { recursive: true });
@@ -40,6 +43,7 @@ describe("native Codex turn evidence", () => {
     const result = spawnSync("python3", [path.join(root, ".codex/hooks", file)], {
       cwd: root, env, encoding: "utf-8",
       input: JSON.stringify({ hook_event_name: name, cwd: root,
+        ...(name === "Stop" ? { last_assistant_message: "Inspection complete." } : {}),
         session_id: "source", turn_id: "turn-1", ...extra }),
     });
     expect(result.status, result.stderr).toBe(0);
@@ -47,7 +51,10 @@ describe("native Codex turn evidence", () => {
   }
 
   function start(extra: Record<string, unknown> = {}) {
-    return hook("UserPromptSubmit", { prompt: "Inspect this synthetic fixture.", ...extra });
+    const input = { prompt: "Inspect this synthetic fixture.", ...extra };
+    const output = hook("UserPromptSubmit", input);
+    if (output.hookSpecificOutput && typeof input.prompt === "string") prompt = input.prompt;
+    return output;
   }
 
   function task(...args: string[]) {
@@ -67,7 +74,8 @@ describe("native Codex turn evidence", () => {
       tool_input: { command }, ...extra });
   }
 
-  function record(args = "--kind bounded_reply --scope inspection --evidence-ref fixture:inspection") {
+  function record(args = boundedArgs) {
+    fs.writeFileSync(path.join(root, "user-instruction.txt"), prompt);
     const result = rewrite("python3 .trellis/scripts/task.py turn record " + args);
     const output = result.hookSpecificOutput;
     expect(output.permissionDecision, JSON.stringify(output)).toBe("allow");
@@ -130,10 +138,10 @@ describe("native Codex turn evidence", () => {
 
   it("does not grant an exit on an unticketed or changed command", () => {
     start();
-    expect(task("turn", "record", "--kind", "bounded_reply", "--scope", "inspection",
-      "--evidence-ref", "fixture:inspection").status).toBe(1);
-    const output = rewrite("python3 .trellis/scripts/task.py turn record --kind bounded_reply --scope inspection --evidence-ref fixture:inspection");
-    const changed = output.hookSpecificOutput.updatedInput.command.replace("--scope inspection", "--scope explanation");
+    expect(task("turn", "record", "--kind", "bounded_reply", "--result", "Inspection complete.",
+      "--user-instruction", "Inspect this synthetic fixture.", "--evidence-ref", "fixture:inspection").status).toBe(1);
+    const output = rewrite(recordCommand);
+    const changed = output.hookSpecificOutput.updatedInput.command.replace("Inspection complete.", "A different result.");
     const result = spawnSync("bash", ["-c", changed], { cwd: root, env, encoding: "utf-8" });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("mismatched");
@@ -210,7 +218,7 @@ describe("native Codex turn evidence", () => {
   it("rechecks native task and artifact revisions before consuming a ticket", () => {
     start();
     bindTask();
-    const output = rewrite("python3 .trellis/scripts/task.py turn record --kind bounded_reply --scope inspection --evidence-ref fixture:inspection");
+    const output = rewrite(recordCommand);
     const taskPath = path.join(root, taskRef, "task.json");
     const data = JSON.parse(fs.readFileSync(taskPath, "utf-8"));
     data.title = "Changed after PreToolUse";
@@ -254,7 +262,8 @@ describe("native Codex turn evidence", () => {
     const question = "Create the separate fixture task?";
     const shared = `--no-independent-work --evidence-ref fixture:second-task --question '${question}'`;
     expect(record(`--kind waiting_authorization ${shared}`).status).toBe(1);
-    expect(record(`--kind waiting_authorization --scope independent_task_intake ${shared}`).status).toBe(0);
+    expect(record(`--kind waiting_authorization --scope independent_task_intake ${shared}`).status).toBe(1);
+    expect(record(`--kind waiting_authorization --scope independent_task_intake --user-instruction-file user-instruction.txt ${shared}`).status).toBe(0);
     expect(hook("Stop", { last_assistant_message: question })).toEqual({});
     expect(fs.readFileSync(file, "utf8")).toBe(before);
     expect(JSON.parse(fs.readFileSync(session(), "utf8")).current_task).toBe(taskRef);
@@ -789,14 +798,102 @@ with patch("common.task_workflow.write_json", return_value=False):
     expect(result.stderr).toContain("no task was observed for this turn");
   });
 
-  it("allows verified bounded maintenance and a specific taskless blocker without manufacturing a task", () => {
+  it("binds a bounded result and a specific taskless blocker without manufacturing a task", () => {
     start();
-    expect(record("--kind bounded_reply --scope maintenance --evidence-ref fixture:verified").status).toBe(0);
+    expect(record().status).toBe(0);
     expect(hook("Stop")).toEqual({});
-    const pending = "--kind external_block --scope inspection --no-independent-work --blocker 'Cannot read `$HOME`.' --evidence-ref fixture:failed";
+    const pending = "--kind external_block --no-independent-work --blocker 'Cannot read `$HOME`.' --evidence-ref fixture:failed";
     expect(record(pending).status).toBe(0);
     expect(hook("Stop", { last_assistant_message: "Cannot read `$HOME`." })).toEqual({});
   });
+
+  it.each(["maintenance", "inspection", "explanation", "handoff_admission"].flatMap(
+    (scope) => ["bounded_reply", "waiting_input", "external_block"].map((kind) => ({ scope, kind })),
+  ))("rejects retired $kind scope $scope in the CLI and in old evidence", ({ scope, kind }) => {
+    start();
+    bindTask();
+    expect(record(`--kind ${kind} --scope ${scope} --no-independent-work --evidence-ref fixture:retired`).status).not.toBe(0);
+    expect(record().status).toBe(0);
+    const context = JSON.parse(fs.readFileSync(session(), "utf8"));
+    context.turn.evidence = { kind, scope, no_independent_work: true,
+      evidence_refs: ["fixture:retired"], snapshot_digest: context.turn.evidence.snapshot_digest };
+    fs.writeFileSync(session(), JSON.stringify(context));
+    expect(hook("Stop").decision).toBe("block");
+  });
+
+  it("requires the actual full request and final result without changing an unrelated task", () => {
+    start();
+    bindTask();
+    const before = fs.readFileSync(path.join(root, taskRef, "task.json"), "utf8");
+    expect(record("--kind bounded_reply --result 'Inspection complete.' --evidence-ref fixture:missing").status).toBe(1);
+    expect(record("--kind bounded_reply --user-instruction 'A different instruction.' --result 'Inspection complete.' --evidence-ref fixture:wrong").status).toBe(1);
+    expect(record("--kind bounded_reply --user-instruction-file user-instruction.txt --evidence-ref fixture:missing-result").status).toBe(1);
+    expect(record().status).toBe(0);
+    expect(hook("Stop", { last_assistant_message: "Only a progress update." })).toMatchObject({
+      decision: "block", reason: expect.stringContaining("recorded bounded result"),
+    });
+    expect(hook("Stop")).toEqual({});
+    expect(fs.readFileSync(path.join(root, taskRef, "task.json"), "utf8")).toBe(before);
+  });
+
+  it.each([
+    { kind: "waiting_input", text: "--question 'Which fixture format?'", final: "Which fixture format?" },
+    { kind: "external_block", text: "--blocker 'The fixture service is unavailable.'", final: "The fixture service is unavailable." },
+  ])("binds a separate $kind instead of freezing the active task", ({ kind, text, final }) => {
+    start();
+    bindTask();
+    const file = path.join(root, taskRef, "task.json");
+    const before = fs.readFileSync(file, "utf8");
+    const args = `--kind ${kind} ${text} --evidence-ref fixture:separate`;
+    expect(record(`${args} --no-independent-work`).status).toBe(1);
+    expect(record(`${args} --user-instruction-file user-instruction.txt`).status).toBe(1);
+    expect(record(`${args} --no-independent-work --user-instruction-file user-instruction.txt`).status).toBe(0);
+    expect(hook("Stop", { last_assistant_message: final })).toEqual({});
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    expect(JSON.parse(fs.readFileSync(session(), "utf8")).current_task).toBe(taskRef);
+  });
+
+  it("requires the native blocked phase for a task-bound external blocker", () => {
+    start();
+    bindTask();
+    const args = "--kind external_block --no-independent-work --blocker 'Fixture access requires the owner.' --evidence-ref prd.md";
+    expect(record(args).status).toBe(1);
+    taskOk("phase", "block", taskRef, "--expected-route-revision", "1",
+      "--reason", "Fixture access requires the owner.", "--evidence-ref", "prd.md");
+    expect(record(args).status).toBe(0);
+    expect(hook("Stop", { last_assistant_message: "Fixture access requires the owner." })).toEqual({});
+  });
+
+  it("preserves multiline and long native instructions without widening shell syntax", () => {
+    const instruction = "只读检查，不实施。\r\n包含 ' 引号、$ 变量和 `标记`。\n" + "原文".repeat(70000);
+    start({ prompt: instruction });
+    expect(record().status).toBe(0);
+    expect(hook("Stop")).toEqual({});
+    expect(fs.readFileSync(session(), "utf8")).not.toContain("只读检查");
+    expect(rewrite("python3 .trellis/scripts/task.py turn show\ntrue")
+      .hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
+  it.each(["missing", "directory", "symlink", "invalid-utf8", "oversized", "too-many-characters", "different"])(
+    "rejects a %s instruction file without falling back to another prompt",
+    (variant) => {
+      start();
+      const file = path.join(root, "bad-instruction.txt");
+      if (variant === "directory") fs.mkdirSync(file);
+      if (variant === "symlink") {
+        fs.writeFileSync(path.join(root, "target.txt"), prompt);
+        fs.symlinkSync("target.txt", file);
+      }
+      if (variant === "invalid-utf8") fs.writeFileSync(file, Buffer.from([0xff]));
+      if (variant === "oversized") fs.writeFileSync(file, "x".repeat(4 * 1024 * 1024 + 1));
+      if (variant === "too-many-characters") fs.writeFileSync(file, "x".repeat(1024 * 1024 + 1));
+      if (variant === "different") fs.writeFileSync(file, "A different native instruction.");
+      const result = record("--kind bounded_reply --user-instruction-file bad-instruction.txt --result 'Inspection complete.' --evidence-ref fixture:file");
+      expect(result.status).toBe(1);
+      expect(JSON.parse(fs.readFileSync(session(), "utf8")).turn.evidence).toBeNull();
+      expect(hook("Stop").decision).toBe("block");
+    },
+  );
 
   it("does not mistake a search for a native turn invocation", () => {
     start();

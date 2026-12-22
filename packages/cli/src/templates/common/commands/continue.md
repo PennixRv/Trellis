@@ -31,3 +31,15 @@ before refreshing artifacts or accepting results; then recheck the current
 revision and authorization. An answered question, a passing local test or a
 progress update is not a request-completion boundary. Continue independent
 authorized work; pause only actions that depend on the unresolved input.
+
+Compare the latest request with the original unfinished objective before
+ending a turn. A completed batch, status answer or successful check does not
+replace the agreed endpoint. Genuinely bounded requests may finish without
+completing or freezing an unrelated task. Follow workflow.md for the current
+request-bound exit evidence, not retired scope labels.
+
+For a real wait, identify the dependency, who can release it, the resume
+condition and the actual native resume entry. Use an already authorized
+subscription or continuation mechanism when available; without one, state
+that another real input or existing external event is needed. Do not promise
+automatic resumption, create a scheduler or poll indefinitely.

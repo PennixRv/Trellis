@@ -145,12 +145,13 @@ stores one `turn` object in the existing direct session file, preserving
 pointer and run fields. It never writes task lifecycle, phase acceptance or
 implementation authorization.
 
-On the verified POSIX Codex 0.172.0 interface:
+On the verified POSIX Codex interface:
 
 ```text
 python3 .trellis/scripts/task.py turn show
 python3 .trellis/scripts/task.py turn record --kind bounded_reply \
-  --scope inspection --evidence-ref research.md
+  --user-instruction 'Inspect this file only.' --result 'Inspection complete.' \
+  --evidence-ref research.md
 ```
 
 Readonly `show`, `turn --help` and `turn record --help` need no write ticket
@@ -183,14 +184,33 @@ Verify the actual shipped Hooks in an initialized target as well as synthetic
 hook inputs; a trusted inventory alone is not execution evidence.
 
 Exit kinds are `bounded_reply`, `task_complete`, `waiting_authorization`,
-`waiting_input`, `external_block` and `user_stop`. Bounded replies require an
-explicit inspection/explanation/handoff-admission scope. Native completion
+`waiting_input`, `external_block` and `user_stop`. Ordinary bounded replies have
+no scope: the complete current native instruction and exact final result
+excerpt are required. Retired inspection/explanation/maintenance/handoff-admission
+scopes are rejected by both the CLI and Stop, including old runtime evidence.
+Use mutually exclusive `--user-instruction-file` for UTF-8 multiline or long
+instructions without changing shell-ticket syntax. Files must be regular,
+readable, valid UTF-8 and within the native 1,048,576-character limit; keep
+temporary instruction files in registered scratch, not Git. Native attachment-only
+empty text is permitted for ordinary bounded replies, but not user-stop or
+formal candidate presentation. Native completion
 or delivery facts are required for task completion. Waits require accounting
 for independent work, matching native phase state where applicable and an
 explicit final question; Stop checks the question digest against the final
-assistant message. User-stop evidence binds the actual submitted prompt
+assistant message. An unrelated bounded request's wait may bind its complete
+current instruction rather than freeze the active task; independent task intake
+requires the same source binding. Formal approval candidates and reserved-step
+waits still require their original native facts, not this exception.
+User-stop evidence binds the actual submitted prompt
 digest, not Hook feedback. Evidence references and classification remain
 reviewable claims, not proof of natural-language correctness or permission.
+
+Keep automatic bounded replies available during active tasks; do not impose a
+blanket active-task ban or ask for a new pause confirmation on every short
+request. A local batch or status answer still does not finish an authorized
+objective. Real waits name their dependency, release owner, resume condition
+and actual native entry; without an arranged event or continuation mechanism,
+report the need for another real input instead of promising an automatic wake.
 
 PreToolUse marks native questions pending and invalidates old exit evidence
 before dispatch, including cancellation paths without a successful

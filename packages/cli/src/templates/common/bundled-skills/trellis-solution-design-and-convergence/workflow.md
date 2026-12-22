@@ -10,7 +10,7 @@
 
 缺少真实决定且允许同步询问时，只问一次。可执行的实施候选用 `trellis_design_accept`，选项为 `Accept and authorize implementation (Recommended)` 和 `Keep reviewing`；说明完整推进范围、终点及排除项。不例行询问仅接受。分析或不继续的结果仍使用 `Accept this candidate` 和 `Keep reviewing`，不提供实施选项。合同已接受，或合法省略设计进入已复核合同的实施入口时，若只缺实施批准，用 `trellis_implementation_authorize`，选项为 `Authorize implementation (Recommended)` 和 `Keep reviewing`，不再请用户接受方案。
 
-用户要求本轮仅展示候选时，正文说明范围、结果引用和输入修订；用 `turn record --kind bounded_reply --scope candidate_review` 的 `--user-instruction` 传入该次用户指令原文，`--presentation` 传入正文中的候选标识，并以 `--approval-result-ref`、`--approval-artifact-revision`、`--approval-outcome` 绑定实际展示。无需 `phase wait`；下一条真实正文可直接作为当前候选的答复。只有宿主要求以正文问题结束当前轮次且没有独立工作时，才用 `waiting_authorization` 和 `--question` 绑定同一候选与真实问题。无关补证或元数据更新不使批准失效；候选、路线或被绑定的上游依据变了，旧批准不能用于新候选。
+用户要求本轮仅展示候选时，正文说明范围、结果引用和输入修订；用 `turn record --kind bounded_reply --scope candidate_review` 的 `--user-instruction` 传入该次完整用户指令原文，多行或长指令用互斥的 `--user-instruction-file` 读取 UTF-8 原文，`--presentation` 传入正文中的候选标识，并以 `--approval-result-ref`、`--approval-artifact-revision`、`--approval-outcome` 绑定实际展示。无需 `phase wait`；下一条真实正文可直接作为当前候选的答复。只有宿主要求以正文问题结束当前轮次且没有独立工作时，才用 `waiting_authorization` 和 `--question` 绑定同一候选与真实问题。无关补证或元数据更新不使批准失效；候选、路线或被绑定的上游依据变了，旧批准不能用于新候选。
 
 核对有效的目标基线、决策结果或跳过记录。按依赖筛选会改变结果、风险或权限的未决选择，直接询问；`pennix-decision-grill` 是可选辅助。按公共工作流的影响分类处理答复：未改变已定上游的补充纳入当前方案和验证，不返回需求。重要选择未定时不接受方案。
 

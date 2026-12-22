@@ -1,0 +1,11 @@
+{
+  "version": "0.7.2-beta.68",
+  "description": "Request-bound Codex exit evidence and honest continuation guidance",
+  "breaking": true,
+  "recommendMigrate": false,
+  "changelog": "Remove ordinary scope-only exits; bind complete native instructions and final results, preserving automatic bounded replies and legitimate waits.",
+  "migrationGuide": "## Codex turn evidence interface\n\nUpdate managed assets together. Ordinary bounded_reply no longer accepts inspection, explanation, maintenance or handoff_admission scopes. Supply the complete current native user instruction and --result containing an exact final-reply result excerpt. Use mutually exclusive --user-instruction-file for UTF-8 multiline or long instructions. Old scope-based evidence is no longer valid; record current evidence again. Candidate review and independent_task_intake retain their specialized scope semantics; intake now also binds the current request.\n\nTask-bound waits use native phase state. A separate bounded request may bind its current instruction without freezing an unrelated task. Native task and turn top-level schemas, historical acceptance and authorization do not change. No filesystem rename/delete migration or automatic compatibility layer is needed; review custom callers explicitly.",
+  "aiInstructions": "Keep automatic bounded replies available for genuine short requests during active tasks. Do not treat instruction/result hashes as semantic completion. Answer status questions and continue authorized work; apply same-scope supplements and consume synchronous answers. Review custom turn commands and remove retired ordinary scopes. Do not edit task history or manufacture prompt events to renew evidence. Identify the actual dependency/resume entry for real waits and never promise an unarranged automatic wake.",
+  "migrations": [],
+  "notes": "Breaking CLI evidence contract; managed file update only, with no rename/delete migration. Keep historical task and session data; current old exit evidence must be re-recorded."
+}
