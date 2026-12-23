@@ -29,11 +29,11 @@ Continuity errors are `TASK_CONTINUITY_ABSENT`, `TASK_CONTINUITY_STALE`, `TASK_C
 ## `task.py transfer`
 
 ```text
-task.py transfer <quiesce|seal|retire|claim|consume|release> \
+task.py transfer <quiesce|seal|retire|claim|consume|release|recover> \
   --task-id <id> --task-path <path> --package-id <id> \
   --package-digest <sha256-hex> [--expected-generation <n>] \
   [--expected-continuity-digest <sha256-hex>] [--include-current] \
-  [--explicit-user-request]
+  [--reason <recovery-reason>] [--explicit-user-request]
 task.py transfer status --task-id <id> --task-path <path> \
   [--package-id <id> --package-digest <sha256-hex>] [--include-current]
 ```
@@ -54,10 +54,13 @@ Every mutation identifies the task and package. The digest is the package core's
 | `claimed` | `claim` by another direct session | `claimed` after target takeover and pointer verification | current generation + 1 |
 | `claimed` | `consume` | `consumed` | current generation + 1 |
 | `consumed` | `quiesce` by the recorded target, with a new package and explicit authorization for another handoff | `quiescing` for the new package, bound to the current projection and route | current generation + 1 |
+| `consumed` | `recover` by a different direct session, with explicit authorization and the current projection digest | `consumed` for the new target after a persisted recovery fence and old pointer cleanup | current generation + 1 |
+| Consumed recovery left `recovery_required` | `recover` by the recorded target with the same acknowledged projection | `consumed`, preserving the caller's current task | unchanged |
+| Consumed recovery left `recovery_required` | `recover` by another explicitly authorized direct session, or with a changed acknowledged projection | `consumed` after a new fence and cleanup | current generation + 1 |
 
 For `sealed` or `ready` without a target, a claim can acknowledge a changed live projection. It requires `--expected-continuity-digest` equal to the recomputed projection, an explicit user request, the current generation, the same package, and the original route snapshot. It never impersonates the source. Trellis records the new target before clearing only the source pointer that still matches this task. A pointer failure leaves a recoverable state for that recorded target; both `claiming` and target-side `recovery_required` reject a different recovering session. Retrying a recorded pointer operation uses its current generation and does not increment it again.
 
-The ownership `continuity_digest` is the immutable source binding. An explicitly reconciled claim stores a changed digest separately in optional `target_continuity_digest`. `consume` finishes that transfer. Ordinary task edits, commits, phase changes, and closeout do not refresh its digest or generation. There is no post-consume reconciliation command or command to rewrite a package's source binding.
+The ownership `continuity_digest` is the immutable source binding. An explicitly reconciled claim or consumed recovery stores a changed digest separately in optional `target_continuity_digest`. `consume` finishes a normal transfer. Ordinary task edits, commits, phase changes, and closeout do not refresh its digest or generation. Explicit consumed recovery acknowledges the live projection without rewriting the package's source binding.
 
 Another explicitly requested handoff of the same task uses a new package. Its source reads task-only `transfer status`, then passes the observed generation to `quiesce`; only the consumed target with a matching direct task pointer can replace the current transfer record. The new record captures the live task projection and route without carrying forward a prior recovery digest. Old packages remain immutable and fail package-bound ownership queries or mutations once replaced. This is a new transfer, not continuation of the old package.
 
@@ -110,7 +113,11 @@ change task/phase facts, accept delivery or grant new implementation rights.
 
 ## 恢复路径的校验与验收
 
-`transfer recover` 是独立的显式恢复入口，不等同于普通 `claim`。它要求当前代次、包、现场摘要、原路线、明确用户授权及原因，核验委派资源和未决 Teamwork 产物已关闭。恢复先持久化递增代次与恢复记录，再清理旧指针；指针失败保留可恢复状态，旧目标从新代次起被隔离。普通 `claiming` 仍拒绝第三方接管，禁止借恢复改写原包来源。
+`transfer recover` 是独立的显式恢复入口，不等同于普通 `claim`。它要求当前代次、包、现场摘要、明确用户授权及原因，核验委派资源和未决 Teamwork 产物已关闭。原 pending 恢复仍校验原路线，清理旧指针后返回 `ready`。
+
+对 `consumed` 的恢复允许消费后合法产生的路线及 Git 变化，但必须显式核对本次 `status --include-current` 的当前摘要。恢复先把旧目标、代次、路线、原因和请求者写入 `recovery_history`，持久化新代次、目标及 `recovery_required` 围栏，然后只清理旧目标仍指向本任务的指针；全部成功才登记新目标 `consumed`。源包及源 `continuity_digest` 不变，不需要再次交接、claim 或 consume。失败后读回当前代次并使用 recover 重入；同一目标及相同现场的重试不再递增，第三方或新现场必须重新隔离并留审计。普通 claim/consume 不接续这种中间恢复。
+
+Consumed 恢复不改调用者的当前任务指针，可在其持有另一 consumed 任务时执行；随后经独立授权的 `task.py start` 选择任务。恢复及 start 均不解除 blocked、不变更生命周期或实施授权。已经是 consumed owner 时应直接 start，不重复恢复。围栏约束 Trellis 原生写入口，不是操作系统文件权限或旧执行者已停止的证明；真实业务接管前仍须由业务 owner 处理可能直接写源码的旧执行者。普通 `claiming` 仍拒绝第三方接管，禁止借恢复改写原包来源。
 
 `delegate-bind` 冻结子任务 PRD、角色摘要、基线提交、结果路径和父任务授权；`delegate-start` 在创建资源前核对它们、Paseo 可达性和参数大小。子代理不能写任务事实、指针或运行态。历史执行记录保留，重命名后查找使用原始标签。`delegate-reconcile` 先预览进程与工作区关闭、分支集成和工作树状态，再以显式原因及授权记录退役；缺少资源映射或终止证据时拒绝推断完成。
 

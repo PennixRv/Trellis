@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.69",
+  "description": "Direct consumed ownership recovery with preserved current-task selection",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Recover consumed ownership through explicit generation-fenced recovery without another handoff, preserving the current task, pause and implementation authorization.",
+  "migrations": [],
+  "notes": "Managed asset update only; no task, ownership or session migration. Real business recovery remains an explicit user-authorized action."
+}

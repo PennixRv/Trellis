@@ -25,6 +25,18 @@ Resume the known unfinished action first. Reassess auxiliary methods only when t
 
 Use the native task CLI for phase artifact revisions, acceptance, evidence-backed skips, waiting, blocking, resuming, returning to an earlier phase, route changes, implementation authorization, completion, and cancellation. Read task.py help for current arguments. Do not create a second status record or use formal session handoff to resume task work.
 
+If an unavailable session still owns a consumed task, inspect `task.py transfer
+status --task-id <id> --task-path <path> --include-current` and reconcile the
+live projection first. With an explicit user request, the direct target session
+can use `transfer recover` with the existing package ID/digest, observed
+generation, current continuity digest, and a reason. This recovers consumed
+ownership without another handoff or claim/consume cycle. It preserves the
+caller's current task, including another owned task; use `task.py start <task>`
+separately when switching is authorized. Recovery and start do not lift a user
+pause or grant implementation authorization. A failed recovery must be read
+back and retried at its recorded generation, not bypassed by editing runtime
+files.
+
 When a real answer arrives or a blocker clears, record that evidence first. If
 the current phase is `waiting_user` or `blocked`, run native `phase resume`
 before refreshing artifacts or accepting results; then recheck the current

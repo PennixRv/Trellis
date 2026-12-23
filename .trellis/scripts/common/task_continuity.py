@@ -547,13 +547,23 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                 bound_digest = record.get("target_continuity_digest", record["continuity_digest"])
                 if operation not in {"release", "recover"} and current_digest != bound_digest and not recovered_claim:
                     raise ContinuityError("TASK_TRANSFER_STALE_CONTINUITY", "task continuity changed during ownership transfer")
-                if operation != "release" and _route_snapshot(data) != record["route"]:
+                history = record.get("recovery_history", [])
+                last_recovery = history[-1] if isinstance(history, list) and history else {}
+                consumed_recovery = operation == "recover" and (
+                    record["status"] == "consumed"
+                    or (record["status"] == "recovery_required"
+                        and isinstance(last_recovery, dict)
+                        and last_recovery.get("kind") == "consumed")
+                )
+                if record["status"] == "recovery_required" and isinstance(last_recovery, dict) and last_recovery.get("kind") == "consumed" and operation in {"claim", "consume"}:
+                    raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", "consumed ownership recovery must finish through recover")
+                if operation != "release" and not consumed_recovery and _route_snapshot(data) != record["route"]:
                     raise ContinuityError("TASK_TRANSFER_STALE_ROUTE", "task phase, route, input, or implementation authorization changed")
                 context_key, current_path = _direct_pointer(root)
                 if operation == "recover":
-                    if record["status"] not in {"claiming", "claimed", "recovery_required"} or not isinstance(args.reason, str) or not args.reason.strip() or args.expected_continuity_digest != current_digest:
-                        raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", "explicit recovery requires a pending target, a reason, and the current projection digest")
-                    if current_path not in {None, record["task_path"]}:
+                    if record["status"] not in {"claiming", "claimed", "recovery_required", "consumed"} or not isinstance(args.reason, str) or not args.reason.strip() or args.expected_continuity_digest != current_digest:
+                        raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", "explicit recovery requires pending or consumed ownership, a reason, and the current projection digest")
+                    if not consumed_recovery and current_path not in {None, record["task_path"]}:
                         raise ContinuityError("TASK_TRANSFER_WITHHELD", "recovery session already has another active task")
                     from .task_workflow import _assert_delegated_resources_closed
                     try:
@@ -565,6 +575,49 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                         _assert_teamwork_relocation_clear(root, [task_path])
                     except ValueError as error:
                         raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", str(error)) from error
+                    if consumed_recovery:
+                        if (not isinstance(record["target_session_id"], str) or not record["target_session_id"]
+                                or not isinstance(history, list)
+                                or any(not isinstance(entry, dict) or (
+                                    entry.get("kind") == "consumed"
+                                    and (not isinstance(entry.get("target_session_id"), str) or not entry["target_session_id"])
+                                ) for entry in history)):
+                            raise ContinuityError("TASK_TRANSFER_WITHHELD", "consumed recovery history is unreadable")
+                        if record["status"] == "consumed" and record["target_session_id"] == context_key:
+                            raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", "this session already owns the consumed task; use task start to select it")
+                        resuming = (
+                            record["status"] == "recovery_required"
+                            and record["target_session_id"] == context_key
+                            and current_digest == bound_digest
+                            and _route_snapshot(data) == record["route"]
+                        )
+                        if not resuming:
+                            history.append({
+                                "kind": "consumed", "generation": record["generation"],
+                                "status": record["status"], "target_session_id": record["target_session_id"],
+                                "route": record["route"], "requested_by": context_key,
+                                "reason": args.reason,
+                            })
+                            record.update({
+                                "status": "recovery_required", "generation": record["generation"] + 1,
+                                "target_session_id": context_key, "target_continuity_digest": current_digest,
+                                "route": _route_snapshot(data), "recovery_history": history,
+                            })
+                            if not _write_owner(path, record):
+                                raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not fence consumed ownership before recovery")
+                        # A previous cleanup may have failed before a later recovery took over.
+                        previous_targets = {
+                            entry.get("target_session_id") for entry in history
+                            if entry.get("kind") == "consumed"
+                        } - {None, context_key}
+                        for session in sorted(previous_targets):
+                            if not clear_active_task_if_matches(root, session, record["task_path"]):
+                                raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "previous consumed target pointer could not be cleared; retry recover at the recorded generation")
+                        record["status"] = "consumed"
+                        if not _write_owner(path, record):
+                            raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not complete consumed recovery; retry recover at the recorded generation")
+                        print(json.dumps({**record, "current_task_preserved": current_path}, ensure_ascii=False, sort_keys=True))
+                        return 0
                     record.setdefault("recovery_history", []).append({"generation": record["generation"], "status": record["status"], "target_session_id": record["target_session_id"], "requested_by": context_key, "reason": args.reason})
                     record.update({"status": "recovery_required", "generation": record["generation"] + 1, "target_continuity_digest": current_digest})
                     if not _write_owner(path, record):
@@ -689,12 +742,12 @@ def add_continuity_commands(subparsers) -> None:
 
     transfer = subparsers.add_parser("transfer", help="Transfer task ownership between direct sessions")
     transfer.add_argument("transfer_action", choices=("status", "quiesce", "seal", "retire", "claim", "consume", "release", "recover"))
-    transfer.add_argument("--reason", help="Explicit recovery reason")
+    transfer.add_argument("--reason", help="Explicit pending or consumed ownership recovery reason; consumed recovery preserves the current task")
     transfer.add_argument("--task-id", required=True)
     transfer.add_argument("--task-path", required=True)
     transfer.add_argument("--package-id", help="Required with --package-digest for mutations or package-bound status")
     transfer.add_argument("--package-digest", help="Required with --package-id for mutations or package-bound status")
-    transfer.add_argument("--expected-continuity-digest", help="Expected live projection for sealed-source claim recovery")
+    transfer.add_argument("--expected-continuity-digest", help="Expected live projection for reconciled claim or explicit recovery")
     transfer.add_argument("--expected-generation", type=int)
     transfer.add_argument("--include-current", action="store_true", help="Include the live task projection and its digest in transfer status")
     transfer.add_argument("--require-current-owner", action="store_true", help="With status, require the current session to own task mutations")

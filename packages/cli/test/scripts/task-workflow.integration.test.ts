@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -3786,6 +3786,387 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(
       fs.readFileSync(path.join(root, taskPath, "task.json"), "utf-8"),
     ).toBe(taskBefore);
+  });
+
+  function prepareConsumedRecovery() {
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    runOk(
+      root,
+      "phase",
+      "block",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--reason",
+      "User paused logging",
+      "--evidence-ref",
+      "prd.md",
+    );
+    const taskPath = `.trellis/tasks/in_progress/${TASK}`;
+    const companion = "10-31-companion-task";
+    const companionPath = `.trellis/tasks/in_progress/${companion}`;
+    const companionDir = path.join(root, companionPath);
+    fs.mkdirSync(companionDir);
+    const original = JSON.parse(
+      fs.readFileSync(path.join(root, taskPath, "task.json"), "utf8"),
+    );
+    fs.writeFileSync(
+      path.join(companionDir, "task.json"),
+      JSON.stringify({
+        ...original,
+        id: companion,
+        name: companion,
+        meta: {},
+      }),
+    );
+    fs.writeFileSync(path.join(companionDir, "prd.md"), "# Companion\n");
+    createGitBaseline(root);
+    const packageArgs = (id: string, directory: string) => [
+      "--task-id",
+      id,
+      "--task-path",
+      directory,
+      "--package-id",
+      `${id}-package`,
+      "--package-digest",
+      "a".repeat(64),
+    ];
+    const consume = (
+      id: string,
+      directory: string,
+      source: string,
+      target: string,
+    ) => {
+      runOkAs(root, source, "start", directory);
+      for (const [action, generation, session] of [
+        ["quiesce", 0, source],
+        ["seal", 1, source],
+        ["retire", 2, source],
+        ["claim", 3, target],
+        ["consume", 4, target],
+      ] as const) {
+        runOkAs(
+          root,
+          session,
+          "transfer",
+          action,
+          ...packageArgs(id, directory),
+          "--expected-generation",
+          String(generation),
+          "--explicit-user-request",
+        );
+      }
+    };
+    consume(TASK, taskPath, "source-session", "old-target");
+    consume(companion, companionPath, "companion-source", "new-target");
+    const inspect = () =>
+      JSON.parse(
+        runOkAs(
+          root,
+          "new-target",
+          "transfer",
+          "status",
+          ...packageArgs(TASK, taskPath),
+          "--include-current",
+        ),
+      );
+    const recoverArgs = (generation = 5) => [
+      "transfer",
+      "recover",
+      ...packageArgs(TASK, taskPath),
+      "--expected-generation",
+      String(generation),
+      "--expected-continuity-digest",
+      inspect().current_continuity_digest as string,
+      "--reason",
+      "Explicitly resume an unavailable consumed owner",
+      "--explicit-user-request",
+    ];
+    return { taskPath, companionPath, inspect, recoverArgs };
+  }
+
+  it("directly recovers consumed ownership without another handoff or changing the current task", () => {
+    const fixture = prepareConsumedRecovery();
+    const taskBefore = fs.readFileSync(
+      path.join(root, fixture.taskPath, "task.json"),
+      "utf8",
+    );
+    const companionBefore = runOkAs(
+      root,
+      "new-target",
+      "transfer",
+      "status",
+      "--task-id",
+      "10-31-companion-task",
+      "--task-path",
+      fixture.companionPath,
+    );
+    const before = fixture.inspect();
+    const recovered = runTaskAs(root, "new-target", ...fixture.recoverArgs());
+    expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0);
+    expect(JSON.parse(recovered.stdout)).toMatchObject({
+      status: "consumed",
+      generation: 6,
+      target_session_id: "new-target",
+      package_id: before.package_id,
+      continuity_digest: before.continuity_digest,
+    });
+    expect(fixture.inspect().recovery_history.at(-1)).toMatchObject({
+      status: "consumed",
+      generation: 5,
+      target_session_id: "old-target",
+      requested_by: "new-target",
+    });
+    expect(
+      JSON.parse(runOkAs(root, "new-target", "current", "--json")).current_task
+        .dir,
+    ).toBe(fixture.companionPath);
+    expect(
+      runOkAs(
+        root,
+        "new-target",
+        "transfer",
+        "status",
+        "--task-id",
+        "10-31-companion-task",
+        "--task-path",
+        fixture.companionPath,
+      ),
+    ).toBe(companionBefore);
+    expect(
+      JSON.parse(runTaskAs(root, "old-target", "current", "--json").stdout)
+        .current_task,
+    ).toBeNull();
+    expect(
+      runTaskAs(root, "old-target", "set-meta", TASK, "stale", "true").status,
+    ).toBe(1);
+    runOkAs(root, "new-target", "start", TASK);
+    expect(readState(root).phases[TASK_IMPLEMENTATION].status).toBe("blocked");
+    expect(
+      fs.readFileSync(path.join(root, fixture.taskPath, "task.json"), "utf8"),
+    ).toBe(taskBefore);
+    runOkAs(root, "new-target", "start", fixture.companionPath);
+  });
+
+  it("fences a failed consumed recovery and retries without another generation", () => {
+    const fixture = prepareConsumedRecovery();
+    const oldPointer = path.join(
+      root,
+      ".trellis/.runtime/sessions/old-target.json",
+    );
+    const original = fs.readFileSync(oldPointer, "utf8");
+    fs.writeFileSync(oldPointer, "{ invalid");
+    const failed = runTaskAs(root, "new-target", ...fixture.recoverArgs());
+    expect(failed.status).toBe(1);
+    expect(failed.stdout).toContain("TASK_TRANSFER_RECOVERY_REQUIRED");
+    expect(fixture.inspect()).toMatchObject({
+      status: "recovery_required",
+      generation: 6,
+      target_session_id: "new-target",
+    });
+    for (const action of ["claim", "consume"]) {
+      const args = fixture.recoverArgs(6);
+      args[1] = action;
+      expect(runTaskAs(root, "new-target", ...args).stdout).toContain(
+        "TASK_TRANSFER_INVALID_TRANSITION",
+      );
+    }
+    fs.writeFileSync(oldPointer, original);
+    expect(
+      runTaskAs(root, "old-target", "set-meta", TASK, "stale", "true").status,
+    ).toBe(1);
+    const retried = JSON.parse(
+      runOkAs(root, "new-target", ...fixture.recoverArgs(6)),
+    );
+    expect(retried).toMatchObject({ status: "consumed", generation: 6 });
+    expect(retried.recovery_history).toHaveLength(1);
+    expect(
+      JSON.parse(runOkAs(root, "new-target", "current", "--json")).current_task
+        .dir,
+    ).toBe(fixture.companionPath);
+  });
+
+  it("rejects stale consumed recovery inputs and acknowledges post-consume evolution", () => {
+    const fixture = prepareConsumedRecovery();
+    const staleArgs = fixture.recoverArgs();
+    runOkAs(root, "old-target", "set-meta", TASK, "progress", "after-consume");
+    runOkAs(
+      root,
+      "old-target",
+      "phase",
+      "resume",
+      TASK,
+      "--expected-route-revision",
+      "1",
+    );
+    runOkAs(
+      root,
+      "old-target",
+      "phase",
+      "artifact",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--artifact-ref",
+      "prd.md",
+    );
+    runOkAs(
+      root,
+      "old-target",
+      "phase",
+      "block",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--reason",
+      "User paused logging",
+      "--evidence-ref",
+      "prd.md",
+    );
+    expect(runTaskAs(root, "new-target", ...staleArgs).stdout).toContain(
+      "TASK_TRANSFER_STALE_CONTINUITY",
+    );
+    const freshArgs = fixture.recoverArgs();
+    expect(
+      runTaskAs(
+        root,
+        "new-target",
+        ...freshArgs.filter((x) => x !== "--explicit-user-request"),
+      ).stdout,
+    ).toContain("TASK_TRANSFER_NOT_AUTHORIZED");
+    const wrongGeneration = fixture.recoverArgs(4);
+    expect(runTaskAs(root, "new-target", ...wrongGeneration).stdout).toContain(
+      "TASK_TRANSFER_STALE_GENERATION",
+    );
+    const recovered = JSON.parse(runOkAs(root, "new-target", ...freshArgs));
+    expect(recovered).toMatchObject({ status: "consumed", generation: 6 });
+    expect(recovered.route.input_revision).not.toBe(
+      recovered.recovery_history.at(-1).route.input_revision,
+    );
+    expect(recovered.target_continuity_digest).not.toBe(
+      recovered.continuity_digest,
+    );
+    expect(runTaskAs(root, "third-target", ...freshArgs).stdout).toContain(
+      "TASK_TRANSFER_STALE_GENERATION",
+    );
+    expect(
+      runTaskAs(root, "new-target", ...fixture.recoverArgs(6)).stdout,
+    ).toContain("TASK_TRANSFER_INVALID_TRANSITION");
+  });
+
+  it("lets a new explicit target finish a failed consumed recovery", () => {
+    const fixture = prepareConsumedRecovery();
+    const oldPointer = path.join(
+      root,
+      ".trellis/.runtime/sessions/old-target.json",
+    );
+    const original = fs.readFileSync(oldPointer, "utf8");
+    fs.writeFileSync(oldPointer, "{ invalid");
+    expect(runTaskAs(root, "new-target", ...fixture.recoverArgs()).status).toBe(
+      1,
+    );
+    fs.writeFileSync(oldPointer, original);
+    const recovered = JSON.parse(
+      runOkAs(root, "third-target", ...fixture.recoverArgs(6)),
+    );
+    expect(recovered).toMatchObject({
+      status: "consumed",
+      generation: 7,
+      target_session_id: "third-target",
+      current_task_preserved: null,
+    });
+    expect(recovered.recovery_history).toHaveLength(2);
+    expect(
+      JSON.parse(runOkAs(root, "new-target", "current", "--json")).current_task
+        .dir,
+    ).toBe(fixture.companionPath);
+    expect(
+      JSON.parse(runTaskAs(root, "old-target", "current", "--json").stdout)
+        .current_task,
+    ).toBeNull();
+  });
+
+  it.each([1, 2])(
+    "recovers deterministically when consumed ownership write %i fails",
+    (failedWrite) => {
+      const fixture = prepareConsumedRecovery();
+      const code = `
+import runpy, sys
+sys.path.insert(0, ".trellis/scripts")
+from common import task_continuity
+original = task_continuity._write_owner
+calls = 0
+def fail_write(path, record):
+    global calls
+    calls += 1
+    return False if calls == ${failedWrite} else original(path, record)
+task_continuity._write_owner = fail_write
+sys.argv = [".trellis/scripts/task.py"] + sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+`;
+      const failed = spawnSync(
+        "python3",
+        ["-c", code, ...fixture.recoverArgs()],
+        {
+          cwd: root,
+          encoding: "utf8",
+          env: { ...process.env, TRELLIS_CONTEXT_ID: "new-target" },
+        },
+      );
+      expect(failed.status).toBe(1);
+      expect(failed.stdout).toContain("TASK_TRANSFER_WRITE_FAILED");
+      expect(fixture.inspect()).toMatchObject({
+        status: failedWrite === 1 ? "consumed" : "recovery_required",
+        generation: failedWrite === 1 ? 5 : 6,
+      });
+      const recovered = JSON.parse(
+        runOkAs(
+          root,
+          "new-target",
+          ...fixture.recoverArgs(failedWrite === 1 ? 5 : 6),
+        ),
+      );
+      expect(recovered).toMatchObject({ status: "consumed", generation: 6 });
+      expect(recovered.recovery_history).toHaveLength(1);
+    },
+  );
+
+  it("serializes competing consumed recovery targets at the expected generation", async () => {
+    const fixture = prepareConsumedRecovery();
+    const args = fixture.recoverArgs();
+    const compete = (session: string) =>
+      new Promise<{ status: number | null; stdout: string }>(
+        (resolve, reject) => {
+          const child = spawn(
+            "python3",
+            [".trellis/scripts/task.py", ...args],
+            {
+              cwd: root,
+              env: { ...process.env, TRELLIS_CONTEXT_ID: session },
+            },
+          );
+          let stdout = "";
+          child.stdout.on("data", (data) => {
+            stdout += data;
+          });
+          child.on("error", reject);
+          child.on("close", (status) => resolve({ status, stdout }));
+        },
+      );
+    const results = await Promise.all([
+      compete("new-target"),
+      compete("third-target"),
+    ]);
+    expect(results.map((result) => result.status).sort()).toEqual([0, 1]);
+    expect(results.find((result) => result.status === 1)?.stdout).toContain(
+      "TASK_TRANSFER_STALE_GENERATION",
+    );
+    expect(fixture.inspect().generation).toBe(6);
+    expect(
+      JSON.parse(runOkAs(root, "new-target", "current", "--json")).current_task
+        .dir,
+    ).toBe(fixture.companionPath);
   });
 
   it("allows a consumed target to hand the task to a new session with a new package", () => {
