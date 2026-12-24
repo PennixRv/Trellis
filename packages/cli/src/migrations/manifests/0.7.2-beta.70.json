@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.70",
+  "description": "Literal bounded-result receipts and nonduplicating closeout guidance",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Echo the exact bounded result as required_final_text without persisting plaintext; guide text-only Stop recovery to supply only missing results; continue in-scope nonsecret read-only checks without redundant approval.",
+  "migrations": [],
+  "notes": "Managed scripts, Codex Hook and workflow guidance update only. Review changed Hooks through native trust. No task, ownership or session migration."
+}

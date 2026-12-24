@@ -800,11 +800,33 @@ with patch("common.task_workflow.write_json", return_value=False):
 
   it("binds a bounded result and a specific taskless blocker without manufacturing a task", () => {
     start();
-    expect(record().status).toBe(0);
+    const bounded = record();
+    expect(bounded.status).toBe(0);
+    expect(JSON.parse(bounded.stdout).required_final_text).toBe("Inspection complete.");
     expect(hook("Stop")).toEqual({});
     const pending = "--kind external_block --no-independent-work --blocker 'Cannot read `$HOME`.' --evidence-ref fixture:failed";
-    expect(record(pending).status).toBe(0);
+    const blocked = record(pending);
+    expect(blocked.status).toBe(0);
+    expect(JSON.parse(blocked.stdout)).not.toHaveProperty("required_final_text");
     expect(hook("Stop", { last_assistant_message: "Cannot read `$HOME`." })).toEqual({});
+  });
+
+  it("echoes the literal bounded result and repairs only missing text without recording again", () => {
+    const guidance = start().hookSpecificOutput.additionalContext;
+    expect(guidance).toContain("verbatim");
+    expect(guidance).toContain("in-scope read-only");
+    const result = "检查完成：保留 **原文** 与 `标记`。";
+    const recorded = record(`--kind bounded_reply --user-instruction-file user-instruction.txt --result '${result}' --evidence-ref fixture:literal`);
+    expect(recorded.status).toBe(0);
+    expect(JSON.parse(recorded.stdout).required_final_text).toBe(result);
+    expect(fs.readFileSync(session(), "utf8")).not.toContain(result);
+    const correction = hook("Stop", { last_assistant_message: "检查完成：保留原文与标记。" });
+    expect(correction).toMatchObject({
+      decision: "block",
+      reason: expect.stringContaining("Do not repeat the full reply"),
+    });
+    expect(hook("Stop", { last_assistant_message: result })).toEqual({});
+    expect(JSON.parse(fs.readFileSync(session(), "utf8")).turn.corrections).toBe(1);
   });
 
   it.each(["maintenance", "inspection", "explanation", "handoff_admission"].flatMap(

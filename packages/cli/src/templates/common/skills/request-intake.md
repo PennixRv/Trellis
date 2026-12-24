@@ -9,6 +9,8 @@ Use this entry skill to route new input. Check it against the active task and it
 
 To resume without new input, use trellis-continue and the current native task facts.
 
+Perform clearly in-scope, nonsecret read-only evidence checks directly, including related files, native metadata and minimal event projections. The existing request covers these checks; do not ask for separate authorization for each source or execution carrier. Verify facts yourself, respect actual access or trust denials, and ask only when a material scope, cost, disclosure or irreversible-consequence choice remains.
+
 Reuse verified evidence and existing authorization. Follow the taskless route in workflow.md only when all of these are true: the goal is clear; the scope and owner are bounded; risk is controlled; the user has authorized the actual action; success can be verified in the current session; and the work needs no persistent route, coordination, design, review, release, installation, migration, external delivery, or dedicated rollback plan. A bounded irreversible action additionally needs exact target verification, an acceptable recovery or loss boundary, and a stop condition. User authorization alone is not sufficient. Read-only inspection, bounded diagnosis, low-impact native-owner maintenance or cleanup, small single-surface edits, and rerunning existing checks are examples, not an allowlist. Intake ends when the request reaches its appropriate phase; do not repeat session initialization or conduct a second requirements or planning workflow here.
 
 When an accepted contract already exists and the user now explicitly authorizes its implementation, record that actual approval and use the native authorization/start route. Do not reopen requirements or ask them to approve the same plan again. Genuine scope changes and native execution approvals remain separate.
@@ -16,6 +18,8 @@ When an accepted contract already exists and the user now explicitly authorizes 
 Routine self-review and verification do not by themselves require a task, but completing one batch within an authorized task does not end that task's progression. Answer a status question and continue; incorporate same-scope supplements and consume real synchronous answers without inventing another approval. A genuinely bounded explanation, review, inspection or maintenance request may finish while an unrelated task keeps its state. Clarify only a real ambiguity that changes the user's requested boundary.
 
 Where Codex turn evidence is active, an ordinary `bounded_reply` has no scope: bind the complete current native instruction with `--user-instruction`, or `--user-instruction-file` for multiline/long UTF-8 text, and use `--result` for the exact result excerpt in the final reply. Instruction files belong in registered scratch, not Git. Native attachment-only empty text is a valid ordinary request source, not an invented approval or stop instruction. Retired inspection/explanation/maintenance/handoff-admission scopes are rejected. These bindings establish provenance and consistency, not semantic completion; do not use them to abandon authorized work that remains.
+
+After successful recording, include `required_final_text` verbatim in the final reply. Deliver the full answer once, not as both a progress message and a final reply. For text-only Stop correction with otherwise valid evidence and completed work, supply only the missing result instead of repeating the answer or recording again.
 
 ## Start the task
 

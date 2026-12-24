@@ -52,6 +52,11 @@ def main() -> int:
                       "If it is rejected, resolve the reason before replying. "
                       "Ordinary bounded_reply has no scope: bind the complete current instruction "
                       "(--user-instruction-file for multiline text) and --result. "
+                      "Include the successful receipt's required_final_text verbatim in the final reply, "
+                      "not a paraphrase. Deliver the full answer only once, after recording; "
+                      "progress updates must not prepublish that answer. "
+                      "Perform clearly in-scope read-only checks without asking for extra authorization; "
+                      "respect actual access denials and ask only about material scope or consequence changes. "
                       "A matching instruction and result do not justify dropping unfinished authorized work. "
                       "This guard grants no permission or task-phase acceptance."}}
         elif name == "PostToolUse":

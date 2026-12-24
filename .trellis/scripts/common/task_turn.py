@@ -532,7 +532,10 @@ def cli(root: Path, args: argparse.Namespace, argv: list[str]) -> dict:
             if snapshot:
                 turn["observed_task"] = snapshot["path"]
             _save(path, context)
-        return {"status": "recorded" if evidence is not None else "observed", "turn": turn}
+        result = {"status": "recorded" if evidence is not None else "observed", "turn": turn}
+        if evidence is not None and args.result is not None:
+            result["required_final_text"] = args.result
+        return result
 
 
 def observe(root: Path, event: dict) -> dict:
@@ -763,6 +766,10 @@ def stop(root: Path, event: dict) -> dict:
                            else "The proposed final reply does not contain the recorded bounded result."
                            if evidence.get("kind") == "bounded_reply"
                            else "The proposed final reply does not contain the recorded question or external blocker.")
+                if evidence.get("kind") == "bounded_reply" and evidence.get("scope") is None:
+                    problem += (" Your previous final reply has already been delivered. Do not repeat the full reply "
+                                "or completed operations. If no work remains and the evidence is still correct, "
+                                "supply only the missing recorded result verbatim; reuse this evidence instead of recording it again.")
         if valid:
             if guarded_approval is not None:
                 context["approval_wait"] = guarded_approval

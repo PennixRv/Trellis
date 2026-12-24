@@ -81,7 +81,12 @@ constructor creates their evaluation group. Read the configuration matrix
 before choosing candidates. Output must be inside the selected task under
 this project's `.trellis/tasks/`; existing immutable artifacts are preserved.
 
-`--dry-run` validates all prepared briefs and paths without writing artifacts.
+Leave execution budgets unset for ordinary managed work. The component default
+is an execution allowance, not a prediction of completion time. New managed
+plans reject batch or member overrides below that default; raise a budget only
+when the work warrants it. Use `teamwork run --timeout` for independent short
+probes, not for managed assignments. `--dry-run` displays each member's budget
+and source and validates the plan without writing artifacts.
 `--preflight` validates frozen inputs, current native task revisions and
 capacity without launching a provider; `processProbe: not_run` means accounts,
 models and transport have not been tested by that command. Actual dispatch
