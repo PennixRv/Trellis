@@ -124,6 +124,133 @@ describe("native Codex turn evidence", () => {
     taskOk("start", taskRef);
   }
 
+  it("observes a taskless native reply without a record command or stored plaintext", () => {
+    const guidance = start().hookSpecificOutput.additionalContext;
+    expect(guidance).toContain("without turn record");
+    const text = "已完成 **合成分析**，包括 `格式`。";
+    expect(hook("Stop", { last_assistant_message: text })).toEqual({});
+    const state = JSON.parse(fs.readFileSync(session(), "utf8"));
+    expect(state.turn.evidence).toMatchObject({
+      kind: "native_taskless_reply", evidence_refs: ["native:Stop"],
+      final_text_length: text.length,
+    });
+    expect(JSON.stringify(state)).not.toContain(text);
+    expect(JSON.stringify(state)).not.toContain("Inspect this synthetic fixture.");
+    expect(hook("Stop", { last_assistant_message: "另一个实际投递的正文。" })).toEqual({});
+    expect(JSON.parse(fs.readFileSync(session(), "utf8")).turn.corrections).toBe(0);
+    expect(task("turn", "record", "--kind", "native_taskless_reply",
+      "--evidence-ref", "native:Stop").status).not.toBe(0);
+  });
+
+  it.each([null, "", " \t", "x".repeat(65537)])(
+    "does not manufacture a taskless reply from absent or invalid native text (%#)", (text) => {
+      start();
+      expect(hook("Stop", { last_assistant_message: text }).decision).toBe("block");
+      expect(JSON.parse(fs.readFileSync(session(), "utf8")).turn.evidence).toBeNull();
+    },
+  );
+
+  it("keeps legacy turns explicit and does not grant eligibility during repeated prompt injection", () => {
+    start();
+    const state = JSON.parse(fs.readFileSync(session(), "utf8"));
+    delete state.taskless_turn;
+    fs.writeFileSync(session(), JSON.stringify(state));
+    start();
+    expect(hook("Stop").decision).toBe("block");
+    expect(record().status).toBe(0);
+    expect(hook("Stop")).toEqual({});
+  });
+
+  it("observes successive analysis, version supplement and status prompts as distinct native turns", () => {
+    const prompts = ["分析合成版本变化。", "https://example.invalid/1.0.19#build-294", "现在分析到哪了？"];
+    for (const [index, text] of prompts.entries()) {
+      const turn = `follow-up-${index}`;
+      start({ turn_id: turn, prompt: text });
+      expect(hook("Stop", { turn_id: turn, last_assistant_message: `第 ${index + 1} 次实际答复。` })).toEqual({});
+      const state = JSON.parse(fs.readFileSync(session(), "utf8"));
+      expect(state.turn.turn_id).toBe(turn);
+      expect(state.turn.evidence.kind).toBe("native_taskless_reply");
+      expect(state.turn.corrections).toBe(0);
+    }
+    expect(fs.existsSync(path.join(root, ".trellis/.runtime/shell-tickets"))).toBe(false);
+  });
+
+  it("retains association through compare-and-set and native clearing after an observed reply", () => {
+    start();
+    expect(hook("Stop")).toEqual({});
+    const directory = path.join(root, taskRef);
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, "task.json"), JSON.stringify({
+      id: "turn-fixture", name: "11-28-turn-fixture", status: "planning", meta: {},
+    }));
+    const result = spawnSync("python3", ["-c", [
+      "import sys; from pathlib import Path",
+      "sys.path.insert(0, '.trellis/scripts')",
+      "from common.active_task import compare_and_set_active_task, clear_task_from_sessions",
+      `assert compare_and_set_active_task(Path.cwd(), 'codex_source', None, ${JSON.stringify(taskRef)})`,
+      `assert clear_task_from_sessions(${JSON.stringify(taskRef)}, Path.cwd()) == 1`,
+    ].join("; ")], { cwd: root, env, encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0);
+    expect(hook("Stop").decision).toBe("block");
+    const state = JSON.parse(fs.readFileSync(session(), "utf8"));
+    expect(state.turn.observed_task).toBe(taskRef);
+    expect(state.taskless_turn).toBeUndefined();
+  });
+
+  it("cannot become taskless by binding and clearing a task in one native process", () => {
+    start();
+    const directory = path.join(root, taskRef);
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, "task.json"), JSON.stringify({
+      id: "turn-fixture", name: "11-28-turn-fixture", status: "planning", meta: {},
+    }));
+    const result = spawnSync("python3", ["-c", [
+      "import sys; from pathlib import Path",
+      "sys.path.insert(0, '.trellis/scripts')",
+      "from common.active_task import set_active_task, clear_active_task",
+      `assert set_active_task(${JSON.stringify(taskRef)}, Path.cwd())`,
+      "clear_active_task(Path.cwd())",
+    ].join("; ")], { cwd: root, env: { ...env, TRELLIS_CONTEXT_ID: "codex_source" }, encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0);
+    const state = JSON.parse(fs.readFileSync(session(), "utf8"));
+    expect(state.current_task).toBeUndefined();
+    expect(state.turn.observed_task).toBe(taskRef);
+    expect(state.taskless_turn).toBeUndefined();
+    expect(hook("Stop").decision).toBe("block");
+  });
+
+  it("keeps pending synchronous input distinct from cancellation without turning either into approval", () => {
+    start();
+    const question = { tool_name: "request_user_input", tool_use_id: "taskless-question",
+      tool_input: { questions: [{ id: "format", question: "Which synthetic format?" }] } };
+    hook("PreToolUse", question);
+    expect(hook("Stop").decision).toBe("block");
+    hook("PostToolUse", { ...question, tool_response: { answers: {} } });
+    expect(hook("Stop", { last_assistant_message: "未取得选择，已保留原状。" })).toEqual({});
+    const state = JSON.parse(fs.readFileSync(session(), "utf8"));
+    expect(state.turn.answers["taskless-question"].status).toBe("incomplete");
+    expect(state.design_acceptance).toBeUndefined();
+  });
+
+  it.each([
+    "https://example.invalid/release/1.0.19#build-294",
+    "https://example.invalid/release?build=294&format=zh",
+    "nas:合成证据/版本",
+  ])("accepts an actual evidence locator without dereferencing it: %s", (ref) => {
+    start();
+    expect(record(boundedArgs.replace("fixture:inspection", `'${ref}'`)).status).toBe(0);
+    expect(hook("Stop")).toEqual({});
+  });
+
+  it.each(["", "invalid locator", "invalid\tlocator", "x".repeat(513)])(
+    "explains the invalid evidence reference rather than claiming it is absent (%#)", (ref) => {
+      start();
+      const result = record(boundedArgs.replace("fixture:inspection", `'${ref}'`));
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("invalid --evidence-ref");
+    },
+  );
+
   it("rewrites only command, consumes one exact invocation and preserves taskless state", () => {
     start();
     const result = record();
@@ -177,6 +304,7 @@ describe("native Codex turn evidence", () => {
 
   it("does not turn help followed by a write into an authorized invocation", () => {
     start();
+    bindTask();
     const mixed = rewrite(`python3 .trellis/scripts/task.py turn record --help; ${recordCommand}`);
     expect(mixed.hookSpecificOutput.permissionDecision).toBe("deny");
     expect(hook("Stop").decision).toBe("block");
@@ -185,6 +313,7 @@ describe("native Codex turn evidence", () => {
   it.each(["; true", " | cat", " &", " $(true)", "\ntrue"])(
     "rejects compound or expanding shell input %s without issuing evidence", (suffix) => {
       start();
+      bindTask();
       const result = rewrite("python3 .trellis/scripts/task.py turn show" + suffix);
       expect(result.hookSpecificOutput.permissionDecision).toBe("deny");
       expect(hook("Stop").decision).toBe("block");
@@ -212,7 +341,7 @@ describe("native Codex turn evidence", () => {
     start({ turn_id: "turn-2", prompt: "A real new user request." });
     result = spawnSync("bash", ["-c", next], { cwd: root, env, encoding: "utf-8" });
     expect(result.status).toBe(1);
-    expect(hook("Stop", { turn_id: "turn-2" }).decision).toBe("block");
+    expect(hook("Stop", { turn_id: "turn-2", last_assistant_message: "" }).decision).toBe("block");
   });
 
   it("rechecks native task and artifact revisions before consuming a ticket", () => {
@@ -691,6 +820,7 @@ with patch("common.task_workflow.write_json", return_value=False):
 
   it("preserves the current correction count on a repeated prompt/compaction and resets only for actual new input", () => {
     start();
+    bindTask();
     hook("Stop");
     start();
     expect(JSON.parse(fs.readFileSync(session(), "utf-8")).turn.corrections).toBe(1);
@@ -701,6 +831,7 @@ with patch("common.task_workflow.write_json", return_value=False):
 
   it("caps correction in the native turn without trusting stop_hook_active as a success signal", () => {
     start();
+    bindTask();
     const first = hook("Stop");
     expect(first.decision).toBe("block");
     const second = hook("Stop", { stop_hook_active: true });
@@ -732,9 +863,9 @@ with patch("common.task_workflow.write_json", return_value=False):
     expect(JSON.parse(fs.readFileSync(session(), "utf-8")).turn).toEqual(before);
     start({ session_id: "other" });
     expect(record().status).toBe(0);
-    expect(hook("Stop", { session_id: "other" }).decision).toBe("block");
+    expect(hook("Stop", { session_id: "other" })).toEqual({});
     expect(hook("Stop")).toEqual({});
-    expect(JSON.parse(fs.readFileSync(session("other"), "utf-8")).turn.evidence).toBeNull();
+    expect(JSON.parse(fs.readFileSync(session("other"), "utf-8")).turn.evidence.kind).toBe("native_taskless_reply");
   });
 
   it("does not overwrite main-session state from native subagent hook events", () => {
@@ -812,6 +943,8 @@ with patch("common.task_workflow.write_json", return_value=False):
   });
 
   it("echoes the literal bounded result and repairs only missing text without recording again", () => {
+    start();
+    bindTask();
     const guidance = start().hookSpecificOutput.additionalContext;
     expect(guidance).toContain("verbatim");
     expect(guidance).toContain("in-scope read-only");

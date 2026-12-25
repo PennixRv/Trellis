@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.71",
+  "description": "Native taskless reply observation and precise evidence-reference recovery",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Observe native taskless replies at Stop without manual turn recording; retain sticky task association and explicit task exits; accept safe Unicode and URL evidence locators with precise validation errors.",
+  "migrations": [],
+  "notes": "Update managed scripts, Codex Hook and bundled guidance; review changed Hooks through native trust. Existing turns without native eligibility retain explicit evidence. No task or ownership migration."
+}

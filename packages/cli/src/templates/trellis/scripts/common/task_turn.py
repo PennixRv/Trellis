@@ -12,6 +12,7 @@ import shlex
 import stat
 import sys
 import time
+import unicodedata
 import uuid
 
 from .active_task import _context_path, _write_json, resolve_context_key
@@ -28,6 +29,7 @@ KINDS = ("bounded_reply", "task_complete", "waiting_authorization",
 SCOPES = ("independent_task_intake",)
 CANDIDATE_REVIEW_SCOPE = "candidate_review"
 MAX_PROMPT_CHARS = 1024 * 1024
+NATIVE_TASKLESS_REPLY = "native_taskless_reply"
 TICKET_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_CORRECTIONS = 2
 TICKET_SECONDS = 30
@@ -111,6 +113,22 @@ def _request_bound(evidence: dict, turn: dict) -> bool:
             and isinstance(evidence.get("final_text_digest"), str)
             and re.fullmatch(r"[0-9a-f]{64}", evidence["final_text_digest"]) is not None
             and type(length) is int and 0 < length <= 512)
+
+
+def _valid_evidence_ref(ref: object) -> bool:
+    return (isinstance(ref, str) and 0 < len(ref) <= 512
+            and not any(char.isspace() or unicodedata.category(char).startswith("C") for char in ref))
+
+
+def _taskless_eligible(context: dict, turn: dict, snapshot: dict | None) -> bool:
+    return (context.get("taskless_turn") == {
+                "session_id": turn["session_id"], "turn_id": turn["turn_id"],
+                "prompt_digest": turn["prompt_digest"]}
+            and snapshot is None and context.get("current_task") is None
+            and turn["observed_task"] is None and context.get("current_run") is None
+            and not any(context.get(key) is not None
+                        for key in ("approval_wait", "approval_answer", "design_acceptance"))
+            and not any(answer["status"] == "pending" for answer in turn["answers"].values()))
 
 
 def _runtime_path(root: Path, path: Path) -> Path:
@@ -247,6 +265,13 @@ def begin(root: Path, event: dict) -> dict:
                 }
         snapshot = _snapshot(root, context, {})
         turn["observed_task"] = snapshot["path"] if snapshot else None
+        context.pop("taskless_turn", None)
+        if (snapshot is None and context.get("current_task") is None
+                and context.get("current_run") is None
+                and not any(context.get(name) is not None
+                            for name in ("approval_wait", "approval_answer", "design_acceptance"))):
+            context["taskless_turn"] = {
+                "session_id": session, "turn_id": turn_id, "prompt_digest": prompt_digest}
         waiting = context.pop("approval_wait", None)
         context.pop("approval_answer", None)
         context.pop("design_acceptance", None)
@@ -333,10 +358,14 @@ def ticket_input(root: Path, event: dict) -> dict | None:
         raise TurnError("TASK_TURN_WITHHELD: run turn commands from the project root")
     with layout_lock(root):
         require_settled_layout(root)
-        _, context = _session(root, key)
+        path, context = _session(root, key)
         turn = _turn(context, session, turn_id)
         if turn["interrupted"]:
             raise TurnError("TASK_TURN_WITHHELD: user interrupted this turn")
+        if argv[0] == "record":
+            # Choosing an explicit exit must not fall back to auto-observation on failure.
+            context.pop("taskless_turn", None)
+            _save(path, context)
         snapshot = _digest(_snapshot(root, context, turn))
         if existing:
             ticket = _read(_ticket_path(root, existing))
@@ -386,8 +415,12 @@ def _reviewed_candidate(root: Path, snapshot: dict, outcome: str | None = None,
 def _evidence(root: Path, args: argparse.Namespace, turn: dict, snapshot: dict | None,
               current_task: str | None) -> dict:
     refs = args.evidence_ref or []
-    if not refs or any(not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,512}", ref) for ref in refs):
+    if not refs:
         raise TurnError("TASK_TURN_INVALID: nonempty evidence references are required")
+    for index, ref in enumerate(refs, start=1):
+        if not _valid_evidence_ref(ref):
+            raise TurnError(f"TASK_TURN_INVALID: invalid --evidence-ref at position {index}; "
+                            "use 1-512 characters without whitespace or control characters")
     kind = args.kind
     if kind not in KINDS:
         raise TurnError("TASK_TURN_INVALID: unsupported exit kind")
@@ -455,7 +488,7 @@ def _valid_exit(evidence: object, snapshot: dict | None, turn: dict) -> bool:
     if not isinstance(evidence, dict) or evidence.get("kind") not in KINDS or evidence.get("snapshot_digest") != _digest(snapshot):
         return False
     refs = evidence.get("evidence_refs")
-    if not isinstance(refs, list) or not refs or not all(isinstance(ref, str) and re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,512}", ref) for ref in refs):
+    if not isinstance(refs, list) or not refs or not all(_valid_evidence_ref(ref) for ref in refs):
         return False
     kind = evidence["kind"]
     if kind == "bounded_reply":
@@ -554,12 +587,14 @@ def observe(root: Path, event: dict) -> dict:
         prior = turn["answers"].get(call_id)
         if not isinstance(prior, dict) or prior.get("input_digest") != input_digest:
             turn["evidence"] = None
+            context.pop("taskless_turn", None)
             context.pop("design_acceptance", None)
             _save(path, context)
             raise TurnError("TASK_TURN_WITHHELD: answer has no matching native question invocation")
         if prior.get("status") != "pending":
             if prior.get("response_digest") != response_digest:
                 turn["evidence"] = None
+                context.pop("taskless_turn", None)
                 context.pop("design_acceptance", None)
                 _save(path, context)
                 raise TurnError("TASK_TURN_WITHHELD: conflicting duplicate answer")
@@ -723,6 +758,17 @@ def stop(root: Path, event: dict) -> dict:
             return {"continue": False, "systemMessage": "Trellis: user interruption preserved; no automatic continuation."}
         evidence = turn.get("evidence")
         snapshot = _snapshot(root, context, turn)
+        if ((evidence is None or isinstance(evidence, dict) and evidence.get("kind") == NATIVE_TASKLESS_REPLY)
+                and _taskless_eligible(context, turn, snapshot)):
+            message = event.get("last_assistant_message")
+            if isinstance(message, str) and message.strip() and len(message) <= 65536:
+                turn["evidence"] = {
+                    "kind": NATIVE_TASKLESS_REPLY, "evidence_refs": ["native:Stop"],
+                    "snapshot_digest": _digest(None), "user_prompt_digest": turn["prompt_digest"],
+                    "final_text_digest": _digest(message), "final_text_length": len(message),
+                }
+                _save(path, context)
+                return {}
         valid = _valid_exit(evidence, snapshot, turn)
         if not isinstance(evidence, dict):
             problem = "No valid exit evidence has been recorded for this turn."

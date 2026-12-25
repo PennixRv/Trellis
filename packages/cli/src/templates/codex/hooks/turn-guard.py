@@ -37,7 +37,25 @@ def main() -> int:
 
         name = event.get("hook_event_name")
         if name == "UserPromptSubmit":
-            begin(root, event)
+            turn = begin(root, event)
+            from common.task_turn import _session, _identity, _taskless_eligible  # type: ignore[import-not-found]
+
+            key, _, _ = _identity(event)
+            _, context = _session(root, key)
+            taskless = _taskless_eligible(context, turn, None)
+            exit_guidance = (
+                "This native turn is taskless. Answer directly without turn record; native Stop observes "
+                "the actual reply. This observation is not proof of semantic completion or permission. "
+                "If this turn binds a task, use the task-bound exit contract even after clearing its pointer. "
+                if taskless else
+                "This turn requires explicit exit evidence. Only when actually ending the turn, use one direct Python "
+                ".trellis/scripts/task.py turn record command from the project root "
+                "(see turn record --help), and check that it succeeded before sending the final reply. "
+                "If it is rejected, correct that specific cause, never reuse a ticket or repeat an unchanged failing call. "
+                "Ordinary bounded_reply has no scope: bind the complete current instruction "
+                "(--user-instruction-file for multiline text) and --result. "
+                "Include the successful receipt's required_final_text verbatim in the final reply, not a paraphrase. "
+            )
             result = {"hookSpecificOutput": {"hookEventName": name, "additionalContext":
                       "Use an explicit current human approval bound to the verified candidate without asking again. "
                       "If a necessary user choice is ready and native synchronous input is allowed, "
@@ -46,14 +64,8 @@ def main() -> int:
                       "Use a text question only when needed under the host rules. If no independent "
                       "authorized work remains and the text question must end this turn, record the "
                       "wait and ask once in the final response. "
-                      "Only when actually ending the turn, use one direct Python "
-                      ".trellis/scripts/task.py turn record command from the project root "
-                      "(see turn record --help), and check that it succeeded before sending the final reply. "
-                      "If it is rejected, resolve the reason before replying. "
-                      "Ordinary bounded_reply has no scope: bind the complete current instruction "
-                      "(--user-instruction-file for multiline text) and --result. "
-                      "Include the successful receipt's required_final_text verbatim in the final reply, "
-                      "not a paraphrase. Deliver the full answer only once, after recording; "
+                      + exit_guidance +
+                      "Deliver the full answer only once, after any required recording; "
                       "progress updates must not prepublish that answer. "
                       "Perform clearly in-scope read-only checks without asking for extra authorization; "
                       "respect actual access denials and ask only about material scope or consequence changes. "

@@ -551,6 +551,12 @@ def _write_json(path: Path, data: dict[str, Any]) -> bool:
     truncates the target first, so a crash mid-write would leave a session
     file that reads back as no active task.
     """
+    task = data.get("current_task")
+    turn = data.get("turn")
+    if task and isinstance(turn, dict):
+        # Persist the association before any native clear can make the pointer empty.
+        turn["observed_task"] = task
+        data.pop("taskless_turn", None)
     if data.get("current_task") in (None, "") and data.get("current_run") is None and all(
         data.get(key) is None or isinstance(data[key], str) for key in ("platform", "last_seen_at")
     ) and set(data) <= {
