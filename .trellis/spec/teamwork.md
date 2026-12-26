@@ -265,6 +265,17 @@ the same contract through init/update; static distribution checks do not
 prove model compliance. The guard does not enforce the wait parameter or
 provide a mailbox for external provider processes.
 
+### Report disposition before subsequent work
+
+After a managed batch or resume is fully collected, the main agent inspects
+each report and necessary evidence, then records the exact artifact's
+acceptance or rejection with native `teamwork review` before subsequent
+implementation, unrelated work, or final delivery. Bounded evidence reads
+needed for that decision remain allowed; missing facts never justify
+automatic acceptance. Accepting a review report is not product or task
+acceptance, and must not wait for the suggested fixes. Narrative agreement
+and implementation do not update the receipt or activity projection.
+
 ### Lost foreground host handle recovery
 
 `reconcile <plan> --task <task> --wait <seconds>` observes the same batch for an

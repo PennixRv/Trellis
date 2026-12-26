@@ -41,6 +41,15 @@ Transport cancellation alone does not prove provider exit; preserve the
 existing batch cancellation and verified drain. Lost-handle recovery below
 is a separate bounded observation, not a new dispatch or a teammate budget.
 
+Once a managed batch or resume is fully collected, inspect each report and
+the evidence needed for its frozen criteria. Record the exact artifact with
+`teamwork review` before subsequent implementation, unrelated work, or final
+delivery, then inspect the updated receipt. Necessary bounded evidence reads
+are allowed; missing facts must not become automatic acceptance. Accepting
+the review report is not product acceptance or native task acceptance, so
+do not leave the report pending while implementing its findings. Prose
+agreement and source changes do not update native disposition or the capsule.
+
 Use the ordinary Teamwork Session commands for a deliberate one-shot or
 interactive discussion:
 

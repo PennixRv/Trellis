@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.73",
+  "description": "Native managed report disposition before subsequent implementation",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Require semantic report inspection and exact native teamwork review before subsequent implementation, unrelated work or delivery; distinguish report acceptance from product/task acceptance and preserve beta.72 long host waits.",
+  "migrations": [],
+  "notes": "Update bundled Teamwork Skill and direct references. Existing pending reports require their owning main agent's explicit review; no automatic acceptance, task/ownership migration, budget or storage change. Guidance does not enforce model behavior."
+}

@@ -121,6 +121,20 @@ instruction reads, unrelated status calls, or another batch. Other hosts use
 their own declared blocking/continuation interface and bounds. Host wait
 windows never change the member execution budget or accept the result.
 
+### Disposition after collection
+
+After the batch or managed resume is fully collected, read each report and
+check the evidence needed for its frozen acceptance criteria. Record the
+exact inspected artifact with `teamwork review` before subsequent implementation,
+unrelated work, or final delivery. Use `--assignment`, the returned artifact's
+`--report-sha256`, `--decision accepted|final_failed`, and an evidence-backed
+`--reason` against the original plan and task. Inspect the resulting receipt.
+Necessary bounded evidence reads may precede the decision; unresolved facts
+must not be auto-accepted. Do not postpone report disposition until the
+suggested fixes pass: report acceptance is not product acceptance or native
+task acceptance. Starting a fix or agreeing in prose does not record review
+or update the capsule.
+
 If the host handle becomes unavailable, observe only that original frozen plan
 with `trellis teamwork reconcile <plan> --task <task-dir> --wait 30`. This is
 bounded read-only recovery, not another batch or a new execution deadline.

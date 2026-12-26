@@ -446,6 +446,9 @@ describe("getAllAgents", () => {
       const content = files.find((file) => file.relativePath === relativePath)?.content;
       expect(content, relativePath).toContain("write_stdin");
       expect(content, relativePath).toContain("yield_time_ms=300000");
+      expect(content, relativePath).toContain("before subsequent implementation");
+      expect(content, relativePath).toContain("teamwork review");
+      expect(content, relativePath).toContain("not product acceptance");
     }
     const skill = files.find(
       (file) => file.relativePath === "trellis-teamwork/SKILL.md",
