@@ -251,6 +251,20 @@ batch evidence was written.
 
 ## Change and verification requirements
 
+### Foreground host wait windows
+
+Codex controllers launch known long managed batches/resumes with
+`exec_command` and `yield_time_ms=30000`, then continue the returned session
+with empty `write_stdin` and `yield_time_ms=300000` from the first
+continuation. Empty transport slices and elapsed windows retain the same
+handle and long wait, without progress reasoning or short polling probes.
+Other hosts keep their declared native interfaces and bounds. These ceilings
+do not alter member budgets, delay early completion, or replace cancellation
+and verified provider drain. The Skill and its direct references must ship
+the same contract through init/update; static distribution checks do not
+prove model compliance. The guard does not enforce the wait parameter or
+provide a mailbox for external provider processes.
+
 ### Lost foreground host handle recovery
 
 `reconcile <plan> --task <task> --wait <seconds>` observes the same batch for an

@@ -101,6 +101,26 @@ handshake do not consume the budget. A member's expiry stops and drains that
 member; the other members and the queue continue within the shared capacity.
 Legacy frozen schema-2 plans still use their original batch deadline.
 
+### Foreground host continuation
+
+On Codex, launch the known long batch (or managed resume) with `exec_command`
+and `yield_time_ms=30000`. If it yields a session, the first and every later
+continuation use `write_stdin`, the original `session_id`, `chars=""`, and
+`yield_time_ms=300000`. Do not start with short polling probes. For example,
+after the tool returns session ID `12345`, the continuation arguments are:
+
+```json
+{"session_id":12345,"chars":"","yield_time_ms":300000}
+```
+
+Use the actual returned ID, not this example value. A long wait is an upper
+bound: completion can return early and user interruption remains available.
+An empty slice or elapsed wait does not finish the batch or justify a shorter
+next wait. Continue the same handle without repeated progress reasoning,
+instruction reads, unrelated status calls, or another batch. Other hosts use
+their own declared blocking/continuation interface and bounds. Host wait
+windows never change the member execution budget or accept the result.
+
 If the host handle becomes unavailable, observe only that original frozen plan
 with `trellis teamwork reconcile <plan> --task <task-dir> --wait 30`. This is
 bounded read-only recovery, not another batch or a new execution deadline.

@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.72",
+  "description": "Explicit native long host waits for managed Teamwork batches and resumes",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Specify Codex initial 30000 ms and first/every continuation 300000 ms waits in the Teamwork Skill and references; preserve original handles, early completion, interruption, other-host interfaces and lost-handle recovery.",
+  "migrations": [],
+  "notes": "Update the bundled Teamwork Skill and references in consumer projects. This is guidance, not runtime enforcement or a guarantee of zero model wake-ups. No task, ownership, budget or stored-data migration."
+}

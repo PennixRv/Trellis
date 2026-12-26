@@ -5,6 +5,8 @@ import {
 } from "../../src/templates/common/index.js";
 import fs from "node:fs";
 import path from "node:path";
+import { resolveBundledSkills } from "../../src/configurators/shared.js";
+import { AI_TOOLS } from "../../src/types/ai-tools.js";
 import {
   scriptsInit,
   commonInit,
@@ -432,6 +434,26 @@ describe("getAllAgents", () => {
     );
     expect(teammate).toContain("不证明存在文件系统或记忆隔离");
     expect(teammate).not.toContain("attempts/<attempt-id>/report.json");
+  });
+
+  it("ships long foreground continuation guidance in the skill and both references", () => {
+    const files = resolveBundledSkills(AI_TOOLS.codex.templateContext);
+    for (const relativePath of [
+      "trellis-teamwork/SKILL.md",
+      "trellis-teamwork/references/teamwork-plan-construction.md",
+      "trellis-teamwork/references/teammate-processes.md",
+    ]) {
+      const content = files.find((file) => file.relativePath === relativePath)?.content;
+      expect(content, relativePath).toContain("write_stdin");
+      expect(content, relativePath).toContain("yield_time_ms=300000");
+    }
+    const skill = files.find(
+      (file) => file.relativePath === "trellis-teamwork/SKILL.md",
+    )?.content ?? "";
+    expect(skill).toContain("yield_time_ms=30000");
+    expect(skill).toContain("first continuation");
+    expect(skill).toContain("For other hosts");
+    expect(skill).toContain("do not prevent model wake-ups");
   });
 
   it("each agent body starts with `---` frontmatter and a matching name field", () => {
