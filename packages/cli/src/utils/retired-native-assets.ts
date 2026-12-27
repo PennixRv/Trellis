@@ -4,7 +4,12 @@ import retired, {
 } from "../migrations/retired-native-paths.js";
 import { computeHash } from "./template-hash.js";
 import type { TemplateHashes } from "../types/migration.js";
-import { assertSafeManagedPath, lstatIfPresent } from "./managed-removal.js";
+import {
+  assertSafeManagedPath,
+  lstatIfPresent,
+  managedHookConfig,
+} from "./managed-removal.js";
+import { scrubHooksJson } from "./uninstall-scrubbers.js";
 
 const replacement = ".reasonix/skills/trellis-check/SKILL.md";
 const paths: Record<string, string[]> = retired;
@@ -51,50 +56,39 @@ const executionFiles = [
   ),
 ];
 
-function isRetiredHook(command: string): boolean {
-  return (
-    /(?:^|[\s/\\])inject-subagent-context\.py(?:[\s"']|$)/.test(command) ||
-    /(?:^|[\s/\\])write-trellis-context\.py\s+subagent(?:\s|$)/.test(command)
-  );
-}
-
-function scrubHooks(value: unknown): unknown {
-  if (Array.isArray(value))
-    return value.map(scrubHooks).filter((v) => v !== undefined);
-  if (value === null || typeof value !== "object") return value;
-  const object = value as Record<string, unknown>;
-  if (typeof object.command === "string" && isRetiredHook(object.command))
-    return undefined;
-  const result: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(object)) {
-    const cleaned = scrubHooks(child);
-    if (
-      cleaned !== undefined &&
-      !(Array.isArray(cleaned) && cleaned.length === 0)
-    )
-      result[key] = cleaned;
-  }
-  if (Array.isArray(object.hooks) && !result.hooks) return undefined;
-  return result;
-}
-
 /** Deletion-only metadata never interprets old modes as execution policy. */
 function scrubConfig(relative: string, content: string): string {
   if (relative === ".codex/config.toml") return content;
   const generatedComments = retiredConfigComments[relative] ?? [];
-  for (const entry of generatedComments)
-    content = content.replaceAll(entry.before, entry.after);
+  for (const entry of generatedComments) {
+    content = content
+      .replaceAll(entry.before, entry.after)
+      .replaceAll(
+        entry.before.replaceAll("\n", "\r\n"),
+        entry.after.replaceAll("\n", "\r\n"),
+      );
+  }
   if (hookFiles.includes(relative)) {
     if (
       !content.includes("inject-subagent-context.py") &&
       !content.includes("write-trellis-context.py subagent")
     )
       return content;
-    const parsed: unknown = JSON.parse(content);
-    const cleaned = scrubHooks(parsed);
-    return JSON.stringify(parsed) === JSON.stringify(cleaned)
-      ? content
-      : JSON.stringify(cleaned ?? {}, null, 2) + "\n";
+    JSON.parse(content);
+    const mode =
+      relative === ".zcode/config.json"
+        ? "zcode"
+        : [".cursor/hooks.json", ".github/copilot/hooks.json"].includes(
+              relative,
+            )
+          ? "flat"
+          : "nested";
+    return scrubHooksJson(
+      content,
+      Object.keys(paths),
+      mode,
+      managedHookConfig(relative, mode, true),
+    ).content;
   }
   if (relative === ".trellis/config.yaml") {
     return content.replace(

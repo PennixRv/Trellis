@@ -49,7 +49,7 @@ function shouldExclude(filename: string): boolean {
  * makes update flag a phantom settings.json change on every fresh opted-in
  * project.
  */
-function injectStatusLine(content: string): string {
+export function injectStatusLine(content: string): string {
   const settings = JSON.parse(content) as Record<string, unknown>;
   settings.statusLine = {
     type: "command",

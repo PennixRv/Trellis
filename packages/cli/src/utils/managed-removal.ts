@@ -18,7 +18,14 @@ import {
 } from "./codex-config-ownership.js";
 
 import { DIR_NAMES, FILE_NAMES } from "../constants/paths.js";
-import { ALL_MANAGED_DIRS } from "../configurators/index.js";
+import {
+  ALL_MANAGED_DIRS,
+  collectPlatformTemplates,
+  getPlatformManagedPaths,
+  PLATFORM_IDS,
+} from "../configurators/index.js";
+import { injectStatusLine } from "../configurators/claude.js";
+import { retiredHookRegistrations } from "../migrations/retired-native-paths.js";
 import {
   COPILOT_INSTRUCTIONS_BLOCK_END,
   COPILOT_INSTRUCTIONS_BLOCK_START,
@@ -175,6 +182,47 @@ export function assertSafeManagedPath(
 }
 
 /**
+ * Reuse the platform's emitted config, plus explicitly recorded old native
+ * registrations. Unknown event/matcher combinations do not establish ownership.
+ */
+export function managedHookConfig(
+  relative: string,
+  mode: "nested" | "flat" | "zcode",
+  retiredOnly = false,
+): string {
+  const platform = PLATFORM_IDS.find((id) =>
+    getPlatformManagedPaths(id).some((dir) => relative.startsWith(`${dir}/`)),
+  );
+  let content = retiredOnly
+    ? "{}"
+    : platform && collectPlatformTemplates(platform)?.get(relative);
+  if (!content) throw new Error(`Missing managed hook template: ${relative}`);
+  if (!retiredOnly && relative === ".claude/settings.json") {
+    content = injectStatusLine(content);
+  }
+  const root = JSON.parse(content) as Record<string, unknown>;
+  const hooks = (root.hooks ??= {}) as Record<string, unknown>;
+  const events = (mode === "zcode" ? (hooks.events ??= {}) : hooks) as Record<
+    string,
+    unknown[]
+  >;
+  for (const registration of retiredHookRegistrations[relative] ?? []) {
+    const entries = (events[registration.event] ??= []);
+    entries.push(
+      mode === "flat"
+        ? registration.entry
+        : {
+            ...(registration.matcher === undefined
+              ? {}
+              : { matcher: registration.matcher }),
+            hooks: [registration.entry],
+          },
+    );
+  }
+  return JSON.stringify(root);
+}
+
+/**
  * Build the one structured-file registry shared by permanent uninstall and
  * reversible ablation. Keep path ownership here; scrubber behavior remains in
  * `uninstall-scrubbers.ts`.
@@ -196,7 +244,12 @@ export function buildStructuredFileSpecs(): Map<string, StructuredFileSpec> {
         posixPath,
         reason: "Strip trellis hooks; preserve user fields",
         scrub: (content, deletedPaths) =>
-          scrubHooksJson(content, deletedPaths, "nested"),
+          scrubHooksJson(
+            content,
+            deletedPaths,
+            "nested",
+            managedHookConfig(posixPath, "nested"),
+          ),
       }),
     ),
     ...([".cursor/hooks.json", ".github/copilot/hooks.json"] as const).map(
@@ -204,9 +257,25 @@ export function buildStructuredFileSpecs(): Map<string, StructuredFileSpec> {
         posixPath,
         reason: "Strip trellis hooks; preserve user fields",
         scrub: (content, deletedPaths) =>
-          scrubHooksJson(content, deletedPaths, "flat"),
+          scrubHooksJson(
+            content,
+            deletedPaths,
+            "flat",
+            managedHookConfig(posixPath, "flat"),
+          ),
       }),
     ),
+    {
+      posixPath: ".zcode/config.json",
+      reason: "Strip trellis hooks; preserve ZCode user fields",
+      scrub: (content, deletedPaths) =>
+        scrubHooksJson(
+          content,
+          deletedPaths,
+          "zcode",
+          managedHookConfig(".zcode/config.json", "zcode"),
+        ),
+    },
     {
       posixPath: ".opencode/package.json",
       reason: "Remove @opencode-ai/plugin dep; preserve other deps",

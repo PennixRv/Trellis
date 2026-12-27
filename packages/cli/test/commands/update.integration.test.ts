@@ -271,8 +271,13 @@ describe("update() integration", () => {
           hooks: {
             SubagentStart: [
               {
+                matcher:
+                  "^(?:trellis-implement|trellis-check|trellis-research)$",
                 hooks: [
-                  { command: "python .codex/hooks/inject-subagent-context.py" },
+                  {
+                    command:
+                      "python -X utf8 .codex/hooks/inject-subagent-context.py",
+                  },
                 ],
               },
             ],

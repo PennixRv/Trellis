@@ -238,6 +238,79 @@ export default {
   ".codex/agents/researcher.toml": [],
 };
 
+/** Registrations emitted immediately before native role removal (36f01dc1). */
+export const retiredHookRegistrations: Record<
+  string,
+  { event: string; matcher?: string; entry: Record<string, unknown> }[]
+> = {
+  ".claude/settings.json": ["Task", "Agent"].map((matcher) => ({
+    event: "PreToolUse",
+    matcher,
+    entry: {
+      type: "command",
+      command: "{{PYTHON_CMD}} .claude/hooks/inject-subagent-context.py",
+      timeout: 30,
+    },
+  })),
+  ".cursor/hooks.json": [
+    {
+      event: "preToolUse",
+      matcher: "Task|Subagent",
+      entry: {
+        command: "{{PYTHON_CMD}} .cursor/hooks/inject-subagent-context.py",
+        matcher: "Task|Subagent",
+        timeout: 30,
+      },
+    },
+  ],
+  ".codex/hooks.json": [
+    {
+      event: "SubagentStart",
+      matcher: "^(?:trellis-implement|trellis-check|trellis-research)$",
+      entry: {
+        type: "command",
+        command:
+          "{{PYTHON_CMD}} -X utf8 .codex/hooks/inject-subagent-context.py",
+        timeout: 15,
+      },
+    },
+  ],
+  ".factory/settings.json": [
+    {
+      event: "PreToolUse",
+      matcher: "Task",
+      entry: {
+        type: "command",
+        command: "{{PYTHON_CMD}} .factory/hooks/inject-subagent-context.py",
+        timeout: 30,
+      },
+    },
+  ],
+  ".codebuddy/settings.json": [
+    {
+      event: "PreToolUse",
+      matcher: "task|Task",
+      entry: {
+        type: "command",
+        command: "{{PYTHON_CMD}} .codebuddy/hooks/inject-subagent-context.py",
+        timeout: 30,
+      },
+    },
+  ],
+  ".zcode/config.json": [
+    {
+      event: "PreToolUse",
+      matcher: "Agent|Task",
+      entry: {
+        type: "command",
+        command:
+          '{{PYTHON_CMD}} "${ZCODE_PROJECT_DIR}/.zcode/hooks/inject-subagent-context.py"',
+        timeout: 30,
+      },
+    },
+  ],
+};
+
 /** Exact generated commentary may be retired without replacing user settings. */
 export const retiredConfigComments: Record<
   string,

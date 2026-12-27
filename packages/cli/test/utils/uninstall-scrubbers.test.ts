@@ -9,13 +9,32 @@
 
 import { describe, it, expect } from "vitest";
 import {
-  scrubHooksJson,
+  scrubHooksJson as scrubOwnedHooksJson,
   scrubOpencodePackageJson,
   scrubPiSettings,
-  scrubCodexConfigToml,
   scrubManagedMarkdownBlock,
 } from "../../src/utils/uninstall-scrubbers.js";
-import { getConfigTemplate as getCodexConfigTemplate } from "../../src/templates/codex/index.js";
+import { managedHookConfig } from "../../src/utils/managed-removal.js";
+
+function scrubHooksJson(
+  content: string,
+  deletedPaths: readonly string[],
+  mode: "nested" | "flat" | "zcode",
+) {
+  const relative = deletedPaths[0].startsWith(".claude/")
+    ? ".claude/settings.json"
+    : deletedPaths[0].startsWith(".cursor/")
+      ? ".cursor/hooks.json"
+      : deletedPaths[0].startsWith(".zcode/")
+        ? ".zcode/config.json"
+        : ".github/copilot/hooks.json";
+  return scrubOwnedHooksJson(
+    content,
+    deletedPaths,
+    mode,
+    managedHookConfig(relative, mode),
+  );
+}
 
 const CLAUDE_DELETE_PATHS = [
   ".claude/hooks/session-start.py",
@@ -35,6 +54,129 @@ const TEST_BLOCK_START = "<!-- TRELLIS:TEST:START -->";
 const TEST_BLOCK_END = "<!-- TRELLIS:TEST:END -->";
 
 describe("scrubHooksJson — nested schema", () => {
+  it.each([
+    "echo .claude/hooks/session-start.py",
+    "echo ready && python3 .claude/hooks/session-start.py",
+    "my-python .claude/hooks/session-start.py",
+    "python3 /user/project/.claude/hooks/session-start.py",
+    "python3 .claude/hooks/session-start.py --user-mode",
+  ])("preserves user invocation %j byte-for-byte", (command) => {
+    const content =
+      JSON.stringify(
+        {
+          hooks: {
+            SessionStart: [
+              { matcher: "startup", hooks: [{ type: "command", command }] },
+            ],
+          },
+        },
+        null,
+        4,
+      ) + "\r\n";
+    expect(scrubHooksJson(content, CLAUDE_DELETE_PATHS, "nested").content).toBe(
+      content,
+    );
+  });
+
+  it.each([
+    { event: "UserEvent", matcher: "startup" },
+    { event: "SessionStart", matcher: "user" },
+  ])(
+    "preserves the same script in a user registration: %j",
+    ({ event, matcher }) => {
+      const content = JSON.stringify({
+        hooks: {
+          [event]: [
+            {
+              matcher,
+              hooks: [{ command: "python3 .claude/hooks/session-start.py" }],
+            },
+          ],
+        },
+      });
+      expect(
+        scrubHooksJson(content, CLAUDE_DELETE_PATHS, "nested").content,
+      ).toBe(content);
+    },
+  );
+
+  it("preserves unrelated empty containers and CRLF after a removal", () => {
+    const input = {
+      permissions: { allow: [] },
+      hooks: {
+        SessionStart: [
+          {
+            matcher: "startup",
+            hooks: [{ command: "python3 .claude/hooks/session-start.py" }],
+          },
+          { matcher: "user", hooks: [] },
+        ],
+        UserEvent: [],
+      },
+    };
+    const result = scrubHooksJson(
+      JSON.stringify(input, null, 2).replaceAll("\n", "\r\n"),
+      CLAUDE_DELETE_PATHS,
+      "nested",
+    );
+    expect(JSON.parse(result.content)).toEqual({
+      permissions: input.permissions,
+      hooks: { SessionStart: [{ matcher: "user", hooks: [] }], UserEvent: [] },
+    });
+    expect(result.content.replaceAll("\r\n", "")).not.toContain("\n");
+    expect(
+      scrubHooksJson(result.content, CLAUDE_DELETE_PATHS, "nested").content,
+    ).toBe(result.content);
+  });
+
+  it("does not collapse preexisting empty hooks when only a statusLine was removed", () => {
+    const input = {
+      hooks: {},
+      statusLine: {
+        type: "command",
+        command: "python3 .claude/hooks/statusline.py",
+      },
+    };
+    expect(
+      JSON.parse(
+        scrubHooksJson(JSON.stringify(input), CLAUDE_DELETE_PATHS, "nested")
+          .content,
+      ),
+    ).toEqual({ hooks: {} });
+  });
+
+  it("retains unknown entry fields and matcher-block fields", () => {
+    const unknownEntry = {
+      command: "python3 .claude/hooks/session-start.py",
+      user: "keep",
+    };
+    const input = {
+      hooks: {
+        SessionStart: [
+          { matcher: "startup", hooks: [unknownEntry] },
+          {
+            matcher: "startup",
+            hooks: [{ command: "python3 .claude/hooks/session-start.py" }],
+            user: [],
+          },
+        ],
+      },
+    };
+    expect(
+      JSON.parse(
+        scrubHooksJson(JSON.stringify(input), CLAUDE_DELETE_PATHS, "nested")
+          .content,
+      ),
+    ).toEqual({
+      hooks: {
+        SessionStart: [
+          input.hooks.SessionStart[0],
+          { matcher: "startup", hooks: [], user: [] },
+        ],
+      },
+    });
+  });
+
   it("strips trellis hook entries from a Claude-style file", () => {
     const input = {
       env: { CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "1" },
@@ -259,6 +401,27 @@ describe("scrubHooksJson — nested schema", () => {
 });
 
 describe("scrubHooksJson — flat schema", () => {
+  it("preserves a Copilot entry if either shell command is user-owned", () => {
+    const input = JSON.stringify({
+      hooks: {
+        userPromptSubmitted: [
+          {
+            type: "command",
+            bash: "python3 .github/copilot/hooks/inject-workflow-state.py",
+            powershell: "Write-Host user",
+          },
+        ],
+      },
+    });
+    expect(
+      scrubHooksJson(
+        input,
+        [".github/copilot/hooks/inject-workflow-state.py"],
+        "flat",
+      ).content,
+    ).toBe(input);
+  });
+
   it("strips trellis hook entries from a Cursor-style file", () => {
     const input = {
       version: 1,
@@ -291,7 +454,10 @@ describe("scrubHooksJson — flat schema", () => {
     const input = {
       hooks: {
         preToolUse: [
-          { command: "python3 .cursor/hooks/inject-subagent-context.py" },
+          {
+            command: "python3 .cursor/hooks/inject-subagent-context.py",
+            matcher: "Task|Subagent",
+          },
           { command: "python3 .cursor/hooks/my-rule.py" },
         ],
       },
@@ -360,7 +526,45 @@ describe("scrubHooksJson — flat schema", () => {
   });
 });
 
+describe("scrubHooksJson — ZCode schema", () => {
+  it("preserves ZCode wrapper fields and user events", () => {
+    const hook = {
+      type: "command",
+      command: 'py -3 "${ZCODE_PROJECT_DIR}/.zcode/hooks/session-start.py"',
+      timeout: 30,
+    };
+    const input = {
+      model: "user-model",
+      hooks: {
+        enabled: true,
+        user: [],
+        events: {
+          SessionStart: [{ matcher: "startup|clear|compact", hooks: [hook] }],
+          UserEvent: [],
+        },
+      },
+    };
+    const result = scrubHooksJson(
+      JSON.stringify(input),
+      [".zcode/hooks/session-start.py"],
+      "zcode",
+    );
+    expect(JSON.parse(result.content)).toEqual({
+      model: "user-model",
+      hooks: { enabled: true, user: [], events: { UserEvent: [] } },
+    });
+  });
+});
+
 describe("scrubOpencodePackageJson", () => {
+  it("preserves an unrelated empty dependency map and original formatting", () => {
+    const input = '{\r\n\t"dependencies": {},\r\n\t"user": []\r\n}\r\n';
+    expect(scrubOpencodePackageJson(input)).toEqual({
+      content: input,
+      fullyEmpty: false,
+    });
+  });
+
   it("removes @opencode-ai/plugin and reports fullyEmpty", () => {
     const input = { dependencies: { "@opencode-ai/plugin": "1.1.40" } };
     const { content, fullyEmpty } = scrubOpencodePackageJson(
@@ -443,6 +647,25 @@ Also keep this.
 });
 
 describe("scrubPiSettings", () => {
+  it("preserves empty user arrays, an explicit false flag and CRLF", () => {
+    const input = {
+      enableSkillCommands: false,
+      extensions: [],
+      packages: [],
+      user: [],
+      skills: ["./skills", "./user-skills"],
+    };
+    const result = scrubPiSettings(
+      JSON.stringify(input, null, 2).replaceAll("\n", "\r\n"),
+    );
+    expect(JSON.parse(result.content)).toEqual({
+      ...input,
+      skills: ["./user-skills"],
+    });
+    expect(result.content.replaceAll("\r\n", "")).not.toContain("\n");
+    expect(scrubPiSettings(result.content).content).toBe(result.content);
+  });
+
   it("strips trellis entries and reports fullyEmpty", () => {
     const input = {
       enableSkillCommands: true,
@@ -503,103 +726,5 @@ describe("scrubPiSettings", () => {
     ]);
     expect(parsed.otherField).toBe("user-value");
     expect(fullyEmpty).toBe(false);
-  });
-});
-
-describe("scrubCodexConfigToml", () => {
-  const TEMPLATE = `# Project-scoped Codex defaults for Trellis workflows.
-# Codex loads this after ~/.codex/config.toml when you work in this project.
-
-# Keep AGENTS.md as the primary project instruction file.
-project_doc_fallback_filenames = ["AGENTS.md"]
-
-# NOTE: Trellis's SessionStart + UserPromptSubmit hooks require opt-in.
-# Add the following to your USER-level config at ~/.codex/config.toml
-# (not this project file — features.* must be enabled globally):
-#
-#   [features]
-#   codex_hooks = true
-#
-# Without this flag, hooks.json is ignored and Trellis context won't
-# be injected into Codex sessions.
-`;
-
-  it("removes the entire trellis-shipped file and reports fullyEmpty", () => {
-    const { content, fullyEmpty } = scrubCodexConfigToml(TEMPLATE);
-    expect(fullyEmpty).toBe(true);
-    expect(content.trim()).toBe("");
-  });
-
-  it("removes the complete current Codex template, including agents.max_depth", () => {
-    const { content, fullyEmpty } = scrubCodexConfigToml(
-      getCodexConfigTemplate().content,
-    );
-    expect(fullyEmpty).toBe(true);
-    expect(content).toBe("");
-  });
-
-  it("preserves user-owned keys in the agents table while removing Trellis max_depth", () => {
-    const mixed = `${getCodexConfigTemplate().content}user_key = "keep"\n`;
-    const { content, fullyEmpty } = scrubCodexConfigToml(mixed);
-    expect(fullyEmpty).toBe(false);
-    expect(content).toContain("[agents]");
-    expect(content).toContain('user_key = "keep"');
-    expect(content).not.toContain("max_depth = 1");
-    expect(content).not.toContain("Trellis");
-  });
-
-  it("stops agents cleanup before a user-owned array-of-tables section", () => {
-    const input = `[agents]\nmax_depth = 1\n\n[[agents]]\nname = "user"\nmax_depth = 1\n`;
-    const { content, fullyEmpty } = scrubCodexConfigToml(input);
-    expect(fullyEmpty).toBe(false);
-    expect(content).toBe(`[[agents]]\nname = "user"\nmax_depth = 1\n`);
-  });
-
-  it("preserves user-added TOML content", () => {
-    const userContent = `${TEMPLATE}
-# My custom config
-[my_section]
-my_key = "value"
-`;
-    const { content, fullyEmpty } = scrubCodexConfigToml(userContent);
-    expect(fullyEmpty).toBe(false);
-    expect(content).toContain("[my_section]");
-    expect(content).toContain('my_key = "value"');
-    expect(content).not.toContain("project_doc_fallback_filenames");
-    expect(content).not.toContain("Trellis's SessionStart");
-  });
-
-  it("strips just the assignment line when comments are absent", () => {
-    const minimal = `project_doc_fallback_filenames = ["AGENTS.md"]
-[user_section]
-key = 1
-`;
-    const { content, fullyEmpty } = scrubCodexConfigToml(minimal);
-    expect(fullyEmpty).toBe(false);
-    expect(content).not.toContain("project_doc_fallback_filenames");
-    expect(content).toContain("[user_section]");
-  });
-
-  it("strips the new `hooks = true` marker line (Codex 0.129+) alongside the legacy `codex_hooks` line", () => {
-    const newTemplate = `# Project-scoped Codex defaults for Trellis workflows.
-# Codex loads this after ~/.codex/config.toml when you work in this project.
-
-# Keep AGENTS.md as the primary project instruction file.
-project_doc_fallback_filenames = ["AGENTS.md"]
-
-# NOTE: Trellis's SessionStart + UserPromptSubmit hooks require opt-in.
-# Add the following to your USER-level config at ~/.codex/config.toml
-# (not this project file — features.* must be enabled globally):
-#
-#   [features]
-#   hooks = true
-#   codex_hooks = true
-#
-# Without this flag, hooks.json is ignored and Trellis context won't
-# be injected into Codex sessions.
-`;
-    const { content, fullyEmpty } = scrubCodexConfigToml(newTemplate);
-    expect(fullyEmpty).toBe(true);
-    expect(content.trim()).toBe("");
   });
 });
