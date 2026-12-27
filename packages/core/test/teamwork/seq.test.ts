@@ -13,6 +13,8 @@ import {
   currentProjectKey,
 } from "../../src/teamwork/internal/store/paths.js";
 import { setupTeamworkSessionTmp, type TmpEnv } from "./setup.js";
+import { writeSidecar } from "../../src/teamwork/internal/store/seq.js";
+import path from "node:path";
 
 describe("appendEvent + .seq sidecar", () => {
   let env: TmpEnv;
@@ -34,6 +36,32 @@ describe("appendEvent + .seq sidecar", () => {
 
     const sidecar = await fsp.readFile(seqSidecarPath("ch1", currentProjectKey()), "utf-8");
     expect(sidecar.trim()).toBe("2");
+  });
+
+  it("preserves the original sidecar and removes only its temporary on publication failure", async () => {
+    await createTeamworkSession({ sessionId: "sidecar-failure", by: "main" });
+    const file = seqSidecarPath("sidecar-failure", currentProjectKey());
+    const before = fs.readFileSync(file);
+    const entries = fs.readdirSync(path.dirname(file)).sort();
+    vi.spyOn(fsp, "rename").mockRejectedValueOnce(new Error("sidecar publication failed"));
+    await expect(writeSidecar(file, 2)).rejects.toThrow("sidecar publication failed");
+    expect(fs.readFileSync(file).equals(before)).toBe(true);
+    expect(fs.readdirSync(path.dirname(file)).sort()).toEqual(entries);
+  });
+
+  it("does not remove a temporary that its exclusive publication did not create", async () => {
+    await createTeamworkSession({ sessionId: "sidecar-collision", by: "main" });
+    const file = seqSidecarPath("sidecar-collision", currentProjectKey());
+    let foreign = "";
+    vi.spyOn(fsp, "open").mockImplementationOnce(async (candidate) => {
+      if (typeof candidate !== "string") throw new Error("expected sidecar path");
+      foreign = candidate;
+      fs.writeFileSync(foreign, "foreign temporary");
+      throw Object.assign(new Error("already owned"), { code: "EEXIST" });
+    });
+    await expect(writeSidecar(file, 2)).rejects.toThrow("already owned");
+    expect(fs.readFileSync(foreign, "utf8")).toBe("foreign temporary");
+    expect(fs.readFileSync(file, "utf8")).toBe("1\n");
   });
 
   it("strictly monotonic seqs under concurrent appends", async () => {

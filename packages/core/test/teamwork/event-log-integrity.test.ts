@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -41,6 +42,63 @@ describe("unfiltered Teamwork event integrity", () => {
     fs.writeFileSync(file, body);
     return file;
   }
+
+  it("does not append into a replacement session directory while awaiting preparation", async () => {
+    const original = JSON.stringify(row(1)) + "\n";
+    const file = seed(original);
+    const dir = path.dirname(file);
+    const saved = `${dir}.original`;
+    const replacement =
+      JSON.stringify(row(1, { kind: "create", by: "replacement" })) + "\n";
+    const mkdir = fsp.mkdir.bind(fsp);
+    vi.spyOn(fsp, "mkdir").mockImplementationOnce(async (...args) => {
+      const result = await mkdir(...args);
+      fs.renameSync(dir, saved);
+      fs.mkdirSync(dir);
+      fs.writeFileSync(file, replacement);
+      return result;
+    });
+    await expect(
+      appendEvent("integrity", {
+        kind: "message",
+        by: "main",
+        text: "old request",
+      }),
+    ).rejects.toThrow(/physical.*identity|directory.*changed/);
+    expect(fs.readFileSync(file, "utf8")).toBe(replacement);
+    expect(fs.readFileSync(path.join(saved, "events.jsonl"), "utf8")).toBe(
+      original,
+    );
+  });
+
+  it.each([1, 2])(
+    "preserves a replacement event file at open %s rather than appending old facts",
+    async (atOpen) => {
+      const original = JSON.stringify(row(1)) + "\n";
+      const replacement = JSON.stringify(row(1, { by: "replacement" })) + "\n";
+      const file = seed(original);
+      const open = fsp.open.bind(fsp);
+      let count = 0;
+      vi.spyOn(fsp, "open").mockImplementation(async (...args) => {
+        const handle = await open(...args);
+        if (args[0] === file && ++count === atOpen) {
+          fs.renameSync(file, `${file}.original`);
+          fs.writeFileSync(file, replacement);
+        }
+        return handle;
+      });
+      await expect(
+        appendEvent("integrity", {
+          kind: "message",
+          by: "main",
+          text: "old request",
+        }),
+      ).rejects.toThrow(/event log changed/);
+      expect(fs.readFileSync(file, "utf8")).toBe(replacement);
+      expect(fs.readFileSync(`${file}.original`, "utf8")).toBe(original);
+      expect(fs.existsSync(seqSidecarPath("integrity"))).toBe(false);
+    },
+  );
 
   const cases: [string, string | Buffer][] = [
     [

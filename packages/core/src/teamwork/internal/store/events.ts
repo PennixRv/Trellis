@@ -8,7 +8,7 @@ import { recordSessionBinding } from "./session-relations.js";
 import { redactDiagnostic } from "./diagnostics.js";
 import { recordTeamworkLifecycle } from "./lifecycle.js";
 import { sessionDir, eventsPath, lockPath, seqSidecarPath } from "./paths.js";
-import { delimitCompleteTail, writeSidecar } from "./seq.js";
+import { writeSidecar } from "./seq.js";
 import type {
   TeamworkSessionType,
   ContextEntry,
@@ -474,8 +474,23 @@ export async function ensureSessionDir(
   project?: string,
 ): Promise<string> {
   const dir = sessionDir(name, project);
+  const prior = fs.lstatSync(dir, { throwIfNoEntry: false });
   await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  if (prior) assertSessionDirectory(dir, prior);
   return dir;
+}
+
+function assertSessionDirectory(dir: string, expected: fs.Stats): void {
+  const current = fs.lstatSync(dir);
+  if (
+    !current.isDirectory() ||
+    current.isSymbolicLink() ||
+    current.dev !== expected.dev ||
+    current.ino !== expected.ino
+  )
+    throw new Error(
+      `Teamwork session directory changed its physical identity: ${dir}`,
+    );
 }
 
 /**
@@ -515,10 +530,17 @@ export async function appendEvent(
   project?: string,
 ): Promise<TeamworkEvent> {
   validateEventBase(partial);
-  await ensureSessionDir(name, project);
+  const priorDirectory = fs.lstatSync(sessionDir(name, project), {
+    throwIfNoEntry: false,
+  });
+  const dir = await ensureSessionDir(name, project);
+  const identity = priorDirectory ?? fs.lstatSync(dir);
+  assertSessionDirectory(dir, identity);
   const jsonl = eventsPath(name, project);
   const sidecar = seqSidecarPath(name, project);
   return withLock(lockPath(name, project), async () => {
+    assertSessionDirectory(dir, identity);
+    const prior = fs.lstatSync(jsonl, { throwIfNoEntry: false });
     const wire = JSON.parse(
       JSON.stringify(
         partial.kind === "error" || partial.kind === "progress"
@@ -547,16 +569,30 @@ export async function appendEvent(
         existing ??= priorEvent;
       }
     }
+    assertSessionDirectory(dir, identity);
+    const current = fs.lstatSync(jsonl, { throwIfNoEntry: false });
+    if (
+      prior?.dev !== current?.dev ||
+      prior?.ino !== current?.ino ||
+      prior?.size !== current?.size ||
+      prior?.mtimeMs !== current?.mtimeMs ||
+      prior?.ctimeMs !== current?.ctimeMs
+    )
+      throw new Error(
+        `Teamwork event log changed its physical identity or bytes: ${jsonl}`,
+      );
     if (existing !== undefined) {
+      if (!prior) throw new Error("Teamwork event log changed before replay");
       if (
         existing.kind === "coordination" &&
         existing.action === "historical_settled"
       )
         await syncHistoricalSettlement(jsonl);
+      assertSessionDirectory(dir, identity);
+      assertEventFile(jsonl, prior);
       return existing;
     }
 
-    const prior = fs.lstatSync(jsonl, { throwIfNoEntry: false });
     const event = {
       ...wire,
       seq: lastSeq + 1,
@@ -566,14 +602,53 @@ export async function appendEvent(
     if (bindingHistory) {
       await recordSessionBinding(bindingHistory, partial);
     }
-    await delimitCompleteTail(jsonl);
-    await fsp.appendFile(jsonl, JSON.stringify(event) + "\n", {
-      encoding: "utf-8",
-      mode: 0o600,
-    });
-    if (event.kind === "coordination" && event.action === "historical_settled")
-      await syncHistoricalSettlement(jsonl);
+    const handle = await fsp.open(
+      jsonl,
+      fs.constants.O_RDWR |
+        fs.constants.O_APPEND |
+        fs.constants.O_NOFOLLOW |
+        (prior ? 0 : fs.constants.O_CREAT | fs.constants.O_EXCL),
+      0o600,
+    );
+    let written: fs.Stats;
+    try {
+      const opened = await handle.stat();
+      assertSessionDirectory(dir, identity);
+      assertEventFile(jsonl, opened);
+      if (
+        prior &&
+        (opened.dev !== prior.dev ||
+          opened.ino !== prior.ino ||
+          opened.size !== prior.size ||
+          opened.mtimeMs !== prior.mtimeMs ||
+          opened.ctimeMs !== prior.ctimeMs)
+      )
+        throw new Error(`Teamwork event log changed before append: ${jsonl}`);
+      let delimiter = "";
+      if (opened.size) {
+        const byte = Buffer.alloc(1);
+        const { bytesRead } = await handle.read(byte, 0, 1, opened.size - 1);
+        if (bytesRead !== 1)
+          throw new Error("Teamwork event log changed before EOF delimiter");
+        if (byte[0] !== 0x0a) delimiter = "\n";
+      }
+      assertSessionDirectory(dir, identity);
+      assertEventFile(jsonl, opened);
+      await handle.writeFile(delimiter + JSON.stringify(event) + "\n", "utf8");
+      written = await handle.stat();
+      assertEventFile(jsonl, written);
+      if (
+        event.kind === "coordination" &&
+        event.action === "historical_settled"
+      )
+        await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    assertSessionDirectory(dir, identity);
     await writeSidecar(sidecar, event.seq);
+    assertSessionDirectory(dir, identity);
+    assertEventFile(jsonl, written);
     try {
       recordTeamworkLifecycle(jsonl, prior);
     } catch {
@@ -581,6 +656,22 @@ export async function appendEvent(
     }
     return event;
   });
+}
+
+function assertEventFile(file: string, expected: fs.Stats): void {
+  const current = fs.lstatSync(file);
+  if (
+    !current.isFile() ||
+    current.nlink !== 1 ||
+    current.dev !== expected.dev ||
+    current.ino !== expected.ino ||
+    current.size !== expected.size ||
+    current.mtimeMs !== expected.mtimeMs ||
+    current.ctimeMs !== expected.ctimeMs
+  )
+    throw new Error(
+      `Teamwork event log changed its physical identity or bytes: ${file}`,
+    );
 }
 
 async function syncHistoricalSettlement(file: string): Promise<void> {

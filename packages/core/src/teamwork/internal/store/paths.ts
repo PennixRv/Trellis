@@ -43,7 +43,8 @@ export function currentProjectKey(): string {
 }
 
 export function projectDir(project: string = currentProjectKey()): string {
-  return path.join(teamworkRoot(), project);
+  assertSafeName(project, "project bucket");
+  return storagePath(path.join(teamworkRoot(), project), "directory");
 }
 
 const BUCKET_MARKER = ".bucket";
@@ -76,33 +77,51 @@ export function assertSafeName(name: string, kind = "Teamwork Session"): void {
   }
 }
 
+function storagePath(
+  file: string,
+  kind: "file" | "directory" = "file",
+): string {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (
+    stat &&
+    (stat.isSymbolicLink() ||
+      (kind === "directory"
+        ? !stat.isDirectory()
+        : !stat.isFile() || stat.nlink > 1))
+  )
+    throw new Error(
+      `Teamwork storage alias or unsupported physical object: ${file}`,
+    );
+  return file;
+}
+
 export function sessionDir(
   name: string,
   project: string = currentProjectKey(),
 ): string {
   assertSafeName(name);
-  return path.join(projectDir(project), name);
+  return storagePath(path.join(projectDir(project), name), "directory");
 }
 
 export function eventsPath(
   name: string,
   project: string = currentProjectKey(),
 ): string {
-  return path.join(sessionDir(name, project), "events.jsonl");
+  return storagePath(path.join(sessionDir(name, project), "events.jsonl"));
 }
 
 export function seqSidecarPath(
   name: string,
   project: string = currentProjectKey(),
 ): string {
-  return path.join(sessionDir(name, project), ".seq");
+  return storagePath(path.join(sessionDir(name, project), ".seq"));
 }
 
 export function lockPath(
   name: string,
   project: string = currentProjectKey(),
 ): string {
-  return path.join(sessionDir(name, project), `${name}.lock`);
+  return storagePath(path.join(sessionDir(name, project), `${name}.lock`));
 }
 
 export function workerFile(
@@ -112,7 +131,10 @@ export function workerFile(
   project: string = currentProjectKey(),
 ): string {
   assertSafeName(worker, "worker");
-  return path.join(sessionDir(name, project), `${worker}.${suffix}`);
+  assertSafeName(suffix, "worker file suffix");
+  return storagePath(
+    path.join(sessionDir(name, project), `${worker}.${suffix}`),
+  );
 }
 
 export function workerLockPath(
@@ -121,7 +143,9 @@ export function workerLockPath(
   project: string = currentProjectKey(),
 ): string {
   assertSafeName(worker, "worker");
-  return path.join(sessionDir(name, project), `${worker}.spawnlock`);
+  return storagePath(
+    path.join(sessionDir(name, project), `${worker}.spawnlock`),
+  );
 }
 
 export function ensureBucketMarker(project: string): void {

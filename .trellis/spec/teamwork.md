@@ -124,6 +124,9 @@ The CLI owns provider invocation and process-specific behavior. Files under `pac
 - 解析返回准确的scope／project／dir，不修改`process.env.TRELLIS_TEAMWORK_PROJECT`。
   SDK和CLI后续读取、写入、等待及启动沿返回的project参数流转；子进程才显式携带
   已选bucket。显式环境pin仍是调用者输入，不能被一次global或其他cwd查询改写。
+- bucket、session及受管叶不能用symlink或文件hardlink获得另一个锁身份，未知物理对象
+  保留并拒绝读取／写入。调用者显式选择的存储根别名仍可指向同一根，项目cwd别名仍沿
+  原canonical身份解析，不把它们等同于session命名别名。
 - Session deletion is an explicit CLI operation. It stops active teammates before removing the session directory; batch artifact cleanup follows the task's retention rule.
 
 ## Event and persistence contract
@@ -137,6 +140,10 @@ Unknown fields remain intact. A valid complete EOF event may gain its newline;
 an invalid middle or tail record is retained and blocks append, sequence
 observation and decision reads. `.seq` is only a projection written after
 append; a stale or malformed sidecar never authorizes skipping damaged history.
+
+追加在准备前固定既有session目录身份，取得锁后及发布前后复验目录、原流对象与
+快照状态。合法EOF分隔与新事件沿同一已核文件描述符追加，不在校验后重新按路径
+打开另一个对象；创建日志独占，替换或移走的原件保留，不能向新同名session写旧请求。
 
 `parseTeamworkEvents` provides the same decoder for already captured bytes,
 including the synchronous capacity guard and cleanup preview. Decoder failures
