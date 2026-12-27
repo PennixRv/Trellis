@@ -1012,6 +1012,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION", "return target must be an earlier phase in the current route")
         reason = _required_text(args.reason, "--reason")
         evidence = _refs(args.evidence_ref, "--evidence-ref", required=True)
+        withdrawal_rework = target == current == PHASE_IDS[4] and _is_withdrawal_route(state)
         authorization = state.get("implementation_authorization")
         admission = state.get("route_dependency_admission")
         if execution_rework:
@@ -1033,7 +1034,10 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             state["implementation_authorization"] = authorization
             state["route_dependency_admission"] = admission
         state["phases"][target]["input_revision"] = state["input_revision"]
-        state["return_record"] = {"from": current, "to": target, "return_kind": return_kind, "authorization_retained": execution_rework, "reason": reason, "evidence_refs": evidence, "task_route_revision": state["task_route_revision"]}
+        if withdrawal_rework:
+            state["phases"][target].update({"reason": reason, "evidence_refs": evidence})
+        else:
+            state["return_record"] = {"from": current, "to": target, "return_kind": return_kind, "authorization_retained": execution_rework, "reason": reason, "evidence_refs": evidence, "task_route_revision": state["task_route_revision"]}
     elif action == "route":
         phases = updated_route
         task_kind = args.task_kind if args.task_kind is not None else state["task_kind"]
@@ -1070,6 +1074,23 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             earliest_change = min(earliest_change, 2)
         if PHASE_IDS.index(target) > earliest_change and not withdrawal_route:
             raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "--target-phase must cover the earliest affected route change")
+        proposed = {**state, "complexity": complexity, "task_kind": task_kind, "project_context": project_context}
+        if _coverage_enabled(proposed) and not was_guarded and not withdrawal_route:
+            for phase_id in PHASE_IDS[:PHASE_IDS.index(target)]:
+                prior = state["phases"].get(phase_id, {})
+                try:
+                    if phase_id in old_skips:
+                        _omission_basis(task_dir, phase_id, old_skips[phase_id]["evidence_refs"], state["phases"][PHASE_IDS[0]])
+                    elif prior.get("status") == "accepted":
+                        if _artifact_digest(task_dir, prior["artifact_refs"]) != prior["artifact_revision"]:
+                            raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "retained accepted artifacts changed")
+                        ref = _required_text(prior.get("result_ref"), "retained phase result")
+                        if phase_id == PHASE_IDS[0]:
+                            _requirements_ids(task_dir, ref)
+                        else:
+                            _check_coverage(task_dir, proposed, phase_id, prior.get("outcome_kind"), ref)
+                except TaskWorkflowError as error:
+                    raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", f"complexity upgrade requires re-entry at {phase_id}: {error}") from error
         omitted = [phase for phase in PHASE_IDS if phase not in phases]
         old_phases = state["phases"]
         previous_current = state.get("current_phase_id")

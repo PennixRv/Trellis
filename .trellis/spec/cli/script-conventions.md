@@ -1386,6 +1386,8 @@ Task移动／改名的预览和执行使用同一个布局事务；计划及首�
 
 原生终态reopen保留既有例外：仅对准确的终态→同名planning移动退役旧runtime，不消费旧owner或沿用旧授权；不因此放行其他参与者，也不授予delegated context主控写权。完成当前回合时只将其`turn.observed_task`更新到终态准确位置，其他turn证据仍保留原文。
 
+复杂度升级启用完整覆盖时，即使阶段列表不变，也按新规则核将保留的前序接受和省略；原件漂移、覆盖或依据不足时，要求回到最早缺口，不保存半次route更新。已有完整覆盖且原件未变的接受保持，不强制重复确认。撤回后的同阶段取消审查返工保留原`return_record`撤回事实，本次返工原因／证据记入活动交付phase，不能借返工改成成功交付。
+
 ### Scope / Trigger
 
 Task lifecycle events (`after_create`, `after_start`, `after_finish`, `after_complete`) execute user-defined shell commands configured in `config.yaml`.

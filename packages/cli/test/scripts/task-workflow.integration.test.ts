@@ -2027,6 +2027,69 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     }
   });
 
+  it.each(["missing", "covered", "stale"])("rechecks retained decisions on a complexity upgrade without reapproving sufficient coverage (%s)", (mode) => {
+    const covered = mode === "covered";
+    const file = (name: string) => path.join(taskDirectory(root), name);
+    fs.writeFileSync(file("prd.md"), "# Requirements\n\n## Acceptance Criteria\n\n- [ ] A1: scoped behavior\n");
+    runOk(root, "phase", "init", TASK, "--task-kind", "combined", "--complexity", "standard",
+      "--project-context", "existing", "--phase-ids", [GOAL_EXPLORATION_AND_REQUIREMENTS,
+        DECISION_SPACE_CONSTRUCTION_AND_MERGING, SOLUTION_DESIGN_AND_CONVERGENCE,
+        TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
+    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+    fs.writeFileSync(file("decision.md"), covered
+      ? "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | reuse existing owner | prd.md |\n"
+      : "# Decision\n\nReuse the existing owner.\n");
+    accept(root, DECISION_SPACE_CONSTRUCTION_AND_MERGING, "decision_space", [], "decision.md");
+    if (mode === "stale") {
+      fs.writeFileSync(file("decision.md"), "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | newly edited content | prd.md |\n");
+    }
+    const decision = readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING].acceptance;
+    const before = fs.readFileSync(file("task.json"), "utf8");
+    const route = (target: string) => runTask(root, "phase", "route", TASK, "--expected-route-revision", "1",
+      "--phase-ids", readState(root).phase_ids.join(","), "--target-phase", target,
+      "--complexity", "complex", "--reason", "The same scope needs full coverage", "--evidence-ref", "prd.md");
+    const result = route(SOLUTION_DESIGN_AND_CONVERGENCE);
+    if (covered) {
+      expect(result.status).toBe(0);
+      expect(readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING].acceptance).toEqual(decision);
+    } else {
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(DECISION_SPACE_CONSTRUCTION_AND_MERGING);
+      expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
+      const retry = route(DECISION_SPACE_CONSTRUCTION_AND_MERGING);
+      expect(retry.status).toBe(0);
+      expect(readState(root).current_phase_id).toBe(DECISION_SPACE_CONSTRUCTION_AND_MERGING);
+      expect(readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING].acceptance).toBeNull();
+    }
+  });
+
+  it.each([false, true])("revalidates a retained omission under newly enabled complex coverage (%s)", (sufficient) => {
+    const directory = taskDirectory(root);
+    const goal = "# Requirements\n\n## Acceptance Criteria\n\n- [ ] A1: scoped behavior\n";
+    const omission = "\n## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n"
+      + `| ${DECISION_SPACE_CONSTRUCTION_AND_MERGING} | reuse the existing conclusion | prd.md | changed scope |\n`;
+    fs.writeFileSync(path.join(directory, "prd.md"), goal + (sufficient ? omission : ""));
+    const route = [GOAL_EXPLORATION_AND_REQUIREMENTS, SOLUTION_DESIGN_AND_CONVERGENCE,
+      TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(",");
+    runOk(root, "phase", "init", TASK, "--task-kind", "combined", "--complexity", "standard",
+      "--project-context", "existing", "--phase-ids", route, "--route-reason", "No competing choice",
+      "--route-evidence-ref", "prd.md");
+    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+    const file = path.join(directory, "task.json");
+    const before = fs.readFileSync(file, "utf8");
+    const result = runTask(root, "phase", "route", TASK, "--expected-route-revision", "1",
+      "--phase-ids", route, "--target-phase", SOLUTION_DESIGN_AND_CONVERGENCE,
+      "--complexity", "complex", "--reason", "Review the new coverage requirement", "--evidence-ref", "prd.md");
+    expect(result.status).toBe(sufficient ? 0 : 1);
+    if (sufficient) {
+      expect(readState(root).skip_records[DECISION_SPACE_CONSTRUCTION_AND_MERGING]).toHaveProperty("basis");
+      expect(readState(root).phases[GOAL_EXPLORATION_AND_REQUIREMENTS].status).toBe("accepted");
+    } else {
+      expect(result.stderr).toContain(DECISION_SPACE_CONSTRUCTION_AND_MERGING);
+      expect(fs.readFileSync(file, "utf8")).toBe(before);
+    }
+  });
+
   it("requires Goal Exploration and Requirements Confirmation Phase, rejects stale routes, and completes an authorized delivery", () => {
     runOk(
       root,
@@ -2783,6 +2846,32 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
     expect(fs.readFileSync(taskPath, "utf-8")).toBe(before);
+  });
+
+  it("keeps withdrawal authority through cancellation-review rework", () => {
+    prepareImplementationContract(root);
+    runOk(root, "phase", "route", TASK, "--expected-route-revision", "1", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--reason", "User withdrew the task",
+      "--return-kind", "withdrawal", "--task-kind", "analysis", "--evidence-ref", "user-message:withdrawn");
+    const review = path.join(taskDirectory(root), "review.md");
+    fs.writeFileSync(review, "# Cancellation review\n");
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "cancelled", ["--closeout-disposition", "cancelled"], "review.md");
+    const withdrawal = readState(root).return_record;
+    fs.writeFileSync(review, "# Corrected cancellation review\n");
+    runOk(root, "phase", "return", TASK, "--expected-route-revision", readState(root).task_route_revision,
+      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--reason", "Review the changed cancellation evidence",
+      "--evidence-ref", "review.md");
+    expect(readState(root).return_record).toEqual(withdrawal);
+    const revision = setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT, "review.md");
+    const wrongCloseout = runTask(root, "phase", "accept", TASK, "--expected-route-revision", readState(root).task_route_revision,
+      "--artifact-revision", revision, "--result-ref", "review.md", "--outcome-kind", "delivery_ready",
+      "--closeout-disposition", "delivery_ready", "--evidence-ref", "review.md");
+    expect(wrongCloseout.status).toBe(1);
+    expect(wrongCloseout.stderr).toContain("withdrawal route permits only cancellation");
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "cancelled", ["--closeout-disposition", "cancelled"], "review.md");
+    const cancelled = runTask(root, "cancel", TASK, "--reason", "User withdrew the task", "--evidence-ref", "user-message:withdrawn");
+    expect(cancelled.status).toBe(0);
   });
 
   it("rejects execution rework on an analysis route without an implementation phase", () => {
