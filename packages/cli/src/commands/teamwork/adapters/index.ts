@@ -101,6 +101,7 @@ export interface WorkerAdapter<Ctx = AdapterCtx> {
   inspectSession?(
     ctx: Ctx,
     previousTurnId?: string,
+    interrupted?: boolean,
   ): Promise<CodexSessionState>;
   /** Build the CLI args used to start the teammate process. */
   buildArgs(view: SupervisorView): string[];
@@ -397,7 +398,7 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
   sessionIdentity(ctx) {
     return ctx.threadId;
   },
-  async inspectSession(ctx, previousTurnId) {
+  async inspectSession(ctx, previousTurnId, interrupted) {
     const { child, view, threadId } = ctx;
     if (!child || !view || !threadId)
       throw new Error(
@@ -411,6 +412,7 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
       threadId,
       ...view,
       previousTurnId,
+      interrupted,
     });
   },
   turnIdentity(ctx) {

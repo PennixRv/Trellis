@@ -62,7 +62,10 @@ import {
   teamworkTaskProject,
 } from "./task-relocation.js";
 import { isCleanupEligibleState } from "./cleanup-policy.js";
-import { assertTeamworkPlanLineage } from "./lineage.js";
+import {
+  assertTeamworkPlanLineage,
+  assertTeamworkRecoverySharedHistory,
+} from "./lineage.js";
 import {
   readProviderSessionGuard,
   retireProviderSessionGuard,
@@ -1012,6 +1015,12 @@ export function assertTeamworkReuseChain(input: {
 export function assertTeamworkReportDelivery(
   input: Parameters<typeof assertSingleTeamworkReportDelivery>[0],
 ): string {
+  if (input.plan.schemaVersion === 4)
+    assertTeamworkRecoverySharedHistory(
+      input.plan,
+      input.taskRoot,
+      input.events,
+    );
   const digest = assertSingleTeamworkReportDelivery(input);
   const sending = input.events.find(
     (event) =>

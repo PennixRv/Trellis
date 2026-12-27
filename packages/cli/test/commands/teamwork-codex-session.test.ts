@@ -164,6 +164,35 @@ it("refuses a native in-progress turn even when its id matches", async () => {
   ).rejects.toThrow();
 });
 
+it.each(["interrupted", "failed"])(
+  "allows only an explicitly approved same-pack recovery to inspect the exact %s native tail",
+  async (status) => {
+    const f = fixture();
+    f.tail("failed-turn");
+    f.turnStatus(status);
+    await expect(
+      inspectCodexSession({ ...f.input, previousTurnId: "failed-turn" }),
+    ).rejects.toThrow();
+    expect(
+      (
+        await inspectCodexSession({
+          ...f.input,
+          previousTurnId: "failed-turn",
+          interrupted: true,
+        })
+      ).turnId,
+    ).toBe("failed-turn");
+    f.tail("foreign-turn");
+    await expect(
+      inspectCodexSession({
+        ...f.input,
+        previousTurnId: "failed-turn",
+        interrupted: true,
+      }),
+    ).rejects.toThrow("last authorized");
+  },
+);
+
 it.each([
   { type: "mcpToolCall", status: "inProgress" },
   { type: "commandExecution", status: "completed", exitCode: null },

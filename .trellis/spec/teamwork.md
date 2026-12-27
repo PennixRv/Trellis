@@ -131,6 +131,14 @@ Codex发送前使用原连接上的`thread/read includeTurns=false`、
 新连接将前序已结native turn标记为退休，迟到帧不能成为新包输出。预检只输出
 有条件的接续策略，真实原生核验和实际双包验证分别提供自己的证据。
 
+schema4同包恢复同样保留完整共享历史：构造和派发从原launch intent重验所有祖先
+报告、claim和来源，当前原生turn事实的前序身份／有效配置须与该不可变意图一致。
+原输入已发送却无准确native turn时不恢复；同线程已有后续输入时不能恢复旧失败包。
+实际发送前核原线程的准确末轮；仅已批准恢复允许该末轮为failed／interrupted，
+跨包普通接续仍只接受completed。失败发生在发送前时，沿原恢复链核最后可证末轮，
+不将持有线程存在当作空历史。恢复报告审查继续复验祖先，不能靠派生计划避开
+前序资料撤回或报告替换。
+
 同一Trellis存储根内，managed和interactive Codex入口共用原生线程准入锁，
 位于`_global/.provider-thread-locks/codex.<threadId>.lock`，不跟project bucket
 或并发slot绑定。恢复在线程加载前取得，新建在线程身份返回后、输入写出前取得；

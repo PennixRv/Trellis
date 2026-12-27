@@ -15,6 +15,7 @@ import {
   safePath,
   readTeammateReport,
   TeammateReportReadError,
+  readTeammateLaunchIntent,
   validateTeamworkPlan,
   type TeamworkPlan,
 } from "./artifact.js";
@@ -23,6 +24,7 @@ import {
   assertTeamworkPlanCurrent,
   readPlanFile,
   readSettledTeamworkReceipt,
+  assertTeamworkReuseChain,
 } from "./coordinator.js";
 import { hasForegroundWait } from "./foreground-wait.js";
 import { projectDir } from "./store/paths.js";
@@ -117,6 +119,222 @@ function readParentPlan(plan: TeamworkPlan, taskRoot: string): TeamworkPlan {
   if (!found)
     throw new Error("Cannot resolve the original frozen plan for inheritance");
   return found;
+}
+
+function resumeLaunchIntent(
+  plan: TeamworkPlan,
+  taskRoot: string,
+  assignmentId: string,
+  attemptId: string,
+  events: readonly TeamworkEvent[],
+): ReturnType<typeof readTeammateLaunchIntent> {
+  const assignment = plan.assignments.find(
+    (item) => item.assignmentId === assignmentId,
+  );
+  const facts = events.filter(
+    (event) =>
+      event.kind === "coordination" &&
+      event.batchId === plan.batchId &&
+      event.attemptId === attemptId,
+  );
+  const command = facts.find(
+    (event) =>
+      event.kind === "coordination" && event.action === "command_issued",
+  );
+  const start = facts.find(
+    (event) =>
+      event.kind === "coordination" && event.action === "process_started",
+  );
+  if (
+    !assignment ||
+    command?.kind !== "coordination" ||
+    start?.kind !== "coordination" ||
+    !start.teammateId ||
+    typeof command.payload?.claimSha256 !== "string" ||
+    typeof command.payload.claimBytes !== "number" ||
+    typeof start.payload?.launchIntentSha256 !== "string"
+  )
+    throw new Error(
+      "Managed resume has no original launch intent and claim proof",
+    );
+  const intent = readTeammateLaunchIntent({
+    taskRoot,
+    briefPath: assignment.briefPath,
+    identity: {
+      taskId: plan.taskId,
+      batchId: plan.batchId,
+      assignmentId,
+      attemptId,
+      teammateId: start.teammateId,
+    },
+    planHash: plan.planHash,
+    sourceDigest: assignment.sourceDigest,
+    briefDigest: assignment.briefDigest,
+    claim: {
+      sha256: command.payload.claimSha256,
+      bytes: command.payload.claimBytes,
+    },
+    sha256: start.payload.launchIntentSha256,
+  });
+  if (intent.providerReuse) {
+    const proof = assertTeamworkReuseChain({
+      plan,
+      taskRoot,
+      assignment,
+      reuse: intent.providerReuse,
+      events: [...events],
+      beforeSeq: start.seq,
+    });
+    const original = intent.providerReuse;
+    for (const event of facts) {
+      if (
+        event.kind !== "coordination" ||
+        ![
+          "provider_turn_intent",
+          "provider_turn_started",
+          "provider_turn_completed",
+        ].includes(event.action)
+      )
+        continue;
+      const payload = event.payload;
+      if (
+        payload?.previousAssignmentId !== original.assignmentId ||
+        payload.previousAttemptId !== original.attemptId ||
+        payload.previousTeammateId !== original.teammateId ||
+        payload.previousTurnId !== original.turnId ||
+        payload.threadId !== original.threadId ||
+        payload.configurationSha256 !== proof.configurationSha256 ||
+        payload.executableIdentity !== proof.executableIdentity
+      )
+        throw new Error(
+          "Managed recovery changed its original shared-history execution binding",
+        );
+    }
+  }
+  return intent;
+}
+
+/** Read-only ancestry verification also applies to a recovered report's review. */
+export function assertTeamworkRecoverySharedHistory(
+  plan: TeamworkPlan,
+  taskRoot: string,
+  events: readonly TeamworkEvent[],
+): void {
+  const seen = new Set<string>();
+  let child = plan;
+  while (child.retryOf || child.resumeOf) {
+    if (seen.has(child.planHash))
+      throw new Error("Cyclic managed recovery lineage");
+    seen.add(child.planHash);
+    const parent = readParentPlan(child, taskRoot);
+    if (child.resumeOf && parent.schemaVersion === 4)
+      resumeLaunchIntent(
+        parent,
+        taskRoot,
+        child.resumeOf.assignmentId,
+        child.resumeOf.attemptId,
+        events,
+      );
+    child = parent;
+  }
+}
+
+export async function readTeamworkResumeAdmission(
+  plan: TeamworkPlan,
+  taskRoot: string,
+  cwd: string,
+): Promise<{
+  turnId?: string;
+  interrupted?: true;
+  configurationSha256?: string;
+  executableIdentity?: string;
+}> {
+  const origin = plan.resumeOf;
+  if (!origin || plan.schemaVersion !== 4)
+    throw new Error(
+      "Native resume admission requires the original schema-4 recovery",
+    );
+  const parent = readParentPlan(plan, taskRoot);
+  const ref = await resolveTeamworkBatchSession({
+    sessionId: parent.sessionId,
+    batchId: parent.batchId,
+    planHash: parent.planHash,
+    cwd,
+  });
+  const events = await readTeamworkEvents({
+    sessionId: parent.sessionId,
+    projectKey: ref.project,
+    cwd,
+  });
+  assertTeamworkRecoverySharedHistory(plan, taskRoot, events);
+  const intent = resumeLaunchIntent(
+    parent,
+    taskRoot,
+    origin.assignmentId,
+    origin.attemptId,
+    events,
+  );
+  if (
+    intent.providerThreadId !== undefined &&
+    intent.providerThreadId !== origin.codexSessionId
+  )
+    throw new Error(
+      "Managed resume changed its original expected native thread",
+    );
+  const facts = events.filter(
+    (event) =>
+      event.kind === "coordination" &&
+      event.batchId === parent.batchId &&
+      event.attemptId === origin.attemptId,
+  );
+  const sending = facts.find(
+    (event) =>
+      event.kind === "coordination" && event.action === "provider_turn_intent",
+  );
+  const running = facts.find(
+    (event) =>
+      event.kind === "coordination" && event.action === "provider_turn_started",
+  );
+  if (sending && !running)
+    throw new Error(
+      "Original input has an unknown native turn; retain it for reconciliation",
+    );
+  if (running?.kind === "coordination") {
+    if (
+      running.payload?.threadId !== origin.codexSessionId ||
+      typeof running.payload.turnId !== "string" ||
+      typeof running.payload.configurationSha256 !== "string" ||
+      typeof running.payload.executableIdentity !== "string"
+    )
+      throw new Error(
+        "Original resume lacks its exact native turn and execution configuration",
+      );
+    return {
+      turnId: running.payload.turnId,
+      interrupted: true,
+      configurationSha256: running.payload.configurationSha256,
+      executableIdentity: running.payload.executableIdentity,
+    };
+  }
+  if (intent.providerReuse) {
+    const assignment = parent.assignments.find(
+      (item) => item.assignmentId === origin.assignmentId,
+    );
+    if (!assignment) throw new Error("Original resume assignment disappeared");
+    return {
+      turnId: intent.providerReuse.turnId,
+      ...assertTeamworkReuseChain({
+        plan: parent,
+        taskRoot,
+        assignment,
+        reuse: intent.providerReuse,
+        events,
+      }),
+    };
+  }
+  if (parent.resumeOf)
+    return readTeamworkResumeAdmission(parent, taskRoot, cwd);
+  return {};
 }
 
 function assertInheritance(child: TeamworkPlan, parent: TeamworkPlan): void {
@@ -342,6 +560,37 @@ export function verifiedTeamworkResumeThread(
   } catch (error) {
     if (!(error instanceof TeammateReportReadError) || error.kind !== "missing")
       throw error;
+  }
+  if (plan.schemaVersion === 4) {
+    resumeLaunchIntent(plan, taskRoot, assignmentId, attemptId, events);
+    const sending = facts.find(
+      (event) =>
+        event.kind === "coordination" &&
+        event.action === "provider_turn_intent",
+    );
+    if (
+      sending &&
+      !facts.some(
+        (event) =>
+          event.kind === "coordination" &&
+          event.action === "provider_turn_started",
+      )
+    )
+      throw new Error(
+        "Original input has an unknown native turn; retain it for reconciliation",
+      );
+    if (
+      events.some(
+        (event) =>
+          event.kind === "coordination" &&
+          event.action === "provider_turn_intent" &&
+          event.payload?.threadId === binding.sessionId &&
+          event.seq > exited.seq,
+      )
+    )
+      throw new Error(
+        "Original native thread has a later assignment input; it cannot be resumed",
+      );
   }
   return binding.sessionId;
 }

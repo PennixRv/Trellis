@@ -73,6 +73,7 @@ import {
   installTeammateAssets,
   frozenExecution,
 } from "../helpers/teammate-assets.js";
+import { readTeamworkResumeAdmission } from "../../src/commands/teamwork/lineage.js";
 
 const sourceDigest = "a".repeat(64);
 
@@ -409,7 +410,7 @@ async function recordReportExit(
     context.assignment.provider === "codex"
   ) {
     const threadId =
-      context.reuse?.threadId ??
+      context.reuse?.threadId ?? expectedThreadId ??
       `fixture-thread-${context.attemptId.replaceAll(".", "-")}`;
     await appendEvent(context.plan.sessionId, {
       kind: "session_bound",
@@ -861,6 +862,299 @@ describe("TeamworkSession teammate coordinator", () => {
       expect(receipt.status).toBe("AWAITING_REVIEW");
       expect(contexts).toHaveLength(2);
       expect(contexts.every((context) => !context.reuse)).toBe(true);
+    },
+  );
+
+  it.each([
+    "unchanged",
+    "source-revoked",
+    "report-changed",
+    "unknown-turn",
+    "changed-binding",
+    "later-input",
+  ] as const)(
+    "revalidates all shared history before resuming the last failed pack: %s",
+    async (condition) => {
+      const source = path.join(env.projectDir, "prior-source.md");
+      fs.writeFileSync(source, "Original shared source.\n");
+      const raw = sharedPlan(
+        ["research-line", "research-line"],
+        1,
+        path.basename(source),
+      );
+      let ancestor!: TeammateDispatchContext;
+      let failed!: TeammateDispatchContext;
+      await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(context) {
+            if (context.assignment.assignmentId === "work-0") {
+              ancestor = context;
+              writeReport(env.taskRoot, context);
+              await recordReportExit(
+                env.taskRoot,
+                context,
+                true,
+                undefined,
+                true,
+              );
+              return;
+            }
+            failed = context;
+            if (!context.claim || !context.reuse)
+              throw new Error(
+                "Fixture requires the real selected predecessor and claim",
+              );
+            const scope = {
+              unit: "trellis-provider-fixture.scope",
+              boot: "fixture-boot",
+            };
+            const token = crypto.randomUUID();
+            const launch = writeTeammateLaunchIntent({
+              taskRoot: env.taskRoot,
+              briefPath: context.assignment.briefPath,
+              identity: {
+                taskId: context.plan.taskId,
+                batchId: context.plan.batchId,
+                assignmentId: context.assignment.assignmentId,
+                attemptId: context.attemptId,
+                teammateId: context.teammateId,
+              },
+              planHash: context.plan.planHash,
+              briefDigest: context.assignment.briefDigest,
+              sourceDigest: context.assignment.sourceDigest,
+              claim: context.claim,
+              invocation: { command: "fixture-provider", args: [] },
+              scope,
+              providerGuardToken: token,
+              providerThreadId: context.reuse.threadId,
+              providerReuse: context.reuse,
+            });
+            const base = {
+              sessionId: context.plan.sessionId,
+              cwd: env.projectDir,
+              by: "main",
+              batchId: context.plan.batchId,
+              entity: "attempt" as const,
+              assignmentId: context.assignment.assignmentId,
+              attemptId: context.attemptId,
+              teammateId: context.teammateId,
+              planHash: context.plan.planHash,
+            };
+            const process = {
+              pid: 1234,
+              processScope: scope.unit,
+              processScopeBoot: scope.boot,
+              claimSha256: context.claim.sha256,
+              launchIntentSha256: launch.sha256,
+            };
+            await recordCoordinationEvent({
+              ...base,
+              action: "process_started",
+              payload: process,
+            });
+            await appendEvent(context.plan.sessionId, {
+              kind: "session_bound",
+              by: context.teammateId,
+              worker: context.teammateId,
+              batchId: context.plan.batchId,
+              attemptId: context.attemptId,
+              sessionId: context.reuse.threadId,
+            });
+            const native = {
+              connectionId: "failed-connection",
+              threadId: context.reuse.threadId,
+              requestId: 9,
+              inputSha256: "f".repeat(64),
+              providerGuardToken: token,
+              configurationSha256: (condition === "changed-binding"
+                ? "a"
+                : "e"
+              ).repeat(64),
+              executableIdentity: "/fixture/native/codex",
+              previousAssignmentId: context.reuse.assignmentId,
+              previousAttemptId: context.reuse.attemptId,
+              previousTeammateId: context.reuse.teammateId,
+              previousTurnId: context.reuse.turnId,
+            };
+            await recordCoordinationEvent({
+              ...base,
+              action: "provider_turn_intent",
+              payload: native,
+            });
+            if (condition !== "unknown-turn")
+              await recordCoordinationEvent({
+                ...base,
+                action: "provider_turn_started",
+                payload: { ...native, turnId: "failed-pack-turn" },
+              });
+            await recordCoordinationEvent({
+              ...base,
+              action: "process_exited",
+              payload: process,
+            });
+          },
+          async wait(context) {
+            return context.assignment.assignmentId === "work-0"
+              ? { kind: "report", terminal: true }
+              : {
+                  kind: "failed",
+                  terminal: true,
+                  reason: "member execution budget elapsed",
+                };
+          },
+          async continue() {
+            throw new Error("no continuation");
+          },
+        },
+      });
+      const reportFile = path.join(
+        env.taskRoot,
+        path.dirname(ancestor.assignment.briefPath),
+        "attempts",
+        ancestor.attemptId,
+        "report.json",
+      );
+      await reviewTeamworkReport({
+        plan: ancestor.plan,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        assignmentId: ancestor.assignment.assignmentId,
+        reportSha256: crypto
+          .createHash("sha256")
+          .update(fs.readFileSync(reportFile))
+          .digest("hex"),
+        decision: "accepted",
+        reason: "Original source and report were checked",
+      });
+      const query = {
+        planPath: path.join(env.taskRoot, "shared-plan.json"),
+        cwd: env.projectDir,
+        taskRoot: env.taskRoot,
+        assignmentId: failed.assignment.assignmentId,
+        attemptId: failed.attemptId,
+        approvalRef: "Explicitly approved recovery of this last failed pack",
+      };
+      if (condition === "later-input") {
+        await recordCoordinationEvent({
+          sessionId: failed.plan.sessionId,
+          cwd: env.projectDir,
+          by: "main",
+          batchId: "later-batch",
+          entity: "attempt",
+          action: "provider_turn_intent",
+          assignmentId: "later-pack",
+          attemptId: "later-attempt",
+          teammateId: "later-teammate",
+          planHash: "b".repeat(64),
+          providerSessionId: failed.reuse?.threadId,
+          payload: {
+            threadId: failed.reuse?.threadId,
+            connectionId: "later-connection",
+            requestId: 1,
+            inputSha256: "d".repeat(64),
+          },
+        });
+        await expect(prepareTeamworkResume(query)).rejects.toThrow(
+          "later assignment input",
+        );
+        return;
+      }
+      if (condition === "unknown-turn" || condition === "changed-binding") {
+        await expect(prepareTeamworkResume(query)).rejects.toThrow(
+          condition === "unknown-turn"
+            ? "unknown native turn"
+            : "shared-history execution binding",
+        );
+        return;
+      }
+      const resumed = await prepareTeamworkResume(query);
+      const recovery = validateTeamworkPlan(
+        JSON.parse(fs.readFileSync(resumed.planPath, "utf8")),
+        env.taskRoot,
+      );
+      expect(
+        await readTeamworkResumeAdmission(
+          recovery,
+          env.taskRoot,
+          env.projectDir,
+        ),
+      ).toEqual({
+        turnId: "failed-pack-turn",
+        interrupted: true,
+        configurationSha256: "e".repeat(64),
+        executableIdentity: "/fixture/native/codex",
+      });
+      if (condition === "source-revoked")
+        fs.writeFileSync(source, "Revoked ancestor input.\n");
+      if (condition === "report-changed") fs.appendFileSync(reportFile, "\n");
+      if (condition !== "unchanged") {
+        await expect(
+          readTeamworkResumeAdmission(recovery, env.taskRoot, env.projectDir),
+        ).rejects.toThrow();
+        await expect(prepareTeamworkResume(query)).rejects.toThrow();
+      } else {
+        let recovered!: TeammateDispatchContext;
+        const receipt = await runTeamworkCoordinator({
+          plan: JSON.parse(fs.readFileSync(resumed.planPath, "utf8")),
+          taskRoot: env.taskRoot,
+          cwd: env.projectDir,
+          host,
+          guard,
+          config,
+          runtime: {
+            async dispatch(context) {
+              recovered = context;
+              writeReport(env.taskRoot, context);
+              await recordReportExit(
+                env.taskRoot,
+                context,
+                true,
+                undefined,
+                true,
+                failed.reuse?.threadId,
+              );
+            },
+            async wait() {
+              return { kind: "report", terminal: true };
+            },
+            async continue() {
+              throw new Error("no continuation");
+            },
+          },
+        });
+        expect(receipt.status).toBe("AWAITING_REVIEW");
+        const recoveredFile = path.join(
+          env.taskRoot,
+          path.dirname(recovered.assignment.briefPath),
+          "attempts",
+          recovered.attemptId,
+          "report.json",
+        );
+        fs.writeFileSync(
+          source,
+          "Ancestor revoked after the recovered execution.\n",
+        );
+        await expect(
+          reviewTeamworkReport({
+            plan: recovery,
+            taskRoot: env.taskRoot,
+            cwd: env.projectDir,
+            assignmentId: recovered.assignment.assignmentId,
+            reportSha256: crypto
+              .createHash("sha256")
+              .update(fs.readFileSync(recoveredFile))
+              .digest("hex"),
+            decision: "accepted",
+            reason: "Check the entire original shared history",
+          }),
+        ).rejects.toThrow();
+      }
     },
   );
 

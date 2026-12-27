@@ -46,6 +46,7 @@ import {
   releaseProviderSessionGuard,
   type ProviderSessionGuard,
 } from "./provider-session-guard.js";
+import { readTeamworkResumeAdmission } from "./lineage.js";
 
 /** The CLI owns foreground waiting and artifact validation; write restrictions remain role obligations. */
 export const CLI_TEAMMATE_HOST: TeammateHostCapabilities = {
@@ -912,16 +913,35 @@ export function createCliCoordinatorRuntime(
                     let original:
                       | ReturnType<typeof assertTeamworkReuseChain>
                       | undefined;
-                    if (!context.plan.resumeOf) {
+                    if (context.plan.schemaVersion === 4) {
+                      const recovery = context.plan.resumeOf
+                        ? await readTeamworkResumeAdmission(
+                            context.plan,
+                            taskRoot,
+                            cwd,
+                          )
+                        : undefined;
                       const state = await adapter.inspectSession?.(
                         ctx,
-                        context.reuse?.turnId,
+                        context.reuse?.turnId ?? recovery?.turnId,
+                        recovery?.interrupted,
                       );
                       if (state?.threadId !== request.threadId)
                         throw new Error(
                           "Native Codex session admission proof is unavailable",
                         );
                       configurationSha256 = state.configurationSha256;
+                      if (
+                        recovery &&
+                        ((recovery.configurationSha256 !== undefined &&
+                          recovery.configurationSha256 !==
+                            configurationSha256) ||
+                          (recovery.executableIdentity !== undefined &&
+                            recovery.executableIdentity !== executableIdentity))
+                      )
+                        throw new Error(
+                          "Managed resume changed the original effective execution configuration",
+                        );
                     }
                     runtime.prepare?.(context);
                     assertTeamworkPlanCurrent(context.plan, taskRoot);

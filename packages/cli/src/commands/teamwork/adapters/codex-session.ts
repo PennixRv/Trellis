@@ -79,11 +79,19 @@ function instructionSource(file: string): { path: string; sha256: string } {
 async function readTail(
   request: CodexSessionRequest,
   threadId: string,
+  interrupted = false,
 ): Promise<string | undefined> {
   const response = z
     .object({
       data: z
-        .array(z.object({ id: text, status: z.literal("completed") }))
+        .array(
+          z.object({
+            id: text,
+            status: interrupted
+              ? z.enum(["completed", "interrupted", "failed"])
+              : z.literal("completed"),
+          }),
+        )
         .max(1),
       nextCursor: cursor,
     })
@@ -189,6 +197,7 @@ export async function inspectCodexSession(input: {
   reasoningEffort?: string;
   sandbox?: string;
   previousTurnId?: string;
+  interrupted?: boolean;
 }): Promise<CodexSessionState> {
   const initialized = initialization.parse(input.initialized);
   const actual = effective.parse(input.effective);
@@ -224,7 +233,7 @@ export async function inspectCodexSession(input: {
       );
   };
   await assertIdle();
-  const tail = await readTail(input.request, input.threadId);
+  const tail = await readTail(input.request, input.threadId, input.interrupted);
   if (tail !== input.previousTurnId)
     throw new Error(
       "Codex native tail does not match the last authorized completed turn",
@@ -303,7 +312,9 @@ export async function inspectCodexSession(input: {
     .map(instructionSource)
     .sort((a, b) => a.path.localeCompare(b.path));
   await assertIdle();
-  if ((await readTail(input.request, input.threadId)) !== tail)
+  if (
+    (await readTail(input.request, input.threadId, input.interrupted)) !== tail
+  )
     throw new Error("Codex native tail changed during admission inspection");
   // Persist only the original configuration integrity digest, not config or credential values.
   return {
