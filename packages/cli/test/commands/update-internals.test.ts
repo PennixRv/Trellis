@@ -59,6 +59,20 @@ describe("cleanupEmptyDirs", () => {
     expect(fs.existsSync(path.join(tmpDir, "src", "utils"))).toBe(true);
   });
 
+  it("does not prune through a parent alias into protected task data", () => {
+    const target = path.join(tmpDir, ".trellis/tasks/private");
+    fs.mkdirSync(path.join(target, "hooks"), { recursive: true });
+    fs.symlinkSync(target, path.join(tmpDir, ".codex"), "dir");
+    const errors: unknown[] = [];
+    expect(
+      cleanupEmptyDirs(tmpDir, ".codex/hooks", (_relative, error) =>
+        errors.push(error),
+      ),
+    ).toBe(0);
+    expect(fs.existsSync(path.join(target, "hooks"))).toBe(true);
+    expect(String(errors[0])).toMatch(/protected data/);
+  });
+
   it("[CR#1] does not delete managed root directories even if empty", () => {
     // This is the bug that CR#1 identified: .claude itself should never be deleted
     fs.mkdirSync(path.join(tmpDir, ".claude"), { recursive: true });
@@ -77,7 +91,7 @@ describe("cleanupEmptyDirs", () => {
     fs.mkdirSync(path.join(tmpDir, ".trellis", "scripts", "multi_agent"), {
       recursive: true,
     });
-    cleanupEmptyDirs(tmpDir, ".trellis/scripts/multi_agent");
+    expect(cleanupEmptyDirs(tmpDir, ".trellis/scripts/multi_agent")).toBe(2);
 
     // multi_agent and scripts should be removed (both empty)
     expect(

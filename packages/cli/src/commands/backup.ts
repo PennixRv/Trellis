@@ -10,6 +10,7 @@ import {
 import {
   getTransactionPaths,
   loadAblationTransaction,
+  loadUninstallRecovery,
   withAblationProjectLock,
 } from "../utils/ablation-store.js";
 
@@ -70,6 +71,11 @@ export function registerBackupCommand(program: Command): void {
           const root = process.cwd();
           if (!options.yes) return restoreAssetBackup(root, id, options);
           return withAblationProjectLock(getTransactionPaths(root), () => {
+            if (loadUninstallRecovery(root)) {
+              throw new Error(
+                "An unfinished uninstall exists; rerun trellis uninstall before restoring assets.",
+              );
+            }
             if (loadAblationTransaction(root))
               throw new Error(
                 "An ablation transaction exists; use trellis restore first.",

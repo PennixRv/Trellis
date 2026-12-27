@@ -34,7 +34,7 @@ trellis restore [--dry-run] [-y|--yes]
 
 This differs from:
 
-- `trellis uninstall`: permanent, best-effort removal with no recovery state;
+- `trellis uninstall`：永久移除，失败保留准确重试清单，但不备份用户数据，也不能恢复已删除文件；
 - `TRELLIS_HOOKS=0`: disables supported hooks only, leaving skills, agents,
   commands, specs, workflow, and memory present;
 - `no-trellis`: a prompt convention, not filesystem subtraction;

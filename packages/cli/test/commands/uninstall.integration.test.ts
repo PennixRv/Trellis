@@ -30,7 +30,10 @@ import { init } from "../../src/commands/init.js";
 import { uninstall } from "../../src/commands/uninstall.js";
 import { DIR_NAMES } from "../../src/constants/paths.js";
 import { loadHashes } from "../../src/utils/template-hash.js";
-import { fingerprintPath } from "../../src/utils/ablation-store.js";
+import {
+  fingerprintPath,
+  loadUninstallRecovery,
+} from "../../src/utils/ablation-store.js";
 
 // eslint-disable-next-line @typescript-eslint/no-empty-function
 const noop = () => {};
@@ -76,6 +79,155 @@ describe("uninstall() integration", () => {
 
     await expect(uninstall({ yes: true })).rejects.toThrow("process.exit(1)");
     expect(exitSpy).toHaveBeenCalledWith(1);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses an external platform-parent alias without deleting its target",
+    async () => {
+      await init({ yes: true, cursor: true, force: true });
+      const external = fs.mkdtempSync(
+        path.join(os.tmpdir(), "trellis-uninstall-alias-"),
+      );
+      const hooks = path.join(tmpDir, ".cursor/hooks");
+      try {
+        fs.cpSync(hooks, external, { recursive: true });
+        fs.rmSync(hooks, { recursive: true });
+        fs.symlinkSync(external, hooks, "dir");
+        const before = fingerprintPath(external);
+        await expect(uninstall({ yes: true })).rejects.toThrow(
+          /escapes project root/,
+        );
+        expect(fingerprintPath(external)).toEqual(before);
+        expect(fs.existsSync(path.join(tmpDir, ".trellis"))).toBe(true);
+        expect(loadUninstallRecovery(tmpDir)).toBeNull();
+      } finally {
+        fs.rmSync(external, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("does not follow a structured configuration leaf symlink", async () => {
+    await init({ yes: true, claude: true, force: true });
+    const settings = path.join(tmpDir, ".claude/settings.json");
+    const user = path.join(tmpDir, "user-settings.json");
+    fs.writeFileSync(user, '{"private":true}');
+    fs.unlinkSync(settings);
+    fs.symlinkSync(user, settings);
+    await expect(uninstall({ yes: true })).rejects.toThrow(/regular file/);
+    expect(fs.readFileSync(user, "utf8")).toBe('{"private":true}');
+    expect(fs.lstatSync(settings).isSymbolicLink()).toBe(true);
+  });
+
+  it("retains the exact failed file for retry and keeps unrelated new neighbors", async () => {
+    await init({ yes: true, claude: true, force: true });
+    const relative = Object.keys(loadHashes(tmpDir)).find((name) =>
+      name.startsWith(".claude/hooks/"),
+    );
+    if (!relative) throw new Error("Fixture requires a managed hook");
+    const blocked = path.join(tmpDir, relative);
+    const unlink = fs.unlinkSync;
+    const failure = vi.spyOn(fs, "unlinkSync").mockImplementation((target) => {
+      if (String(target) === blocked) throw new Error("hook busy");
+      return unlink(target);
+    });
+    await uninstall({ yes: true });
+    expect(process.exitCode).toBe(1);
+    const recovery = loadUninstallRecovery(tmpDir);
+    expect(recovery?.stage).toBe("platforms");
+    expect(Object.keys(recovery?.hashes ?? {})).toEqual([relative]);
+    expect(recovery?.failures).toEqual([
+      { path: relative, error: "hook busy" },
+    ]);
+    expect(
+      fs.existsSync(path.join(tmpDir, ".trellis/.template-hashes.json")),
+    ).toBe(true);
+    expect(console.log).not.toHaveBeenCalledWith(
+      expect.stringContaining("Uninstalled trellis:"),
+    );
+    await expect(init({ yes: true, claude: true })).rejects.toThrow(
+      /unfinished uninstall/,
+    );
+    failure.mockRestore();
+    fs.writeFileSync(
+      path.join(tmpDir, ".claude/user-note.txt"),
+      "new unrelated user note",
+    );
+    process.exitCode = 0;
+    await uninstall({ yes: true });
+    expect(fs.existsSync(blocked)).toBe(false);
+    expect(
+      fs.readFileSync(path.join(tmpDir, ".claude/user-note.txt"), "utf8"),
+    ).toBe("new unrelated user note");
+    expect(fs.existsSync(path.join(tmpDir, ".trellis"))).toBe(false);
+    expect(loadUninstallRecovery(tmpDir)).toBeNull();
+  });
+
+  it("does not start deletion when recovery publication fails", async () => {
+    await init({ yes: true, claude: true, force: true });
+    const before = fingerprintPath(tmpDir);
+    const rename = fs.renameSync;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(to).endsWith(".uninstall.json"))
+        throw new Error("recovery publication failed");
+      return rename(from, to);
+    });
+    await expect(uninstall({ yes: true })).rejects.toThrow(
+      "recovery publication failed",
+    );
+    expect(fingerprintPath(tmpDir)).toEqual(before);
+    expect(loadUninstallRecovery(tmpDir)).toBeNull();
+  });
+
+  it("resumes partial tree removal even after the project manifest is gone", async () => {
+    await init({ yes: true, claude: true, force: true });
+    const trellis = path.join(tmpDir, ".trellis");
+    const rm = fs.rmSync;
+    const failure = vi
+      .spyOn(fs, "rmSync")
+      .mockImplementation((target, options) => {
+        if (String(target) === trellis) {
+          fs.unlinkSync(path.join(trellis, ".template-hashes.json"));
+          throw new Error("partial tree failure");
+        }
+        return rm(target, options);
+      });
+    await uninstall({ yes: true });
+    expect(process.exitCode).toBe(1);
+    expect(loadUninstallRecovery(tmpDir)?.stage).toBe("tree");
+    expect(fs.existsSync(path.join(trellis, ".template-hashes.json"))).toBe(
+      false,
+    );
+    failure.mockRestore();
+    process.exitCode = 0;
+    await uninstall({ yes: true });
+    expect(fs.existsSync(trellis)).toBe(false);
+    expect(loadUninstallRecovery(tmpDir)).toBeNull();
+  });
+
+  it("retries failed empty-directory pruning without reopening settled files", async () => {
+    await init({ yes: true, claude: true, force: true });
+    const hooks = path.join(tmpDir, ".claude/hooks");
+    const rmdir = fs.rmdirSync;
+    const failure = vi
+      .spyOn(fs, "rmdirSync")
+      .mockImplementation((target, options) => {
+        if (String(target) === hooks) throw new Error("directory busy");
+        return rmdir(target, options);
+      });
+    await uninstall({ yes: true });
+    expect(process.exitCode).toBe(1);
+    const recovery = loadUninstallRecovery(tmpDir);
+    expect(recovery?.stage).toBe("platforms");
+    expect(recovery?.hashes).toEqual({});
+    expect(recovery?.failures).toEqual([
+      { path: ".claude/hooks", error: "directory busy" },
+    ]);
+    failure.mockRestore();
+    process.exitCode = 0;
+    await uninstall({ yes: true });
+    expect(fs.existsSync(hooks)).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, ".trellis"))).toBe(false);
+    expect(loadUninstallRecovery(tmpDir)).toBeNull();
   });
 
   it("#3 init → uninstall → project is clean", async () => {

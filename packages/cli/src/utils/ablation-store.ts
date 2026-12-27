@@ -1128,3 +1128,71 @@ export function deleteAblationTransaction(
 ): void {
   removeExternalTransactionDir(transaction.paths.transactionDir);
 }
+
+const uninstallRecoverySchema = z
+  .object({
+    schema: z.literal(1),
+    projectRoot: z.string(),
+    projectKey: z.string(),
+    stage: z.enum(["platforms", "tree"]),
+    hashes: z.record(z.string(), z.string()),
+    failures: z.array(
+      z.object({ path: z.string(), error: z.string() }).strict(),
+    ),
+  })
+  .strict();
+export type UninstallRecovery = z.infer<typeof uninstallRecoverySchema>;
+
+function uninstallRecoveryPath(root: string): string {
+  const paths = getTransactionPaths(root);
+  return path.join(paths.stateRoot, `${projectKey(root)}.uninstall.json`);
+}
+
+function parseUninstallRecovery(
+  root: string,
+  value: unknown,
+): UninstallRecovery {
+  const state = uninstallRecoverySchema.parse(value);
+  if (
+    state.projectRoot !== canonicalProjectRoot(root) ||
+    state.projectKey !== projectKey(root)
+  ) {
+    throw new Error("Uninstall recovery belongs to a different project");
+  }
+  for (const relative of Object.keys(state.hashes))
+    validateManagedRelativePath(relative);
+  for (const failure of state.failures)
+    validateManagedRelativePath(failure.path);
+  if (state.stage === "tree" && Object.keys(state.hashes).length !== 0) {
+    throw new Error("Uninstall tree cleanup cannot re-admit platform paths");
+  }
+  return state;
+}
+
+export function loadUninstallRecovery(root: string): UninstallRecovery | null {
+  const file = uninstallRecoveryPath(root);
+  const stat = lstatIfPresent(file);
+  if (!stat) return null;
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error(`Invalid uninstall recovery object: ${file}`);
+  }
+  return parseUninstallRecovery(
+    root,
+    JSON.parse(fs.readFileSync(file, "utf8")),
+  );
+}
+
+/** Writes use the same project maintenance lock as ablate/update. */
+export function saveUninstallRecovery(
+  root: string,
+  state: UninstallRecovery,
+): void {
+  const file = uninstallRecoveryPath(root);
+  const parsed = parseUninstallRecovery(root, state);
+  ensurePrivateDirectory(path.dirname(file));
+  writeFileAtomic(file, `${JSON.stringify(parsed, null, 2)}\n`, 0o600);
+}
+
+export function deleteUninstallRecovery(root: string): void {
+  if (loadUninstallRecovery(root)) fs.unlinkSync(uninstallRecoveryPath(root));
+}

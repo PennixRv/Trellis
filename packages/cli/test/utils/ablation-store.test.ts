@@ -14,6 +14,9 @@ import {
   fingerprintPath,
   fingerprintsEqual,
   getTransactionPaths,
+  loadUninstallRecovery,
+  saveUninstallRecovery,
+  deleteUninstallRecovery,
   loadAblationTransaction,
   parseAblationState,
   projectKey,
@@ -24,6 +27,7 @@ import {
   verifyRestoredState,
   type AblationEntry,
   type LoadedAblationTransaction,
+  type UninstallRecovery,
 } from "../../src/utils/ablation-store.js";
 
 describe("ablation-store", () => {
@@ -99,6 +103,42 @@ describe("ablation-store", () => {
     fs.mkdirSync(other);
     expect(projectKey(other)).not.toBe(key);
   });
+
+  it("keeps uninstall recovery usable after tree metadata disappears", () => {
+    const state: UninstallRecovery = {
+      schema: 1,
+      projectRoot: fs.realpathSync(projectDir),
+      projectKey: projectKey(projectDir),
+      stage: "tree",
+      hashes: {},
+      failures: [{ path: ".trellis", error: "partial removal" }],
+    };
+    saveUninstallRecovery(projectDir, state);
+    fs.rmSync(path.join(projectDir, ".trellis"), { recursive: true });
+    expect(loadUninstallRecovery(projectDir)).toEqual(state);
+    deleteUninstallRecovery(projectDir);
+    expect(loadUninstallRecovery(projectDir)).toBeNull();
+  });
+
+  it.each(["foreign", "path", "stage"])(
+    "rejects invalid uninstall recovery before publication: %s",
+    (fault) => {
+      const state: UninstallRecovery = {
+        schema: 1,
+        projectRoot: fs.realpathSync(projectDir),
+        projectKey: projectKey(projectDir),
+        stage: "platforms",
+        hashes: { ".codex/hooks/owned.py": "baseline" },
+        failures: [],
+      };
+      if (fault === "foreign") state.projectRoot = tmpDir;
+      if (fault === "path") state.hashes = { "../application.txt": "baseline" };
+      if (fault === "stage") state.stage = "tree";
+      expect(() => saveUninstallRecovery(projectDir, state)).toThrow();
+      expect(loadUninstallRecovery(projectDir)).toBeNull();
+      expect(fs.existsSync(stateRoot)).toBe(false);
+    },
+  );
 
   it("fingerprints files, directories, and symlinks without dereferencing", () => {
     const file = fingerprintPath(path.join(projectDir, "managed.txt"));

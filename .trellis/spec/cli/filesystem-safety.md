@@ -114,6 +114,8 @@ one of these must hold. Pick by operation:
 
 资产维护准入读取结构化`unresolved`，不解析展示用`problem`文本。主快照payload损坏时仍先核独立manifest及restore依赖，保护恢复快照；native manifest无法解释时保留可能的依赖并阻止新维护，不能因错误消息变化解除恢复保护。
 
+卸载与空目录清理复用同一受保护路径判定：普通资产的父链接不得进入Task、spec、workspace等受保护区域；合法项目内普通链接与独立Task数据合同不因此被一概禁止。卸载先结算树外对象，外部原生清单保留准确失败项及步骤，最后才删除`.trellis/`；其他维护不能绕过尚未结算的卸载。
+
 携带sidecar创建证明的备份只能在该sidecar已删除后退役；sidecar未纳入清理选择或删除失败时保留证明备份。预览核完整选择，删除前再核实际依赖，不能用清理顺序代替成功证据。
 
 初始化bootstrap／joiner任务先在同目录暂存完整`task.json`及非空`prd.md`，回读后发布。bootstrap失败必须非零，成功版本标记后置；joiner失败仍按原合同警告。已有活动bootstrap缺文件或身份不符时明确要求恢复原件，不据目录存在宣称成功。`task progress`对缺PRD的活动骨架标记partial，不把新严格条件施加到合法终态历史读取。

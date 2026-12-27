@@ -33,6 +33,7 @@ import {
 } from "./uninstall-scrubbers.js";
 import {
   cleanupEmptyDirs,
+  isProtectedAssetPath,
   TRELLIS_BLOCK_END,
   TRELLIS_BLOCK_START,
 } from "./managed-paths.js";
@@ -156,6 +157,14 @@ export function assertSafeManagedPath(
     if (stat.isSymbolicLink()) {
       const realParent = fs.realpathSync(current);
       assertWithinProject(root, realParent);
+      if (
+        !isProtectedAssetPath(posixPath) &&
+        isProtectedAssetPath(path.relative(root, realParent))
+      ) {
+        throw new Error(
+          `Managed path alias enters protected data: ${posixPath}`,
+        );
+      }
     }
     if (!stat.isDirectory() && !stat.isSymbolicLink()) {
       throw new Error(`Managed path parent is not a directory: ${posixPath}`);
@@ -250,8 +259,8 @@ export function buildManagedRemovalPlan(
   const modifications: PlannedModification[] = [];
 
   for (const posixPath of allPosixPaths) {
+    const absPath = assertSafeManagedPath(cwd, posixPath);
     if (posixPath === CODEX_CONFIG_PATH) {
-      const absPath = path.join(cwd, posixPath);
       const originalContent = readCodexConfig(absPath);
       const owned =
         typeof originalContent === "string"
@@ -279,17 +288,14 @@ export function buildManagedRemovalPlan(
     }
     if (posixPath === FILE_NAMES.AGENTS)
       readManagedMarkdown(path.join(cwd, FILE_NAMES.AGENTS));
-    const absPath = options.strictPaths
-      ? assertSafeManagedPath(cwd, posixPath)
-      : path.join(cwd, ...posixPath.split("/"));
-    const stat = options.strictPaths ? lstatIfPresent(absPath) : null;
+    const stat = lstatIfPresent(absPath);
     const spec = structured.get(posixPath);
 
     if (!spec) {
       deletions.push({
         posixPath,
         absPath,
-        missing: options.strictPaths ? stat === null : !fs.existsSync(absPath),
+        missing: stat === null,
       });
       continue;
     }
@@ -299,9 +305,13 @@ export function buildManagedRemovalPlan(
         deletions.push({ posixPath, absPath, missing: stat === null });
         continue;
       }
-    } else if (!fs.existsSync(absPath)) {
+    } else if (!stat) {
       deletions.push({ posixPath, absPath, missing: true });
       continue;
+    } else if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error(
+        `Structured configuration must be a regular file: ${posixPath}`,
+      );
     }
 
     const content = fs.readFileSync(absPath, "utf-8");
@@ -320,7 +330,7 @@ export function buildManagedRemovalPlan(
         posixPath,
         absPath,
         missing: false,
-        originalContent: posixPath === FILE_NAMES.AGENTS ? content : undefined,
+        originalContent: content,
       });
     } else {
       modifications.push({
@@ -348,11 +358,19 @@ export function buildManagedRemovalPlan(
 export function executeManagedRemovalPlan(
   cwd: string,
   plan: ManagedRemovalPlan,
-): { deletedFiles: number; modifiedFiles: number; deletedDirs: number } {
+  retryDirectories: readonly string[] = [],
+): {
+  deletedFiles: number;
+  modifiedFiles: number;
+  deletedDirs: number;
+  failures: { path: string; error: string }[];
+} {
   let deletedFiles = 0;
   let modifiedFiles = 0;
+  const failures: { path: string; error: string }[] = [];
 
   for (const modification of plan.modifications) {
+    assertSafeManagedPath(cwd, modification.posixPath);
     if (modification.posixPath === CODEX_CONFIG_PATH) {
       if (
         readCodexConfig(modification.absPath) !== modification.originalContent
@@ -360,12 +378,19 @@ export function executeManagedRemovalPlan(
         throw new Error(
           "Shared Codex configuration changed after preview; preview again",
         );
-      writeFileAtomic(
-        modification.absPath,
-        modification.result.content,
-        fs.statSync(modification.absPath).mode,
-      );
-      modifiedFiles += 1;
+      try {
+        writeFileAtomic(
+          modification.absPath,
+          modification.result.content,
+          fs.statSync(modification.absPath).mode,
+        );
+        modifiedFiles += 1;
+      } catch (error) {
+        failures.push({
+          path: modification.posixPath,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
       continue;
     }
     if (
@@ -374,21 +399,45 @@ export function executeManagedRemovalPlan(
     ) {
       throw new Error("AGENTS.md changed before removal");
     }
-    if (modification.posixPath === FILE_NAMES.AGENTS) {
+    if (!fs.lstatSync(modification.absPath).isFile()) {
+      throw new Error(
+        `Structured configuration changed before removal: ${modification.posixPath}`,
+      );
+    }
+    if (
+      modification.originalContent !== undefined &&
+      fs.readFileSync(modification.absPath, "utf8") !==
+        modification.originalContent
+    ) {
+      throw new Error(
+        `Structured configuration changed before removal: ${modification.posixPath}`,
+      );
+    }
+    if (modification.result.content === modification.originalContent) continue;
+    try {
       writeFileAtomic(
         modification.absPath,
         modification.result.content,
         fs.statSync(modification.absPath).mode,
       );
-    } else {
-      fs.writeFileSync(modification.absPath, modification.result.content);
+      modifiedFiles += 1;
+    } catch (error) {
+      failures.push({
+        path: modification.posixPath,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
-    modifiedFiles += 1;
   }
 
-  const deletedDirCandidates = new Set<string>();
+  const deletedDirCandidates = new Set<string>(retryDirectories);
   for (const deletion of plan.deletions) {
-    if (deletion.missing) continue;
+    if (
+      deletion.missing ||
+      deletion.posixPath === DIR_NAMES.WORKFLOW ||
+      deletion.posixPath.startsWith(`${DIR_NAMES.WORKFLOW}/`)
+    )
+      continue;
+    assertSafeManagedPath(cwd, deletion.posixPath);
     if (
       deletion.posixPath === CODEX_CONFIG_PATH &&
       readCodexConfig(deletion.absPath) !== deletion.originalContent
@@ -403,55 +452,93 @@ export function executeManagedRemovalPlan(
     ) {
       throw new Error("AGENTS.md changed before removal");
     }
+    if (
+      deletion.originalContent !== undefined &&
+      (!fs.lstatSync(deletion.absPath).isFile() ||
+        fs.readFileSync(deletion.absPath, "utf8") !== deletion.originalContent)
+    ) {
+      throw new Error(
+        `Structured configuration changed before removal: ${deletion.posixPath}`,
+      );
+    }
     try {
       fs.unlinkSync(deletion.absPath);
       deletedFiles += 1;
       deletedDirCandidates.add(path.posix.dirname(deletion.posixPath));
-    } catch {
-      // Preserve uninstall's best-effort behavior for individual unlink errors.
+    } catch (error) {
+      failures.push({
+        path: deletion.posixPath,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
   let deletedDirs = 0;
-  if (plan.removeTrellisDir) {
-    const trellisDir = path.join(cwd, DIR_NAMES.WORKFLOW);
-    if (lstatIfPresent(trellisDir)) {
-      fs.rmSync(trellisDir, { recursive: true, force: true });
-      deletedDirs += 1;
-    }
-  }
-
   for (const dirPosix of deletedDirCandidates) {
     if (dirPosix === "." || dirPosix === "") continue;
-    cleanupEmptyDirs(cwd, dirPosix);
+    deletedDirs += cleanupEmptyDirs(cwd, dirPosix, (relative, error) => {
+      failures.push({
+        path: relative,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   const sortedManagedDirs = [...ALL_MANAGED_DIRS]
     .filter((dir) => dir !== DIR_NAMES.WORKFLOW)
     .sort((left, right) => right.split("/").length - left.split("/").length);
   for (const managedDir of sortedManagedDirs) {
-    const abs = path.join(cwd, ...managedDir.split("/"));
-    if (!fs.existsSync(abs)) continue;
     try {
-      const stat = fs.statSync(abs);
-      if (!stat.isDirectory()) continue;
+      const abs = assertSafeManagedPath(cwd, managedDir);
+      const stat = lstatIfPresent(abs);
+      if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) continue;
       if (fs.readdirSync(abs).length !== 0) continue;
       fs.rmdirSync(abs);
       deletedDirs += 1;
 
       let parentPosix = path.posix.dirname(managedDir);
       while (parentPosix !== "." && parentPosix.length > 0) {
-        const parentAbs = path.join(cwd, ...parentPosix.split("/"));
-        if (!fs.existsSync(parentAbs)) break;
+        const parentAbs = assertSafeManagedPath(cwd, parentPosix);
+        const parentStat = lstatIfPresent(parentAbs);
+        if (
+          !parentStat ||
+          !parentStat.isDirectory() ||
+          parentStat.isSymbolicLink()
+        )
+          break;
         if (fs.readdirSync(parentAbs).length !== 0) break;
         fs.rmdirSync(parentAbs);
         deletedDirs += 1;
         parentPosix = path.posix.dirname(parentPosix);
       }
-    } catch {
-      // Preserve uninstall's best-effort directory cleanup semantics.
+    } catch (error) {
+      failures.push({
+        path: managedDir,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
-  return { deletedFiles, modifiedFiles, deletedDirs };
+  if (plan.removeTrellisDir && failures.length === 0) {
+    try {
+      const trellisDir = assertSafeManagedPath(cwd, DIR_NAMES.WORKFLOW);
+      if (lstatIfPresent(trellisDir)) {
+        fs.rmSync(trellisDir, { recursive: true, force: true });
+        deletedDirs += 1;
+      }
+    } catch (error) {
+      failures.push({
+        path: DIR_NAMES.WORKFLOW,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return {
+    deletedFiles,
+    modifiedFiles,
+    deletedDirs,
+    failures: [
+      ...new Map(failures.map((failure) => [failure.path, failure])).values(),
+    ],
+  };
 }

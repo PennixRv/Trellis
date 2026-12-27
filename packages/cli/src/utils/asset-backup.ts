@@ -11,7 +11,11 @@ import {
 import { getAllMigrations } from "../migrations/index.js";
 import { computeHash, loadHashes } from "./template-hash.js";
 import { writeFileAtomic } from "./atomic-write.js";
-import { TRELLIS_BLOCK_START, TRELLIS_BLOCK_END } from "./managed-paths.js";
+import {
+  TRELLIS_BLOCK_START,
+  TRELLIS_BLOCK_END,
+  isProtectedAssetPath,
+} from "./managed-paths.js";
 import { managedBlock, readManagedMarkdown } from "./managed-markdown.js";
 import {
   CODEX_CONFIG_PATH,
@@ -27,6 +31,7 @@ import {
   fingerprintsEqual,
   getTransactionPaths,
   loadAblationTransaction,
+  loadUninstallRecovery,
   withAblationProjectLock,
 } from "./ablation-store.js";
 import { validateManagedRelativePath } from "./managed-removal.js";
@@ -96,8 +101,6 @@ const RUNTIME = [
   ".trellis/scripts/common/task_layout.py",
   ".trellis/scripts/common/task_workflow.py",
 ];
-const PROTECTED =
-  /(?:^|\/)(?:tasks|spec|workspace|backlog|session-handoffs|sessions|history|logs?|cache|node_modules|worktrees?|agent-traces|\.runtime|\.git|credentials?|secrets?)(?:\/|$)|(?:^|\/)\.backup-|(?:^|\/)\.env(?:\.|$)|(?:^|\/)(?:\.developer|\.task-layout-migration\.json)$/i;
 
 /** Asset aliases may not enter protected data; backup storage is never aliased. */
 function safePath(root: string, relative: string): string {
@@ -138,10 +141,7 @@ function safePath(root: string, relative: string): string {
         path.isAbsolute(rel)
       )
         throw new Error(`Asset path escapes project root: ${relative}`);
-      if (
-        stat.isSymbolicLink() &&
-        PROTECTED.test(rel.split(path.sep).join("/"))
-      )
+      if (stat.isSymbolicLink() && isProtectedAssetPath(rel))
         throw new Error(`Asset alias enters protected data: ${relative}`);
       const targetStat = stat.isSymbolicLink() ? fs.statSync(cursor) : stat;
       if (cursor !== path.join(root, relative) && !targetStat.isDirectory())
@@ -161,7 +161,7 @@ function safePath(root: string, relative: string): string {
 function assetPath(relative: string): boolean {
   validateManagedRelativePath(relative);
   return (
-    !PROTECTED.test(relative) &&
+    !isProtectedAssetPath(relative) &&
     (relative === "AGENTS.md" ||
       relative === ".gitattributes" ||
       ALL_MANAGED_DIRS.some(
@@ -438,7 +438,7 @@ function verifyLegacyBackup(root: string): void {
       !assetPath(relative) &&
       !(
         stat.isDirectory() &&
-        !PROTECTED.test(relative) &&
+        !isProtectedAssetPath(relative) &&
         ALL_MANAGED_DIRS.some((entry) => entry.startsWith(`${relative}/`))
       )
     )
@@ -581,6 +581,11 @@ export function listAssetBackups(root: string): BackupInventoryItem[] {
 }
 
 export function assertNoAssetRecovery(root: string): void {
+  if (loadUninstallRecovery(root)) {
+    throw new Error(
+      "An unfinished uninstall exists; rerun trellis uninstall to finish its exact remaining scope.",
+    );
+  }
   const active = listAssetBackups(root).filter((item) => item.unresolved);
   if (active.length)
     throw new Error(
@@ -630,6 +635,11 @@ export function pruneAssetBackups(
   deleted: string[];
   failed: { path: string; error: string }[];
 } {
+  if (options.yes && loadUninstallRecovery(root)) {
+    throw new Error(
+      "An unfinished uninstall exists; rerun trellis uninstall before pruning.",
+    );
+  }
   const inventory = listAssetBackups(root);
   const keep = options.keep ?? 3;
   if (!Number.isSafeInteger(keep) || keep < 3)

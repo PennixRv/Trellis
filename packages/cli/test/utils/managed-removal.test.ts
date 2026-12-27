@@ -42,6 +42,20 @@ describe("managed-removal strict planning", () => {
     ).not.toThrow();
   });
 
+  it("rejects a platform-parent alias into protected task data", () => {
+    const target = path.join(tmpDir, ".trellis/tasks/private");
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, "owned.py"), "private task data");
+    fs.mkdirSync(path.join(tmpDir, ".cursor"));
+    fs.symlinkSync(target, path.join(tmpDir, ".cursor/hooks"), "dir");
+    expect(() =>
+      buildManagedRemovalPlan(tmpDir, { ".cursor/hooks/owned.py": "claimed" }),
+    ).toThrow(/protected data/);
+    expect(fs.readFileSync(path.join(target, "owned.py"), "utf8")).toBe(
+      "private task data",
+    );
+  });
+
   it.each(["", "\r\nmanual  \r\n"])(
     "refuses stale AGENTS removal without losing foreign edits: %j",
     (outside) => {

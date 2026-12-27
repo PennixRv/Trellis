@@ -29,6 +29,7 @@ import {
   uninstall,
   collectUncommittedTrellisData,
 } from "../../src/commands/uninstall.js";
+import { loadUninstallRecovery } from "../../src/utils/ablation-store.js";
 
 function has(cmd: string, args: string[]): boolean {
   try {
@@ -49,8 +50,11 @@ function git(cwd: string, ...args: string[]): void {
 
 describe.skipIf(!canRun)("uninstall uncommitted-data guard", () => {
   let tmpDir: string;
+  let originalExitCode: typeof process.exitCode;
 
   beforeEach(async () => {
+    originalExitCode = process.exitCode;
+    process.exitCode = undefined;
     tmpDir = fs.realpathSync(
       fs.mkdtempSync(path.join(os.tmpdir(), "trellis-dirty-")),
     );
@@ -71,6 +75,7 @@ describe.skipIf(!canRun)("uninstall uncommitted-data guard", () => {
   });
 
   afterEach(() => {
+    process.exitCode = originalExitCode;
     vi.restoreAllMocks();
     fs.rmSync(tmpDir, { recursive: true, force: true });
     delete process.env.TRELLIS_ALLOW_DIRTY_UNINSTALL;
@@ -94,6 +99,65 @@ describe.skipIf(!canRun)("uninstall uncommitted-data guard", () => {
     git(tmpDir, "add", "-A");
     git(tmpDir, "commit", "-q", "-m", "trellis");
     expect(collectUncommittedTrellisData(tmpDir)).toEqual([]);
+  });
+
+  it("includes ignored user files and keeps Unicode/space path names intact", async () => {
+    git(tmpDir, "add", "-A");
+    git(tmpDir, "commit", "-q", "-m", "trellis");
+    const relative = ".trellis/spec/规则 with space.md";
+    fs.writeFileSync(path.join(tmpDir, ".gitignore"), `${relative}\n`);
+    fs.writeFileSync(path.join(tmpDir, relative), "ignored user work");
+    expect(collectUncommittedTrellisData(tmpDir)).toContain(relative);
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => {
+      throw new Error("refused dirty uninstall");
+    }) as never);
+    await expect(uninstall({ yes: true })).rejects.toThrow(
+      "refused dirty uninstall",
+    );
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(fs.readFileSync(path.join(tmpDir, relative), "utf8")).toBe(
+      "ignored user work",
+    );
+  });
+
+  it("does not treat a failed Git status query as a clean checkout", async () => {
+    git(tmpDir, "add", "-A");
+    git(tmpDir, "commit", "-q", "-m", "trellis");
+    fs.writeFileSync(path.join(tmpDir, ".git/index"), "invalid index");
+    expect(() => collectUncommittedTrellisData(tmpDir)).toThrow(
+      /Cannot verify Git status/,
+    );
+    await expect(uninstall({ yes: true })).rejects.toThrow(
+      /Cannot verify Git status/,
+    );
+    expect(
+      fs.existsSync(path.join(tmpDir, ".trellis/.template-hashes.json")),
+    ).toBe(true);
+  });
+
+  it("resumes its own partial tree deletion without mistaking deleted tracked files for new work", async () => {
+    git(tmpDir, "add", "-A");
+    git(tmpDir, "commit", "-q", "-m", "trellis");
+    const trellis = path.join(tmpDir, ".trellis");
+    const rm = fs.rmSync;
+    const failure = vi
+      .spyOn(fs, "rmSync")
+      .mockImplementation((target, options) => {
+        if (String(target) === trellis) {
+          fs.unlinkSync(path.join(trellis, ".template-hashes.json"));
+          fs.unlinkSync(path.join(trellis, "spec/index.md"));
+          throw new Error("partial removal");
+        }
+        return rm(target, options);
+      });
+    await uninstall({ yes: true });
+    expect(loadUninstallRecovery(tmpDir)?.stage).toBe("tree");
+    failure.mockRestore();
+    process.exitCode = 0;
+    await uninstall({ yes: true });
+    expect(process.exitCode).toBe(0);
+    expect(fs.existsSync(trellis)).toBe(false);
+    expect(loadUninstallRecovery(tmpDir)).toBeNull();
   });
 
   it("refuses --yes uninstall while user data is uncommitted, leaving .trellis intact", async () => {
