@@ -82,7 +82,7 @@ export function readCoordinationConfig(cwd: string): {
   source: string;
 } {
   const file = path.join(cwd, TEAMWORK_CONFIG_PATH);
-  const exists = fs.existsSync(file);
+  const exists = fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
   const raw = exists
     ? readTeamworkAsset(cwd, TEAMWORK_CONFIG_PATH)
     : JSON.stringify(DEFAULT_TEAMWORK_CONFIG);
@@ -166,6 +166,20 @@ export function assertFrozenCoordination(
   )
     throw new Error(
       "Runtime override expands frozen capacity policy; construct a new plan",
+    );
+  if (
+    !current.legacy &&
+    runtime &&
+    (runtime.maxConcurrency >
+      current.config.modes[runtime.mode].max_concurrency ||
+      (runtime.guard &&
+        (live(runtime.guard.maxLiveTeammates) >
+          live(current.config.resources.max_live_teammates) ||
+          runtime.guard.nonBatchReserved <
+            current.config.resources.non_batch_reserved)))
+  )
+    throw new Error(
+      "Runtime override expands the current project capacity policy",
     );
   if (current.configDigest === digest) return;
   if (!snapshot)

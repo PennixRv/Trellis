@@ -111,6 +111,12 @@ ignores YAML capacity keys with explicit diagnostics; YAML retains idle cleanup.
 Environment overrides are diagnosed. Invalid JSON fails closed in batch and
 interactive guard resolution. Do not silently fall back from damaged policy.
 
+交互与managed入口复用原项目YAML解析器和同一字段校验，支持合法注释及带引号整数；
+不可读、语法损坏及当前有效容量的非法值不能当作缺省。schema-2只忽略旧容量值，
+仍核YAML结构并读取idle_timeout，0保持关闭闲置清理。悬空JSON策略链接不是缺文件。
+启动时同时核冻结和当前项目约束，环境覆盖不能越过任一上限或降低任一保留量；
+启动后来源改变继续由原runtime拒绝后续派发。
+
 ## Core and CLI boundary
 
 `@pennixrv/trellis-core/teamwork` owns:

@@ -1,8 +1,11 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
+import { isMap } from "yaml";
 
-import { DIR_NAMES } from "../../constants/paths.js";
+import {
+  parseProjectConfig,
+  readProjectConfig,
+} from "../../utils/project-config.js";
+import { parseDuration } from "./wait.js";
 import {
   DEFAULT_TEAMWORK_CONFIG,
   readCoordinationConfig,
@@ -42,7 +45,7 @@ function integer(
   positive = false,
 ): number | undefined {
   if (value === undefined) return undefined;
-  if (!Number.isInteger(value) || (positive ? value <= 0 : value < 0)) {
+  if (!Number.isSafeInteger(value) || (positive ? value <= 0 : value < 0)) {
     throw new Error(
       `${field} must be a ${positive ? "positive" : "non-negative"} integer`,
     );
@@ -50,37 +53,73 @@ function integer(
   return value;
 }
 
-function yamlInteger(
+export function parseTeammateYamlConfig(
   content: string,
-  section: string,
-  key: string,
-): number | undefined {
-  const lines = content.split("\n");
-  let inTeamwork = false;
-  let inSection = false;
-  for (const raw of lines) {
-    const line = raw.replace(/\r$/, "");
-    const trimmed = line.trimEnd();
-    if (/^teamwork:\s*$/.test(trimmed)) {
-      inTeamwork = true;
-      inSection = false;
-      continue;
-    }
-    if (inTeamwork && new RegExp(`^  ${section}:\\s*$`).test(trimmed)) {
-      inSection = true;
-      continue;
-    }
-    if (inSection) {
-      const match = new RegExp(`^    ${key}:\\s*(-?\\d+)\\s*$`).exec(trimmed);
-      if (match) return Number(match[1]);
-      if (!/^ {4}\S/.test(line)) inSection = false;
-    }
-    if (inTeamwork && /^\S/.test(line) && !/^teamwork:\s*$/.test(trimmed)) {
-      inTeamwork = false;
-      inSection = false;
-    }
+  legacyCapacity = true,
+): {
+  maxConcurrency?: number;
+  maxLiveTeammates?: number;
+  nonBatchReserved?: number;
+  idleTimeoutMs?: number;
+  hasLegacyCapacity: boolean;
+} {
+  const document = parseProjectConfig(content);
+  for (const address of [
+    ["teamwork"],
+    ["teamwork", "teammate"],
+    ["teamwork", "teammate_guard"],
+  ]) {
+    const node = document.getIn(address, true);
+    if (node !== undefined && !isMap(node))
+      throw new Error(`${address.join(".")} must contain a mapping`);
   }
-  return undefined;
+  const value = (section: string, key: string): unknown =>
+    document.getIn(["teamwork", section, key]);
+  const capacity = (
+    section: string,
+    key: string,
+    positive = false,
+  ): number | undefined => {
+    if (!legacyCapacity || !document.hasIn(["teamwork", section, key]))
+      return undefined;
+    const raw = value(section, key);
+    const number =
+      typeof raw === "number"
+        ? raw
+        : typeof raw === "string" && /^-?\d+$/.test(raw.trim())
+          ? Number(raw)
+          : NaN;
+    return integer(number, `teamwork.${section}.${key}`, positive);
+  };
+  const idle = value("teammate_guard", "idle_timeout");
+  let idleTimeoutMs: number | undefined;
+  if (document.hasIn(["teamwork", "teammate_guard", "idle_timeout"])) {
+    if (typeof idle !== "number" && typeof idle !== "string")
+      throw new Error(
+        "teamwork.teammate_guard.idle_timeout must be a non-negative duration",
+      );
+    const raw = String(idle).trim();
+    idleTimeoutMs = /^\d+$/.test(raw) ? Number(raw) : parseDuration(raw);
+    if (
+      idleTimeoutMs === undefined ||
+      !Number.isSafeInteger(idleTimeoutMs) ||
+      idleTimeoutMs < 0
+    )
+      throw new Error(
+        "teamwork.teammate_guard.idle_timeout must be a non-negative duration",
+      );
+  }
+  return {
+    maxConcurrency: capacity("teammate", "max_concurrency", true),
+    maxLiveTeammates: capacity("teammate_guard", "max_live_teammates"),
+    nonBatchReserved: capacity("teammate_guard", "non_batch_reserved"),
+    idleTimeoutMs,
+    hasLegacyCapacity: [
+      ["teammate", "max_concurrency"],
+      ["teammate_guard", "max_live_teammates"],
+      ["teammate_guard", "non_batch_reserved"],
+    ].some(([section, key]) => document.hasIn(["teamwork", section, key])),
+  };
 }
 
 export function resolveTeammateRuntimeConfig(
@@ -88,32 +127,12 @@ export function resolveTeammateRuntimeConfig(
   env: NodeJS.ProcessEnv = process.env,
   mode?: CoordinationMode,
 ): TeammateRuntimeConfig {
-  const configPath = path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml");
-  let content = "";
-  try {
-    content = fs.readFileSync(configPath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  const content = readProjectConfig(cwd).content ?? "";
   const resolved = readCoordinationConfig(cwd);
   const selected = mode ?? resolved.config.default_mode;
-  const legacyConcurrency = yamlInteger(content, "teammate", "max_concurrency");
-  const legacyLive = yamlInteger(
-    content,
-    "teammate_guard",
-    "max_live_teammates",
-  );
-  const legacyReserved = yamlInteger(
-    content,
-    "teammate_guard",
-    "non_batch_reserved",
-  );
+  const legacy = parseTeammateYamlConfig(content, resolved.legacy);
   const diagnostics: string[] = [];
-  if (
-    legacyConcurrency !== undefined ||
-    legacyLive !== undefined ||
-    legacyReserved !== undefined
-  )
+  if (legacy.hasLegacyCapacity)
     diagnostics.push(
       resolved.legacy
         ? "Legacy YAML capacity is active; migrate to .trellis/teamwork.json schema 2."
@@ -136,8 +155,8 @@ export function resolveTeammateRuntimeConfig(
     integer(
       env.TRELLIS_TEAMWORK_TEAMMATE_MAX_CONCURRENCY
         ? Number(env.TRELLIS_TEAMWORK_TEAMMATE_MAX_CONCURRENCY)
-        : resolved.legacy && legacyConcurrency !== undefined
-          ? legacyConcurrency
+        : resolved.legacy && legacy.maxConcurrency !== undefined
+          ? legacy.maxConcurrency
           : resolved.config.modes[selected].max_concurrency,
       "teamwork.teammate.max_concurrency",
       true,
@@ -146,8 +165,8 @@ export function resolveTeammateRuntimeConfig(
     integer(
       env.TRELLIS_TEAMWORK_MAX_LIVE_TEAMMATES
         ? Number(env.TRELLIS_TEAMWORK_MAX_LIVE_TEAMMATES)
-        : resolved.legacy && legacyLive !== undefined
-          ? legacyLive
+        : resolved.legacy && legacy.maxLiveTeammates !== undefined
+          ? legacy.maxLiveTeammates
           : resolved.config.resources.max_live_teammates,
       "teamwork.teammate_guard.max_live_teammates",
     ) ?? DEFAULT_CONFIG.guard.maxLiveTeammates;
@@ -155,8 +174,8 @@ export function resolveTeammateRuntimeConfig(
     integer(
       env.TRELLIS_TEAMWORK_TEAMMATE_RESERVED
         ? Number(env.TRELLIS_TEAMWORK_TEAMMATE_RESERVED)
-        : resolved.legacy && legacyReserved !== undefined
-          ? legacyReserved
+        : resolved.legacy && legacy.nonBatchReserved !== undefined
+          ? legacy.nonBatchReserved
           : resolved.config.resources.non_batch_reserved,
       "teamwork.teammate_guard.non_batch_reserved",
     ) ?? DEFAULT_CONFIG.guard.nonBatchReserved;

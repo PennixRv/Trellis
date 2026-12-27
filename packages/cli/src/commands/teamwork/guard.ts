@@ -23,7 +23,7 @@ import {
   type WorkerState,
 } from "@pennixrv/trellis-core/teamwork";
 
-import { DIR_NAMES } from "../../constants/paths.js";
+import { readProjectConfig } from "../../utils/project-config.js";
 
 import {
   sessionDir,
@@ -41,6 +41,7 @@ import {
   workerScopeSuffix,
 } from "./process-scope.js";
 import { readCoordinationConfig } from "./coordination.js";
+import { parseTeammateYamlConfig } from "./teammate-config.js";
 
 /** Built-in default idle-cleanup TTL for spawned teammates (5 minutes). */
 export const DEFAULT_IDLE_TTL_MS = 5 * 60 * 1000;
@@ -84,8 +85,8 @@ export function resolveTeammateGuardConfig(
 ): TeammateGuardConfig {
   const cwd = opts.cwd ?? process.cwd();
   const env = opts.env ?? process.env;
-  const fromConfig = loadTeammateGuardConfig(cwd);
   const coordination = readCoordinationConfig(cwd);
+  const fromConfig = loadTeammateGuardConfig(cwd, coordination.legacy);
 
   const idleTimeoutMs = pickNonNegativeMs(
     opts.flagIdleTimeoutMs,
@@ -172,110 +173,33 @@ interface ProjectGuardConfig {
 }
 
 /**
- * Parse the `teamwork.teammate_guard` section out of `.trellis/config.yaml`.
- * Mirrors the lightweight line-scanner used elsewhere in update.ts so we
- * don't pull in a YAML dependency just for this two-field section.
+ * Read the shared YAML settings; schema 2 retains idle policy only.
  */
 export function loadTeammateGuardConfig(
   cwd: string,
+  legacyCapacity = true,
 ): ProjectGuardConfig | undefined {
-  const configPath = path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml");
-  if (!fs.existsSync(configPath)) return undefined;
-  let content: string;
-  try {
-    content = fs.readFileSync(configPath, "utf-8");
-  } catch {
-    return undefined;
-  }
-  return parseTeammateGuardSection(content);
+  return parseTeammateGuardSection(
+    readProjectConfig(cwd).content ?? "",
+    legacyCapacity,
+  );
 }
 
 /** Exposed for unit tests. */
 export function parseTeammateGuardSection(
   content: string,
+  legacyCapacity = true,
 ): ProjectGuardConfig | undefined {
-  const lines = content.split("\n");
-  let inTeamwork = false;
-  let inGuard = false;
-  const found: ProjectGuardConfig = {};
-  let any = false;
-
-  for (const raw of lines) {
-    const line = raw.replace(/\r$/, "");
-    const trimmed = line.trimEnd();
-    if (trimmed === "" || trimmed.trimStart().startsWith("#")) continue;
-
-    if (/^teamwork:\s*$/.test(trimmed)) {
-      inTeamwork = true;
-      inGuard = false;
-      continue;
-    }
-    if (inTeamwork && /^ {2}teammate_guard:\s*$/.test(trimmed)) {
-      inGuard = true;
-      continue;
-    }
-    if (inGuard) {
-      const idle = trimmed.match(/^ {4}idle_timeout:\s*(.+)$/);
-      if (idle) {
-        const val = stripValue(idle[1]);
-        found.idleTimeoutMs = parseGuardDuration(val, "idle_timeout");
-        any = true;
-        continue;
-      }
-      const max = trimmed.match(/^ {4}max_live_teammates:\s*(.+)$/);
-      if (max) {
-        const val = stripValue(max[1]);
-        const n = Number(val);
-        if (!Number.isInteger(n) || n < 0) {
-          throw new Error(
-            `teamwork.teammate_guard.max_live_teammates must be a non-negative integer (got '${val}')`,
-          );
-        }
-        found.maxLiveWorkers = n;
-        any = true;
-        continue;
-      }
-      // Anything else at the same indent (or shallower) ends the section.
-      if (!/^ {4}\S/.test(line)) {
-        inGuard = false;
-      }
-    }
-    if (inTeamwork && /^\S/.test(line) && !/^teamwork:\s*$/.test(trimmed)) {
-      inTeamwork = false;
-      inGuard = false;
-    }
-  }
-
-  return any ? found : undefined;
-}
-
-function stripValue(s: string): string {
-  return s
-    .trim()
-    .replace(/\s*#.*$/, "")
-    .trim()
-    .replace(/^['"]|['"]$/g, "");
-}
-
-function parseGuardDuration(raw: string, key: string): number {
-  // Allow bare integer = milliseconds (so `0` disables cleanly).
-  const asInt = Number(raw);
-  if (Number.isFinite(asInt) && /^\d+$/.test(raw)) {
-    if (asInt < 0) {
-      throw new Error(
-        `teamwork.teammate_guard.${key} must be non-negative (got '${raw}')`,
-      );
-    }
-    // Bare integer 0 = disabled; >0 with no unit = milliseconds.
-    return asInt;
-  }
-  try {
-    return parseDuration(raw) ?? 0;
-  } catch (err) {
-    throw new Error(
-      `teamwork.teammate_guard.${key}: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
+  const settings = parseTeammateYamlConfig(content, legacyCapacity);
+  if (
+    settings.idleTimeoutMs === undefined &&
+    settings.maxLiveTeammates === undefined
+  )
+    return undefined;
+  return {
+    idleTimeoutMs: settings.idleTimeoutMs,
+    maxLiveWorkers: settings.maxLiveTeammates,
+  };
 }
 
 /**
