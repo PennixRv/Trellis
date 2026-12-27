@@ -10,17 +10,17 @@ export const teammateContentSchema = z
       .array(
         z
           .object({
-            id: z.string().min(1).max(64),
-            locator: z.string().min(1).max(4096),
-            summary: z.string().min(1).max(4096),
+            id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
+            locator: z.string().trim().min(1).max(4096),
+            summary: z.string().trim().min(1).max(4096),
           })
           .strict(),
       )
       .min(1)
       .max(256),
-    limitations: z.array(z.string().min(1).max(4096)).max(128),
-    unresolved: z.array(z.string().min(1).max(4096)).max(128),
-    deviations: z.array(z.string().min(1).max(4096)).max(128),
+    limitations: z.array(z.string().trim().min(1).max(4096)).max(128),
+    unresolved: z.array(z.string().trim().min(1).max(4096)).max(128),
+    deviations: z.array(z.string().trim().min(1).max(4096)).max(128),
   })
   .strict();
 

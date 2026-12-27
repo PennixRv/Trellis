@@ -34,6 +34,15 @@ describe("normalized teammate results", () => {
     { evidence: [] },
     { status: "accepted" },
     { extra: "unknown" },
+    ...["R04/finding 1", "../outside", " ", ""].map((id) => ({
+      evidence: [{ ...report.evidence[0], id }],
+    })),
+    ...["locator", "summary"].map((field) => ({
+      evidence: [{ ...report.evidence[0], [field]: " \t " }],
+    })),
+    ...["limitations", "unresolved", "deviations"].map((field) => ({
+      [field]: [" \t "],
+    })),
   ])("rejects invalid content %j", (change) => {
     expect(() =>
       parseTeammateContent(JSON.stringify({ ...report, ...change })),

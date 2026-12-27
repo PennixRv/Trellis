@@ -11,6 +11,7 @@ import {
   assertCoordinationTransition,
   readTeamworkEvents,
   readCoordinationState,
+  reduceCoordinationState,
   recordCoordinationEvent,
   resolveTeamworkBatchSession,
   type TeamworkEvent,
@@ -417,6 +418,36 @@ async function receiptAtRecordedSequence(
     );
   } catch {
     return false;
+  }
+}
+
+function assertTerminalReceiptHistory(
+  plan: TeamworkPlan,
+  events: TeamworkEvent[],
+): void {
+  for (const event of events) {
+    if (
+      event.kind !== "coordination" ||
+      event.batchId !== plan.batchId ||
+      event.action !== "receipt_recorded" ||
+      event.payload?.status === "RECONCILIATION_REQUIRED"
+    )
+      continue;
+    const prefix = reduceCoordinationState(
+      events.filter((prior) => prior.seq <= event.seq),
+    );
+    let expected: TeamworkReceipt;
+    try {
+      expected = terminalReceiptFromProjection(plan, prefix);
+    } catch {
+      throw new Error(
+        `batch '${plan.batchId}' saved terminal receipt has no matching sequence prefix`,
+      );
+    }
+    if (!isDeepStrictEqual(event.payload, expected))
+      throw new Error(
+        `batch '${plan.batchId}' saved terminal receipt disagrees with durable coordination facts`,
+      );
   }
 }
 
@@ -849,6 +880,7 @@ async function recoverExistingBatch(input: {
     }
     let receipt: TeamworkReceipt;
     try {
+      assertTerminalReceiptHistory(input.plan, events);
       receipt = terminalReceiptFromProjection(input.plan, projection);
     } catch (error) {
       return recordRecoveryReconciliation({
@@ -2502,6 +2534,7 @@ export async function assertTeamworkReceiptDurable(
     }),
   ]);
   const expected = terminalReceiptFromProjection(plan, state);
+  assertTerminalReceiptHistory(plan, events);
   if (!isDeepStrictEqual(receipt, expected))
     throw new Error(
       `batch '${plan.batchId}' receipt disagrees with durable facts`,
@@ -3272,9 +3305,13 @@ export async function readSettledTeamworkReceipt(
     await assertTeamworkReceiptDurable(plan, receipt, cwd);
     return receipt;
   }
-  const latest = (
-    await readTeamworkEvents({ sessionId: plan.sessionId, projectKey, cwd })
-  )
+  const events = await readTeamworkEvents({
+    sessionId: plan.sessionId,
+    projectKey,
+    cwd,
+  });
+  assertTerminalReceiptHistory(plan, events);
+  const latest = events
     .filter(
       (event) =>
         event.kind === "coordination" &&

@@ -4266,60 +4266,80 @@ describe("TeamworkSession teammate coordinator", () => {
     );
   });
 
-  it("rejects a conflicting saved receipt instead of returning terminal success", async () => {
-    const plan = createPlan(env.taskRoot, ["work-a"]);
-    const batchGuard = {
-      acquire: vi.fn(async () => undefined),
-      release: vi.fn(async () => undefined),
-    };
-    const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
-      writeReport(env.taskRoot, context);
-    });
-    const input = {
-      plan,
-      taskRoot: env.taskRoot,
-      cwd: env.projectDir,
-      host,
-      guard: batchGuard,
-      config,
-      runtime: {
-        dispatch,
-        async wait() {
-          return { kind: "report" as const, terminal: true as const };
+  it.each([false, true])(
+    "rejects a conflicting saved receipt even with a later matching receipt=%s",
+    async (laterMatching) => {
+      const plan = createPlan(env.taskRoot, ["work-a"]);
+      const batchGuard = {
+        acquire: vi.fn(async () => undefined),
+        release: vi.fn(async () => undefined),
+      };
+      const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
+        writeReport(env.taskRoot, context);
+      });
+      const input = {
+        plan,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard: batchGuard,
+        config,
+        runtime: {
+          dispatch,
+          async wait() {
+            return { kind: "report" as const, terminal: true as const };
+          },
+          async continue() {
+            throw new Error("recovered terminal work must not continue");
+          },
         },
-        async continue() {
-          throw new Error("recovered terminal work must not continue");
+      };
+      const original = await runTeamworkCoordinator(input);
+      expect(original.status).toBe("AWAITING_REVIEW");
+      await recordCoordinationEvent({
+        sessionId: "parallel",
+        cwd: env.projectDir,
+        by: "main",
+        batchId: String(plan.batch_id),
+        entity: "batch",
+        action: "receipt_recorded",
+        idempotencyKey: "conflicting-terminal-receipt",
+        payload: {
+          schemaVersion: 1,
+          batchId: plan.batch_id,
+          status: "AWAITING_REVIEW",
+          assignments: [],
+          capacity: 1,
+          retryCounts: {},
+          evaluationGroups: [],
         },
-      },
-    };
-    expect((await runTeamworkCoordinator(input)).status).toBe(
-      "AWAITING_REVIEW",
-    );
-    await recordCoordinationEvent({
-      sessionId: "parallel",
-      cwd: env.projectDir,
-      by: "main",
-      batchId: String(plan.batch_id),
-      entity: "batch",
-      action: "receipt_recorded",
-      idempotencyKey: "conflicting-terminal-receipt",
-      payload: {
-        schemaVersion: 1,
-        batchId: plan.batch_id,
-        status: "AWAITING_REVIEW",
-        assignments: [],
-        capacity: 1,
-        retryCounts: {},
-        evaluationGroups: [],
-      },
-    });
+      });
+      if (laterMatching) {
+        await recordCoordinationEvent({
+          sessionId: "parallel",
+          cwd: env.projectDir,
+          by: "main",
+          batchId: String(plan.batch_id),
+          entity: "batch",
+          action: "receipt_recorded",
+          idempotencyKey: "later-matching-terminal",
+          payload: { ...original },
+        });
+        await expect(
+          readSettledTeamworkReceipt(
+            validateTeamworkPlan(plan, env.taskRoot),
+            env.projectDir,
+          ),
+        ).rejects.toThrow(/receipt/);
+      }
 
-    const recovered = await runTeamworkCoordinator(input);
+      const recovered = await runTeamworkCoordinator(input);
 
-    expect(recovered.status).toBe("RECONCILIATION_REQUIRED");
-    expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(batchGuard.release).toHaveBeenCalledTimes(1);
-  });
+      expect(recovered.status).toBe("RECONCILIATION_REQUIRED");
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(batchGuard.release).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("reconstructs a missing terminal receipt only from validated durable facts", async () => {
     const plan = createPlan(env.taskRoot, ["work-a"]);
