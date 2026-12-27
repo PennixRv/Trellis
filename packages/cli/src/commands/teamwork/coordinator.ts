@@ -59,6 +59,10 @@ import {
 } from "./task-relocation.js";
 import { isCleanupEligibleState } from "./cleanup-policy.js";
 import { assertTeamworkPlanLineage } from "./lineage.js";
+import {
+  readProviderSessionGuard,
+  retireProviderSessionGuard,
+} from "./provider-session-guard.js";
 
 export type AttemptWaitResult =
   | {
@@ -747,6 +751,7 @@ export function assertTeamworkReportDelivery(input: {
     const identity = running.payload;
     if (
       !identity ||
+      !intent.providerGuardToken ||
       !(
         start.seq < sending.seq &&
         sending.seq < running.seq &&
@@ -770,7 +775,8 @@ export function assertTeamworkReportDelivery(input: {
           event.payload?.connectionId !== identity.connectionId ||
           event.payload?.threadId !== identity.threadId ||
           event.payload?.requestId !== identity.requestId ||
-          event.payload?.inputSha256 !== identity.inputSha256,
+          event.payload?.inputSha256 !== identity.inputSha256 ||
+          event.payload?.providerGuardToken !== intent.providerGuardToken,
       ) ||
       completed.payload?.turnId !== identity.turnId ||
       completed.payload?.status !== "completed"
@@ -2605,6 +2611,147 @@ export async function assertTeamworkReceiptDurable(
 }
 
 /** Retire uncertain work only from associated terminal or process-birth evidence. */
+async function reconcileProviderGuards(input: {
+  plan: TeamworkPlan;
+  taskRoot?: string;
+  cwd: string;
+  events: TeamworkEvent[];
+  execute?: boolean;
+}): Promise<void> {
+  const { plan, events } = input;
+  const starts = events.filter(
+    (event): event is CoordinationTeamworkEvent =>
+      event.kind === "coordination" &&
+      event.batchId === plan.batchId &&
+      event.action === "process_started" &&
+      event.planHash === plan.planHash,
+  );
+  for (const start of starts) {
+    const assignment = plan.assignments.find(
+      (item) => item.assignmentId === start.assignmentId,
+    );
+    if (
+      assignment?.provider !== "codex" ||
+      !start.attemptId ||
+      !start.teammateId
+    )
+      continue;
+    const bindings = events.filter(
+      (event) =>
+        event.kind === "session_bound" &&
+        event.batchId === plan.batchId &&
+        event.worker === start.teammateId &&
+        event.attemptId === start.attemptId,
+    );
+    const threadId =
+      bindings[0]?.kind === "session_bound"
+        ? bindings[0].sessionId
+        : plan.resumeOf?.codexSessionId;
+    if (!threadId) continue;
+    if (bindings.length > 1)
+      throw new Error("Provider guard has an ambiguous original native thread");
+    const guard = readProviderSessionGuard(threadId);
+    if (
+      guard?.owner.kind !== "managed" ||
+      guard.owner.sessionId !== plan.sessionId ||
+      guard.owner.batchId !== plan.batchId ||
+      guard.owner.attemptId !== start.attemptId
+    )
+      continue;
+    const command = events.find(
+      (event) =>
+        event.kind === "coordination" &&
+        event.batchId === plan.batchId &&
+        event.attemptId === start.attemptId &&
+        event.teammateId === start.teammateId &&
+        event.action === "command_issued" &&
+        event.commandId === `${plan.batchId}:dispatch:${start.attemptId}`,
+    );
+    const claimSha256 =
+      command?.kind === "coordination"
+        ? command.payload?.claimSha256
+        : undefined;
+    const claimBytes =
+      command?.kind === "coordination"
+        ? command.payload?.claimBytes
+        : undefined;
+    const intentSha256 = start.payload?.launchIntentSha256;
+    if (
+      !input.taskRoot ||
+      typeof claimSha256 !== "string" ||
+      typeof claimBytes !== "number" ||
+      typeof intentSha256 !== "string"
+    )
+      throw new Error(
+        "Provider guard lacks its original launch intent and claim proof",
+      );
+    const intent = readTeammateLaunchIntent({
+      taskRoot: input.taskRoot,
+      briefPath: assignment.briefPath,
+      identity: {
+        taskId: plan.taskId,
+        batchId: plan.batchId,
+        assignmentId: assignment.assignmentId,
+        attemptId: start.attemptId,
+        teammateId: start.teammateId,
+      },
+      planHash: plan.planHash,
+      sourceDigest: assignment.sourceDigest,
+      briefDigest: assignment.briefDigest,
+      claim: { sha256: claimSha256, bytes: claimBytes },
+      sha256: intentSha256,
+    });
+    if (!intent.providerGuardToken || guard.token !== intent.providerGuardToken)
+      throw new Error(
+        "Provider guard token does not match its original launch intent",
+      );
+    const exited =
+      intent.scope &&
+      events.some(
+        (event) =>
+          event.kind === "coordination" &&
+          event.batchId === plan.batchId &&
+          event.planHash === plan.planHash &&
+          event.attemptId === start.attemptId &&
+          event.teammateId === start.teammateId &&
+          event.action === "process_exited" &&
+          event.payload?.pid === start.payload?.pid &&
+          event.payload?.processScope === intent.scope?.unit &&
+          event.payload?.processScopeBoot === intent.scope?.boot,
+      );
+    const confirmed = events.some(
+      (event) =>
+        event.kind === "coordination" &&
+        event.batchId === plan.batchId &&
+        event.entity === "attempt" &&
+        event.attemptId === start.attemptId &&
+        event.teammateId === start.teammateId &&
+        event.action === "reconciliation_resolved" &&
+        event.payload?.confirmedUnknownProcessExit === true &&
+        event.payload.processStartSeq === start.seq,
+    );
+    if (!exited && !confirmed)
+      throw new Error(
+        "Provider guard requires the original confirmed process scope exit",
+      );
+    await retireProviderSessionGuard({
+      threadId,
+      token: intent.providerGuardToken,
+      execute: input.execute,
+      owner: {
+        kind: "managed",
+        project: fs.realpathSync(input.cwd),
+        sessionId: plan.sessionId,
+        workerId: start.teammateId,
+        batchId: plan.batchId,
+        attemptId: start.attemptId,
+        planHash: plan.planHash,
+        claimSha256,
+      },
+    });
+  }
+}
+
 export async function reconcileTeamworkBatch(input: {
   plan: TeamworkPlan;
   cwd: string;
@@ -2683,6 +2830,21 @@ export async function reconcileTeamworkBatch(input: {
       batch.state,
     )
   ) {
+    try {
+      await reconcileProviderGuards({
+        plan,
+        cwd,
+        taskRoot,
+        events,
+        execute: input.execute,
+      });
+    } catch (error) {
+      if (input.execute) throw error;
+      return {
+        status: "blocked",
+        blockers: [error instanceof Error ? error.message : String(error)],
+      };
+    }
     if (input.execute) {
       const recovered = await recoverExistingBatch({
         plan,
@@ -3202,6 +3364,17 @@ export async function reconcileTeamworkBatch(input: {
         payload: { reason: input.reason },
       });
   }
+  await reconcileProviderGuards({
+    plan,
+    cwd,
+    taskRoot,
+    execute: true,
+    events: await readTeamworkEvents({
+      sessionId: plan.sessionId,
+      projectKey,
+      cwd,
+    }),
+  });
   for (const lease of projection.leases.filter(
     (entry) => entry.batchId === plan.batchId,
   ))

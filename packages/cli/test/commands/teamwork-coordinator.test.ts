@@ -57,6 +57,10 @@ import {
 } from "../../src/commands/teamwork/plan.js";
 import { readCoordinationConfig } from "../../src/commands/teamwork/coordination.js";
 import {
+  acquireProviderSessionGuard,
+  providerSessionGuardPath,
+} from "../../src/commands/teamwork/provider-session-guard.js";
+import {
   readCoordinationState,
   recordCoordinationEvent,
   readTeamworkEvents,
@@ -338,8 +342,11 @@ async function recordReportExit(
   taskRoot: string,
   context: TeammateDispatchContext,
   includeNative = true,
+  providerGuardToken?: string,
 ): Promise<void> {
   if (!context.claim) throw new Error("missing native claim");
+  if (context.plan.schemaVersion === 4 && context.assignment.provider === "codex")
+    providerGuardToken ??= crypto.randomUUID();
   const scope = {
     unit: "trellis-provider-11111111-1111-1111-1111-111111111111.scope",
     boot: "22222222-2222-2222-2222-222222222222",
@@ -361,6 +368,7 @@ async function recordReportExit(
     claim: context.claim,
     invocation: { command: "fixture-provider", args: [] },
     scope,
+    providerGuardToken,
   });
   const payload = {
     pid: 1234,
@@ -390,7 +398,7 @@ async function recordReportExit(
     context.plan.schemaVersion === 4 &&
     context.assignment.provider === "codex"
   ) {
-    const threadId = `fixture-thread-${context.attemptId}`;
+    const threadId = `fixture-thread-${context.attemptId.replaceAll(".", "-")}`;
     await appendEvent(context.plan.sessionId, {
       kind: "session_bound",
       by: context.teammateId,
@@ -404,6 +412,7 @@ async function recordReportExit(
       threadId,
       requestId: 1,
       inputSha256: "d".repeat(64),
+      providerGuardToken,
     };
     await recordCoordinationEvent({
       ...base,
@@ -3993,6 +4002,73 @@ describe("TeamworkSession teammate coordinator", () => {
           })
         ).status,
       ).toBe("SETTLED_WITH_FAILURE");
+    },
+  );
+
+  it.each(["matching", "changed-token"] as const)(
+    "reconciles a dead native-thread guard only through its original launch intent: %s",
+    async (condition) => {
+      installTeammateAssets(env.projectDir);
+      const raw = constructTeamworkPlan({
+        cwd: env.projectDir, taskRoot: env.taskRoot,
+        output: path.join(env.taskRoot, "guard-plan.json"), host,
+        draft: {
+          schema_version: 3, task_id: "task-1", batch_id: "guard-batch", session_id: "parallel",
+          phase_id: "decision_space_construction_and_merging", task_route_revision: "1", input_revision: "1",
+          plan_summary: "Recover only the original provider lease",
+          assignments: [{
+            assignment_id: "work", summary: "Review", scope: "fixture", input: "Report one finding",
+            selection_reason: "Fixed fixture", source_digest: sourceDigest,
+            acceptance: ["Cite a source"], max_retries: 0,
+          }],
+        },
+      });
+      const token = crypto.randomUUID();
+      const threadId = "orphan-native-thread";
+      await runTeamworkCoordinator({
+        plan: raw, taskRoot: env.taskRoot, cwd: env.projectDir, host, guard, config,
+        runtime: {
+          async dispatch(context) {
+            if (!context.claim) throw new Error("fixture requires its native claim");
+            const held = await acquireProviderSessionGuard(threadId, {
+              kind: "managed", project: fs.realpathSync(env.projectDir),
+              sessionId: context.plan.sessionId, workerId: context.teammateId,
+              batchId: context.plan.batchId, attemptId: context.attemptId,
+              planHash: context.plan.planHash, claimSha256: context.claim.sha256,
+            }, token);
+            fs.closeSync(held.handle.fd);
+            held.handle.closed = true;
+            fs.writeFileSync(held.file, JSON.stringify({
+              ...held.record, ownerPid: 2147000000,
+              ownerIdentity: "2147000000:00000000-0000-4000-8000-000000000000:1",
+              ...(condition === "changed-token" ? { token: crypto.randomUUID() } : {}),
+            }) + "\n");
+            writeReport(env.taskRoot, context);
+            await recordReportExit(env.taskRoot, context, true, token);
+            await appendEvent(context.plan.sessionId, {
+              kind: "session_bound", by: context.teammateId, worker: context.teammateId,
+              batchId: context.plan.batchId, attemptId: context.attemptId, sessionId: threadId,
+            });
+            return { providerSessionId: threadId };
+          },
+          wait: async () => ({ kind: "report", terminal: true }),
+          continue: vi.fn(),
+        },
+      });
+      vi.spyOn(process, "kill").mockImplementation(() => {
+        throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      });
+      const request = {
+        plan: validateTeamworkPlan(raw, env.taskRoot), cwd: env.projectDir,
+        taskRoot: env.taskRoot, execute: true, reason: "Verified original scope exit and guard owner",
+      };
+      if (condition === "changed-token") {
+        await expect(reconcileTeamworkBatch(request)).rejects.toThrow("token does not match");
+        expect(fs.existsSync(providerSessionGuardPath(threadId))).toBe(true);
+      } else {
+        expect((await reconcileTeamworkBatch(request)).status).toBe("AWAITING_REVIEW");
+        expect(fs.existsSync(providerSessionGuardPath(threadId))).toBe(false);
+      }
     },
   );
 

@@ -220,6 +220,16 @@ function digest(value: unknown, field: string): string {
   return result;
 }
 
+function providerLeaseToken(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "string" ||
+    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
+  )
+    throw new Error("Launch intent has an invalid provider guard token");
+  return value;
+}
+
 function relativePath(value: unknown, field: string): string {
   const result = boundedText(value, field);
   if (path.isAbsolute(result)) throw new Error(`${field} must be relative`);
@@ -1508,8 +1518,10 @@ export function writeTeammateLaunchIntent(input: {
   claim: TeammateArtifactBinding;
   invocation: { command: string; args: string[] };
   scope?: ProviderScope;
+  providerGuardToken?: string;
 }): TeammateArtifactBinding {
   assertLaunchClaim(input);
+  const guardToken = providerLeaseToken(input.providerGuardToken);
   const document = {
     schema_version: 1,
     task_id: input.identity.taskId,
@@ -1525,6 +1537,7 @@ export function writeTeammateLaunchIntent(input: {
       .update(canonicalJson(input.invocation))
       .digest("hex"),
     process_scope: input.scope ?? null,
+    ...(guardToken ? { provider_guard_token: guardToken } : {}),
     status: "dispatch_intent",
   };
   writeImmutableJson(
@@ -1590,7 +1603,7 @@ export function readTeammateLaunchIntent(input: {
   briefDigest: string;
   claim: TeammateArtifactBinding;
   sha256: string;
-}): { scope: ProviderScope | null } {
+}): { scope: ProviderScope | null; providerGuardToken?: string } {
   const file = attemptArtifactPath(
     input.taskRoot,
     input.briefPath,
@@ -1633,9 +1646,12 @@ export function readTeammateLaunchIntent(input: {
       "Launch intent does not match its original dispatch binding",
     );
   const scope = value.process_scope;
+  const providerGuardToken = providerLeaseToken(value.provider_guard_token);
+  const guard =
+    typeof providerGuardToken === "string" ? { providerGuardToken } : {};
   if (scope === null) {
     assertLaunchClaim(input);
-    return { scope: null };
+    return { scope: null, ...guard };
   }
   if (
     !scope ||
@@ -1648,7 +1664,7 @@ export function readTeammateLaunchIntent(input: {
   )
     throw new Error("Launch intent has an invalid process scope");
   assertLaunchClaim(input);
-  return { scope: { unit: scope.unit, boot: scope.boot } };
+  return { scope: { unit: scope.unit, boot: scope.boot }, ...guard };
 }
 
 export function writeTeammateQueueFact(input: {

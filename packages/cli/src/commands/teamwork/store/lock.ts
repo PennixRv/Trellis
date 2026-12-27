@@ -24,10 +24,12 @@ interface AcquireOptions {
   maxWaitMs?: number;
   /** Process exit alone cannot retire a provider thread's unknown execution. */
   recoverStale?: boolean;
+  holder?: string;
 }
 
 export interface LockHandle {
   readonly fd: number;
+  readonly holder: string;
   closed: boolean;
 }
 
@@ -50,7 +52,7 @@ export async function acquireLock(
     }
     if (fd !== undefined) {
       try {
-        const holder = String(process.pid);
+        const holder = opts.holder ?? String(process.pid);
         if (fs.writeSync(fd, holder) !== Buffer.byteLength(holder))
           throw new Error(
             `Incomplete Teamwork lock holder publication: ${lockFile}`,
@@ -67,7 +69,7 @@ export async function acquireLock(
         }
         throw error;
       }
-      return { fd, closed: false };
+      return { fd, holder: opts.holder ?? String(process.pid), closed: false };
     }
 
     // Lock held — check liveness of the holding pid.
@@ -88,11 +90,11 @@ export function releaseLock(lockFile: string, handle: LockHandle): void {
   handle.closed = true;
   try {
     const stat = fs.fstatSync(handle.fd);
-    const bytes = Buffer.alloc(64);
+    const bytes = Buffer.alloc(Buffer.byteLength(handle.holder));
     const count = fs.readSync(handle.fd, bytes, 0, bytes.length, 0);
     if (
       stat.size > bytes.length ||
-      bytes.subarray(0, count).toString("utf8").trim() !== String(process.pid)
+      bytes.subarray(0, count).toString("utf8") !== handle.holder
     )
       throw new Error(`Teamwork lock identity changed; preserved ${lockFile}`);
     unlinkOwnedLock(lockFile, handle.fd);

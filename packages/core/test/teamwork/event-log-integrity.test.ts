@@ -121,36 +121,87 @@ describe("unfiltered Teamwork event integrity", () => {
     planHash: "a".repeat(64),
     action: "provider_turn_intent",
     payload: {
-      connectionId: "connection-1", threadId: "thread-1",
-      requestId: 7, inputSha256: "b".repeat(64),
+      connectionId: "connection-1",
+      threadId: "thread-1",
+      requestId: 7,
+      inputSha256: "b".repeat(64),
+      providerGuardToken: "00000000-0000-4000-8000-000000000000",
     },
   };
   it("retains an exact provider request, native turn and successful completion as distinct facts", () => {
-    const started = { ...providerIntent, action: "provider_turn_started",
-      payload: { ...providerIntent.payload, turnId: "turn-1" } };
-    const completed = { ...started, action: "provider_turn_completed",
-      payload: { ...started.payload, status: "completed" } };
-    const body = [providerIntent, started, completed].map((extra, index) =>
-      JSON.stringify(row(index + 1, extra))).join("\n") + "\n";
+    const started = {
+      ...providerIntent,
+      action: "provider_turn_started",
+      payload: { ...providerIntent.payload, turnId: "turn-1" },
+    };
+    const completed = {
+      ...started,
+      action: "provider_turn_completed",
+      payload: { ...started.payload, status: "completed" },
+    };
+    const body =
+      [providerIntent, started, completed]
+        .map((extra, index) => JSON.stringify(row(index + 1, extra)))
+        .join("\n") + "\n";
     expect(parseTeamworkEvents(body, "fixture")).toHaveLength(3);
   });
-  it.each(["connectionId", "threadId", "requestId", "inputSha256"] as const)(
-    "refuses a native turn that changes the original %s",
-    (field) => {
-      const started = { ...providerIntent, action: "provider_turn_started",
-        payload: { ...providerIntent.payload, turnId: "turn-1",
-          [field]: field === "requestId" ? 8 : field === "inputSha256" ? "c".repeat(64) : "changed" } };
-      const body = [providerIntent, started].map((extra, index) =>
-        JSON.stringify(row(index + 1, extra))).join("\n") + "\n";
-      expect(() => parseTeamworkEvents(body, "fixture")).toThrow(/provider-turn|identity/);
-    },
-  );
+  it.each([
+    "connectionId",
+    "threadId",
+    "requestId",
+    "inputSha256",
+    "providerGuardToken",
+  ] as const)("refuses a native turn that changes the original %s", (field) => {
+    const started = {
+      ...providerIntent,
+      action: "provider_turn_started",
+      payload: {
+        ...providerIntent.payload,
+        turnId: "turn-1",
+        [field]:
+          field === "requestId"
+            ? 8
+            : field === "inputSha256"
+              ? "c".repeat(64)
+              : field === "providerGuardToken"
+                ? "00000000-0000-4000-8000-000000000001"
+                : "changed",
+      },
+    };
+    const body =
+      [providerIntent, started]
+        .map((extra, index) => JSON.stringify(row(index + 1, extra)))
+        .join("\n") + "\n";
+    expect(() => parseTeamworkEvents(body, "fixture")).toThrow(
+      /provider-turn|identity/,
+    );
+  });
+  it("refuses an invalid provider guard token at the raw fact boundary", () => {
+    const body =
+      JSON.stringify(
+        row(1, {
+          ...providerIntent,
+          payload: {
+            ...providerIntent.payload,
+            providerGuardToken: "not-a-token",
+          },
+        }),
+      ) + "\n";
+    expect(() => parseTeamworkEvents(body, "fixture")).toThrow(/guard token/);
+  });
   it.each([0, -1, "7", Number.MAX_SAFE_INTEGER + 1])(
     "refuses an invalid original provider request id: %s",
     (requestId) => {
-      const body = JSON.stringify(row(1, { ...providerIntent,
-        payload: { ...providerIntent.payload, requestId } })) + "\n";
-      expect(() => parseTeamworkEvents(body, "fixture")).toThrow(/request identity/);
+      const body =
+        JSON.stringify(
+          row(1, {
+            ...providerIntent,
+            payload: { ...providerIntent.payload, requestId },
+          }),
+        ) + "\n";
+      expect(() => parseTeamworkEvents(body, "fixture")).toThrow(
+        /request identity/,
+      );
     },
   );
   const identityConflicts: [
@@ -159,10 +210,17 @@ describe("unfiltered Teamwork event integrity", () => {
     Record<string, unknown>,
   ][] = [
     ["provider intent versus bound session", assigned, providerIntent],
-    ["bound session versus provider intent", providerIntent, {
-      kind: "session_bound", batchId: "batch", worker: "teammate",
-      attemptId: "attempt", sessionId: "different-thread",
-    }],
+    [
+      "bound session versus provider intent",
+      providerIntent,
+      {
+        kind: "session_bound",
+        batchId: "batch",
+        worker: "teammate",
+        attemptId: "attempt",
+        sessionId: "different-thread",
+      },
+    ],
     [
       "attempt assignment",
       assigned,
@@ -360,8 +418,14 @@ describe("unfiltered Teamwork event integrity", () => {
       ]),
     ],
     ["nonobject", `${JSON.stringify(row(1))}\nnull\n`],
-    ["missing native binding", `${JSON.stringify(row(1, { kind: "session_bound", worker: "worker" }))}\n`],
-    ["invalid binding attempt", `${JSON.stringify(row(1, { kind: "session_bound", worker: "worker", sessionId: "native", attemptId: 42 }))}\n`],
+    [
+      "missing native binding",
+      `${JSON.stringify(row(1, { kind: "session_bound", worker: "worker" }))}\n`,
+    ],
+    [
+      "invalid binding attempt",
+      `${JSON.stringify(row(1, { kind: "session_bound", worker: "worker", sessionId: "native", attemptId: 42 }))}\n`,
+    ],
     [
       "wrong actor type",
       `${JSON.stringify(row(1))}\n${JSON.stringify(row(2, { by: [] }))}\n`,
@@ -388,13 +452,20 @@ describe("unfiltered Teamwork event integrity", () => {
       `${JSON.stringify(row(1, { kind: "create" }))}\n${JSON.stringify(row(2, { kind: "create" }))}\n`,
     ],
     ["invalid recipient", `${JSON.stringify(row(1, { to: [42] }))}\n`],
-    ...[0, -1, 1.5, "1", 2].map(spawnSeq => [
-      `invalid spawn generation ${spawnSeq}`,
-      `${JSON.stringify(row(1))}\n${JSON.stringify(row(2, { spawnSeq }))}\n`,
-    ] as const),
-    ...["processExit", "notStarted"].map(field => [
-      `invalid ${field}`, `${JSON.stringify(row(1, { [field]: "true" }))}\n`,
-    ] as const),
+    ...[0, -1, 1.5, "1", 2].map(
+      (spawnSeq) =>
+        [
+          `invalid spawn generation ${spawnSeq}`,
+          `${JSON.stringify(row(1))}\n${JSON.stringify(row(2, { spawnSeq }))}\n`,
+        ] as const,
+    ),
+    ...["processExit", "notStarted"].map(
+      (field) =>
+        [
+          `invalid ${field}`,
+          `${JSON.stringify(row(1, { [field]: "true" }))}\n`,
+        ] as const,
+    ),
     [
       "missing worker",
       `${JSON.stringify(row(1, { kind: "turn_started", inputSeq: 1 }))}\n`,

@@ -138,7 +138,10 @@ export function createCliCoordinatorRuntime(
       let adapter: ReturnType<typeof getAdapter>;
       let ctx: ReturnType<typeof adapter.createCtx>;
       let child: WorkerChild;
+      let physicalCwd: string | undefined;
       let sessionGuard: ProviderSessionGuard | undefined;
+      const providerGuardToken =
+        context.profile.provider === "codex" ? randomUUID() : undefined;
       const connectionId =
         context.plan.schemaVersion === 4 && context.profile.provider === "codex"
           ? randomUUID()
@@ -174,7 +177,7 @@ export function createCliCoordinatorRuntime(
           teammateId: context.teammateId,
           planHash: context.plan.planHash,
           providerSessionId: native.threadId,
-          payload: { ...native, connectionId, inputSha256 },
+          payload: { ...native, connectionId, inputSha256, providerGuardToken },
           idempotencyKey: `${context.plan.batchId}:${action}:${context.attemptId}`,
         });
       };
@@ -190,6 +193,7 @@ export function createCliCoordinatorRuntime(
       };
       try {
         adapter = getAdapter(context.profile.provider);
+        if (adapter.provider === "codex") physicalCwd = fs.realpathSync(cwd);
         ctx = adapter.createCtx();
         const executable = resolveProviderPath(adapter.provider, cwd);
         if (scopeForHost === null) scopeForHost = providerScopeForHost();
@@ -207,6 +211,16 @@ export function createCliCoordinatorRuntime(
       if (!claim)
         throw new Error("Dispatch requires its native published claim binding");
       const claimSha256 = claim.sha256;
+      const sessionOwner = {
+        kind: "managed" as const,
+        project: physicalCwd ?? cwd,
+        sessionId: context.plan.sessionId,
+        workerId: context.teammateId,
+        batchId: context.plan.batchId,
+        attemptId: context.attemptId,
+        planHash: context.plan.planHash,
+        claimSha256,
+      };
       const launchIntent = writeTeammateLaunchIntent({
         taskRoot,
         briefPath: context.assignment.briefPath,
@@ -223,10 +237,15 @@ export function createCliCoordinatorRuntime(
         claim,
         invocation,
         scope,
+        providerGuardToken,
       });
       try {
-        if (adapter.provider === "codex" && view.resume)
-          sessionGuard = await acquireProviderSessionGuard(view.resume);
+        if (adapter.provider === "codex" && view.resume && providerGuardToken)
+          sessionGuard = await acquireProviderSessionGuard(
+            view.resume,
+            sessionOwner,
+            providerGuardToken,
+          );
         signal?.throwIfAborted();
         if (batchDeadline(context.plan) <= Date.now())
           throw new Error("deadline elapsed before provider start");
@@ -693,9 +712,13 @@ export function createCliCoordinatorRuntime(
         if (closed) return;
         if (adapter.provider === "codex" && !sessionGuard) {
           const identity = adapter.sessionIdentity?.(ctx);
-          if (!identity)
+          if (!identity || !providerGuardToken)
             throw new Error("Provider did not confirm its native Codex thread");
-          sessionGuard = await acquireProviderSessionGuard(identity);
+          sessionGuard = await acquireProviderSessionGuard(
+            identity,
+            sessionOwner,
+            providerGuardToken,
+          );
         }
         if (view.resume) {
           const identity = adapter.sessionIdentity?.(ctx);

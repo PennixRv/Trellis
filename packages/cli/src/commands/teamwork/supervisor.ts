@@ -15,6 +15,7 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
 
 import {
@@ -371,6 +372,14 @@ export async function runSupervisor(
   log.write(`[supervisor] starting ${adapter.provider}\n`);
 
   let sessionGuard: ProviderSessionGuard | undefined;
+  const providerGuardToken =
+    adapter.provider === "codex" ? randomUUID() : undefined;
+  const sessionOwner = {
+    kind: "interactive" as const,
+    project: path.resolve(config.cwd),
+    sessionId,
+    workerId: workerName,
+  };
   let nativeAdmissionReady = adapter.provider !== "codex";
   const abandonUnstarted = async (error: unknown): Promise<void> => {
     try {
@@ -398,8 +407,14 @@ export async function runSupervisor(
   };
   let child: Child;
   try {
-    if (adapter.provider === "codex" && view.resume)
-      sessionGuard = await acquireProviderSessionGuard(view.resume);
+    if (adapter.provider === "codex")
+      sessionOwner.project = fs.realpathSync(config.cwd);
+    if (adapter.provider === "codex" && view.resume && providerGuardToken)
+      sessionGuard = await acquireProviderSessionGuard(
+        view.resume,
+        sessionOwner,
+        providerGuardToken,
+      );
     child = spawn(invocation.command, invocation.args, {
       cwd: config.cwd,
       env,
@@ -636,6 +651,7 @@ export async function runSupervisor(
           as: workerName,
           provider: config.provider,
           pid: child.pid,
+          ...(providerGuardToken ? { meta: { providerGuardToken } } : {}),
           inboxPolicy: config.inboxPolicy ?? DEFAULT_INBOX_POLICY,
           ...(config.agent ? { agent: config.agent } : {}),
           ...(config.contextFiles && config.contextFiles.length > 0
@@ -726,9 +742,13 @@ export async function runSupervisor(
       await adapter.handshake({ child, ctx: adapterCtx, view });
       if (adapter.provider === "codex" && !sessionGuard) {
         const identity = adapter.sessionIdentity?.(adapterCtx);
-        if (!identity)
+        if (!identity || !providerGuardToken)
           throw new Error("Provider did not confirm its native Codex thread");
-        sessionGuard = await acquireProviderSessionGuard(identity);
+        sessionGuard = await acquireProviderSessionGuard(
+          identity,
+          sessionOwner,
+          providerGuardToken,
+        );
       }
       nativeAdmissionReady = true;
     } catch (err) {

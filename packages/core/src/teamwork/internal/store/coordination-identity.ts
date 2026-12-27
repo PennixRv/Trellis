@@ -49,13 +49,20 @@ export function createCoordinationIdentityGuard(): (
       (attemptId
         ? identities.get(key("attempt", attemptId))?.providerSessionId
         : undefined);
-    if (event.kind === "coordination" &&
+    if (
+      event.kind === "coordination" &&
       (event.action === "provider_turn_intent" ||
         event.action === "provider_turn_started" ||
         event.action === "provider_turn_completed") &&
-      typeof event.payload?.threadId === "string") {
-      if (providerSessionId !== undefined && providerSessionId !== event.payload.threadId)
-        throw new Error("provider turn conflicts with its attempt's native session identity");
+      typeof event.payload?.threadId === "string"
+    ) {
+      if (
+        providerSessionId !== undefined &&
+        providerSessionId !== event.payload.threadId
+      )
+        throw new Error(
+          "provider turn conflicts with its attempt's native session identity",
+        );
       providerSessionId = event.payload.threadId;
     }
 
@@ -86,14 +93,25 @@ export function createCoordinationIdentityGuard(): (
       });
     if (teammateId)
       bind("teammate", teammateId, { attemptId, providerSessionId });
-    if (event.kind === "coordination" && attemptId &&
+    if (
+      event.kind === "coordination" &&
+      attemptId &&
       (event.action === "provider_turn_intent" ||
         event.action === "provider_turn_started" ||
-        event.action === "provider_turn_completed")) {
+        event.action === "provider_turn_completed")
+    ) {
       const fields: Identity = {};
-      for (const field of ["connectionId", "threadId", "turnId", "requestId", "inputSha256"] as const) {
+      for (const field of [
+        "connectionId",
+        "threadId",
+        "turnId",
+        "requestId",
+        "inputSha256",
+        "providerGuardToken",
+      ] as const) {
         const value = event.payload?.[field];
-        if (typeof value === "string" || typeof value === "number") fields[field] = value;
+        if (typeof value === "string" || typeof value === "number")
+          fields[field] = value;
       }
       bind("provider-turn", attemptId, fields);
     }

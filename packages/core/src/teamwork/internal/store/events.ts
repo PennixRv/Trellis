@@ -806,8 +806,10 @@ function validateEvent(value: unknown): asserts value is TeamworkEvent {
     if (typeof event.sessionId !== "string" || !event.sessionId.trim())
       throw new Error("session binding is missing its native session identity");
     for (const key of ["batchId", "attemptId"] as const)
-      if (event[key] !== undefined &&
-          (typeof event[key] !== "string" || !event[key]?.trim()))
+      if (
+        event[key] !== undefined &&
+        (typeof event[key] !== "string" || !event[key]?.trim())
+      )
         throw new Error(`invalid session binding ${key}`);
   }
   if (event.kind === "coordination") {
@@ -872,19 +874,46 @@ function validateEvent(value: unknown): asserts value is TeamworkEvent {
       event.action === "provider_turn_completed"
     ) {
       const payload = event.payload;
-      if (event.entity !== "attempt" || !event.attemptId || !event.teammateId ||
-        !event.assignmentId || !event.planHash || !payload ||
-        typeof payload.connectionId !== "string" || !payload.connectionId.trim() ||
-        typeof payload.threadId !== "string" || !payload.threadId.trim() ||
+      if (
+        event.entity !== "attempt" ||
+        !event.attemptId ||
+        !event.teammateId ||
+        !event.assignmentId ||
+        !event.planHash ||
+        !payload ||
+        typeof payload.connectionId !== "string" ||
+        !payload.connectionId.trim() ||
+        typeof payload.threadId !== "string" ||
+        !payload.threadId.trim() ||
         typeof payload.requestId !== "number" ||
-        !Number.isSafeInteger(payload.requestId) || payload.requestId < 1 ||
-        typeof payload.inputSha256 !== "string" || !/^[a-f0-9]{64}$/.test(payload.inputSha256))
-        throw new Error("provider turn fact is missing its original request identity");
-      if (event.action !== "provider_turn_intent" &&
-        (typeof payload.turnId !== "string" || !payload.turnId.trim()))
-        throw new Error("provider turn fact is missing its native turn identity");
-      if (event.action === "provider_turn_completed" && payload.status !== "completed")
+        !Number.isSafeInteger(payload.requestId) ||
+        payload.requestId < 1 ||
+        typeof payload.inputSha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(payload.inputSha256)
+      )
+        throw new Error(
+          "provider turn fact is missing its original request identity",
+        );
+      if (
+        event.action !== "provider_turn_intent" &&
+        (typeof payload.turnId !== "string" || !payload.turnId.trim())
+      )
+        throw new Error(
+          "provider turn fact is missing its native turn identity",
+        );
+      if (
+        event.action === "provider_turn_completed" &&
+        payload.status !== "completed"
+      )
         throw new Error("provider completion fact does not confirm success");
+      if (
+        payload.providerGuardToken !== undefined &&
+        (typeof payload.providerGuardToken !== "string" ||
+          !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(
+            payload.providerGuardToken,
+          ))
+      )
+        throw new Error("provider turn has an invalid original guard token");
     }
   }
 }

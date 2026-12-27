@@ -117,6 +117,14 @@ interactive的provider-ready不能越过这一准入。每次输入复核准确�
 退出，因此该锁禁用普通锁的自动stale回收，未知占用留待原生核销／清理。
 外部客户端及另一存储命名空间不受这把锁约束，仍须遵守无并发外来写入前提。
 
+线程准入锁保存不可变token、持有进程出生身份和准确project／session／worker归属；
+managed另绑定batch／attempt／plan及原claim摘要。token在原launch intent中先于spawn
+冻结，schema4的三种provider turn事实必须保持同一token；interactive沿原spawned
+保存token，不另建运行登记表。普通文件锁仍用原PID正文。
+受管reconcile只在原launch intent、claim和准确scope退出（或原生明确退出确认）
+共同成立后核销同一token及归属的遗留锁，还须证明原持有进程已退出。
+未知、被替换或仍有活跃持有者的锁保留，不按路径或旧attempt的退出删除新占用。
+
 supervisor启动元数据或spawned发布失败时，先停止并等待其实际child退出，再返回
 失败；诊断或事件写失败不能让已启动child失去归属。原始错误流及未知scope材料
 保留，未成功发布启动事实不以成功退出码结束。
