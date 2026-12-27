@@ -121,6 +121,9 @@ The CLI owns provider invocation and process-specific behavior. Files under `pac
 - The default root is `~/.trellis/teamwork`. `TRELLIS_TEAMWORK_ROOT` overrides it. Project-scoped sessions use a sanitized project bucket derived from the current working directory; `TRELLIS_TEAMWORK_PROJECT` carries an explicit bucket to child processes. Global sessions use `_global`.
 - A session directory contains `events.jsonl`, its `.seq` sequence sidecar, a session lock, and teammate-specific runtime sidecars as needed. Names used as path segments are restricted to letters, digits, `.`, `_`, and `-`.
 - Session lookup without an explicit scope must resolve one unambiguous existing session. If the same name exists in multiple scopes/buckets, the caller must choose a scope or the command reports ambiguity.
+- 解析返回准确的scope／project／dir，不修改`process.env.TRELLIS_TEAMWORK_PROJECT`。
+  SDK和CLI后续读取、写入、等待及启动沿返回的project参数流转；子进程才显式携带
+  已选bucket。显式环境pin仍是调用者输入，不能被一次global或其他cwd查询改写。
 - Session deletion is an explicit CLI operation. It stops active teammates before removing the session directory; batch artifact cleanup follows the task's retention rule.
 
 ## Event and persistence contract

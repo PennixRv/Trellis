@@ -242,6 +242,15 @@ describe("Teamwork Session storage and forums", () => {
     });
   });
 
+  it("keeps CLI global reads from changing the destination of later local creation", async () => {
+    await createTeamworkSession("shared", { by: "main", scope: "global" });
+    await teamworkSessionMessages("shared", { scope: "global", raw: true });
+    await createTeamworkSession("local", { by: "main" });
+    expect(process.env.TRELLIS_TEAMWORK_PROJECT).toBeUndefined();
+    expect((await readTeamworkEvents("local", projectKey(projectDir)))[0]?.kind).toBe("create");
+    expect(fs.existsSync(eventsPath("local", "_global"))).toBe(false);
+  });
+
   it("writes undeliverable events for strict CLI delivery mode", async () => {
     await createTeamworkSession("strict-send", { by: "main" });
 

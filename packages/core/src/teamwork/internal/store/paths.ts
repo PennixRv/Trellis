@@ -292,7 +292,6 @@ export function resolveExistingTeamworkSession(
   }
 
   if (globalExists) {
-    process.env.TRELLIS_TEAMWORK_PROJECT = GLOBAL_PROJECT_KEY;
     return {
       name,
       scope: "global",
@@ -305,7 +304,6 @@ export function resolveExistingTeamworkSession(
     matches.owned[0] ??
     (!scope && matches.all.length === 1 ? matches.all[0] : undefined);
   if (project !== undefined) {
-    process.env.TRELLIS_TEAMWORK_PROJECT = project;
     return {
       name,
       scope: "project",

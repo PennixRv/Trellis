@@ -10,6 +10,7 @@ import {
 import {
   eventsPath,
   seqSidecarPath,
+  currentProjectKey,
 } from "../../src/teamwork/internal/store/paths.js";
 import { setupTeamworkSessionTmp, type TmpEnv } from "./setup.js";
 
@@ -31,17 +32,7 @@ describe("appendEvent + .seq sidecar", () => {
     const events = await readTeamworkEvents({ sessionId: "ch1" });
     expect(events.map((e) => e.seq)).toEqual([1, 2]);
 
-    const sidecar = await fsp
-      .readFile(seqSidecarPath("ch1", "_global"), "utf-8")
-      .catch(async () =>
-        fsp.readFile(
-          seqSidecarPath(
-            "ch1",
-            process.env.TRELLIS_TEAMWORK_PROJECT ?? "_global",
-          ),
-          "utf-8",
-        ),
-      );
+    const sidecar = await fsp.readFile(seqSidecarPath("ch1", currentProjectKey()), "utf-8");
     expect(sidecar.trim()).toBe("2");
   });
 
@@ -67,7 +58,7 @@ describe("appendEvent + .seq sidecar", () => {
     await sendMessage({ sessionId: "lazy", by: "main", text: "one" });
     await sendMessage({ sessionId: "lazy", by: "main", text: "two" });
     // Delete the sidecar to simulate a pre-sidecar sessionId.
-    const projectKey = process.env.TRELLIS_TEAMWORK_PROJECT ?? "";
+    const projectKey = currentProjectKey();
     const sidecar = seqSidecarPath("lazy", projectKey);
     fs.unlinkSync(sidecar);
     await sendMessage({ sessionId: "lazy", by: "main", text: "three" });
@@ -80,7 +71,7 @@ describe("appendEvent + .seq sidecar", () => {
   it("rebuilds sidecar when corrupted", async () => {
     await createTeamworkSession({ sessionId: "corrupt", by: "main" });
     await sendMessage({ sessionId: "corrupt", by: "main", text: "one" });
-    const projectKey = process.env.TRELLIS_TEAMWORK_PROJECT ?? "";
+    const projectKey = currentProjectKey();
     const sidecar = seqSidecarPath("corrupt", projectKey);
     fs.writeFileSync(sidecar, "not-a-number\n");
     await sendMessage({ sessionId: "corrupt", by: "main", text: "two" });
@@ -93,7 +84,7 @@ describe("appendEvent + .seq sidecar", () => {
     await createTeamworkSession({ sessionId: "behind", by: "main" });
     await sendMessage({ sessionId: "behind", by: "main", text: "one" });
     await sendMessage({ sessionId: "behind", by: "main", text: "two" });
-    const projectKey = process.env.TRELLIS_TEAMWORK_PROJECT ?? "";
+    const projectKey = currentProjectKey();
     const sidecar = seqSidecarPath("behind", projectKey);
     fs.writeFileSync(sidecar, "1\n");
     await sendMessage({ sessionId: "behind", by: "main", text: "three" });
@@ -105,7 +96,7 @@ describe("appendEvent + .seq sidecar", () => {
   it("repairs sidecar ahead of JSONL tail without seq gap", async () => {
     await createTeamworkSession({ sessionId: "ahead", by: "main" });
     await sendMessage({ sessionId: "ahead", by: "main", text: "one" });
-    const projectKey = process.env.TRELLIS_TEAMWORK_PROJECT ?? "";
+    const projectKey = currentProjectKey();
     const sidecar = seqSidecarPath("ahead", projectKey);
     fs.writeFileSync(sidecar, "99\n");
     await sendMessage({ sessionId: "ahead", by: "main", text: "two" });
@@ -119,7 +110,7 @@ describe("appendEvent + .seq sidecar", () => {
   it("retains a torn tail instead of erasing unknown execution evidence", async () => {
     await createTeamworkSession({ sessionId: "torn", by: "main" });
     await sendMessage({ sessionId: "torn", by: "main", text: "one" });
-    const file = eventsPath("torn", process.env.TRELLIS_TEAMWORK_PROJECT ?? "");
+    const file = eventsPath("torn", currentProjectKey());
     fs.appendFileSync(file, '{"seq":99,"kind":"progress","by":"w","text":"cut');
     const before = fs.readFileSync(file);
     await expect(
@@ -133,7 +124,7 @@ describe("appendEvent + .seq sidecar", () => {
     await sendMessage({ sessionId: "utf8-torn", by: "main", text: "one" });
     const file = eventsPath(
       "utf8-torn",
-      process.env.TRELLIS_TEAMWORK_PROJECT ?? "",
+      currentProjectKey(),
     );
     // Incomplete UTF-8 for U+4E2D (中): first two bytes only.
     fs.appendFileSync(file, Buffer.from([0xe4, 0xb8]));
@@ -154,7 +145,7 @@ describe("appendEvent + .seq sidecar", () => {
     ).rejects.toThrow("Teamwork event log");
   });
 
-  it("does not full-read events.jsonl on the normal append path", async () => {
+  it("keeps sequences monotonic as the validated history grows", async () => {
     await createTeamworkSession({ sessionId: "no-fullscan", by: "main" });
     // Write a large body of events directly through the API and ensure
     // the JSONL file grows without breaking seq assignment.
@@ -168,16 +159,13 @@ describe("appendEvent + .seq sidecar", () => {
     const events = await readTeamworkEvents({ sessionId: "no-fullscan" });
     expect(events).toHaveLength(21);
     expect(events.at(-1)?.seq).toBe(21);
-    // Smoke check: the JSONL is bigger than the sidecar tail window so a
-    // full-scan path would be observably more expensive. Just confirm
-    // size > tail size used by seq.ts (4096B) to make the intent obvious.
     const file = eventsPath(
       "no-fullscan",
-      process.env.TRELLIS_TEAMWORK_PROJECT ?? "",
+      currentProjectKey(),
     );
     expect(fs.statSync(file).size).toBeGreaterThan(4096);
   });
-  it("tails large EOF records and limited pages without full-file reads", async () => {
+  it("streams large EOF records and limited pages without whole-file buffering", async () => {
     await createTeamworkSession({ sessionId: "large-tail", by: "main" });
     const file = eventsPath("large-tail");
     const rows = Array.from({ length: 12000 }, (_, i) =>

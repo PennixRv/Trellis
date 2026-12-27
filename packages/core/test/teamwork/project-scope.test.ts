@@ -53,6 +53,25 @@ describe("project identity and historical buckets", () => {
     return bucket;
   }
 
+  it("does not redirect later project creation after a global session lookup", async () => {
+    await createTeamworkSession({ sessionId: "global", by: "global", scope: "global" });
+    await readTeamworkEvents({ sessionId: "global", scope: "global" });
+    expect(process.env.TRELLIS_TEAMWORK_PROJECT).toBeUndefined();
+    await createTeamworkSession({ sessionId: "local", by: "local" });
+    expect(fs.existsSync(eventsPath("local", projectKey(env.projectDir)))).toBe(true);
+    expect(fs.existsSync(eventsPath("local", "_global"))).toBe(false);
+  });
+
+  it("keeps an explicit ambient bucket unchanged when another cwd is queried", async () => {
+    await createTeamworkSession({ sessionId: "root", by: "root" });
+    await createTeamworkSession({ sessionId: "child", by: "child", cwd: child });
+    const bucket = projectKey(env.projectDir);
+    process.env.TRELLIS_TEAMWORK_PROJECT = bucket;
+    expect((await readTeamworkEvents({ sessionId: "child", cwd: child }))[0]?.by).toBe("child");
+    expect(process.env.TRELLIS_TEAMWORK_PROJECT).toBe(bucket);
+    expect((await readTeamworkEvents({ sessionId: "root" }))[0]?.by).toBe("root");
+  });
+
   it("honors explicit child cwd without scope, even with an ambient root bucket", async () => {
     await createTeamworkSession({ sessionId: "same", by: "root" });
     await createTeamworkSession({ sessionId: "same", by: "child", cwd: child });
