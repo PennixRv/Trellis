@@ -89,6 +89,13 @@ batch预检及实际dispatch共用继承校验，复验整条父链的输入、�
 存在可用原报告时先恢复报告，不再请求模型。执行中发现父链变化进入原核销路径，
 不重写旧事实或绕过保留容量。父计划定位参与证据保护，不因子执行结算即删除。
 
+取消意图不能提前换掉原provider轮次：ACP等待原prompt终态，竞态返回`end_turn`
+仍交付原答案；只有同代取消确认才抑制主动取消的error。闲置期session/update
+不积入下一轮。逐项配置之后再次核整组实际选项，后设置不能重置前一项却仍准入。
+Codex保留取消期间的最终答案，成功完成须等最终正文及原turn/start响应身份共同
+确认；早到done只暂存，不先释放当前turn。明确旧turn、错误thread及已结轮次的
+迟到帧不进入下一轮，start响应冲突报错而不发送第二次输入。
+
 ## Capacity policy
 
 Owner billing bindings come from the actual adapter session handshake, before

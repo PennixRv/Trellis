@@ -165,6 +165,9 @@ interface CodexRpcContext extends CodexCtx {
   interrupting?: boolean;
   terminalStatus?: string;
   startPending?: Promise<void>;
+  retiredTurns: Set<string>;
+  startRequestId?: number;
+  earlyDone?: boolean;
 }
 
 async function codexRequest(
@@ -237,7 +240,7 @@ async function interruptCodexTurn(
   const child = ctx.child;
   if (!child) throw new Error("Codex transport is not ready");
   await ctx.startPending;
-  if (!ctx.turnId || !ctx.turnEnd) return "no-active-turn";
+  if (!ctx.turnId || !ctx.turnEnd || !ctx.finishTurn) return "no-active-turn";
   ctx.terminalStatus = undefined;
   ctx.interrupting = true;
   try {
@@ -248,8 +251,7 @@ async function interruptCodexTurn(
         turnId: ctx.turnId,
       });
     } catch (error) {
-      if (ctx.terminalStatus === "completed") return "no-active-turn";
-      throw error;
+      if (ctx.terminalStatus !== "completed") throw error;
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -288,7 +290,7 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     });
   },
   createCtx() {
-    return { ...createCodexCtx(), waiters: new Map() };
+    return { ...createCodexCtx(), waiters: new Map(), retiredTurns: new Set() };
   },
   async handshake({ child, ctx, view }) {
     ctx.child = child;
@@ -365,35 +367,91 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
   },
   parseLine(line, ctx) {
     const suppress = ctx.interrupting;
-    let method: unknown;
+    let frame:
+      | {
+          method?: string;
+          params?: {
+            threadId?: string;
+            turnId?: string;
+            turn?: { id?: string; status?: string };
+          };
+        }
+      | undefined;
     try {
-      method = (JSON.parse(line) as { method?: unknown } | null)?.method;
+      frame = JSON.parse(line) ?? undefined;
     } catch {
       /* The parser reports malformed input below. */
     }
+    const method = frame?.method;
+    const ending = frame?.params?.turn?.id ?? frame?.params?.turnId;
+    const turnNotification =
+      method !== undefined &&
+      (method.startsWith("turn/") || method.startsWith("item/"));
+    if (turnNotification && !ctx.finishTurn) return { events: [] };
+    if (turnNotification && ending && ctx.retiredTurns.has(ending))
+      return { events: [] };
+    if (
+      method &&
+      ((frame?.params?.threadId && frame.params.threadId !== ctx.threadId) ||
+        (ctx.turnId && ending && ending !== ctx.turnId))
+    )
+      return { events: [] };
+    if (turnNotification && ending && !ctx.turnId) ctx.turnId = ending;
     if (method === "turn/completed" || method === "turn/aborted") {
-      const terminal = JSON.parse(line) as {
-        params?: { turn?: { id?: string; status?: string }; turnId?: string };
-      };
-      const ending = terminal.params?.turn?.id ?? terminal.params?.turnId;
-      if (ctx.turnId && ending && ending !== ctx.turnId) return { events: [] };
       ctx.terminalStatus =
-        method === "turn/aborted"
-          ? "interrupted"
-          : terminal.params?.turn?.status;
-      ctx.finishTurn?.();
-      ctx.finishTurn = undefined;
-      ctx.turnId = undefined;
+        method === "turn/aborted" ? "interrupted" : frame?.params?.turn?.status;
     }
     const result = parseCodexLine(line, ctx);
     for (const response of result.side?.resolved ?? []) {
       const waiter = ctx.waiters.get(response.id);
+      if (response.id === ctx.startRequestId) {
+        const turn = z
+          .object({ turn: z.object({ id: z.string().min(1) }) })
+          .safeParse(response.result);
+        if (
+          !response.error &&
+          (!turn.success ||
+            ctx.retiredTurns.has(turn.data.turn.id) ||
+            (ctx.turnId !== undefined && ctx.turnId !== turn.data.turn.id))
+        ) {
+          const payload = {
+            message:
+              "Codex turn/start response does not match its native turn identity",
+          };
+          response.error = payload;
+          result.events.push({ kind: "error", payload });
+        }
+        if (!response.error && turn.success) {
+          ctx.turnId = turn.data.turn.id;
+          if (ctx.earlyDone) result.events.push({ kind: "done", payload: {} });
+        }
+        ctx.earlyDone = false;
+        ctx.startRequestId = undefined;
+      }
       if (response.error)
         waiter?.reject(new Error(JSON.stringify(response.error)));
       else waiter?.resolve(response.result);
     }
-    return suppress && ctx.terminalStatus !== "completed"
-      ? { ...result, events: [] }
+    if (ctx.startRequestId !== undefined) {
+      if (result.events.some((event) => event.kind === "done"))
+        ctx.earlyDone = true;
+      result.events = result.events.filter((event) => event.kind !== "done");
+    }
+    if (
+      ctx.startRequestId === undefined &&
+      ctx.terminalStatus !== undefined &&
+      (ctx.terminalStatus !== "completed" ||
+        result.events.some((event) => event.kind === "done"))
+    ) {
+      ctx.finishTurn?.();
+      ctx.finishTurn = undefined;
+      if (ctx.turnId) ctx.retiredTurns.add(ctx.turnId);
+    }
+    return suppress && ctx.terminalStatus === "interrupted"
+      ? {
+          ...result,
+          events: result.events.filter((event) => event.kind !== "error"),
+        }
       : result;
   },
   interrupt: interruptCodexTurn,
@@ -402,22 +460,19 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     if (!child) throw new Error("Codex transport is not ready");
     if (interrupt) {
       await interruptCodexTurn(ctx);
-    } else if (ctx.turnId)
+    } else if (ctx.finishTurn)
       throw new Error("Codex prompt turn is already active");
+    ctx.terminalStatus = undefined;
+    ctx.turnId = undefined;
     ctx.turnEnd = new Promise((resolve) => {
       ctx.finishTurn = resolve;
     });
-    ctx.startPending = waitCodexFrame(
-      child,
-      ctx,
-      encodeCodexUserMessage(ctx, text),
-      "turn/start",
-    ).then((response) => {
-      const turn = z
-        .object({ turn: z.object({ id: z.string().min(1) }) })
-        .parse(response);
-      if (ctx.finishTurn) ctx.turnId = turn.turn.id;
-    });
+    const request = encodeCodexUserMessage(ctx, text);
+    ctx.startRequestId = request.id;
+    ctx.earlyDone = false;
+    ctx.startPending = waitCodexFrame(child, ctx, request, "turn/start").then(
+      () => undefined,
+    );
     await ctx.startPending;
   },
   encodeUserMessage(text, ctx) {

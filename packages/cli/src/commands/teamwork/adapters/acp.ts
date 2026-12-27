@@ -28,6 +28,7 @@ export interface AcpContext {
   stopReason?: string;
   text: string;
   generation: number;
+  cancellingGeneration?: number;
   ready: boolean;
 }
 
@@ -90,12 +91,19 @@ async function configure(
         throw new Error(`ACP agent did not apply configuration '${key}'`);
     }
   }
+  for (const [key, value] of Object.entries(requested)) {
+    if (options.find((entry) => entry.id === key)?.currentValue !== value)
+      throw new Error(
+        `ACP agent changed previously applied configuration '${key}'`,
+      );
+  }
 }
 
 function prompt(ctx: AcpContext, text: string): void {
   const connection = requireConnection(ctx);
   if (ctx.turn) throw new Error("ACP prompt turn is already active");
   ctx.text = "";
+  ctx.stopReason = undefined;
   const generation = ++ctx.generation;
   // ACP v1 has user content only. These sections separate data; they do not create system priority.
   ctx.turn = connection.agent
@@ -109,8 +117,8 @@ function prompt(ctx: AcpContext, text: string): void {
       ],
     })
     .then((response) => {
-      ctx.stopReason = response.stopReason;
       if (generation !== ctx.generation) return;
+      ctx.stopReason = response.stopReason;
       if (response.stopReason === "end_turn") {
         ctx.instructionsSent = true;
         emit(ctx, {
@@ -121,7 +129,10 @@ function prompt(ctx: AcpContext, text: string): void {
             { kind: "done", payload: { stop_reason: response.stopReason } },
           ],
         });
-      } else {
+      } else if (
+        response.stopReason !== "cancelled" ||
+        ctx.cancellingGeneration !== generation
+      ) {
         emit(ctx, {
           events: [
             {
@@ -149,7 +160,7 @@ function prompt(ctx: AcpContext, text: string): void {
         });
     })
     .finally(() => {
-      ctx.turn = undefined;
+      if (generation === ctx.generation) ctx.turn = undefined;
     });
 }
 
@@ -158,7 +169,7 @@ async function interrupt(ctx: AcpContext): Promise<InterruptOutcome> {
   const active = ctx.turn;
   if (active) {
     // Only the terminal prompt response confirms cancellation; the notification itself does not.
-    ++ctx.generation;
+    ctx.cancellingGeneration = ctx.generation;
     ctx.stopReason = undefined;
     await connection.agent.notify("session/cancel", {
       sessionId: ctx.sessionId as string,
@@ -228,7 +239,7 @@ export function createAcpAdapter(
         })
         .onNotification("session/update", ({ params }) => {
           const update = params.update;
-          if (params.sessionId !== ctx.sessionId) return;
+          if (params.sessionId !== ctx.sessionId || !ctx.turn) return;
           if (
             update.sessionUpdate === "agent_message_chunk" &&
             update.content.type === "text"

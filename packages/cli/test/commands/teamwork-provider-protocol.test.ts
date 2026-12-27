@@ -61,6 +61,297 @@ async function until(predicate: () => boolean): Promise<void> {
 
 describe("real provider transport contracts", () => {
   it.each(["copilot", "dsh"] as const)(
+    "%s preserves a successful turn racing a cancellation request",
+    async (provider) => {
+      let finish: ((result: unknown) => void) | undefined;
+      const fixture = wire((frame, reply) => {
+        if (frame.method === "initialize")
+          reply({ protocolVersion: 1, agentCapabilities: {}, authMethods: [] });
+        if (frame.method === "session/new")
+          reply({ sessionId: "s", configOptions: [] });
+        if (frame.method === "session/prompt") finish = reply;
+      });
+      const adapter = createAcpAdapter(provider);
+      const ctx = adapter.createCtx();
+      const results: ParseResult[] = [];
+      const lines = createInterface({
+        input: adapter.output?.(fixture.child, ctx),
+      });
+      lines.on("line", (line) => results.push(adapter.parseLine(line, ctx)));
+      disposers.push(() => {
+        ctx.connection?.close();
+        lines.close();
+      });
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: { cwd: "/project" },
+      });
+      await adapter.deliverMessage?.("first", ctx, false);
+      await until(() => !!finish);
+      const stopping = adapter.interrupt?.(ctx);
+      await until(() =>
+        fixture.frames.some((frame) => frame.method === "session/cancel"),
+      );
+      fixture.send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "s",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "confirmed answer" },
+          },
+        },
+      });
+      finish?.({ stopReason: "end_turn" });
+      expect(await stopping).toBe("no-active-turn");
+      await until(() => !ctx.turn);
+      expect(
+        results
+          .flatMap((result) => result.events)
+          .filter((event) => event.kind === "message" || event.kind === "done"),
+      ).toEqual([
+        { kind: "message", payload: { text: "confirmed answer" } },
+        { kind: "done", payload: { stop_reason: "end_turn" } },
+      ]);
+    },
+  );
+
+  it("rejects ACP configuration when a later option resets a previously accepted value", async () => {
+    const options = [
+      {
+        id: "model",
+        name: "Model",
+        type: "select",
+        currentValue: "old",
+        options: [
+          { value: "old", name: "Old" },
+          { value: "chosen", name: "Chosen" },
+        ],
+      },
+      {
+        id: "reasoning_effort",
+        name: "Effort",
+        type: "select",
+        currentValue: "high",
+        options: [
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "Extra" },
+        ],
+      },
+    ];
+    const fixture = wire((frame, reply) => {
+      if (frame.method === "initialize")
+        reply({ protocolVersion: 1, agentCapabilities: {}, authMethods: [] });
+      if (frame.method === "session/new")
+        reply({ sessionId: "s", configOptions: options });
+      if (frame.method === "session/set_config_option") {
+        const option = options.find(
+          (entry) => entry.id === frame.params?.configId,
+        );
+        if (option) option.currentValue = String(frame.params?.value);
+        if (frame.params?.configId === "reasoning_effort")
+          options[0].currentValue = "old";
+        reply({ configOptions: options });
+      }
+    });
+    const adapter = createAcpAdapter("dsh");
+    const ctx = adapter.createCtx();
+    const lines = createInterface({
+      input: adapter.output?.(fixture.child, ctx),
+    });
+    disposers.push(() => {
+      ctx.connection?.close();
+      lines.close();
+    });
+    await expect(
+      adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: { cwd: "/project", model: "chosen", reasoningEffort: "xhigh" },
+      }),
+    ).rejects.toThrow(/configuration.*model/);
+    expect(adapter.isReady(ctx)).toBe(false);
+    expect(
+      fixture.frames.some((frame) => frame.method === "session/prompt"),
+    ).toBe(false);
+  });
+
+  it.each(["before-terminal", "after-terminal"] as const)(
+    "Codex preserves the successful final answer %s during cancellation and rejects old-turn frames",
+    async (order) => {
+      let turns = 0;
+      const fixture = wire((frame, reply) => {
+        if (frame.method === "initialize") reply({});
+        if (frame.method === "thread/start")
+          reply({ thread: { id: "thread-1" } });
+        if (frame.method === "turn/start")
+          reply({ turn: { id: `turn-${++turns}` } });
+        if (frame.method === "turn/interrupt") reply({});
+      });
+      const adapter = getAdapter("codex");
+      const ctx = adapter.createCtx();
+      const results: ParseResult[] = [];
+      const lines = createInterface({ input: fixture.child.stdout });
+      lines.on("line", (line) => results.push(adapter.parseLine(line, ctx)));
+      disposers.push(() => lines.close());
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: { cwd: "/project" },
+      });
+      await adapter.deliverMessage?.("first", ctx, false);
+      const interrupt = adapter.interrupt?.(ctx);
+      await until(() =>
+        fixture.frames.some((frame) => frame.method === "turn/interrupt"),
+      );
+      const answer = (): void =>
+        fixture.send({
+          jsonrpc: "2.0",
+          method: "item/completed",
+          params: {
+            threadId: "thread-1",
+            turnId: "turn-1",
+            item: {
+              id: "answer-1",
+              type: "agentMessage",
+              phase: "final_answer",
+              text: "first confirmed answer",
+            },
+          },
+        });
+      let returned = false;
+      void interrupt?.then(() => {
+        returned = true;
+      });
+      if (order === "before-terminal") answer();
+      fixture.send({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: {
+          threadId: "thread-1",
+          turn: { id: "turn-1", status: "completed" },
+        },
+      });
+      if (order === "after-terminal") {
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(returned).toBe(false);
+        answer();
+      }
+      expect(await interrupt).toBe("no-active-turn");
+      await until(() =>
+        results.some((result) =>
+          result.events.some((event) => event.kind === "done"),
+        ),
+      );
+      expect(
+        results
+          .flatMap((result) => result.events)
+          .filter((event) => event.kind === "message"),
+      ).toEqual([
+        { kind: "message", payload: { text: "first confirmed answer" } },
+      ]);
+      await adapter.deliverMessage?.("second", ctx, false);
+      const marker = results.length;
+      answer();
+      fixture.send({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: {
+          threadId: "thread-1",
+          turn: { id: "turn-1", status: "completed" },
+        },
+      });
+      fixture.send({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: {
+          threadId: "other-thread",
+          turnId: "turn-2",
+          item: {
+            id: "other-answer",
+            type: "agentMessage",
+            text: "wrong thread",
+          },
+        },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(results.slice(marker).flatMap((result) => result.events)).toEqual(
+        [],
+      );
+    },
+  );
+
+  it.each(["matching", "mismatched"] as const)(
+    "Codex holds an early completed turn until its %s original start response",
+    async (identity) => {
+      let startReply: ((result: unknown) => void) | undefined;
+      const fixture = wire((frame, reply) => {
+        if (frame.method === "initialize") reply({});
+        if (frame.method === "thread/start")
+          reply({ thread: { id: "thread-1" } });
+        if (frame.method === "turn/start") startReply = reply;
+      });
+      const adapter = getAdapter("codex");
+      const ctx = adapter.createCtx();
+      const results: ParseResult[] = [];
+      const lines = createInterface({ input: fixture.child.stdout });
+      lines.on("line", (line) => results.push(adapter.parseLine(line, ctx)));
+      disposers.push(() => lines.close());
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: { cwd: "/project" },
+      });
+      const sending = adapter.deliverMessage?.("first", ctx, false);
+      void sending?.catch(() => undefined);
+      await until(() => !!startReply);
+      fixture.send({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: {
+            type: "agentMessage",
+            id: "answer-1",
+            text: "first answer",
+            phase: "final_answer",
+          },
+        },
+      });
+      fixture.send({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: {
+          threadId: "thread-1",
+          turn: { id: "turn-1", status: "completed" },
+        },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(
+        results
+          .flatMap((result) => result.events)
+          .filter((event) => event.kind === "done"),
+      ).toEqual([]);
+      const settled =
+        identity === "matching"
+          ? sending
+          : expect(sending).rejects.toThrow(/turn.*match/);
+      startReply?.({
+        turn: { id: identity === "matching" ? "turn-1" : "wrong-turn" },
+      });
+      await settled;
+      expect(
+        results
+          .flatMap((result) => result.events)
+          .filter((event) => event.kind === "done"),
+      ).toHaveLength(identity === "matching" ? 1 : 0);
+    },
+  );
+
+  it.each(["copilot", "dsh"] as const)(
     "%s keeps interim text in progress and only emits the terminal answer",
     async (provider) => {
       let completePrompt: ((result: unknown) => void) | undefined;
@@ -370,6 +661,12 @@ describe("real provider transport contracts", () => {
       expect(
         fixture.frames.filter((frame) => frame.method === "turn/start"),
       ).toHaveLength(1);
+      if (status === "completed")
+        fixture.send({
+          jsonrpc: "2.0", method: "item/completed",
+          params: { threadId: "thread-1", turnId: "turn-1",
+            item: { id: "answer-1", type: "agentMessage", text: "confirmed answer", phase: "final_answer" } },
+        });
       fixture.send({
         jsonrpc: "2.0",
         method: "turn/completed",
@@ -390,7 +687,7 @@ describe("real provider transport contracts", () => {
         results
           .flatMap((result) => result.events)
           .filter((event) => event.kind === "done"),
-      ).toEqual([]);
+      ).toHaveLength(status === "completed" ? 1 : 0);
     },
   );
 });
