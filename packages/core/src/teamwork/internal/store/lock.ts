@@ -18,23 +18,47 @@ interface AcquireOptions {
   maxWaitMs?: number;
 }
 
+export interface LockHandle {
+  readonly fd: number;
+  closed: boolean;
+}
+
 export async function acquireLock(
   lockFile: string,
   opts: AcquireOptions = {},
-): Promise<void> {
+): Promise<LockHandle> {
   const interval = opts.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
   const deadline = Date.now() + (opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS);
 
   fs.mkdirSync(path.dirname(lockFile), { recursive: true });
 
   while (true) {
+    let fd: number | undefined;
     try {
-      const fd = fs.openSync(lockFile, "wx");
-      fs.writeSync(fd, String(process.pid));
-      fs.closeSync(fd);
-      return;
+      fd = fs.openSync(lockFile, "wx+", 0o600);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    if (fd !== undefined) {
+      try {
+        const holder = String(process.pid);
+        if (fs.writeSync(fd, holder) !== Buffer.byteLength(holder))
+          throw new Error(
+            `Incomplete Teamwork lock holder publication: ${lockFile}`,
+          );
+        if (!ownedLockFile(lockFile, fd))
+          throw new Error(
+            `Teamwork lock identity changed during acquisition: ${lockFile}`,
+          );
+      } catch (error) {
+        try {
+          unlinkOwnedLock(lockFile, fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        throw error;
+      }
+      return { fd, closed: false };
     }
 
     if (await checkAndStealStale(lockFile)) continue;
@@ -48,15 +72,40 @@ export async function acquireLock(
   }
 }
 
-export function releaseLock(lockFile: string): void {
+export function releaseLock(lockFile: string, handle: LockHandle): void {
+  if (handle.closed) return;
+  handle.closed = true;
   try {
-    const content = fs.readFileSync(lockFile, "utf-8").trim();
-    if (content === String(process.pid)) {
-      fs.unlinkSync(lockFile);
-    }
-  } catch {
-    // already gone
+    const stat = fs.fstatSync(handle.fd);
+    const bytes = Buffer.alloc(64);
+    const count = fs.readSync(handle.fd, bytes, 0, bytes.length, 0);
+    if (
+      stat.size > bytes.length ||
+      bytes.subarray(0, count).toString("utf8").trim() !== String(process.pid)
+    )
+      throw new Error(`Teamwork lock identity changed; preserved ${lockFile}`);
+    unlinkOwnedLock(lockFile, handle.fd);
+  } finally {
+    fs.closeSync(handle.fd);
   }
+}
+
+function unlinkOwnedLock(lockFile: string, fd: number): void {
+  if (ownedLockFile(lockFile, fd)) fs.unlinkSync(lockFile);
+}
+
+function ownedLockFile(lockFile: string, fd: number): fs.Stats | undefined {
+  const current = fs.lstatSync(lockFile, { throwIfNoEntry: false });
+  if (!current) return undefined;
+  const owned = fs.fstatSync(fd);
+  if (
+    !current.isFile() ||
+    current.nlink !== 1 ||
+    current.dev !== owned.dev ||
+    current.ino !== owned.ino
+  )
+    throw new Error(`Teamwork lock identity changed; preserved ${lockFile}`);
+  return current;
 }
 
 export async function withLock<T>(
@@ -64,11 +113,11 @@ export async function withLock<T>(
   fn: () => Promise<T> | T,
   opts?: AcquireOptions,
 ): Promise<T> {
-  await acquireLock(lockFile, opts);
+  const handle = await acquireLock(lockFile, opts);
   try {
     return await fn();
   } finally {
-    releaseLock(lockFile);
+    releaseLock(lockFile, handle);
   }
 }
 
@@ -85,31 +134,51 @@ async function checkAndStealStale(lockFile: string): Promise<boolean> {
   try {
     return stealVerifiedDeadLock(lockFile);
   } finally {
-    fs.closeSync(recoveryFd);
-    fs.unlinkSync(recoveryFile);
+    try {
+      unlinkOwnedLock(recoveryFile, recoveryFd);
+    } finally {
+      fs.closeSync(recoveryFd);
+    }
   }
 }
 
 function stealVerifiedDeadLock(lockFile: string): boolean {
-  let holderPid = 0;
+  const prior = fs.lstatSync(lockFile, { throwIfNoEntry: false });
+  if (!prior?.isFile() || prior.nlink !== 1 || prior.size > 64) return false;
+  let fd: number;
   try {
-    const content = fs.readFileSync(lockFile, "utf-8").trim();
-    // An empty file may belong to a live holder between creation and PID write.
-    if (!/^[1-9][0-9]*$/.test(content)) return false;
-    holderPid = Number(content);
+    fd = fs.openSync(
+      lockFile,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    );
   } catch {
     return false;
   }
-  if (Number.isSafeInteger(holderPid) && !pidAlive(holderPid)) {
-    try {
-      fs.unlinkSync(lockFile);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64) return false;
+    const content = fs.readFileSync(fd, "utf-8").trim();
+    // An empty file may belong to a live holder between creation and PID write.
+    if (!/^[1-9][0-9]*$/.test(content)) return false;
+    const holderPid = Number(content);
+    if (Number.isSafeInteger(holderPid) && !pidAlive(holderPid)) {
+      const current = fs.fstatSync(fd);
+      if (
+        stat.size !== current.size ||
+        stat.mtimeMs !== current.mtimeMs ||
+        stat.ctimeMs !== current.ctimeMs
+      )
+        return false;
+      unlinkOwnedLock(lockFile, fd);
       process.stderr.write(
         `[Teamwork Session lock] stale lock from dead pid ${holderPid} stolen at ${lockFile}\n`,
       );
       return true;
-    } catch {
-      return false;
     }
+  } catch {
+    return false;
+  } finally {
+    fs.closeSync(fd);
   }
   return false;
 }

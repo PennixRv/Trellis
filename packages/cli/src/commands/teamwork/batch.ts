@@ -313,7 +313,7 @@ export async function teamworkBatch(
       guard: {
         acquire: () =>
           withFirstAdmission(bucket, async () => {
-            await acquireLock(lock);
+            const handle = await acquireLock(lock);
             try {
               const previous = reservation()?.value;
               if (previous) {
@@ -363,12 +363,12 @@ export async function teamworkBatch(
                 throw error;
               }
             } finally {
-              releaseLock(lock);
+              releaseLock(lock, handle);
             }
           }),
         async resize(remaining): Promise<boolean> {
           if (process.platform !== "linux") return false;
-          await acquireLock(lock);
+          const handle = await acquireLock(lock);
           try {
             const { value: entry } = ownedReservation();
             const held = entry.remaining ?? entry.capacity;
@@ -381,18 +381,18 @@ export async function teamworkBatch(
               writeBatchReservation(bucket, { ...entry, remaining });
             return true;
           } finally {
-            releaseLock(lock);
+            releaseLock(lock, handle);
           }
         },
         async release({ retainTaskHold }): Promise<void> {
-          await acquireLock(lock);
+          const handle = await acquireLock(lock);
           try {
             const record = ownedReservation();
             clearForegroundWait(cwd, plan);
             if (!retainTaskHold) releaseTaskRelocation(taskRoot, plan);
             fs.unlinkSync(record.file);
           } finally {
-            releaseLock(lock);
+            releaseLock(lock, handle);
           }
         },
       },
@@ -477,7 +477,7 @@ export async function teamworkReconcile(
     return;
   }
   const lock = path.join(bucket, ".worker-guard.lock");
-  await acquireLock(lock);
+  const handle = await acquireLock(lock);
   try {
     const record = findBatchReservation(bucket, plan.sessionId, plan.batchId);
     const reservation = record?.value;
@@ -623,7 +623,7 @@ export async function teamworkReconcile(
     }
     console.log(JSON.stringify(result));
   } finally {
-    releaseLock(lock);
+    releaseLock(lock, handle);
   }
 }
 
@@ -842,7 +842,7 @@ export async function cleanupTeamworkAttemptEvidence(
   });
   const bucket = projectDir(ref.project);
   const lock = path.join(bucket, ".worker-guard.lock");
-  await acquireLock(lock);
+  const handle = await acquireLock(lock);
   try {
     if (
       readBatchReservations(bucket).some(
@@ -1105,7 +1105,7 @@ export async function cleanupTeamworkAttemptEvidence(
       failed,
     };
   } finally {
-    releaseLock(lock);
+    releaseLock(lock, handle);
   }
 }
 

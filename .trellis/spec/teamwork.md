@@ -166,6 +166,12 @@ exclusive `<lock>.recovery` file and rechecks the holder under that guard, so
 concurrent reapers cannot delete a replacement lock. An interrupted recovery
 guard remains for explicit inspection; callers time out without stealing it.
 
+锁文件仍保存原PID格式。新持有者保留本次独占创建的文件描述符，内部调用将准确handle
+传给release；同PID不能证明仍是原锁。释放／回收按原文件的设备及inode复验，替换、
+链接、非普通文件或未知正文保留；重复关闭旧handle不触碰新持有者。PID发布失败或
+写入不完整时只退役本次创建的对象，并关闭原描述符。存量合法PID仍可在原恢复守卫下
+核实ESRCH，回收前复验原对象及正文状态，不能删除核验期间出现的替代锁。
+
 `thread` events describe forum thread actions (`opened`, `comment`, `status`, `labels`, `assignees`, `summary`, `processed`, `rename`). `context` events add or delete typed file/raw entries at session or thread scope. `teamwork` events currently carry session-title changes. `coordination` events record batch, assignment, attempt, teammate, lease, command, claim, and receipt facts; the Core reducer validates state transitions and builds the current projection from the event log.
 
 ## Teammate process lifecycle

@@ -58,14 +58,14 @@ describe("watchTeamworkEvents", () => {
       const first = await events.next();
       expect(first.value).toMatchObject({ kind: "create" });
 
-      await acquireLock(lockPath(sessionId));
+      const handle = await acquireLock(lockPath(sessionId));
       let secondEvent: ReturnType<typeof events.next>;
       try {
         fs.appendFileSync(file, messageLine.subarray(0, characterStart + 1));
         secondEvent = events.next();
         fs.appendFileSync(file, messageLine.subarray(characterStart + 1));
       } finally {
-        releaseLock(lockPath(sessionId));
+        releaseLock(lockPath(sessionId), handle);
       }
 
       await expect(secondEvent).resolves.toMatchObject({

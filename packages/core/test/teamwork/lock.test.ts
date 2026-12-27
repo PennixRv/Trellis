@@ -49,7 +49,7 @@ describe("Teamwork advisory lock recovery", () => {
   it("serializes competing stale recovery before another holder can replace the lock", async () => {
     fs.writeFileSync(lockFile, "12345");
     const dead = Object.assign(new Error("No such process"), { code: "ESRCH" });
-    let contender: Promise<void> | undefined;
+    let contender: ReturnType<typeof acquireLock> | undefined;
     vi.spyOn(process, "kill")
       .mockImplementationOnce(() => {
         contender = acquireLock(lockFile, { maxWaitMs: 0 });
@@ -58,10 +58,11 @@ describe("Teamwork advisory lock recovery", () => {
       .mockImplementation(() => {
         throw dead;
       });
-    await acquireLock(lockFile, { maxWaitMs: 0 });
+    const handle = await acquireLock(lockFile, { maxWaitMs: 0 });
     await expect(contender).rejects.toThrow("Failed to acquire lock");
     expect(fs.readFileSync(lockFile, "utf-8")).toBe(String(process.pid));
     expect(fs.existsSync(`${lockFile}.recovery`)).toBe(false);
+    releaseLock(lockFile, handle);
   });
 
   it("preserves an interrupted recovery for explicit inspection", async () => {
@@ -79,9 +80,74 @@ describe("Teamwork advisory lock recovery", () => {
     vi.spyOn(process, "kill").mockImplementation(() => {
       throw Object.assign(new Error("No such process"), { code: "ESRCH" });
     });
-    await acquireLock(lockFile, { maxWaitMs: 0 });
+    const handle = await acquireLock(lockFile, { maxWaitMs: 0 });
     expect(fs.readFileSync(lockFile, "utf-8")).toBe(String(process.pid));
-    releaseLock(lockFile);
+    releaseLock(lockFile, handle);
     expect(fs.existsSync(lockFile)).toBe(false);
+  });
+
+  it("preserves another lock with the same PID after its original file was replaced", async () => {
+    const handle = await acquireLock(lockFile);
+    fs.renameSync(lockFile, `${lockFile}.original`);
+    fs.writeFileSync(lockFile, String(process.pid));
+    expect(() => releaseLock(lockFile, handle)).toThrow(/identity changed/);
+    expect(fs.readFileSync(lockFile, "utf8")).toBe(String(process.pid));
+  });
+
+  it("does not release a newer acquisition when an old release is repeated", async () => {
+    const old = await acquireLock(lockFile);
+    releaseLock(lockFile, old);
+    const current = await acquireLock(lockFile);
+    releaseLock(lockFile, old);
+    expect(fs.existsSync(lockFile)).toBe(true);
+    releaseLock(lockFile, current);
+    expect(fs.existsSync(lockFile)).toBe(false);
+  });
+
+  it.each(["EIO", "EEXIST"])(
+    "cleans its exclusive creation if publishing the holder PID fails (%s)",
+    async (code) => {
+      vi.spyOn(fs, "writeSync").mockImplementationOnce(() => {
+        throw Object.assign(new Error("holder write failed"), { code });
+      });
+      await expect(acquireLock(lockFile)).rejects.toThrow(
+        "holder write failed",
+      );
+      expect(fs.existsSync(lockFile)).toBe(false);
+    },
+  );
+
+  it("does not reap a replacement holder installed during the liveness probe", async () => {
+    fs.writeFileSync(lockFile, "12345");
+    vi.spyOn(process, "kill").mockImplementationOnce(() => {
+      fs.renameSync(lockFile, `${lockFile}.original`);
+      fs.writeFileSync(lockFile, String(process.pid));
+      throw Object.assign(new Error("old holder exited"), { code: "ESRCH" });
+    });
+    await expect(acquireLock(lockFile, { maxWaitMs: 0 })).rejects.toThrow(
+      "Failed to acquire lock",
+    );
+    expect(fs.readFileSync(lockFile, "utf8")).toBe(String(process.pid));
+  });
+
+  it("does not admit a holder whose PID write is incomplete", async () => {
+    vi.spyOn(fs, "writeSync").mockReturnValueOnce(0);
+    await expect(acquireLock(lockFile)).rejects.toThrow(
+      "Incomplete Teamwork lock holder",
+    );
+    expect(fs.existsSync(lockFile)).toBe(false);
+  });
+
+  it("preserves an unknown symlink holder without probing its target PID", async () => {
+    const target = path.join(directory, "target");
+    fs.writeFileSync(target, "12345");
+    fs.symlinkSync(target, lockFile);
+    const kill = vi.spyOn(process, "kill");
+    await expect(acquireLock(lockFile, { maxWaitMs: 0 })).rejects.toThrow(
+      "Failed to acquire lock",
+    );
+    expect(fs.lstatSync(lockFile).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(target, "utf8")).toBe("12345");
+    expect(kill).not.toHaveBeenCalled();
   });
 });

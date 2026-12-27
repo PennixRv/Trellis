@@ -267,7 +267,7 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
     const preview = await teamworkSessionPrune({ all: true });
     if (!preview) throw new Error("missing prune preview");
     const lock = lockPath("cleanup");
-    await acquireLock(lock);
+    const handle = await acquireLock(lock);
     const pruning = expect(
       teamworkSessionPrune({ all: true, yes: true, confirm: preview.digest }),
     ).rejects.toThrow("exact current");
@@ -289,7 +289,7 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
         }) + "\n",
       );
     } finally {
-      releaseLock(lock);
+      releaseLock(lock, handle);
       await pruning;
     }
     expect(fs.existsSync(sessionDir("cleanup"))).toBe(true);
