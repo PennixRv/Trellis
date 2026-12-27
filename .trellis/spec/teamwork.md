@@ -197,6 +197,19 @@ Core 在写入 `error`、`progress` 事件前脱敏已知凭据格式；CLI 渲�
 
 `artifact.ts` validates the versioned `TeamworkPlan` and its immutable briefs, and reads/writes queue facts, claims, reports, dispositions, and receipts under the task root. Paths must remain within that root, reject symlink traversal and credential-like content, and bind artifacts to task, batch, assignment, attempt, teammate, plan hash, and source digests.
 
+首次provider spawn前，runtime沿原不可变发布器写`launch-intent.json`，绑定原计划、
+assignment／attempt／teammate、claim原字节摘要与长度、实际invocation摘要及scope／boot。
+不保存参数正文；没有受支持scope时明确记录null，不能据此推断进程退出。
+原claim变化、意图发布失败或同attempt已有意图时不spawn；进程内再次dispatch也拒绝，
+继续等待仍沿原进程。process启动／退出事件携带同一claim及intent摘要。
+
+完整、合法的JSONL前缀仍可能丢失后续dispatch记录。原生恢复与核销同时核原Task下
+各assignment的独立attempt目录；未被事件前缀覆盖的attempt保留并阻断，不能重建
+另一批次或释放其reservation。ASSIGNED且缺command／process只在原queue与冻结计划、
+输入及次序一致且该attempt尚无独立材料时可证明未进入claim／发送；已有claim、
+intent或未知材料须保留并恢复原历史。坏原流或该矛盾不能用未知进程退出确认绕过。
+queue已发布而PREPARED未写入时只允许同一正文幂等重入。
+
 `coordinator.ts` owns plan-currentness checks, capacity and leases, FIFO dispatch, provider-process waits, cancellation, report review, retries, reconciliation, and the terminal receipt. One foreground `teamwork batch` call owns the full batch. Schema-3 plans freeze an execution budget per assignment, starting on the provider's positive input-start evidence. Its expiry stops and drains only that attempt; other members continue. Legacy frozen schema-2 plans keep their batch deadline. The coordinator does not change task or phase state.
 
 The component default is the minimum for new schema-3 plans and first admission; a low override fails rather than being silently rewritten. Existing admitted batches and their receipts remain readable without a budget rewrite. A new linked retry or resume of historical work gets at least the current default and reports any increase before dispatch. Independent `run --timeout` remains separate.

@@ -280,15 +280,33 @@ export function attemptArtifactPath(
 export function assertNoUnobservedAttempts(
   plan: TeamworkPlan,
   taskRoot: string,
+  observed: readonly { assignmentId?: string; attemptId: string }[] = [],
 ): void {
   for (const assignment of plan.assignments) {
     const directory = safePath(
       taskRoot,
       path.join(path.dirname(assignment.briefPath), "attempts"),
     );
-    if (fs.lstatSync(directory, { throwIfNoEntry: false })) {
+    const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (!stat) continue;
+    const entries = stat.isDirectory()
+      ? fs.readdirSync(directory, { withFileTypes: true })
+      : [];
+    if (
+      !stat.isDirectory() ||
+      entries.length === 0 ||
+      entries.some(
+        (entry) =>
+          !entry.isDirectory() ||
+          !observed.some(
+            (attempt) =>
+              attempt.assignmentId === assignment.assignmentId &&
+              attempt.attemptId === entry.name,
+          ),
+      )
+    ) {
       throw new Error(
-        `Batch '${plan.batchId}' is absent from its event log but has independent attempt evidence at ${directory}; preserve its reservation and inspect the original plan, queue, claim and launch intent before reconciliation`,
+        `Batch '${plan.batchId}' has independent attempt evidence outside its observed event prefix at ${directory}; preserve its reservation and inspect the original plan, queue, claim and launch intent before reconciliation`,
       );
     }
   }

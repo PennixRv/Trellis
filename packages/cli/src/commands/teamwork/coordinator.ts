@@ -30,6 +30,8 @@ import {
   writeTeammateClaim,
   writeTeammateDisposition,
   validateTeamworkPlan,
+  validateTeammateQueueFact,
+  safePath,
   type TeammateArtifactBinding,
 } from "./artifact.js";
 import type { AdapterEvent } from "./adapters/types.js";
@@ -549,11 +551,82 @@ async function recordRecoveryReconciliation(input: {
   return receipt;
 }
 
+function assertObservedBatchPrefix(
+  plan: TeamworkPlan,
+  taskRoot: string,
+  projection: Awaited<ReturnType<typeof readCoordinationState>>,
+  events: TeamworkEvent[],
+): Set<string> {
+  const beforeClaim = new Set<string>();
+  const attempts = projection.attempts.filter(
+    (entry) => entry.batchId === plan.batchId,
+  );
+  // A valid JSONL prefix can still have lost the dispatch records.
+  assertNoUnobservedAttempts(plan, taskRoot, attempts);
+  for (const [index, assignment] of plan.assignments.entries()) {
+    const members = attempts.filter(
+      (entry) => entry.assignmentId === assignment.assignmentId,
+    );
+    const unsubmitted = members.filter(
+      (attempt) =>
+        attempt.state === "ASSIGNED" &&
+        !events.some(
+          (event) =>
+            event.kind === "coordination" &&
+            event.batchId === plan.batchId &&
+            event.attemptId === attempt.attemptId &&
+            (event.action === "command_issued" ||
+              event.action === "process_started"),
+        ),
+    );
+    for (const attempt of unsubmitted) {
+      const directory = path.dirname(
+        attemptArtifactPath(
+          taskRoot,
+          assignment.briefPath,
+          attempt.attemptId,
+          "claim.json",
+        ),
+      );
+      if (fs.lstatSync(directory, { throwIfNoEntry: false }))
+        throw new Error(
+          `Attempt ${attempt.attemptId} has independent attempt evidence beyond its observed dispatch prefix; preserve its lease and restore the original history before reconciliation`,
+        );
+    }
+    if (members.length && !unsubmitted.length) continue;
+    const queueFile = safePath(
+      taskRoot,
+      path.join(path.dirname(assignment.briefPath), "queue.json"),
+    );
+    const stat = fs.lstatSync(queueFile);
+    if (!stat.isFile())
+      throw new Error(`Cannot verify original queue at ${queueFile}`);
+    const queue = validateTeammateQueueFact(
+      JSON.parse(fs.readFileSync(queueFile, "utf8")),
+      {
+        taskId: plan.taskId,
+        batchId: plan.batchId,
+        assignmentId: assignment.assignmentId,
+      },
+      plan.planHash,
+      assignment.briefDigest,
+      assignment.sourceDigest,
+    );
+    if (queue.queueIndex !== index || queue.briefPath !== assignment.briefPath)
+      throw new Error(
+        `Original queue does not match frozen assignment ${assignment.assignmentId}`,
+      );
+    for (const attempt of unsubmitted) beforeClaim.add(attempt.attemptId);
+  }
+  return beforeClaim;
+}
+
 async function recoverExistingBatch(input: {
   plan: TeamworkPlan;
   cwd: string;
   by: string;
   capacity: number;
+  taskRoot?: string;
 }): Promise<TeamworkReceipt | undefined> {
   const { project: projectKey } = await resolveTeamworkBatchSession({
     sessionId: input.plan.sessionId,
@@ -579,6 +652,9 @@ async function recoverExistingBatch(input: {
     projectKey,
     cwd: input.cwd,
   });
+  const taskRoot = input.taskRoot ?? input.plan.taskLocation;
+  if (taskRoot)
+    assertObservedBatchPrefix(input.plan, taskRoot, projection, events);
   if (["RUNNING", "CANCEL_PENDING", "SETTLING"].includes(existing.state)) {
     const assignments = projection.assignments.filter(
       (entry) => entry.batchId === input.plan.batchId,
@@ -939,7 +1015,13 @@ export async function runTeamworkCoordinator(
       // Inconsistent terminal facts still require the protected recovery path.
     }
     if (terminal) {
-      const recovered = await recoverExistingBatch({ plan, cwd, by, capacity });
+      const recovered = await recoverExistingBatch({
+        plan,
+        cwd,
+        by,
+        capacity,
+        taskRoot: input.taskRoot,
+      });
       if (recovered) return recovered;
     }
   }
@@ -955,7 +1037,13 @@ export async function runTeamworkCoordinator(
   let guardHeld = true;
   if (!settled) assertNoUnobservedAttempts(plan, input.taskRoot);
   // Failed recovery cannot prove that an older provider process exited.
-  const recovered = await recoverExistingBatch({ plan, cwd, by, capacity });
+  const recovered = await recoverExistingBatch({
+    plan,
+    cwd,
+    by,
+    capacity,
+    taskRoot: input.taskRoot,
+  });
   if (recovered) {
     if (recovered.status !== "RECONCILIATION_REQUIRED") {
       await releaseGuard(recovered.status === "AWAITING_REVIEW");
@@ -1263,6 +1351,10 @@ export async function runTeamworkCoordinator(
       id: `${plan.batchId}:dispatch:${attemptId}`,
       attemptId,
       teammateId,
+      payload: {
+        claimSha256: context.claim.sha256,
+        claimBytes: context.claim.bytes,
+      },
     });
     const launchAbort = new AbortController();
     const activeWork: ActiveAssignment = {
@@ -2352,6 +2444,31 @@ export async function reconcileTeamworkBatch(input: {
     projectKey,
     cwd,
   });
+  const taskRoot = input.taskRoot ?? plan.taskLocation;
+  let beforeClaim = new Set<string>();
+  try {
+    if (taskRoot)
+      beforeClaim = assertObservedBatchPrefix(
+        plan,
+        taskRoot,
+        projection,
+        events,
+      );
+    else if (
+      !["AWAITING_REVIEW", "ALL_ACCEPTED", "SETTLED_WITH_FAILURE"].includes(
+        batch.state,
+      )
+    )
+      throw new Error(
+        "Reconciliation requires the original task artifacts; supply taskRoot for this legacy plan",
+      );
+  } catch (error) {
+    if (input.execute) throw error;
+    return {
+      status: "blocked",
+      blockers: [error instanceof Error ? error.message : String(error)],
+    };
+  }
   const resolving = events.some(
     (event) =>
       event.kind === "coordination" &&
@@ -2369,6 +2486,7 @@ export async function reconcileTeamworkBatch(input: {
         cwd,
         by: "main",
         capacity: batch.effectiveCapacity ?? 1,
+        taskRoot,
       });
       if (!recovered)
         throw new Error("Settled batch disappeared during reconciliation");
@@ -2417,16 +2535,7 @@ export async function reconcileTeamworkBatch(input: {
         event.attemptId === attempt.attemptId &&
         event.planHash === plan.planHash,
     );
-    const notSubmitted =
-      attempt.state === "ASSIGNED" &&
-      !events.some(
-        (event) =>
-          event.kind === "coordination" &&
-          event.batchId === plan.batchId &&
-          event.attemptId === attempt.attemptId &&
-          (event.action === "command_issued" ||
-            event.action === "process_started"),
-      );
+    const notSubmitted = beforeClaim.has(attempt.attemptId);
     const hasTeammate = projection.teammates.some(
       (entry) =>
         entry.batchId === plan.batchId &&
@@ -2556,11 +2665,11 @@ export async function reconcileTeamworkBatch(input: {
       cwd,
       by: "main",
       capacity: batch.effectiveCapacity,
+      taskRoot,
     });
     return reconcileTeamworkBatch({ ...input, coordinatorExited: false });
   }
   const by = "main";
-  const taskRoot = input.taskRoot ?? plan.taskLocation;
   const recoveredReports = new Set<string>();
   for (const attempt of attempts) {
     const observedExit = independentlyExited.get(attempt.attemptId);

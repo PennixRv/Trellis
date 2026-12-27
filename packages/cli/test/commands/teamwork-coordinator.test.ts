@@ -13,6 +13,7 @@ import {
   validateTeamworkPlan,
   writeTeammateDisposition,
   writeTeammateQueueFact,
+  writeTeammateLaunchIntent,
   type TeammateReport,
 } from "../../src/commands/teamwork/artifact.js";
 import {
@@ -251,6 +252,7 @@ function createPlan(
   });
   const plan: Record<string, unknown> = {
     schema_version: 2,
+    task_location: fs.realpathSync(taskRoot),
     coordination_digest: "c".repeat(64),
     task_id: "task-1",
     batch_id: batchId,
@@ -672,6 +674,13 @@ describe("TeamworkSession teammate coordinator", () => {
     const plan = validateTeamworkPlan(raw, env.taskRoot);
     const file = path.join(env.taskRoot, "plan.json");
     fs.writeFileSync(file, JSON.stringify(raw));
+    for (const [queueIndex, assignment] of plan.assignments.entries())
+      writeTeammateQueueFact({
+        taskRoot: env.taskRoot, briefPath: assignment.briefPath,
+        taskId: plan.taskId, batchId: plan.batchId, assignmentId: assignment.assignmentId,
+        planHash: plan.planHash, briefDigest: assignment.briefDigest,
+        sourceDigest: assignment.sourceDigest, queueIndex,
+      });
     for (const state of ["PREPARED", "VALIDATING_PLAN", "RUNNING"] as const)
       await recordCoordinationEvent({
         sessionId: plan.sessionId,
@@ -3914,6 +3923,92 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(fs.existsSync(`${events}.saved`)).toBe(true);
   });
 
+  it.each(["attempt", "queue"] as const)(
+    "retains independent dispatch evidence beyond a valid %s event prefix",
+    async (boundary) => {
+      const releases = vi.mocked(guard.release).mock.calls.length;
+      const raw = createPlan(env.taskRoot, ["work-a"]);
+      const plan = validateTeamworkPlan(raw, env.taskRoot);
+      const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
+        if (!context.claim) throw new Error("missing native claim");
+        writeTeammateLaunchIntent({
+          taskRoot: env.taskRoot,
+          briefPath: context.assignment.briefPath,
+          identity: {
+            taskId: plan.taskId,
+            batchId: plan.batchId,
+            assignmentId: context.assignment.assignmentId,
+            attemptId: context.attemptId,
+            teammateId: context.teammateId,
+          },
+          planHash: plan.planHash,
+          sourceDigest: context.assignment.sourceDigest,
+          briefDigest: context.assignment.briefDigest,
+          claim: context.claim,
+          invocation: { command: "provider", args: [] },
+        });
+        throw new Error("dispatch outcome unknown");
+      });
+      await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          dispatch,
+          async wait() {
+            throw new Error("unexpected wait");
+          },
+          async continue() {
+            throw new Error("unexpected continuation");
+          },
+        },
+      });
+      const file = path.join(
+        resolveTeamworkSession({
+          sessionId: plan.sessionId,
+          cwd: env.projectDir,
+        }).dir,
+        "events.jsonl",
+      );
+      const rows = fs.readFileSync(file, "utf8").trimEnd().split("\n");
+      const cutoff = rows.findIndex((row) => {
+        const event = JSON.parse(row);
+        return (
+          event.entity ===
+            (boundary === "attempt" ? "attempt" : "assignment") &&
+          event.state === (boundary === "attempt" ? "ASSIGNED" : "QUEUED")
+        );
+      });
+      expect(cutoff).toBeGreaterThanOrEqual(0);
+      const prefix = rows.slice(0, cutoff + 1).join("\n") + "\n";
+      fs.writeFileSync(file, prefix);
+      const input = {
+        plan,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        coordinatorExited: true,
+      };
+      expect(await reconcileTeamworkBatch(input)).toMatchObject({
+        status: "blocked",
+        blockers: [expect.stringMatching(/independent attempt evidence/)],
+      });
+      await expect(
+        reconcileTeamworkBatch({
+          ...input,
+          execute: true,
+          confirmUnknownProcessExit: true,
+          reason: "A manual process assertion cannot restore missing history",
+        }),
+      ).rejects.toThrow(/independent attempt evidence/);
+      expect(fs.readFileSync(file, "utf8")).toBe(prefix);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(guard.release).toHaveBeenCalledTimes(releases);
+    },
+  );
+
   it.each([
     [
       "attempt assigned before teammate",
@@ -4024,6 +4119,15 @@ describe("TeamworkSession teammate coordinator", () => {
       });
       expect(boundary).toBeGreaterThanOrEqual(0);
       // Simulate process death immediately after this durable append, including complete EOF.
+      if (action === "state_transition" &&
+          ((entity === "attempt" && state === "ASSIGNED") ||
+           (entity === "assignment" && state === "QUEUED"))) {
+        // These later artifacts cannot exist at the simulated pre-claim boundary.
+        for (const assignment of plan.assignments)
+          fs.rmSync(path.join(env.taskRoot, path.dirname(assignment.briefPath), "attempts"), {
+            recursive: true, force: true,
+          });
+      }
       fs.writeFileSync(file, rows.slice(0, boundary + 1).join("\n"));
       const recovered = await runTeamworkCoordinator(input);
       const result =
@@ -4083,6 +4187,10 @@ describe("TeamworkSession teammate coordinator", () => {
       const event = JSON.parse(row) as Record<string, unknown>;
       return event.entity === "assignment" && event.state === "QUEUED";
     });
+    for (const assignment of plan.assignments)
+      fs.rmSync(path.join(env.taskRoot, path.dirname(assignment.briefPath), "attempts"), {
+        recursive: true, force: true,
+      });
     fs.writeFileSync(file, rows.slice(0, boundary + 1).join("\n") + "\n");
     expect((await runTeamworkCoordinator(input)).status).toBe(
       "RECONCILIATION_REQUIRED",
