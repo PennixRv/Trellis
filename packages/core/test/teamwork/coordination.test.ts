@@ -18,6 +18,70 @@ function event(seq: number, extra: Record<string, unknown>): TeamworkEvent {
 }
 
 describe("coordination projection", () => {
+  it("allows matching review receipts without hiding an earlier conflicting review", () => {
+    const accepted = [
+      "QUEUED",
+      "ASSIGNED",
+      "EXECUTING",
+      "REPORT_PENDING",
+      "VALIDATING",
+      "AWAITING_REVIEW",
+      "ACCEPTED",
+    ].map((state, index) =>
+      event(index + 1, {
+        action: "state_transition",
+        entity: "assignment",
+        batchId: "batch",
+        assignmentId: "work",
+        attemptId: "attempt",
+        teammateId: "teammate",
+        state,
+        ...(state === "ACCEPTED"
+          ? { payload: { reportSha256: "a".repeat(64) } }
+          : {}),
+      }),
+    );
+    const repeat = event(8, {
+      action: "state_transition",
+      entity: "assignment",
+      batchId: "batch",
+      assignmentId: "work",
+      attemptId: "attempt",
+      teammateId: "teammate",
+      state: "ACCEPTED",
+      payload: {
+        reportSha256: "a".repeat(64),
+        reason: "Repeated matching receipt",
+      },
+    });
+    expect(reduceCoordinationState([...accepted, repeat]).issues).toEqual([]);
+    const conflict = {
+      ...repeat,
+      seq: 9,
+      payload: { reportSha256: "b".repeat(64) },
+    } as TeamworkEvent;
+    const state = reduceCoordinationState([
+      ...accepted,
+      conflict,
+      { ...repeat, seq: 10 },
+    ]);
+    expect(state.invalidHistory).toEqual([
+      expect.stringContaining("conflicting review identity"),
+    ]);
+    expect(state.assignments[0].state).toBe("ACCEPTED");
+    expect(state.assignments[0].lastSeq).toBe(7);
+    expect(
+      reduceCoordinationState([
+        ...accepted,
+        {
+          ...repeat,
+          attemptId: "other-attempt",
+          teammateId: "other-teammate",
+        } as TeamworkEvent,
+      ]).issues,
+    ).toContain("8: invalid assignment transition ACCEPTED -> ACCEPTED");
+  });
+
   it("preserves omitted immutable fields and rejects a conflicting identity without replacing it", () => {
     const state = reduceCoordinationState([
       event(1, {

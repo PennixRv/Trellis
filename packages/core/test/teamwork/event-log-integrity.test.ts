@@ -199,6 +199,28 @@ describe("unfiltered Teamwork event integrity", () => {
         payload: { pid: 123, reportSha256: "b".repeat(64) },
       },
     ],
+    ...(["digest", "decision"] as const).map(
+      (change): [string, Record<string, unknown>, Record<string, unknown>] => {
+        const review = {
+          kind: "coordination",
+          batchId: "batch",
+          entity: "assignment",
+          action: "state_transition",
+          state: "ACCEPTED",
+          assignmentId: "work",
+          attemptId: "attempt",
+          teammateId: "teammate",
+          payload: { reportSha256: "a".repeat(64) },
+        };
+        return [
+          `review ${change}`,
+          review,
+          change === "digest"
+            ? { ...review, payload: { reportSha256: "b".repeat(64) } }
+            : { ...review, state: "FINAL_FAILED" },
+        ];
+      },
+    ),
   ];
 
   it.each(identityConflicts)(

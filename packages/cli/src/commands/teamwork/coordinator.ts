@@ -3378,11 +3378,11 @@ export async function reviewTeamworkReport(input: {
         work.attemptId,
         "disposition.json",
       );
-      if (
-        (input.decision === "accepted" || plan.schemaVersion === 3) &&
-        !fs.lstatSync(dispositionPath, { throwIfNoEntry: false })
-      ) {
-        if (input.decision === "accepted")
+      {
+        if (
+          input.decision === "accepted" &&
+          !fs.lstatSync(dispositionPath, { throwIfNoEntry: false })
+        )
           assertTeamworkPlanCurrent(plan, taskRoot);
         const events = await readTeamworkEvents({
           sessionId: plan.sessionId,
@@ -3414,10 +3414,7 @@ export async function reviewTeamworkReport(input: {
           !observed ||
           submitted?.kind !== "coordination" ||
           observed.seq >= submitted.seq ||
-          (plan.schemaVersion === 3
-            ? submitted.payload?.reportSha256 !== reportSha256
-            : submitted.payload?.reportSha256 !== undefined &&
-              submitted.payload.reportSha256 !== reportSha256)
+          submitted.payload?.reportSha256 !== reportSha256
         )
           throw new Error(
             "Review lacks matching durable report delivery evidence",

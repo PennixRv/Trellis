@@ -1232,7 +1232,8 @@ export async function buildBatchResult(
           : projected?.state === "ACCEPTED" &&
               projected.attemptId === attempt?.attemptId
             ? "accepted"
-            : projected?.state === "AWAITING_REVIEW"
+            : projected?.state === "AWAITING_REVIEW" &&
+                projected.attemptId === attempt?.attemptId
               ? "pending"
               : "execution_failed";
       if (
@@ -1281,13 +1282,15 @@ export async function buildBatchResult(
           review !== undefined ||
           (projected?.attemptId === attempt.attemptId &&
             projected.state === "AWAITING_REVIEW"));
-      if (!reviewable && fs.existsSync(file)) {
+      if (latest && (reviewable || attempt.terminal === true))
+        result.reports.push(item);
+      if (!reviewable) {
         item.disposition = "execution_failed";
+        if (attempt.terminal === true) item.validation = "failed";
         item.error ??=
           "Report is not associated with a terminal, reviewable attempt";
         continue;
       }
-      if (latest) result.reports.push(item);
       try {
         if (
           projected?.state === "ACCEPTED" &&
@@ -1295,13 +1298,28 @@ export async function buildBatchResult(
           !review
         )
           throw new Error("Accepted report has no matching review digest");
+        const submitted = events.find(
+          (event) =>
+            event.kind === "coordination" &&
+            event.entity === "attempt" &&
+            event.action === "state_transition" &&
+            event.state === "REPORT_SUBMITTED" &&
+            event.terminal === true &&
+            event.batchId === plan.batchId &&
+            event.assignmentId === assignment.assignmentId &&
+            event.attemptId === attempt.attemptId &&
+            event.teammateId === attempt.teammateId,
+        );
         const reportSha256 =
           typeof historical?.reportSha256 === "string"
             ? historical.reportSha256
             : review?.kind === "coordination" &&
                 typeof review.payload?.reportSha256 === "string"
               ? review.payload.reportSha256
-              : undefined;
+              : submitted?.kind === "coordination" &&
+                  typeof submitted.payload?.reportSha256 === "string"
+                ? submitted.payload.reportSha256
+                : undefined;
         const deliverySha256 =
           plan.schemaVersion === 3 && reviewable
             ? assertTeamworkReportDelivery({
@@ -1314,6 +1332,10 @@ export async function buildBatchResult(
                 reportSha256,
               })
             : reportSha256;
+        if (!deliverySha256)
+          throw new Error(
+            "Report has no original delivery digest; use historical legacy_preview retention",
+          );
         const report = readTeammateReport({
           taskRoot,
           briefPath: assignment.briefPath,

@@ -77,6 +77,29 @@ export function createCoordinationIdentityGuard(): (
       });
     if (teammateId)
       bind("teammate", teammateId, { attemptId, providerSessionId });
+    if (
+      event.kind === "coordination" &&
+      event.entity === "assignment" &&
+      event.action === "state_transition" &&
+      (event.state === "ACCEPTED" || event.state === "FINAL_FAILED") &&
+      event.assignmentId &&
+      attemptId &&
+      typeof event.payload?.reportSha256 === "string"
+    )
+      bind("review", attemptId, {
+        assignmentId: event.assignmentId,
+        teammateId,
+        state: event.state,
+        reportSha256: event.payload.reportSha256,
+        planHash:
+          typeof event.payload.planHash === "string"
+            ? event.payload.planHash
+            : undefined,
+        acceptance:
+          event.payload.acceptance === undefined
+            ? undefined
+            : JSON.stringify(event.payload.acceptance),
+      });
 
     let factKey: string | undefined;
     if (event.kind === "coordination") {

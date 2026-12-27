@@ -412,6 +412,16 @@ export function reduceCoordinationState(
           : event.entity === "attempt"
             ? attempts.get(scopedId(event.batchId, id))?.state
             : teammates.get(scopedId(event.batchId, id))?.state;
+    if (
+      current === event.state &&
+      event.entity === "assignment" &&
+      event.attemptId &&
+      work.get(scopedId(event.batchId, id))?.attemptId === event.attemptId &&
+      work.get(scopedId(event.batchId, id))?.teammateId === event.teammateId &&
+      (event.state === "ACCEPTED" || event.state === "FINAL_FAILED") &&
+      typeof event.payload?.reportSha256 === "string"
+    )
+      continue; // The shared identity guard already verified this review replay.
     if (!canTransition(event.entity, current, event.state)) {
       issues.push(transitionIssue(event, current));
       continue;

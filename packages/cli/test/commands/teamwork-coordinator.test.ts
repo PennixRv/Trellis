@@ -1805,7 +1805,61 @@ describe("TeamworkSession teammate coordinator", () => {
       "work-a.attempt.1",
     ]);
     expect(result.attempts?.[0]?.validation).toBe("failed");
+    expect(result.attempts?.[0]?.disposition).toBe("execution_failed");
     expect(result.attempts?.[1]?.validation).toBe("passed");
+  });
+
+  it("retains the latest failed result without exposing a late report", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a"]);
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    let launched: TeammateDispatchContext | undefined;
+    const receipt = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        async dispatch(context) {
+          launched = context;
+        },
+        async wait() {
+          return {
+            kind: "failed",
+            terminal: true,
+            reason: "provider failed before report",
+          };
+        },
+        async continue() {
+          throw new Error("no continuation expected");
+        },
+      },
+    });
+    expect(receipt.status).toBe("SETTLED_WITH_FAILURE");
+    const before = await buildBatchResult(
+      plan,
+      receipt,
+      env.taskRoot,
+      env.projectDir,
+    );
+    expect(before.reports).toHaveLength(1);
+    if (!launched) throw new Error("Missing original launch");
+    writeReport(env.taskRoot, launched);
+    const after = await buildBatchResult(
+      plan,
+      receipt,
+      env.taskRoot,
+      env.projectDir,
+    );
+    expect(after.reports).toHaveLength(1);
+    expect(after.reports[0]).toMatchObject({
+      disposition: "execution_failed",
+      validation: "failed",
+      report: null,
+      error: expect.stringContaining("provider failed before report"),
+    });
+    expect(after.attempts).toEqual(after.reports);
   });
 
   it("keeps generated identities within the protocol limit for maximum-length assignment ids", async () => {
@@ -1887,6 +1941,242 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(receipt.status).toBe("SETTLED_WITH_FAILURE");
     expect(receipt.retryCounts).toEqual({ "work-a": 0 });
     expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { decision: "accepted" as const, saved: false },
+    { decision: "final_failed" as const, saved: false },
+    { decision: "accepted" as const, saved: true },
+    { decision: "final_failed" as const, saved: true },
+  ])(
+    "requires the original delivery digest for $decision, saved review=$saved",
+    async ({ decision, saved }) => {
+      const raw = createPlan(env.taskRoot, ["work-a"]);
+      const plan = validateTeamworkPlan(raw, env.taskRoot);
+      const collected = await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(context) {
+            writeReport(env.taskRoot, context);
+          },
+          async wait() {
+            return { kind: "report", terminal: true };
+          },
+          async continue() {
+            throw new Error("no continuation expected");
+          },
+        },
+      });
+      const result = await buildBatchResult(
+        plan,
+        collected,
+        env.taskRoot,
+        env.projectDir,
+      );
+      const artifact = result.reports[0].artifact;
+      if (!artifact) throw new Error("Missing collected report");
+      const request = {
+        plan,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        assignmentId: "work-a",
+        decision,
+        reason: "Checked the cited evidence",
+        reportSha256: artifact.sha256,
+      };
+      if (saved)
+        writeTeammateDisposition({
+          taskRoot: env.taskRoot,
+          briefPath: plan.assignments[0].briefPath,
+          identity: {
+            taskId: plan.taskId,
+            batchId: plan.batchId,
+            assignmentId: "work-a",
+            attemptId: "work-a.attempt.0",
+            teammateId: "work-a.teammate.0",
+          },
+          sourceDigest,
+          status: decision,
+          reason: request.reason,
+          review: {
+            plan_hash: plan.planHash,
+            phase_id: plan.phaseId,
+            task_route_revision: plan.taskRouteRevision,
+            input_revision: plan.inputRevision,
+            report_sha256: artifact.sha256,
+            acceptance: plan.assignments[0].acceptance,
+            by: "main",
+          },
+        });
+      const file = eventsPath(plan.sessionId);
+      const events = fs
+        .readFileSync(file, "utf8")
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const submission = events.find(
+        (event) =>
+          event.entity === "attempt" && event.state === "REPORT_SUBMITTED",
+      );
+      delete submission.payload;
+      fs.writeFileSync(
+        file,
+        events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+      );
+      const before = fs.readFileSync(file);
+      await expect(reviewTeamworkReport(request)).rejects.toThrow(
+        /delivery evidence/,
+      );
+      expect(fs.readFileSync(file)).toEqual(before);
+      const preview = await buildBatchResult(
+        plan,
+        collected,
+        env.taskRoot,
+        env.projectDir,
+      );
+      expect(preview.reports[0]).toMatchObject({
+        validation: "failed",
+        report: null,
+      });
+    },
+  );
+
+  it("checks the original submitted digest before exposing a legacy-plan report", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a"]);
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    const collected = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        async dispatch(context) {
+          writeReport(env.taskRoot, context);
+        },
+        async wait() {
+          return { kind: "report", terminal: true };
+        },
+        async continue() {
+          throw new Error("no continuation expected");
+        },
+      },
+    });
+    const initial = await buildBatchResult(
+      plan,
+      collected,
+      env.taskRoot,
+      env.projectDir,
+    );
+    const artifact = initial.reports[0].artifact;
+    if (!artifact) throw new Error("Missing original report");
+    const report = JSON.parse(fs.readFileSync(artifact.path, "utf8"));
+    report.answer = "A replacement that was never collected";
+    fs.writeFileSync(artifact.path, JSON.stringify(report));
+    const changed = await buildBatchResult(
+      plan,
+      collected,
+      env.taskRoot,
+      env.projectDir,
+    );
+    expect(changed.reports[0]).toMatchObject({
+      disposition: "pending",
+      validation: "failed",
+      report: null,
+      error: expect.stringContaining("digest"),
+    });
+  });
+
+  it("recovers only the matching saved review after a phase change", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a"]);
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    const collected = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        async dispatch(context) {
+          writeReport(env.taskRoot, context);
+        },
+        async wait() {
+          return { kind: "report", terminal: true };
+        },
+        async continue() {
+          throw new Error("no continuation expected");
+        },
+      },
+    });
+    const result = await buildBatchResult(
+      plan,
+      collected,
+      env.taskRoot,
+      env.projectDir,
+    );
+    const artifact = result.reports[0].artifact;
+    if (!artifact) throw new Error("Missing collected report");
+    const request = {
+      plan,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      assignmentId: "work-a",
+      decision: "accepted" as const,
+      reason: "Checked the cited evidence",
+      reportSha256: artifact.sha256,
+    };
+    const file = eventsPath(plan.sessionId);
+    const beforeReview = fs.readFileSync(file);
+    await reviewTeamworkReport(request);
+    fs.writeFileSync(file, beforeReview);
+    const taskFile = path.join(env.taskRoot, "task.json");
+    const task = JSON.parse(fs.readFileSync(taskFile, "utf8"));
+    task.meta.task_workflow.input_revision = "2";
+    fs.writeFileSync(taskFile, JSON.stringify(task));
+    await expect(
+      reviewTeamworkReport({ ...request, reason: "A different review" }),
+    ).rejects.toThrow();
+    expect(fs.readFileSync(file)).toEqual(beforeReview);
+    expect((await reviewTeamworkReport(request)).status).toBe("ALL_ACCEPTED");
+    const reviewed = (
+      await readTeamworkEvents({ sessionId: plan.sessionId })
+    ).find(
+      (event) =>
+        event.kind === "coordination" &&
+        event.entity === "assignment" &&
+        event.state === "ACCEPTED",
+    );
+    if (reviewed?.kind !== "coordination")
+      throw new Error("Missing original review event");
+    await recordCoordinationEvent({
+      ...reviewed,
+      sessionId: plan.sessionId,
+      idempotencyKey: "repeated-review-receipt",
+    });
+    expect((await reviewTeamworkReport(request)).status).toBe("ALL_ACCEPTED");
+    const events = fs
+      .readFileSync(file, "utf8")
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    events.find((event) => event.seq === reviewed.seq).payload.reportSha256 =
+      "0".repeat(64);
+    fs.writeFileSync(
+      file,
+      events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+    );
+    const conflicting = fs.readFileSync(file);
+    await expect(reviewTeamworkReport(request)).rejects.toThrow(
+      /original disposition|conflicting review identity/,
+    );
+    expect(fs.readFileSync(file)).toEqual(conflicting);
   });
 
   it("collects a report once and requires explicit main-agent review", async () => {
