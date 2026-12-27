@@ -199,8 +199,14 @@ Restore validates strict schema, project identity, scope, hashes, modes,
 unexpected payload files, and exact task layout/phase runtime compatibility.
 Require a current preview digest and explicit execution; modified files stay
 conflicts unless separately reviewed with replacement. Preserve mixed
-AGENTS.md user text; replacement cannot override this ownership check, including
-manual snapshots without an update-after fingerprint. Save a recovery snapshot and durable restoring record
+AGENTS.md user text; replacement cannot override this ownership check. Manual
+snapshots without an update-after fingerprint require explicit replacement and
+structurally valid saved/current managed blocks (or an owned Codex prefix);
+restore only that scope, retaining the live foreign suffix. Missing or foreign
+blocks remain conflicts. Ownership-manifest restore merges only paths included
+in the snapshot; excluded spec and other un-restored baselines retain their live
+entries, including additions and removals. Spec contents are not rolled back.
+Save a recovery snapshot and durable restoring record
 before writes; resume only against recorded current/desired fingerprints.
 Retain unresolved operations and their recovery snapshots during cleanup.
 

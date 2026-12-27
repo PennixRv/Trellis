@@ -127,11 +127,16 @@ export function loadHashes(cwd: string): TemplateHashes {
  */
 export function saveHashes(cwd: string, hashes: TemplateHashes): void {
   const hashesPath = getHashesPath(cwd);
+  writeFileAtomic(hashesPath, serializeHashes(hashes));
+}
+
+/** Use the same persisted schema when a bounded restore merges ownership. */
+export function serializeHashes(hashes: TemplateHashes): string {
   const payload: StoredHashesV2 = {
     __version: HASHES_SCHEMA_VERSION,
     hashes: normalizeHashKeys(hashes),
   };
-  writeFileAtomic(hashesPath, JSON.stringify(payload, null, 2));
+  return JSON.stringify(payload, null, 2);
 }
 
 /**

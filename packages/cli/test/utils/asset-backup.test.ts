@@ -19,7 +19,11 @@ import {
   TRELLIS_BLOCK_START,
   TRELLIS_BLOCK_END,
 } from "../../src/utils/managed-paths.js";
-import { computeHash, saveHashes } from "../../src/utils/template-hash.js";
+import {
+  computeHash,
+  loadHashes,
+  saveHashes,
+} from "../../src/utils/template-hash.js";
 import { getConfigTemplate } from "../../src/templates/codex/index.js";
 import { registerBackupCommand } from "../../src/commands/backup.js";
 
@@ -317,6 +321,100 @@ describe("asset snapshots", () => {
         "utf-8",
       ),
     ).toBe("new user edit");
+  });
+
+  it("restores only the managed block from a manual snapshot with explicit replacement", () => {
+    const backup = createAssetBackup(root, "manual", ["AGENTS.md"]);
+    const external =
+      "new user policy\r\n<!-- CODEGRAPH_START -->keep<!-- CODEGRAPH_END -->\r\n";
+    write("AGENTS.md", external + mixed("new managed", ""));
+    expect(planAssetRestore(root, backup.id).entries[0].action).toBe(
+      "conflict",
+    );
+    const plan = planAssetRestore(root, backup.id, true);
+    expect(plan.entries[0].action).toBe("write");
+    restoreAssetBackup(root, backup.id, {
+      yes: true,
+      replaceModified: true,
+      review: plan.review,
+    });
+    expect(read("AGENTS.md")).toBe(external + mixed("old managed", ""));
+  });
+
+  it("bounds manual Codex replacement to the saved prefix and the live suffix", () => {
+    const config = ".codex/config.toml";
+    const old = getConfigTemplate().content;
+    saveHashes(root, { [config]: computeHash(old) });
+    write(config, old + '\n[user_settings]\nvalue = "old"\n');
+    const backup = createAssetBackup(root, "manual", [config]);
+    const external = '\n[user_settings]\nvalue = "keep"\n';
+    const newer = old.replace("enabled = false", "enabled = true");
+    write(config, newer + external);
+    expect(planAssetRestore(root, backup.id, true).entries[0].action).toBe(
+      "conflict",
+    );
+    saveHashes(root, { [config]: computeHash(newer) });
+    expect(planAssetRestore(root, backup.id).entries[0].action).toBe(
+      "conflict",
+    );
+    const plan = planAssetRestore(root, backup.id, true);
+    restoreAssetBackup(root, backup.id, {
+      yes: true,
+      replaceModified: true,
+      review: plan.review,
+    });
+    expect(read(config)).toBe(old + external);
+  });
+
+  it("keeps the live ownership baseline of spec files excluded from asset restore", () => {
+    const spec = ".trellis/spec/cli/example.md";
+    const removed = ".trellis/spec/cli/removed.md";
+    const addedSpec = ".trellis/spec/cli/added.md";
+    write(spec, "old spec");
+    saveHashes(root, {
+      [workflow]: computeHash("original workflow"),
+      [spec]: computeHash("old spec"),
+      [removed]: computeHash("old removed"),
+    });
+    const backup = createAssetBackup(root, "update");
+    write(workflow, "updated workflow");
+    write(spec, "updated spec");
+    write(addedSpec, "new spec");
+    const specHash = computeHash("updated spec");
+    const addedHash = computeHash("new spec");
+    saveHashes(root, {
+      [workflow]: computeHash("updated workflow"),
+      [spec]: specHash,
+      [addedSpec]: addedHash,
+    });
+    bindAssetUpdate(root, backup.id);
+    const plan = planAssetRestore(root, backup.id);
+    restoreAssetBackup(root, backup.id, { yes: true, review: plan.review });
+    expect(read(workflow)).toBe("original workflow");
+    expect(read(spec)).toBe("updated spec");
+    expect(loadHashes(root)).toEqual({
+      [workflow]: computeHash("original workflow"),
+      [spec]: specHash,
+      [addedSpec]: addedHash,
+    });
+    expect(
+      fs.existsSync(path.join(root, `.trellis/${backup.id}/files/${spec}`)),
+    ).toBe(false);
+  });
+
+  it("does not delete live excluded receipts when the snapshot predates the manifest", () => {
+    const backup = createAssetBackup(root, "update", [
+      ".trellis/.template-hashes.json",
+    ]);
+    const spec = ".trellis/spec/new.md";
+    const hash = computeHash("new spec");
+    write(spec, "new spec");
+    saveHashes(root, { [spec]: hash });
+    bindAssetUpdate(root, backup.id);
+    const plan = planAssetRestore(root, backup.id);
+    restoreAssetBackup(root, backup.id, { yes: true, review: plan.review });
+    expect(loadHashes(root)).toEqual({ [spec]: hash });
+    expect(read(spec)).toBe("new spec");
   });
 
   it("refuses task runtime rollback even with replace-modified", () => {

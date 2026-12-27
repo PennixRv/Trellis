@@ -9,7 +9,7 @@ import {
   getConfiguredPlatforms,
 } from "../configurators/index.js";
 import { getAllMigrations } from "../migrations/index.js";
-import { computeHash, loadHashes } from "./template-hash.js";
+import { computeHash, loadHashes, serializeHashes } from "./template-hash.js";
 import { writeFileAtomic } from "./atomic-write.js";
 import {
   TRELLIS_BLOCK_START,
@@ -731,6 +731,18 @@ function desiredContent(
 ): Buffer | undefined {
   const entry = backup.entries.find((item) => item.path === relative);
   if (!entry) return undefined;
+  if (relative === ".trellis/.template-hashes.json") {
+    const restored = new Set(backup.entries.map((item) => item.path));
+    const stored = loadHashes(path.join(backupDir(root, backup.id), "files"));
+    const active = loadHashes(root);
+    const hashes = Object.fromEntries([
+      ...Object.entries(stored).filter(([key]) => restored.has(key)),
+      ...Object.entries(active).filter(([key]) => !restored.has(key)),
+    ]);
+    if (entry.before.kind === "absent" && Object.keys(hashes).length === 0)
+      return undefined;
+    return Buffer.from(serializeHashes(hashes));
+  }
   if (entry.codexPrefix) {
     const active = readCodexConfig(path.join(root, relative));
     const suffix =
@@ -848,8 +860,28 @@ export function planAssetRestore(
       : entry.after !== undefined &&
         (fingerprintsEqual(actual, entry.after) || mixedMatch);
     const same = fingerprintsEqual(actual, desired);
+    // Explicit manual replacement is scoped to two structurally valid blocks.
+    const manualMixedRestore =
+      backup.reason === "manual" &&
+      replaceModified &&
+      entry.after === undefined &&
+      entry.before.kind === "file" &&
+      actual.kind === "file" &&
+      (entry.codexPrefix
+        ? typeof codexText === "string" &&
+          ownedCodexConfig(codexText, loadHashes(root)[entry.path]) !==
+            undefined
+        : entry.path === "AGENTS.md" &&
+          block(readManagedMarkdown(safePath(root, entry.path)) ?? "") !==
+            undefined &&
+          block(
+            readManagedMarkdown(
+              safePath(backupDir(root, id), `files/${entry.path}`),
+            ) ?? "",
+          ) !== undefined);
     const unsafeMixedRestore =
       !same &&
+      !manualMixedRestore &&
       ((entry.path === "AGENTS.md" && !resumed && !safe) ||
         (entry.path === CODEX_CONFIG_PATH &&
           (!entry.codexPrefix ||
