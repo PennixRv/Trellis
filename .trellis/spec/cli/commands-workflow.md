@@ -107,6 +107,9 @@ export function resolveWorkflowTemplate(
   execution creates only the library file.
 - `--save` warns on stderr if the written content lacks runtime parser markers;
   it still succeeds. Warnings do not mix with stdout command results.
+- 新保存及激活均拒绝已退役执行内容；这与缺标记仅警告不同。`--force`只覆盖准确普通文件，不授权跟随库／目标链接。
+- `.new`使用独占创建；已存在的合并工作即使带`--force`也保留并报冲突。活动文件在确认后重核原预览正文，漂移先重新预览。
+- Git来源的根、index及workflow每层都核实际对象并拒绝链接；spec与workflow共用来源边界。远端append同样拒绝目标父链接，不读取来源外文件。
 
 ## Parser and error behavior
 

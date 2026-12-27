@@ -98,6 +98,20 @@ describe("downloadWithStrategy overwrite: temp-first swap", () => {
     expect(fs.readdirSync(path.dirname(destDir))).toEqual(["spec"]);
   });
 
+  it("does not replace a destination edited while the candidate is prepared", async () => {
+    downloadTemplateMock.mockImplementation(async (_src, opts) => {
+      fs.mkdirSync(opts.dir, { recursive: true });
+      fs.writeFileSync(path.join(opts.dir, "template.md"), "FROM TEMPLATE");
+      fs.writeFileSync(path.join(destDir, "user.md"), "concurrent user edit");
+    });
+    await expect(
+      downloadWithStrategy("some/path", destDir, "overwrite", null),
+    ).rejects.toThrow(/destination changed during preparation/);
+    expect(fs.readFileSync(path.join(destDir, "user.md"), "utf8")).toBe(
+      "concurrent user edit",
+    );
+  });
+
   it("retains the exact original and its location when rollback also fails", async () => {
     downloadTemplateMock.mockImplementation(async (_src, opts) => {
       fs.mkdirSync(opts.dir, { recursive: true });

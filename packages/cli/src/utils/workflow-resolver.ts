@@ -19,6 +19,7 @@ import {
   RegistryBackendError,
   parseRegistrySource,
   probeRegistryIndex,
+  resolveInsideRegistryRoot,
   type RegistryBackend,
   type RegistrySource,
   type SpecTemplate,
@@ -352,17 +353,24 @@ async function fetchWorkflowFileGit(
     }
 
     const subdir = registry.subdir.length > 0 ? registry.subdir : ".";
-    const sourceRoot = path.resolve(dir, subdir);
-    const candidatePath = path.resolve(sourceRoot, relativePath);
-    const rel = path.relative(sourceRoot, candidatePath);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
-      throw new WorkflowResolveError(
-        `Workflow template path "${relativePath}" escapes the custom source.`,
-      );
-    }
+    const sourceRoot = resolveInsideRegistryRoot(
+      dir,
+      subdir,
+      "Workflow source",
+    );
+    const candidatePath = resolveInsideRegistryRoot(
+      sourceRoot,
+      relativePath,
+      "Workflow template",
+    );
     if (!fs.existsSync(candidatePath)) {
       throw new WorkflowResolveError(
         `Workflow template file "${relativePath}" not found in ${registry.gitUrl}#${registry.ref}.`,
+      );
+    }
+    if (!fs.lstatSync(candidatePath).isFile()) {
+      throw new WorkflowResolveError(
+        `Workflow template must be a regular file: ${relativePath}`,
       );
     }
     return await fs.promises.readFile(candidatePath, "utf-8");

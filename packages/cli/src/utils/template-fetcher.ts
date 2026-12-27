@@ -11,6 +11,7 @@ import path from "node:path";
 import { downloadTemplate } from "giget";
 import { toPosix } from "./posix.js";
 import { recordWrite } from "./file-writer.js";
+import { fingerprintPath, fingerprintsEqual } from "./ablation-store.js";
 
 // =============================================================================
 // Constants
@@ -738,7 +739,7 @@ async function cloneRegistryRef(
   }
 }
 
-function resolveInsideRegistryRoot(
+export function resolveInsideRegistryRoot(
   root: string,
   relativePath: string,
   label: string,
@@ -749,11 +750,26 @@ function resolveInsideRegistryRoot(
     relativePath.length > 0 ? relativePath : ".",
   );
   const relative = path.relative(resolvedRoot, resolved);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
+  if (
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
     throw new RegistryBackendError(
       "path-not-found",
       `${label} path "${relativePath}" must stay inside the registry repository.`,
     );
+  }
+  let current = resolvedRoot;
+  for (const part of ["", ...relative.split(path.sep).filter(Boolean)]) {
+    if (part) current = path.join(current, part);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) {
+      throw new RegistryBackendError(
+        "path-not-found",
+        `${label} path is redirected by a symlink: ${current}`,
+      );
+    }
   }
   return resolved;
 }
@@ -799,7 +815,11 @@ async function probeRegistryIndexGit(
     const checkout = await cloneRegistryRef(registry);
     try {
       const registryRoot = await getGitRegistryRoot(checkout.dir, registry);
-      const indexPath = path.join(registryRoot, "index.json");
+      const indexPath = resolveInsideRegistryRoot(
+        registryRoot,
+        "index.json",
+        "Registry index",
+      );
       if (!(await isFile(indexPath))) {
         return emptyProbeResult("git", true);
       }
@@ -990,6 +1010,7 @@ async function replaceTemplateDirectory(
       `Template destination is not a regular directory: ${destDir}`,
     );
   }
+  const expected = fingerprintPath(destDir);
   // Keep both renames on the destination filesystem and retain the original
   // until a complete candidate is installed.
   fs.mkdirSync(path.dirname(destDir), { recursive: true });
@@ -1019,12 +1040,12 @@ async function replaceTemplateDirectory(
     }
     if (files.length === 0)
       throw new Error("Downloaded template contains no files");
-    if (existing) fs.renameSync(destDir, previous);
-    else if (fs.lstatSync(destDir, { throwIfNoEntry: false })) {
+    if (!fingerprintsEqual(expected, fingerprintPath(destDir))) {
       throw new Error(
-        `Template destination appeared during preparation: ${destDir}`,
+        `Template destination changed during preparation: ${destDir}; preview again`,
       );
     }
+    if (existing) fs.renameSync(destDir, previous);
     try {
       fs.renameSync(candidate, destDir);
     } catch (error) {
@@ -1200,7 +1221,11 @@ export async function downloadTemplateById(
   }
 
   // Get destination path (use override for monorepo per-package downloads)
-  const destDir = destDirOverride ?? getInstallPath(cwd, resolved.type);
+  const destDir = resolveInsideRegistryRoot(
+    cwd,
+    path.relative(cwd, destDirOverride ?? getInstallPath(cwd, resolved.type)),
+    "Template destination",
+  );
 
   // Check if directory exists for skip strategy
   if (strategy === "skip" && fs.existsSync(destDir)) {
@@ -1281,7 +1306,11 @@ export async function downloadRegistryDirect(
   destDirOverride?: string,
   registryBackend?: RegistryBackend,
 ): Promise<{ success: boolean; message: string; skipped?: boolean }> {
-  const destDir = destDirOverride ?? getInstallPath(cwd, "spec");
+  const destDir = resolveInsideRegistryRoot(
+    cwd,
+    path.relative(cwd, destDirOverride ?? getInstallPath(cwd, "spec")),
+    "Template destination",
+  );
 
   if (strategy === "skip" && fs.existsSync(destDir)) {
     return {

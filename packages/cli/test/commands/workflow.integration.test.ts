@@ -118,7 +118,9 @@ describe("trellis workflow integration", () => {
     expect(fs.readFileSync(wfPath, "utf-8")).toBe(
       replacePythonCommandLiterals(workflowMdTemplate),
     );
-    expect(fs.readFileSync(wfPath, "utf-8")).toContain("验收通过不等于已获准写入");
+    expect(fs.readFileSync(wfPath, "utf-8")).toContain(
+      "验收通过不等于已获准写入",
+    );
     const hashes = loadHashes(tmpDir);
     expect(hashes[PATHS.WORKFLOW_GUIDE_FILE]).toBeTruthy();
   });
@@ -126,7 +128,13 @@ describe("trellis workflow integration", () => {
   it("generates phase Skill bytes from the bundled source independently of the version marker", async () => {
     await init({ yes: true, codex: true });
     const relative = "trellis-task-implementation/workflow.md";
-    const source = fs.readFileSync(path.resolve(__dirname, "../../src/templates/common/bundled-skills", relative));
+    const source = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        "../../src/templates/common/bundled-skills",
+        relative,
+      ),
+    );
     const generated = path.join(tmpDir, ".agents/skills", relative);
     expect(fs.readFileSync(generated)).toEqual(source);
     const versionFile = path.join(tmpDir, ".trellis/.version");
@@ -136,29 +144,46 @@ describe("trellis workflow integration", () => {
     expect(fs.readFileSync(generated)).not.toEqual(source);
   });
 
-  it.each(["true", "false", null])("update preserves the Markdown gate setting: %s", async (setting) => {
-    await init({ yes: true });
-    const configPath = path.join(tmpDir, ".trellis", "config.yaml");
-    const initial = fs.readFileSync(configPath, "utf8");
-    expect(initial).toMatch(/^markdown_format_gate: true$/m);
-    if (setting !== "true") {
-      fs.writeFileSync(configPath, initial.replace(
-        /^markdown_format_gate: true\n/m,
-        setting === null ? "" : `markdown_format_gate: ${setting}\n`,
-      ));
-    }
-    const scriptPath = path.join(tmpDir, ".trellis", "scripts", "markdown_format.py");
-    expect(fs.existsSync(scriptPath)).toBe(true);
-    fs.writeFileSync(scriptPath, "# old fixture\n");
-    await update({ force: true });
-    expect(fs.readFileSync(scriptPath, "utf8")).toContain("inspect_markdown");
-    const updated = fs.readFileSync(configPath, "utf8");
-    expect(updated.match(/^markdown_format_gate: (.*)$/m)?.[1] ?? null).toBe(setting);
-  });
+  it.each(["true", "false", null])(
+    "update preserves the Markdown gate setting: %s",
+    async (setting) => {
+      await init({ yes: true });
+      const configPath = path.join(tmpDir, ".trellis", "config.yaml");
+      const initial = fs.readFileSync(configPath, "utf8");
+      expect(initial).toMatch(/^markdown_format_gate: true$/m);
+      if (setting !== "true") {
+        fs.writeFileSync(
+          configPath,
+          initial.replace(
+            /^markdown_format_gate: true\n/m,
+            setting === null ? "" : `markdown_format_gate: ${setting}\n`,
+          ),
+        );
+      }
+      const scriptPath = path.join(
+        tmpDir,
+        ".trellis",
+        "scripts",
+        "markdown_format.py",
+      );
+      expect(fs.existsSync(scriptPath)).toBe(true);
+      fs.writeFileSync(scriptPath, "# old fixture\n");
+      await update({ force: true });
+      expect(fs.readFileSync(scriptPath, "utf8")).toContain("inspect_markdown");
+      const updated = fs.readFileSync(configPath, "utf8");
+      expect(updated.match(/^markdown_format_gate: (.*)$/m)?.[1] ?? null).toBe(
+        setting,
+      );
+    },
+  );
 
   it("init --workflow tdd writes custom-source content and removes the hash entry", async () => {
     stubCustomWorkflowSourceFetch();
-    await init({ yes: true, workflow: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE } as Record<string, unknown>);
+    await init({
+      yes: true,
+      workflow: "tdd",
+      workflowSource: CUSTOM_WORKFLOW_SOURCE,
+    } as Record<string, unknown>);
 
     const wfPath = path.join(tmpDir, PATHS.WORKFLOW_GUIDE_FILE);
     const written = fs.readFileSync(wfPath, "utf-8");
@@ -213,13 +238,21 @@ describe("trellis workflow integration", () => {
     stubCustomWorkflowSourceFetch();
 
     await expect(
-      init({ yes: true, workflow: "missing-id", workflowSource: CUSTOM_WORKFLOW_SOURCE } as Record<string, unknown>),
+      init({
+        yes: true,
+        workflow: "missing-id",
+        workflowSource: CUSTOM_WORKFLOW_SOURCE,
+      } as Record<string, unknown>),
     ).rejects.toThrow(/workflow template/i);
   });
 
   it("trellis workflow --template native refreshes hash after switching from tdd", async () => {
     stubCustomWorkflowSourceFetch();
-    await init({ yes: true, workflow: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE } as Record<string, unknown>);
+    await init({
+      yes: true,
+      workflow: "tdd",
+      workflowSource: CUSTOM_WORKFLOW_SOURCE,
+    } as Record<string, unknown>);
     expect(loadHashes(tmpDir)[PATHS.WORKFLOW_GUIDE_FILE]).toBeUndefined();
 
     // Switching FROM a non-native workflow requires --force because the file
@@ -240,7 +273,10 @@ describe("trellis workflow integration", () => {
     await init({ yes: true });
     expect(loadHashes(tmpDir)[PATHS.WORKFLOW_GUIDE_FILE]).toBeTruthy();
 
-    await runWorkflowCommand({ template: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE });
+    await runWorkflowCommand({
+      template: "tdd",
+      workflowSource: CUSTOM_WORKFLOW_SOURCE,
+    });
 
     const wfPath = path.join(tmpDir, PATHS.WORKFLOW_GUIDE_FILE);
     expect(fs.readFileSync(wfPath, "utf-8")).toBe(
@@ -382,9 +418,12 @@ describe("trellis workflow integration", () => {
     });
 
     try {
-      await expect(runWorkflowCommand({ template: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE })).rejects.toThrow(
-        WorkflowCommandError,
-      );
+      await expect(
+        runWorkflowCommand({
+          template: "tdd",
+          workflowSource: CUSTOM_WORKFLOW_SOURCE,
+        }),
+      ).rejects.toThrow(WorkflowCommandError);
 
       // File must remain untouched, and hash must not have been re-stamped.
       expect(fs.readFileSync(wfPath, "utf-8")).toBe("# My custom edits");
@@ -410,9 +449,12 @@ describe("trellis workflow integration", () => {
     });
 
     try {
-      await expect(runWorkflowCommand({ template: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE })).rejects.toThrow(
-        WorkflowCommandError,
-      );
+      await expect(
+        runWorkflowCommand({
+          template: "tdd",
+          workflowSource: CUSTOM_WORKFLOW_SOURCE,
+        }),
+      ).rejects.toThrow(WorkflowCommandError);
       expect(fs.readFileSync(wfPath, "utf-8")).toBe("# My custom edits");
     } finally {
       Object.defineProperty(process.stdin, "isTTY", {
@@ -430,7 +472,11 @@ describe("trellis workflow integration", () => {
     const originalContent = fs.readFileSync(wfPath, "utf-8");
     const originalHash = loadHashes(tmpDir)[PATHS.WORKFLOW_GUIDE_FILE];
 
-    await runWorkflowCommand({ template: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE, createNew: true });
+    await runWorkflowCommand({
+      template: "tdd",
+      workflowSource: CUSTOM_WORKFLOW_SOURCE,
+      createNew: true,
+    });
 
     const newPath = `${wfPath}.new`;
     expect(fs.existsSync(newPath)).toBe(true);
@@ -440,6 +486,55 @@ describe("trellis workflow integration", () => {
     // Active workflow file and hash must both be untouched.
     expect(fs.readFileSync(wfPath, "utf-8")).toBe(originalContent);
     expect(loadHashes(tmpDir)[PATHS.WORKFLOW_GUIDE_FILE]).toBe(originalHash);
+  });
+
+  it("preserves an existing .new file even with --force", async () => {
+    await init({ yes: true });
+    const file = path.join(tmpDir, ".trellis/workflow.md.new");
+    fs.writeFileSync(file, "user merge work");
+    await expect(
+      runWorkflowCommand({ template: "native", createNew: true, force: true }),
+    ).rejects.toThrow(/EEXIST/);
+    expect(fs.readFileSync(file, "utf8")).toBe("user merge work");
+  });
+
+  it("does not overwrite an active workflow changed during confirmation", async () => {
+    await init({ yes: true });
+    const file = path.join(tmpDir, ".trellis/workflow.md");
+    fs.appendFileSync(file, "\ncustom workflow\n");
+    Object.defineProperty(process.stdin, "isTTY", {
+      configurable: true,
+      value: true,
+    });
+    vi.mocked(inquirer.prompt).mockResolvedValueOnce({ id: "native" });
+    vi.mocked(inquirer.prompt).mockImplementationOnce(async () => {
+      fs.appendFileSync(file, "\nnew concurrent policy\n");
+      return { action: "overwrite" };
+    });
+    try {
+      await expect(runWorkflowCommand({})).rejects.toThrow(
+        /changed after preview/,
+      );
+      expect(fs.readFileSync(file, "utf8")).toContain("new concurrent policy");
+    } finally {
+      Object.defineProperty(process.stdin, "isTTY", {
+        configurable: true,
+        value: false,
+      });
+    }
+  });
+
+  it("honors an explicit workflow request on a project with an existing task", async () => {
+    stubCustomWorkflowSourceFetch();
+    await init({ yes: true, user: "tester" });
+    await expect(
+      init({
+        yes: true,
+        user: "tester",
+        workflow: "missing",
+        workflowSource: CUSTOM_WORKFLOW_SOURCE,
+      }),
+    ).rejects.toThrow(/workflow template|workflow.*index/i);
   });
 
   /**
@@ -467,7 +562,10 @@ describe("trellis workflow integration", () => {
     const hashesBefore = fs.readFileSync(hashesPath, "utf-8");
 
     captureStderr();
-    await runWorkflowCommand({ save: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE });
+    await runWorkflowCommand({
+      save: "tdd",
+      workflowSource: CUSTOM_WORKFLOW_SOURCE,
+    });
 
     const libPath = path.join(tmpDir, ".trellis", "workflows", "tdd.md");
     expect(fs.readFileSync(libPath, "utf-8")).toBe(
@@ -486,17 +584,69 @@ describe("trellis workflow integration", () => {
     fs.writeFileSync(libPath, "# my locally-tuned tdd variant", "utf-8");
 
     captureStderr();
-    await expect(runWorkflowCommand({ save: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE })).rejects.toThrow(
-      /already exists.*--force/,
-    );
+    await expect(
+      runWorkflowCommand({
+        save: "tdd",
+        workflowSource: CUSTOM_WORKFLOW_SOURCE,
+      }),
+    ).rejects.toThrow(/already exists.*--force/);
     expect(fs.readFileSync(libPath, "utf-8")).toBe(
       "# my locally-tuned tdd variant",
     );
 
-    await runWorkflowCommand({ save: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE, force: true });
+    await runWorkflowCommand({
+      save: "tdd",
+      workflowSource: CUSTOM_WORKFLOW_SOURCE,
+      force: true,
+    });
     expect(fs.readFileSync(libPath, "utf-8")).toBe(
       replacePythonCommandLiterals(TDD_CONTENT),
     );
+  });
+
+  it("rejects retired workflow content when saving, before touching the library", async () => {
+    await init({ yes: true });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        if (String(input).endsWith("index.json"))
+          return new Response(
+            JSON.stringify({
+              version: 1,
+              templates: [
+                { id: "old", type: "workflow", name: "Old", path: "old.md" },
+              ],
+            }),
+          );
+        return new Response("# old\n<codex-mode>\nplanning-inline\n");
+      }),
+    );
+    await expect(
+      runWorkflowCommand({
+        save: "old",
+        workflowSource: CUSTOM_WORKFLOW_SOURCE,
+      }),
+    ).rejects.toThrow(/Retired native execution asset/);
+    expect(fs.existsSync(path.join(tmpDir, ".trellis/workflows/old.md"))).toBe(
+      false,
+    );
+  });
+
+  it("refuses a redirected workflow library even under --force", async () => {
+    await init({ yes: true });
+    const library = path.join(tmpDir, ".trellis/workflows");
+    const external = fs.mkdtempSync(
+      path.join(os.tmpdir(), "trellis-workflow-external-"),
+    );
+    fs.symlinkSync(external, library, "dir");
+    try {
+      await expect(
+        runWorkflowCommand({ save: "native", force: true }),
+      ).rejects.toThrow(/escapes project root/);
+      expect(fs.readdirSync(external)).toEqual([]);
+    } finally {
+      fs.rmSync(external, { recursive: true, force: true });
+    }
   });
 
   it("--save warns on stderr for a variant missing workflow-state blocks but still writes the file", async () => {
@@ -506,7 +656,10 @@ describe("trellis workflow integration", () => {
     // TDD_CONTENT carries only [workflow-state:in_progress] and no #### X.Y
     // heading — the other five statuses must be reported as missing.
     const stderr = captureStderr();
-    await runWorkflowCommand({ save: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE });
+    await runWorkflowCommand({
+      save: "tdd",
+      workflowSource: CUSTOM_WORKFLOW_SOURCE,
+    });
 
     const text = stderr.text();
     expect(text).toContain("missing runtime parser markers");
@@ -541,10 +694,18 @@ describe("trellis workflow integration", () => {
     await init({ yes: true });
 
     await expect(
-      runWorkflowCommand({ save: "tdd", template: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE }),
+      runWorkflowCommand({
+        save: "tdd",
+        template: "tdd",
+        workflowSource: CUSTOM_WORKFLOW_SOURCE,
+      }),
     ).rejects.toThrow(/--save cannot be combined/);
     await expect(
-      runWorkflowCommand({ save: "tdd", createNew: true, workflowSource: CUSTOM_WORKFLOW_SOURCE }),
+      runWorkflowCommand({
+        save: "tdd",
+        createNew: true,
+        workflowSource: CUSTOM_WORKFLOW_SOURCE,
+      }),
     ).rejects.toThrow(/--save cannot be combined/);
     expect(
       fs.existsSync(path.join(tmpDir, ".trellis", "workflows", "tdd.md")),
@@ -569,7 +730,10 @@ describe("trellis workflow integration", () => {
     stubCustomWorkflowSourceFetch();
     await init({ yes: true });
     captureStderr();
-    await runWorkflowCommand({ save: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE });
+    await runWorkflowCommand({
+      save: "tdd",
+      workflowSource: CUSTOM_WORKFLOW_SOURCE,
+    });
 
     vi.mocked(console.log).mockClear();
     await runWorkflowCommand({ list: true });
@@ -591,7 +755,10 @@ describe("trellis workflow integration", () => {
     stubCustomWorkflowSourceFetch();
     await init({ yes: true });
     captureStderr();
-    await runWorkflowCommand({ save: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE });
+    await runWorkflowCommand({
+      save: "tdd",
+      workflowSource: CUSTOM_WORKFLOW_SOURCE,
+    });
 
     const libPath = path.join(tmpDir, ".trellis", "workflows", "tdd.md");
     const before = fs.readFileSync(libPath, "utf-8");
@@ -605,7 +772,10 @@ describe("trellis workflow integration", () => {
   it("trellis update after switching to tdd does not silently restore native workflow", async () => {
     stubCustomWorkflowSourceFetch();
     await init({ yes: true });
-    await runWorkflowCommand({ template: "tdd", workflowSource: CUSTOM_WORKFLOW_SOURCE });
+    await runWorkflowCommand({
+      template: "tdd",
+      workflowSource: CUSTOM_WORKFLOW_SOURCE,
+    });
 
     const wfPath = path.join(tmpDir, PATHS.WORKFLOW_GUIDE_FILE);
     const beforeUpdate = fs.readFileSync(wfPath, "utf-8");

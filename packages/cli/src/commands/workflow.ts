@@ -48,6 +48,11 @@ import {
 } from "../utils/workflow-resolver.js";
 import { writeFileAtomic } from "../utils/atomic-write.js";
 import { assertCurrentExecutionAsset } from "../utils/retired-native-assets.js";
+import {
+  assertSafeManagedPath,
+  lstatIfPresent,
+} from "../utils/managed-removal.js";
+import { readManagedMarkdown } from "../utils/managed-markdown.js";
 
 export interface WorkflowCommandOptions {
   template?: string;
@@ -135,16 +140,15 @@ function printLibraryListing(cwd: string): void {
 function classifyExistingWorkflow(
   cwd: string,
   newContent: string,
+  current: string | null,
 ):
   | { kind: "missing" }
   | { kind: "identical" }
   | { kind: "pristine" }
   | { kind: "modified" } {
-  const filePath = workflowFilePath(cwd);
-  if (!fs.existsSync(filePath)) {
+  if (current === null) {
     return { kind: "missing" };
   }
-  const current = fs.readFileSync(filePath, "utf-8");
   if (current === newContent) {
     return { kind: "identical" };
   }
@@ -217,7 +221,7 @@ async function writeWorkflow(
   template: ResolvedWorkflowTemplate,
   options: WorkflowCommandOptions,
 ): Promise<void> {
-  const filePath = workflowFilePath(cwd);
+  const filePath = assertSafeManagedPath(cwd, PATHS.WORKFLOW_GUIDE_FILE);
   const dest = path.dirname(filePath);
   if (!fs.existsSync(dest)) {
     fs.mkdirSync(dest, { recursive: true });
@@ -227,8 +231,11 @@ async function writeWorkflow(
 
   // `--create-new` always writes the `.new` sibling, regardless of disk state.
   if (options.createNew) {
-    const newPath = `${filePath}.new`;
-    fs.writeFileSync(newPath, finalContent, "utf-8");
+    const newPath = assertSafeManagedPath(
+      cwd,
+      `${PATHS.WORKFLOW_GUIDE_FILE}.new`,
+    );
+    writeFileAtomic(newPath, finalContent, undefined, true);
     console.log(
       chalk.cyan(
         `  + Wrote ${path.relative(cwd, newPath)} (workflow.md unchanged)`,
@@ -237,7 +244,8 @@ async function writeWorkflow(
     return;
   }
 
-  const classification = classifyExistingWorkflow(cwd, finalContent);
+  const before = readManagedMarkdown(filePath);
+  const classification = classifyExistingWorkflow(cwd, finalContent, before);
 
   if (classification.kind === "identical") {
     console.log(
@@ -262,8 +270,11 @@ async function writeWorkflow(
       return;
     }
     if (action === "create-new") {
-      const newPath = `${filePath}.new`;
-      fs.writeFileSync(newPath, finalContent, "utf-8");
+      const newPath = assertSafeManagedPath(
+        cwd,
+        `${PATHS.WORKFLOW_GUIDE_FILE}.new`,
+      );
+      writeFileAtomic(newPath, finalContent, undefined, true);
       console.log(
         chalk.cyan(
           `  + Wrote ${path.relative(cwd, newPath)} (workflow.md unchanged)`,
@@ -274,7 +285,17 @@ async function writeWorkflow(
     // fall through to overwrite
   }
 
-  fs.writeFileSync(filePath, finalContent, "utf-8");
+  assertSafeManagedPath(cwd, PATHS.WORKFLOW_GUIDE_FILE);
+  if (readManagedMarkdown(filePath) !== before) {
+    throw new WorkflowCommandError(
+      "Active workflow changed after preview; preview again",
+    );
+  }
+  const stat = lstatIfPresent(filePath);
+  if (stat && (!stat.isFile() || stat.isSymbolicLink())) {
+    throw new WorkflowCommandError("Active workflow must be a regular file");
+  }
+  writeFileAtomic(filePath, finalContent, stat?.mode, !stat);
   console.log(
     chalk.green(
       `  ✓ Replaced ${PATHS.WORKFLOW_GUIDE_FILE} with "${template.id}"`,
@@ -352,18 +373,24 @@ async function saveWorkflowToLibrary(
   }
 
   const libDir = workflowsLibraryDir(cwd);
-  const destPath = path.join(libDir, `${id}.md`);
   const destRel = `${WORKFLOWS_LIB_REL}/${id}.md`;
-  if (fs.existsSync(destPath) && !options.force) {
+  const destPath = assertSafeManagedPath(cwd, destRel);
+  const stat = lstatIfPresent(destPath);
+  if (stat && (!stat.isFile() || stat.isSymbolicLink())) {
+    throw new WorkflowCommandError(`${destRel} must be a regular file`);
+  }
+  if (stat && !options.force) {
     throw new WorkflowCommandError(
       `${destRel} already exists. Re-run with --force to overwrite.`,
     );
   }
+  const finalContent = replacePythonCommandLiterals(template.content);
+  assertCurrentExecutionAsset(".trellis/workflow.md", finalContent);
   if (!fs.existsSync(libDir)) {
     fs.mkdirSync(libDir, { recursive: true });
   }
-  const finalContent = replacePythonCommandLiterals(template.content);
-  fs.writeFileSync(destPath, finalContent, "utf-8");
+  assertSafeManagedPath(cwd, destRel);
+  writeFileAtomic(destPath, finalContent, stat?.mode, !stat);
   console.log(chalk.green(`  ✓ Saved "${template.id}" to ${destRel}`));
 
   warnAboutMissingMarkers(finalContent, destRel);
@@ -372,16 +399,23 @@ async function saveWorkflowToLibrary(
 function setProjectDefaultWorkflow(cwd: string, id: string): void {
   assertCurrentExecutionAsset(
     ".trellis/workflow.md",
-    fs.readFileSync(path.join(cwd, ".trellis/workflows", `${id}.md`), "utf8"),
+    readManagedMarkdown(
+      assertSafeManagedPath(cwd, `${WORKFLOWS_LIB_REL}/${id}.md`),
+    ) ?? "",
   );
-  const configPath = path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml");
+  const configPath = assertSafeManagedPath(
+    cwd,
+    `${DIR_NAMES.WORKFLOW}/config.yaml`,
+  );
   if (!fs.existsSync(configPath)) {
     throw new WorkflowCommandError(
       `Cannot set the project default because ${DIR_NAMES.WORKFLOW}/config.yaml is missing.`,
     );
   }
 
-  const content = fs.readFileSync(configPath, "utf-8");
+  const content = readManagedMarkdown(configPath);
+  if (content === null)
+    throw new WorkflowCommandError("Project configuration disappeared");
   const line = `default_workflow: ${id}`;
   let next: string;
   if (/^default_workflow\s*:/m.test(content)) {
@@ -397,16 +431,20 @@ function setProjectDefaultWorkflow(cwd: string, id: string): void {
 function setPersonalDefaultWorkflow(cwd: string, id: string): void {
   assertCurrentExecutionAsset(
     ".trellis/workflow.md",
-    fs.readFileSync(path.join(cwd, ".trellis/workflows", `${id}.md`), "utf8"),
+    readManagedMarkdown(
+      assertSafeManagedPath(cwd, `${WORKFLOWS_LIB_REL}/${id}.md`),
+    ) ?? "",
   );
-  const developerPath = path.join(cwd, PATHS.DEVELOPER_FILE);
+  const developerPath = assertSafeManagedPath(cwd, PATHS.DEVELOPER_FILE);
   if (!fs.existsSync(developerPath)) {
     throw new WorkflowCommandError(
       `Cannot set the personal default because ${PATHS.DEVELOPER_FILE} is missing. Run \`trellis init -u <name>\` first.`,
     );
   }
 
-  const content = fs.readFileSync(developerPath, "utf-8");
+  const content = readManagedMarkdown(developerPath);
+  if (content === null)
+    throw new WorkflowCommandError("Developer configuration disappeared");
   const line = `workflow=${id}`;
   const next = /^workflow=.*$/m.test(content)
     ? content.replace(/^workflow=.*$/m, line)
@@ -475,7 +513,13 @@ export async function runCreateWorkflowCommand(
 
     fs.mkdirSync(path.dirname(destPath), { recursive: true });
     const native = await resolveWorkflowTemplate(NATIVE_WORKFLOW_ID);
-    writeFileAtomic(destPath, replacePythonCommandLiterals(native.content));
+    assertSafeManagedPath(cwd, destRel);
+    writeFileAtomic(
+      destPath,
+      replacePythonCommandLiterals(native.content),
+      undefined,
+      true,
+    );
     console.log(chalk.green(`  ✓ Created ${destRel} from the native workflow`));
 
     if (options.skipDefaults || !isInteractive()) return;

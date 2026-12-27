@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveWorkflowTemplate } from "../../src/utils/workflow-resolver.js";
 import {
   downloadRegistryDirect,
   downloadTemplateById,
@@ -16,6 +17,7 @@ import {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 // =============================================================================
@@ -611,6 +613,121 @@ const gitDescribe = hasGit() ? describe : describe.skip;
 const posixIt = process.platform === "win32" ? it.skip : it;
 
 gitDescribe("git-backed registry backend", () => {
+  posixIt(
+    "rejects linked Git registry roots, index files and workflow sources",
+    async () => {
+      await withGitRegistry(
+        { "spec/rules.md": "registry rules" },
+        "spec",
+        async ({ registry, tmpDir, repoDir }) => {
+          const outside = path.join(tmpDir, "outside");
+          fs.mkdirSync(outside);
+          fs.writeFileSync(
+            path.join(outside, "workflow.md"),
+            "# private source",
+          );
+          fs.writeFileSync(
+            path.join(outside, "index.json"),
+            JSON.stringify({
+              version: 1,
+              templates: [
+                {
+                  id: "linked",
+                  type: "workflow",
+                  name: "Linked",
+                  path: "linked.md",
+                },
+              ],
+            }),
+          );
+          fs.symlinkSync(outside, path.join(repoDir, "redirected"), "dir");
+          fs.symlinkSync(
+            path.join(outside, "index.json"),
+            path.join(repoDir, "spec/index.json"),
+          );
+          fs.writeFileSync(
+            path.join(repoDir, "index.json"),
+            JSON.stringify({
+              version: 1,
+              templates: [
+                {
+                  id: "linked",
+                  type: "workflow",
+                  name: "Linked",
+                  path: "linked.md",
+                },
+              ],
+            }),
+          );
+          fs.symlinkSync(
+            path.join(outside, "workflow.md"),
+            path.join(repoDir, "linked.md"),
+          );
+          execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "pipe" });
+          execFileSync(
+            "git",
+            [
+              "-c",
+              "user.name=Trellis Test",
+              "-c",
+              "user.email=trellis@example.com",
+              "commit",
+              "-m",
+              "linked source",
+            ],
+            { cwd: repoDir, stdio: "pipe" },
+          );
+          const probe = await probeRegistryIndex(
+            `${registry.rawBaseUrl}/index.json`,
+            registry,
+          );
+          expect(probe.isNotFound).toBe(false);
+          expect(probe.error?.message).toMatch(/symlink/);
+          const redirected = { ...registry, subdir: "redirected" };
+          expect(
+            (
+              await downloadRegistryDirect(
+                path.join(tmpDir, "project"),
+                redirected,
+                "overwrite",
+              )
+            ).success,
+          ).toBe(false);
+          const source = "git@github.com:fixture/workflows";
+          vi.stubEnv("GIT_CONFIG_COUNT", "1");
+          vi.stubEnv("GIT_CONFIG_KEY_0", `url.${repoDir}.insteadOf`);
+          vi.stubEnv("GIT_CONFIG_VALUE_0", parseRegistrySource(source).gitUrl);
+          await expect(
+            resolveWorkflowTemplate("linked", { source }),
+          ).rejects.toThrow(/symlink/);
+          expect(
+            fs.readFileSync(path.join(outside, "workflow.md"), "utf8"),
+          ).toBe("# private source");
+        },
+      );
+    },
+  );
+
+  posixIt(
+    "refuses append through a destination parent symlink before any writes",
+    async () => {
+      await withGitRegistry(
+        { "spec/new.md": "remote rules" },
+        "spec",
+        async ({ registry, tmpDir }) => {
+          const cwd = path.join(tmpDir, "project");
+          const outside = path.join(tmpDir, "outside");
+          fs.mkdirSync(cwd);
+          fs.mkdirSync(outside);
+          fs.symlinkSync(outside, path.join(cwd, ".trellis"), "dir");
+          await expect(
+            downloadRegistryDirect(cwd, registry, "append"),
+          ).rejects.toThrow(/symlink/);
+          expect(fs.readdirSync(outside)).toEqual([]);
+        },
+      );
+    },
+  );
   it("probes index.json through local Git credentials", async () => {
     await withGitRegistry(
       {
