@@ -9,7 +9,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { readCoordinationState } from "@pennixrv/trellis-core/teamwork";
+import {
+  parseTeamworkEvents,
+  reduceCoordinationState,
+} from "@pennixrv/trellis-core/teamwork";
 import { safePath } from "./artifact.js";
 import {
   evidenceDigest,
@@ -110,11 +113,8 @@ async function previewSession(
       ],
     });
   }
-  const events = fs
-    .readFileSync(eventsPath(name, project), "utf8")
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  const log = eventsPath(name, project);
+  const events = parseTeamworkEvents(fs.readFileSync(log), log);
   const created = events[0];
   if (created?.kind !== "create" || typeof created.cwd !== "string")
     throw new Error(
@@ -142,11 +142,7 @@ async function previewSession(
       files.map((item) => path.join(dir, item.path)),
       name,
     );
-    const projection = await readCoordinationState({
-      sessionId: name,
-      cwd,
-      ...(project === GLOBAL_PROJECT_KEY ? { scope: "global" as const } : {}),
-    });
+    const projection = reduceCoordinationState(events);
     if (
       projection.issues.length ||
       projection.leases.length ||
@@ -311,16 +307,10 @@ export async function teamworkSessionPrune(
       let ephemeralFlag = false;
       let eventsDigest: string;
       try {
-        const text = fs.readFileSync(eventsFile, "utf-8");
-        eventsDigest = createHash("sha256").update(text).digest("hex");
-        const lines = text.split("\n").filter((l) => l.trim());
-        totalEvents = lines.length;
-        const events = lines.map(
-          (line) =>
-            JSON.parse(line) as { ephemeral?: boolean; ts?: string } | null,
-        );
-        if (events.some((event) => !event || typeof event !== "object"))
-          continue;
+        const bytes = fs.readFileSync(eventsFile);
+        eventsDigest = createHash("sha256").update(bytes).digest("hex");
+        const events = parseTeamworkEvents(bytes, eventsFile);
+        totalEvents = events.length;
         ephemeralFlag = events[0]?.ephemeral === true;
         lastTs = events.at(-1)?.ts;
         if (typeof lastTs !== "string" || Number.isNaN(Date.parse(lastTs)))

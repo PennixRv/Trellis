@@ -1,13 +1,9 @@
-import fs from "node:fs";
-
 import {
   readTeamworkEvents as readEventsInternal,
   type TeamworkEvent,
   type MessageTeamworkEvent,
   type TurnStartedTeamworkEvent,
 } from "../internal/store/events.js";
-import { readJsonlTail } from "../internal/store/jsonl.js";
-import { eventsPath } from "../internal/store/paths.js";
 import { matchesInboxPolicy, rejectedInboxSequences } from "../internal/store/inbox.js";
 import { watchEvents } from "../internal/store/watch.js";
 import { reduceWorkerRegistry } from "../internal/store/worker-state.js";
@@ -92,17 +88,10 @@ export async function findUnacknowledgedWorkerTurn(
   },
 ): Promise<TurnStartedTeamworkEvent | undefined> {
   const ref = resolve(input);
-  const file = eventsPath(input.sessionId, ref.project);
-  if (!fs.existsSync(file)) return undefined;
+  const events = await readEventsInternal(input.sessionId, ref.project);
   const floor = Math.min(input.afterSeq, input.controlAfterSeq ?? input.afterSeq);
   const pending = new Map<number, TurnStartedTeamworkEvent>();
-  for await (const { text } of readJsonlTail(file)) {
-    let event: TeamworkEvent;
-    try {
-      event = JSON.parse(text) as TeamworkEvent;
-    } catch {
-      continue;
-    }
+  for (const event of events.reverse()) {
     if (event.seq <= floor) break;
     if (
       event.kind === "turn_started" &&

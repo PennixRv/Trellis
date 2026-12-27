@@ -628,7 +628,7 @@ describe("Teamwork Session storage and forums", () => {
     });
   });
 
-  it("checks only the restart suffix before replaying an older queued message", async () => {
+  it("validates the original stream before refusing an ambiguous queued message replay", async () => {
     const sessionId = "suffix-restart";
     await createTeamworkSession(sessionId, { by: "main" });
     const file = eventsPath(sessionId);
@@ -637,6 +637,7 @@ describe("Teamwork Session storage and forums", () => {
       Array.from({ length: 40000 }, (_, i) =>
         JSON.stringify({
           seq: i + 1,
+          ts: "2026-12-28T00:00:00.000Z",
           kind: "message",
           by: "other",
           text: "x".repeat(256),
@@ -649,6 +650,7 @@ describe("Teamwork Session storage and forums", () => {
       [
         JSON.stringify({
           seq: 40001,
+          ts: "2026-12-28T00:00:00.000Z",
           kind: "message",
           by: "main",
           to: "worker",
@@ -656,6 +658,7 @@ describe("Teamwork Session storage and forums", () => {
         }),
         JSON.stringify({
           seq: 40002,
+          ts: "2026-12-28T00:00:00.000Z",
           kind: "turn_started",
           by: "worker",
           worker: "worker",

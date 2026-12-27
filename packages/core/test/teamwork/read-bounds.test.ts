@@ -62,25 +62,23 @@ describe("Teamwork bounded snapshot reads", () => {
     const file = eventsPath(sessionId);
     fs.writeFileSync(
       file,
-      "broken-prefix\n" +
-        Array.from({ length: 40000 }, (_, i) =>
-          JSON.stringify({
-            seq: i + 1,
-            kind: "message",
-            by: "other",
-            text: "x".repeat(256),
-          }),
-        ).join("\n") +
-        "\n",
+      Array.from({ length: 40000 }, (_, i) =>
+        JSON.stringify({
+          seq: i + 1,
+          ts: "2026-12-28T00:00:00.000Z",
+          kind: "message",
+          by: "other",
+          text: "x".repeat(256),
+        }),
+      ).join("\n") + "\n",
     );
-    expect(fs.statSync(file).size).toBe(12_388_908);
+    expect(fs.statSync(file).size).toBeGreaterThan(12_000_000);
     return file;
   }
 
-  it("stops each oldest-after-cursor page before traversing a large suffix", async () => {
+  it("validates the unfiltered snapshot before returning each oldest-after-cursor page", async () => {
     const file = await largeHistory("early-pages");
-    // A corrupt row does not consume a page slot.
-    fs.appendFileSync(file, "broken-tail");
+    const size = fs.statSync(file).size;
     const bytes = measureReads(file);
     for (const afterSeq of [1, 2, 3]) {
       expect(
@@ -90,7 +88,7 @@ describe("Teamwork bounded snapshot reads", () => {
           limit: 1,
         }),
       ).toMatchObject([{ seq: afterSeq + 1 }]);
-      expect(await bytes()).toBe(afterSeq * 64 * 1024);
+      expect(await bytes()).toBe(afterSeq * size);
     }
     expect(
       await readTeamworkEvents({
@@ -99,16 +97,16 @@ describe("Teamwork bounded snapshot reads", () => {
         limit: 0,
       }),
     ).toEqual([]);
-    expect(await bytes()).toBe(3 * 64 * 1024);
+    expect(await bytes()).toBe(4 * size);
   });
 
-  it("keeps newest and before-cursor pages on the bounded reverse path", async () => {
+  it("retains bounded newest/before-cursor pages while validating the whole snapshot", async () => {
     const file = await largeHistory("recent-pages");
     const bytes = measureReads(file);
     expect(
       await readTeamworkEvents({ sessionId: "recent-pages", limit: 1 }),
     ).toMatchObject([{ seq: 40000 }]);
-    expect(await bytes()).toBe(64 * 1024);
+    expect(await bytes()).toBe(fs.statSync(file).size);
     expect(
       await readTeamworkEvents({
         sessionId: "recent-pages",
@@ -116,11 +114,11 @@ describe("Teamwork bounded snapshot reads", () => {
         limit: 2,
       }),
     ).toMatchObject([{ seq: 39998 }, { seq: 39999 }]);
-    expect(await bytes()).toBe(2 * 64 * 1024);
+    expect(await bytes()).toBe(2 * fs.statSync(file).size);
   });
 
   it.each([true, false])(
-    "stops the restart guard at a matching start or its cursor (match=%s)",
+    "validates original history before deciding restart ambiguity (match=%s)",
     async (match) => {
       const file = await largeHistory("restart-guard");
       fs.appendFileSync(
@@ -128,18 +126,24 @@ describe("Teamwork bounded snapshot reads", () => {
         [
           JSON.stringify({
             seq: 40001,
+            ts: "2026-12-28T00:00:00.000Z",
+            by: "supervisor:worker",
             kind: "turn_started",
             worker: "worker",
             inputSeq: 40000,
           }),
           JSON.stringify({
             seq: 40002,
+            ts: "2026-12-28T00:00:00.000Z",
+            by: "supervisor:other",
             kind: "turn_started",
             worker: "other",
             inputSeq: 40001,
           }),
           JSON.stringify({
             seq: 40003,
+            ts: "2026-12-28T00:00:00.000Z",
+            by: "supervisor:worker",
             kind: "turn_started",
             worker: "worker",
             inputSeq: match ? 40001 : 39999,
@@ -154,15 +158,17 @@ describe("Teamwork bounded snapshot reads", () => {
       });
       if (match) expect(result).toMatchObject({ seq: 40003, inputSeq: 40001 });
       else expect(result).toBeUndefined();
-      expect(await bytes()).toBe(64 * 1024);
+      expect(await bytes()).toBe(fs.statSync(file).size);
     },
   );
 
-  it("finds an ambiguous turn beyond the first reverse chunk without scanning older history", async () => {
+  it("finds a deep ambiguous turn only after validating the unfiltered original", async () => {
     const file = await largeHistory("deep-restart");
     const suffix = [
       JSON.stringify({
         seq: 40001,
+        ts: "2026-12-28T00:00:00.000Z",
+        by: "supervisor:worker",
         kind: "turn_started",
         worker: "worker",
         inputSeq: 40001,
@@ -170,6 +176,7 @@ describe("Teamwork bounded snapshot reads", () => {
       ...Array.from({ length: 1000 }, (_, i) =>
         JSON.stringify({
           seq: 40002 + i,
+          ts: "2026-12-28T00:00:00.000Z",
           kind: "message",
           by: "other",
           text: "x".repeat(256),
@@ -186,8 +193,26 @@ describe("Teamwork bounded snapshot reads", () => {
       }),
     ).toMatchObject({ seq: 40001 });
     const scanned = await bytes();
-    expect(scanned).toBe(5 * 64 * 1024);
-    expect(scanned).toBeLessThanOrEqual(Buffer.byteLength(suffix) + 64 * 1024);
+    expect(scanned).toBe(fs.statSync(file).size);
+  });
+
+  it("does not hide a corrupt prefix or suffix behind a one-event page", async () => {
+    const file = await largeHistory("damaged-page");
+    const original = fs.readFileSync(file);
+    for (const content of [
+      Buffer.concat([Buffer.from("broken-prefix\n"), original]),
+      Buffer.concat([original, Buffer.from("broken-tail")]),
+    ]) {
+      fs.writeFileSync(file, content);
+      await expect(
+        readTeamworkEvents({
+          sessionId: "damaged-page",
+          afterSeq: 1,
+          limit: 1,
+        }),
+      ).rejects.toThrow("Teamwork event log");
+      expect(fs.readFileSync(file).equals(content)).toBe(true);
+    }
   });
 
   it.each([true, false])(

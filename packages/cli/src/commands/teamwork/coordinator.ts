@@ -13,6 +13,7 @@ import {
   readCoordinationState,
   recordCoordinationEvent,
   resolveTeamworkBatchSession,
+  type TeamworkEvent,
   type CoordinationState,
   type CoordinationTeamworkEvent,
 } from "@pennixrv/trellis-core/teamwork";
@@ -455,8 +456,45 @@ async function recordRecoveryReconciliation(input: {
   projection: Awaited<ReturnType<typeof readCoordinationState>>;
   capacity: number;
   reason: string;
+  events: TeamworkEvent[];
 }): Promise<TeamworkReceipt> {
-  const { plan, cwd, by, existingState, projection, capacity, reason } = input;
+  const { plan, cwd, by, existingState, projection, capacity, events } = input;
+  const receipt = reconciliationReceipt(plan, projection, capacity);
+  const priorAction = events
+    .filter(
+      (event) =>
+        event.kind === "coordination" &&
+        event.batchId === plan.batchId &&
+        event.action === "reconciliation_required",
+    )
+    .at(-1);
+  if (existingState === "RECONCILIATION_REQUIRED") {
+    const recorded = events.filter(
+      (event) =>
+        event.kind === "coordination" &&
+        event.batchId === plan.batchId &&
+        event.action === "receipt_recorded" &&
+        event.receiptId === `${plan.batchId}:RECONCILIATION_REQUIRED`,
+    );
+    for (const event of recorded) {
+      if (event.kind !== "coordination" || !event.payload) {
+        throw new Error(
+          "saved reconciliation receipt is missing its durable payload",
+        );
+      }
+      const { reason: _reason, ...saved } = event.payload;
+      if (!isDeepStrictEqual(saved, receipt)) {
+        throw new Error(
+          "saved reconciliation receipt disagrees with durable coordination facts",
+        );
+      }
+    }
+    if (recorded.length) return receipt;
+  }
+  const reason =
+    priorAction?.kind === "coordination" && priorAction.reason
+      ? priorAction.reason
+      : input.reason;
   const { project: projectKey } = await resolveTeamworkBatchSession({
     sessionId: plan.sessionId,
     batchId: plan.batchId,
@@ -483,17 +521,17 @@ async function recordRecoveryReconciliation(input: {
       payload: { recoveredAfterRestart: true },
     });
   }
-  const receipt = reconciliationReceipt(plan, projection, capacity);
-  await appendAction({
-    sessionId: plan.sessionId,
-    projectKey,
-    cwd,
-    by,
-    batchId: plan.batchId,
-    entity: "batch",
-    action: "reconciliation_required",
-    reason,
-  });
+  if (!priorAction)
+    await appendAction({
+      sessionId: plan.sessionId,
+      projectKey,
+      cwd,
+      by,
+      batchId: plan.batchId,
+      entity: "batch",
+      action: "reconciliation_required",
+      reason,
+    });
   await appendAction({
     sessionId: plan.sessionId,
     projectKey,
@@ -627,6 +665,7 @@ async function recoverExistingBatch(input: {
     } catch (error) {
       return recordRecoveryReconciliation({
         ...input,
+        events,
         existingState: existing.state,
         projection,
         reason: error instanceof Error ? error.message : String(error),
@@ -656,6 +695,7 @@ async function recoverExistingBatch(input: {
     ) {
       return recordRecoveryReconciliation({
         ...input,
+        events,
         existingState: existing.state,
         projection,
         reason:
@@ -682,6 +722,7 @@ async function recoverExistingBatch(input: {
   }
   return recordRecoveryReconciliation({
     ...input,
+    events,
     existingState: existing.state,
     projection,
     reason: "recovered nonterminal batch requires reconciliation",

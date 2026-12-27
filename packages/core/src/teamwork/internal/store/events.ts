@@ -1,13 +1,14 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 
-import { readJsonlForward, readJsonlTail } from "./jsonl.js";
+import { readJsonlForward } from "./jsonl.js";
 import { withLock } from "./lock.js";
 import { recordSessionBinding } from "./session-relations.js";
 import { redactDiagnostic } from "./diagnostics.js";
 import { recordTeamworkLifecycle } from "./lifecycle.js";
 import { sessionDir, eventsPath, lockPath, seqSidecarPath } from "./paths.js";
-import { reconcileSeq, truncateIncompleteTail, writeSidecar } from "./seq.js";
+import { delimitCompleteTail, writeSidecar } from "./seq.js";
 import type {
   TeamworkSessionType,
   ContextEntry,
@@ -351,20 +352,28 @@ export type CoordinationState =
   | CoordinationAttemptState
   | CoordinationTeammateState;
 
-export type CoordinationAction =
-  | "state_transition"
-  | "terminal_observed"
-  | "claim_created"
-  | "command_issued"
-  | "receipt_recorded"
-  | "historical_settled"
-  | "lease_acquired"
-  | "lease_released"
-  | "reconciliation_required"
-  | "reconciliation_resolved"
-  | "process_started"
-  | "execution_started"
-  | "process_exited";
+const COORDINATION_ACTIONS = [
+  "state_transition",
+  "terminal_observed",
+  "claim_created",
+  "command_issued",
+  "receipt_recorded",
+  "historical_settled",
+  "lease_acquired",
+  "lease_released",
+  "reconciliation_required",
+  "reconciliation_resolved",
+  "process_started",
+  "execution_started",
+  "process_exited",
+] as const;
+export type CoordinationAction = (typeof COORDINATION_ACTIONS)[number];
+
+export function isCoordinationAction(
+  value: unknown,
+): value is CoordinationAction {
+  return COORDINATION_ACTIONS.some((action) => action === value);
+}
 
 export interface CoordinationTeamworkEvent extends BaseTeamworkEvent<"coordination"> {
   action: CoordinationAction;
@@ -470,17 +479,16 @@ export async function ensureSessionDir(
 }
 
 /**
- * Read the last committed seq for a Teamwork Session. Uses the same reconcile
- * path as `appendEvent` so callers that need a snapshot do not see a
- * stale sidecar.
+ * Read the validated log snapshot, never an unverified sidecar.
  */
 export async function readLastSeq(
   name: string,
   project?: string,
 ): Promise<number> {
   const file = eventsPath(name, project);
-  if (!fs.existsSync(file)) return 0;
-  return reconcileSeq(file, seqSidecarPath(name, project));
+  let last = 0;
+  for await (const event of readValidatedEvents(file)) last = event.seq;
+  return last;
 }
 
 export interface AppendablePartial {
@@ -494,11 +502,8 @@ export interface AppendablePartial {
 /**
  * Append a Teamwork Session event atomically under its lock.
  *
- * Internally repairs a torn JSONL tail or delimits complete EOF JSON, then
- * reconciles the `.seq` sidecar with the JSONL tail. Sidecar repair
- * happens automatically on corruption, missing file, or sidecar drift
- * in either direction. A torn tail must never reset `seq` to 1 or glue
- * the next record onto the incomplete line.
+ * Validate the complete original under the session lock before any write.
+ * A complete EOF event may gain its delimiter; damaged evidence is retained.
  *
  * @internal Trellis CLI-internal write primitive — downstream consumers
  *   must go through the typed mutation APIs (`createTeamworkSession`,
@@ -514,27 +519,54 @@ export async function appendEvent(
   const jsonl = eventsPath(name, project);
   const sidecar = seqSidecarPath(name, project);
   return withLock(lockPath(name, project), async () => {
-    await truncateIncompleteTail(jsonl);
-    const existing = await findIdempotentEvent(jsonl, partial);
+    const wire = JSON.parse(
+      JSON.stringify(
+        partial.kind === "error" || partial.kind === "progress"
+          ? redactDiagnostic(partial)
+          : partial,
+      ),
+    ) as AppendablePartial;
+    let existing: TeamworkEvent | undefined;
+    let lastSeq = 0;
+    const bindingHistory =
+      partial.kind === "session_bound" ? ([] as TeamworkEvent[]) : undefined;
+    for await (const priorEvent of readValidatedEvents(jsonl)) {
+      lastSeq = priorEvent.seq;
+      bindingHistory?.push(priorEvent);
+      if (
+        wire.idempotencyKey !== undefined &&
+        priorEvent.idempotencyKey === wire.idempotencyKey
+      ) {
+        if (
+          !isDeepStrictEqual(businessPayload(priorEvent), businessPayload(wire))
+        ) {
+          throw new Error(
+            `Idempotency key '${wire.idempotencyKey}' was already used for ${priorEvent.kind}; conflicting business payload for ${wire.kind}`,
+          );
+        }
+        existing ??= priorEvent;
+      }
+    }
     if (existing !== undefined) {
-      if (existing.kind === "coordination" && existing.action === "historical_settled")
+      if (
+        existing.kind === "coordination" &&
+        existing.action === "historical_settled"
+      )
         await syncHistoricalSettlement(jsonl);
       return existing;
     }
 
-    if (partial.kind === "session_bound") {
-      await recordSessionBinding(readAllEvents(jsonl), partial);
-    }
-
-    const lastSeq = await reconcileSeq(jsonl, sidecar);
     const prior = fs.lstatSync(jsonl, { throwIfNoEntry: false });
     const event = {
-      ...(partial.kind === "error" || partial.kind === "progress"
-        ? redactDiagnostic(partial)
-        : partial),
+      ...wire,
       seq: lastSeq + 1,
       ts: partial.ts ?? new Date().toISOString(),
     } as TeamworkEvent;
+    validateEvent(event);
+    if (bindingHistory) {
+      await recordSessionBinding(bindingHistory, partial);
+    }
+    await delimitCompleteTail(jsonl);
     await fsp.appendFile(jsonl, JSON.stringify(event) + "\n", {
       encoding: "utf-8",
       mode: 0o600,
@@ -561,42 +593,35 @@ async function syncHistoricalSettlement(file: string): Promise<void> {
   }
 }
 
-async function findIdempotentEvent(
-  file: string,
-  partial: AppendablePartial,
-): Promise<TeamworkEvent | undefined> {
-  const key = partial.idempotencyKey;
-  if (key === undefined || !fs.existsSync(file)) return undefined;
-
-  const encodedKey = JSON.stringify(key);
-  for await (const line of readJsonlForward(file)) {
-    // Older logs may contain equivalent JSON escapes instead of the current encoding.
-    if (!line.includes(encodedKey) && !line.includes("\\")) continue;
-    let ev: TeamworkEvent;
-    try {
-      ev = JSON.parse(line) as TeamworkEvent;
-    } catch {
-      continue;
-    }
-    if (ev?.idempotencyKey !== key) continue;
-    if (ev.kind !== partial.kind) {
-      throw new Error(
-        `Idempotency key '${key}' was already used for ${ev.kind}; cannot reuse it for ${partial.kind}`,
-      );
-    }
-    return ev;
-  }
-  return undefined;
+function businessPayload(
+  event: AppendablePartial | TeamworkEvent,
+): Record<string, unknown> {
+  const { seq: _seq, ts: _ts, ...payload } = event;
+  return payload;
 }
 
 function validateEventBase(partial: AppendablePartial): void {
+  if (
+    !TEAMWORK_EVENT_KINDS.has(partial.kind) ||
+    typeof partial.by !== "string" ||
+    !partial.by.trim()
+  ) {
+    throw new Error("event kind and nonempty actor are required");
+  }
+  if (
+    partial.ts !== undefined &&
+    (typeof partial.ts !== "string" || !Number.isFinite(Date.parse(partial.ts)))
+  ) {
+    throw new Error("event timestamp is invalid");
+  }
   const key = partial.idempotencyKey;
-  if (key?.trim().length === 0) {
+  if (key !== undefined && (typeof key !== "string" || !key.trim())) {
     throw new Error("idempotencyKey must be a non-empty string");
   }
   const origin = partial.origin;
   if (origin !== undefined) {
-    parseEventOrigin(typeof origin === "string" ? origin : String(origin));
+    if (typeof origin !== "string") throw new Error("origin must be a string");
+    parseEventOrigin(origin);
   }
   const meta = partial.meta;
   if (
@@ -604,6 +629,206 @@ function validateEventBase(partial: AppendablePartial): void {
     (meta === null || typeof meta !== "object" || Array.isArray(meta))
   ) {
     throw new Error("meta must be a plain JSON object");
+  }
+  if (partial.to !== undefined) {
+    const targets = Array.isArray(partial.to) ? partial.to : [partial.to];
+    if (
+      targets.some((target) => typeof target !== "string" || !target.trim())
+    ) {
+      throw new Error("event recipients must be strings");
+    }
+  }
+}
+
+function validateEvent(value: unknown): asserts value is TeamworkEvent {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("event must be an object");
+  }
+  const event = value as TeamworkEvent;
+  validateEventBase(event);
+  if (
+    !Number.isSafeInteger(event.seq) ||
+    event.seq < 1 ||
+    typeof event.ts !== "string"
+  ) {
+    throw new Error("event sequence or timestamp is missing or invalid");
+  }
+  if (event.kind === "create" && event.seq !== 1) {
+    throw new Error(
+      "Teamwork session already exists; create must be its first event",
+    );
+  }
+  if (
+    [
+      "session_bound",
+      "interrupt_requested",
+      "turn_started",
+      "turn_finished",
+      "interrupted",
+      "supervisor_warning",
+    ].includes(event.kind) &&
+    (typeof event.worker !== "string" || !event.worker.trim())
+  ) {
+    throw new Error("worker event is missing its worker identity");
+  }
+  if (
+    event.kind === "turn_started" &&
+    (!Number.isSafeInteger(event.inputSeq) || event.inputSeq < 0)
+  ) {
+    throw new Error("turn start is missing its input sequence");
+  }
+  if (event.kind === "coordination") {
+    if (
+      !isCoordinationAction(event.action) ||
+      !["batch", "assignment", "attempt", "teammate"].includes(event.entity) ||
+      typeof event.batchId !== "string" ||
+      !event.batchId.trim()
+    ) {
+      throw new Error("invalid coordination event identity");
+    }
+    if (event.action === "state_transition") {
+      const identityKey =
+        event.entity === "batch" ? "batchId" : `${event.entity}Id`;
+      const identity = event[identityKey];
+      if (typeof identity !== "string" || !identity.trim()) {
+        throw new Error(`coordination event is missing ${identityKey}`);
+      }
+      if (typeof event.state !== "string") {
+        throw new Error("coordination transition is missing its state");
+      }
+    }
+    for (const key of [
+      "assignmentId",
+      "attemptId",
+      "teammateId",
+      "planHash",
+      "commandId",
+      "claimId",
+      "receiptId",
+      "leaseId",
+      "providerSessionId",
+      "state",
+    ] as const) {
+      if (
+        event[key] !== undefined &&
+        (typeof event[key] !== "string" || !event[key]?.trim())
+      ) {
+        throw new Error(`invalid coordination ${key}`);
+      }
+    }
+    for (const key of ["terminal", "protected"] as const) {
+      if (event[key] !== undefined && typeof event[key] !== "boolean")
+        throw new Error(`invalid coordination ${key}`);
+    }
+    for (const key of ["slot", "retryCount"] as const) {
+      const value = event[key];
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0))
+        throw new Error(`invalid coordination ${key}`);
+    }
+    if (
+      event.payload !== undefined &&
+      (!event.payload ||
+        typeof event.payload !== "object" ||
+        Array.isArray(event.payload))
+    ) {
+      throw new Error("invalid coordination payload");
+    }
+  }
+}
+
+export class TeamworkEventLogError extends Error {
+  readonly code = "TEAMWORK_EVENT_LOG_INVALID";
+  constructor(
+    readonly file: string,
+    readonly line: number,
+    detail: string,
+  ) {
+    super(
+      `Teamwork event log ${file}${line > 0 ? `:${line}` : ""}: ${detail}; preserve the original and reconcile its execution evidence`,
+    );
+    this.name = "TeamworkEventLogError";
+  }
+}
+
+function eventDecoder(
+  file: string,
+): (text: string, line: number) => TeamworkEvent | undefined {
+  let expected = 1;
+  const keyed = new Map<string, TeamworkEvent>();
+  return (text, line) => {
+    if (!text.trim()) return undefined;
+    try {
+      let event: unknown;
+      try {
+        event = JSON.parse(text) as unknown;
+      } catch {
+        throw new Error("invalid JSON record");
+      }
+      validateEvent(event);
+      if (event.seq !== expected)
+        throw new Error(`expected sequence ${expected}, found ${event.seq}`);
+      expected += 1;
+      if (event.idempotencyKey !== undefined) {
+        const prior = keyed.get(event.idempotencyKey);
+        if (
+          prior &&
+          !isDeepStrictEqual(businessPayload(prior), businessPayload(event))
+        ) {
+          throw new Error("conflicting idempotent history");
+        }
+        keyed.set(event.idempotencyKey, event);
+      }
+      return event;
+    } catch (error) {
+      throw new TeamworkEventLogError(
+        file,
+        line,
+        error instanceof Error ? error.message : "invalid event",
+      );
+    }
+  };
+}
+
+/** Decode one complete unfiltered snapshot; unknown fields remain untouched. */
+export function parseTeamworkEvents(
+  source: string | Uint8Array,
+  file = "<memory>",
+): TeamworkEvent[] {
+  let text: string;
+  try {
+    text =
+      typeof source === "string"
+        ? source
+        : new TextDecoder("utf-8", { fatal: true }).decode(source);
+  } catch {
+    throw new TeamworkEventLogError(file, 0, "invalid UTF-8");
+  }
+  const decode = eventDecoder(file);
+  return text.split("\n").flatMap((line, index) => {
+    const event = decode(line, index + 1);
+    return event ? [event] : [];
+  });
+}
+
+async function* readValidatedEvents(
+  file: string,
+): AsyncGenerator<TeamworkEvent> {
+  let line = 0;
+  const decode = eventDecoder(file);
+  try {
+    for await (const text of readJsonlForward(file)) {
+      const event = decode(text, ++line);
+      if (event) yield event;
+    }
+  } catch (error) {
+    if (line === 0 && (error as NodeJS.ErrnoException).code === "ENOENT")
+      return;
+    if (error instanceof TeamworkEventLogError) throw error;
+    throw new TeamworkEventLogError(
+      file,
+      line + 1,
+      error instanceof Error ? error.message : "unreadable event stream",
+    );
   }
 }
 
@@ -626,18 +851,9 @@ export interface ReadTeamworkEventsPagination {
 /** Default page size applied when a cursor is present but `limit` is not. */
 export const DEFAULT_CURSOR_PAGE_SIZE = 200;
 
-function readAllEvents(file: string): TeamworkEvent[] {
-  if (!fs.existsSync(file)) return [];
-  const text = fs.readFileSync(file, "utf-8");
+async function readAllEvents(file: string): Promise<TeamworkEvent[]> {
   const events: TeamworkEvent[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      events.push(JSON.parse(line) as TeamworkEvent);
-    } catch {
-      continue;
-    }
-  }
+  for await (const event of readValidatedEvents(file)) events.push(event);
   return events;
 }
 
@@ -663,37 +879,33 @@ export async function readTeamworkEvents(
       "readTeamworkEvents: pass only one of afterSeq / beforeSeq",
     );
   }
-  if (limit !== undefined && (!Number.isInteger(limit) || limit < 0)) {
+  for (const cursor of [afterSeq, beforeSeq]) {
+    if (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 0)) {
+      throw new Error(
+        "readTeamworkEvents: cursor must be a non-negative safe integer",
+      );
+    }
+  }
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
     throw new Error("readTeamworkEvents: limit must be a non-negative integer");
   }
 
   const cap = limit ?? DEFAULT_CURSOR_PAGE_SIZE;
-  if (cap === 0 || !fs.existsSync(file)) return [];
   const page: TeamworkEvent[] = [];
-  if (afterSeq !== undefined) {
-    for await (const text of readJsonlForward(file)) {
-      let event: TeamworkEvent;
-      try {
-        event = JSON.parse(text) as TeamworkEvent;
-      } catch {
-        continue;
-      }
-      if (event.seq <= afterSeq) continue;
-      page.push(event);
-      if (page.length >= cap) break;
-    }
-    return page;
-  }
-  for await (const { text } of readJsonlTail(file)) {
-    let event: TeamworkEvent;
-    try {
-      event = JSON.parse(text) as TeamworkEvent;
-    } catch {
+  let matched = 0;
+  for await (const event of readValidatedEvents(file)) {
+    if (cap === 0 || (afterSeq !== undefined && event.seq <= afterSeq))
       continue;
-    }
     if (beforeSeq !== undefined && event.seq >= beforeSeq) continue;
-    page.push(event);
-    if (page.length >= cap) break;
+    // Keep a bounded page while validating the complete unfiltered snapshot.
+    if (afterSeq !== undefined) {
+      if (page.length < cap) page.push(event);
+    } else {
+      page[matched % cap] = event;
+      matched += 1;
+    }
   }
-  return page.reverse();
+  if (afterSeq !== undefined || matched <= cap) return page;
+  const start = matched % cap;
+  return [...page.slice(start), ...page.slice(0, start)];
 }

@@ -30,7 +30,10 @@ import {
   clearForegroundWait,
   foregroundWaitFile,
 } from "../../src/commands/teamwork/foreground-wait.js";
-import { projectDir } from "../../src/commands/teamwork/store/paths.js";
+import {
+  eventsPath,
+  projectDir,
+} from "../../src/commands/teamwork/store/paths.js";
 import {
   holdTaskRelocation,
   matchingTaskRelocationHold,
@@ -2167,12 +2170,17 @@ describe("TeamworkSession teammate coordinator", () => {
       ).rejects.toThrow(/durable exit evidence/);
 
       const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const withoutExit = legacyEvents.filter(
+        (event) =>
+          event.action !== "process_exited" ||
+          event.attemptId !== "work-a.attempt.0",
+      );
+      writeEvents(withoutExit);
+      await expect(teamworkReconcile(planFile, opts)).rejects.toThrow(
+        /expected sequence/,
+      );
       writeEvents(
-        legacyEvents.filter(
-          (event) =>
-            event.action !== "process_exited" ||
-            event.attemptId !== "work-a.attempt.0",
-        ),
+        withoutExit.map((event, index) => ({ ...event, seq: index + 1 })),
       );
       await expect(teamworkReconcile(planFile, opts)).rejects.toThrow(
         /legacy process-exit evidence/,
@@ -3432,26 +3440,39 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(state.batches[0].state).toBe("RECONCILIATION_REQUIRED");
     expect(state.receipts).toEqual(["batch-1:RECONCILIATION_REQUIRED"]);
     expect(state.leases).toHaveLength(1);
+    const eventFile = eventsPath("parallel");
+    const originalEvents = fs.readFileSync(eventFile);
 
-    const recovered = await runTeamworkCoordinator({
-      plan,
-      taskRoot: env.taskRoot,
-      cwd: env.projectDir,
-      host,
-      guard,
-      config,
-      runtime: {
-        dispatch,
-        async wait() {
-          throw new Error("recovery must not wait");
+    const recover = () =>
+      runTeamworkCoordinator({
+        plan,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          dispatch,
+          async wait() {
+            throw new Error("recovery must not wait");
+          },
+          async continue() {
+            throw new Error("recovery must not continue");
+          },
         },
-        async continue() {
-          throw new Error("recovery must not continue");
-        },
-      },
-    });
+      });
+    const damaged = Buffer.concat([Buffer.from("{bad}\n"), originalEvents]);
+    const releasedBefore = guard.release.mock.calls.length;
+    fs.writeFileSync(eventFile, damaged);
+    await expect(recover()).rejects.toThrow("Teamwork event log");
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(guard.release).toHaveBeenCalledTimes(releasedBefore);
+    expect(fs.readFileSync(eventFile)).toEqual(damaged);
+    fs.writeFileSync(eventFile, originalEvents);
+    const recovered = await recover();
     expect(recovered.status).toBe("RECONCILIATION_REQUIRED");
     expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(eventFile)).toEqual(originalEvents);
   });
 
   it("refuses terminal recovery while a conflicting capacity lease remains", async () => {

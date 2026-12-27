@@ -75,37 +75,40 @@ describe("CLI appendEvent seq allocation (#527)", () => {
     teardown(env);
   });
 
-  it("continues seq after a torn JSONL tail without a sidecar", async () => {
+  it("preserves a torn tail and refuses sequence recovery or append", async () => {
     const file = seedEvents(
       "torn",
       '{"seq":99,"kind":"progress","by":"worker","text":"cut',
     );
-    expect(await readLastSeq("torn")).toBe(2);
+    const before = fs.readFileSync(file);
+    await expect(readLastSeq("torn")).rejects.toThrow("Teamwork event log");
 
-    const appended = await appendEvent("torn", {
-      kind: "progress",
-      by: "supervisor:worker",
-      text: "after-tear",
-    });
-    expect(appended.seq).toBe(3);
+    await expect(
+      appendEvent("torn", {
+        kind: "progress",
+        by: "supervisor:worker",
+        text: "after-tear",
+      }),
+    ).rejects.toThrow("Teamwork event log");
 
-    const events = await readTeamworkEvents("torn");
-    expect(events.map((e) => e.seq)).toEqual([1, 2, 3]);
-    expect(fs.readFileSync(file, "utf-8")).not.toContain('"seq":99');
+    await expect(readTeamworkEvents("torn")).rejects.toThrow(
+      "Teamwork event log",
+    );
+    expect(fs.readFileSync(file)).toEqual(before);
   });
 
-  it("continues seq after a tail cut mid-multibyte character", async () => {
-    seedEvents("utf8-torn", Buffer.from([0xe4, 0xb8]));
-    const appended = await appendEvent("utf8-torn", {
-      kind: "error",
-      by: "cli:kill",
-      message: "supervisor lost",
-      worker: "worker",
-    });
-    expect(appended.seq).toBe(3);
-    expect((await readTeamworkEvents("utf8-torn")).map((e) => e.seq)).toEqual([
-      1, 2, 3,
-    ]);
+  it("retains a tail cut mid-multibyte character instead of normalizing it", async () => {
+    const file = seedEvents("utf8-torn", Buffer.from([0xe4, 0xb8]));
+    const before = fs.readFileSync(file);
+    await expect(
+      appendEvent("utf8-torn", {
+        kind: "error",
+        by: "cli:kill",
+        message: "supervisor lost",
+        worker: "worker",
+      }),
+    ).rejects.toThrow("Teamwork event log");
+    expect(fs.readFileSync(file)).toEqual(before);
   });
 });
 
@@ -123,6 +126,7 @@ describe("complete EOF commit semantics", () => {
   it("preserves visible complete EOF JSON and never reuses its seq", async () => {
     const tail = JSON.stringify({
       seq: 3,
+      ts: "2026-08-06T00:00:02.000Z",
       kind: "message",
       by: "worker",
       text: "完整",
@@ -147,6 +151,7 @@ describe("complete EOF commit semantics", () => {
       "eof-replay",
       JSON.stringify({
         seq: 3,
+        ts: "2026-08-06T00:00:02.000Z",
         kind: "message",
         by: "main",
         text: "saved",

@@ -1,7 +1,7 @@
 import {
   isCoordinationEvent,
+  isCoordinationAction,
   type TeamworkEvent,
-  type CoordinationAction,
   type CoordinationAttemptState,
   type CoordinationBatchState,
   type CoordinationTeamworkEvent,
@@ -165,25 +165,7 @@ function transitionTable(
   }
 }
 
-export function isCoordinationAction(
-  value: unknown,
-): value is CoordinationAction {
-  return (
-    value === "state_transition" ||
-    value === "terminal_observed" ||
-    value === "claim_created" ||
-    value === "command_issued" ||
-    value === "receipt_recorded" ||
-    value === "historical_settled" ||
-    value === "lease_acquired" ||
-    value === "lease_released" ||
-    value === "reconciliation_required" ||
-    value === "reconciliation_resolved" ||
-    value === "process_started" ||
-    value === "execution_started" ||
-    value === "process_exited"
-  );
-}
+export { isCoordinationAction } from "./events.js";
 
 export function canTransition(
   entity: CoordinationEntity,

@@ -1,11 +1,12 @@
 import fsp from "node:fs/promises";
 
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+
 function takeLine(fragments: Buffer[]): string {
-  const line = (
-    fragments.length === 1 ? fragments[0] : Buffer.concat(fragments)
-  ).toString("utf8");
+  const line = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments);
+  const text = utf8.decode(line);
   fragments.length = 0;
-  return line;
+  return text;
 }
 
 /** Snapshot read in file order; closing the iterator stops further reads. */
@@ -18,11 +19,16 @@ export async function* readJsonlForward(file: string): AsyncGenerator<string> {
     while (offset < size) {
       const chunk = Buffer.alloc(Math.min(64 * 1024, size - offset));
       const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
-      if (bytesRead === 0) break;
+      if (bytesRead === 0)
+        throw new Error("JSONL snapshot was truncated while reading");
       offset += bytesRead;
       let start = 0;
       const data = chunk.subarray(0, bytesRead);
-      for (let end = data.indexOf(0x0a, start); end !== -1; end = data.indexOf(0x0a, start)) {
+      for (
+        let end = data.indexOf(0x0a, start);
+        end !== -1;
+        end = data.indexOf(0x0a, start)
+      ) {
         fragments.push(data.subarray(start, end));
         yield takeLine(fragments);
         start = end + 1;
@@ -47,6 +53,8 @@ export async function* readJsonlTail(
       const start = Math.max(0, offset - 64 * 1024);
       const chunk = Buffer.alloc(offset - start);
       const { bytesRead } = await handle.read(chunk, 0, chunk.length, start);
+      if (bytesRead !== chunk.length)
+        throw new Error("JSONL snapshot was truncated while reading");
       let end = bytesRead;
       for (let i = bytesRead - 1; i >= 0; i--) {
         if (chunk[i] !== 0x0a) continue;

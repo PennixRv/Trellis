@@ -101,7 +101,11 @@ describe("durable idempotency", () => {
 
   describe("postThread", () => {
     it("returns the original event when replayed with the same key", async () => {
-      await createTeamworkSession({ sessionId: "f", by: "main", type: "forum" });
+      await createTeamworkSession({
+        sessionId: "f",
+        by: "main",
+        type: "forum",
+      });
       const first = await postThread({
         sessionId: "f",
         by: "main",
@@ -128,7 +132,11 @@ describe("durable idempotency", () => {
     });
 
     it("appends independent thread events when no key is provided", async () => {
-      await createTeamworkSession({ sessionId: "f", by: "main", type: "forum" });
+      await createTeamworkSession({
+        sessionId: "f",
+        by: "main",
+        type: "forum",
+      });
       await postThread({
         sessionId: "f",
         by: "main",
@@ -183,7 +191,11 @@ describe("durable idempotency", () => {
     });
 
     it("rejects reusing a key across different event kinds", async () => {
-      await createTeamworkSession({ sessionId: "f", by: "main", type: "forum" });
+      await createTeamworkSession({
+        sessionId: "f",
+        by: "main",
+        type: "forum",
+      });
       await sendMessage({
         sessionId: "f",
         by: "main",
@@ -234,7 +246,7 @@ describe("durable idempotency", () => {
       expect(events.filter((e) => e.kind === "message")).toHaveLength(1);
     });
 
-    it("uses the persisted message target when a strict send replay drifts", async () => {
+    it("rejects a changed strict-send target without appending a second delivery fact", async () => {
       await createTeamworkSession({ sessionId: "c", by: "main" });
       await sendMessage({
         sessionId: "c",
@@ -244,14 +256,16 @@ describe("durable idempotency", () => {
         deliveryMode: "requireKnownWorker",
         idempotencyKey: "cmd-drift",
       });
-      await sendMessage({
-        sessionId: "c",
-        by: "main",
-        text: "hi",
-        to: "ghost-b",
-        deliveryMode: "requireKnownWorker",
-        idempotencyKey: "cmd-drift",
-      });
+      await expect(
+        sendMessage({
+          sessionId: "c",
+          by: "main",
+          text: "hi",
+          to: "ghost-b",
+          deliveryMode: "requireKnownWorker",
+          idempotencyKey: "cmd-drift",
+        }),
+      ).rejects.toThrow("conflicting business payload");
 
       const events = await readTeamworkEvents({ sessionId: "c" });
       const undeliverable = events.filter((e) => e.kind === "undeliverable");
@@ -276,7 +290,8 @@ describe("durable idempotency", () => {
       await fs.writeFile(
         log,
         persisted.replace('"café"', '"caf\\u00e9"') +
-          '{"seq":3,"kind":"message","by":"main","idempotencyKey":"café"}\n',
+          JSON.stringify({ ...first, seq: 3 }) +
+          "\n",
       );
 
       const replay = await appendEvent("c", {

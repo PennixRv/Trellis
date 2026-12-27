@@ -1,0 +1,197 @@
+import fs from "node:fs";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  appendEvent,
+  readLastSeq,
+  readTeamworkEvents,
+  parseTeamworkEvents,
+} from "../../src/teamwork/internal/store/events.js";
+import {
+  eventsPath,
+  seqSidecarPath,
+} from "../../src/teamwork/internal/store/paths.js";
+import { setupTeamworkSessionTmp, type TmpEnv } from "./setup.js";
+import { createTeamworkSession } from "../../src/teamwork/index.js";
+
+const row = (seq: number, extra: Record<string, unknown> = {}) => ({
+  seq,
+  ts: "2026-12-28T00:00:00.000Z",
+  kind: "message",
+  by: "main",
+  text: "original",
+  ...extra,
+});
+
+describe("unfiltered Teamwork event integrity", () => {
+  let env: TmpEnv;
+  beforeEach(() => {
+    env = setupTeamworkSessionTmp();
+    vi.spyOn(process, "cwd").mockReturnValue(env.projectDir);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    env.cleanup();
+  });
+
+  function seed(body: string | Buffer) {
+    const file = eventsPath("integrity");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, body);
+    return file;
+  }
+
+  const cases: [string, string | Buffer][] = [
+    [
+      "bad middle JSON",
+      `${JSON.stringify(row(1))}\n{bad}\n${JSON.stringify(row(3))}\n`,
+    ],
+    ["torn tail", `${JSON.stringify(row(1))}\n{"seq":2,"kind":"coordination"`],
+    [
+      "invalid UTF-8 inside valid JSON syntax",
+      Buffer.concat([
+        Buffer.from(
+          `${JSON.stringify(row(1))}\n{"seq":2,"ts":"2026-12-28","kind":"message","by":"main","text":"`,
+        ),
+        Buffer.from([0xff]),
+        Buffer.from('"}\n'),
+      ]),
+    ],
+    ["nonobject", `${JSON.stringify(row(1))}\nnull\n`],
+    [
+      "wrong actor type",
+      `${JSON.stringify(row(1))}\n${JSON.stringify(row(2, { by: [] }))}\n`,
+    ],
+    [
+      "unknown kind",
+      `${JSON.stringify(row(1))}\n${JSON.stringify(row(2, { kind: "unknown" }))}\n`,
+    ],
+    ["sequence gap", `${JSON.stringify(row(1))}\n${JSON.stringify(row(3))}\n`],
+    [
+      "duplicate sequence",
+      `${JSON.stringify(row(1))}\n${JSON.stringify(row(1))}\n`,
+    ],
+    [
+      "wrong timestamp",
+      `${JSON.stringify(row(1))}\n${JSON.stringify(row(2, { ts: "not-a-time" }))}\n`,
+    ],
+    [
+      "invalid coordination shape",
+      `${JSON.stringify(row(1))}\n${JSON.stringify(row(2, { kind: "coordination", batchId: "b", entity: "batch", action: [] }))}\n`,
+    ],
+    [
+      "second session creation",
+      `${JSON.stringify(row(1, { kind: "create" }))}\n${JSON.stringify(row(2, { kind: "create" }))}\n`,
+    ],
+    ["invalid recipient", `${JSON.stringify(row(1, { to: [42] }))}\n`],
+    [
+      "missing worker",
+      `${JSON.stringify(row(1, { kind: "turn_started", inputSeq: 1 }))}\n`,
+    ],
+    [
+      "missing turn input",
+      `${JSON.stringify(row(1, { kind: "turn_started", worker: "worker" }))}\n`,
+    ],
+    [
+      "missing attempt identity",
+      `${JSON.stringify(row(1, { kind: "coordination", batchId: "b", entity: "attempt", action: "state_transition", state: "ASSIGNED" }))}\n`,
+    ],
+  ];
+
+  it.each(cases)(
+    "retains the complete original and sidecar on %s",
+    async (_name, body) => {
+      const file = seed(body);
+      const before = fs.readFileSync(file);
+      const sidecar = seqSidecarPath("integrity");
+      fs.writeFileSync(sidecar, "99\n");
+      expect(() => parseTeamworkEvents(body, file)).toThrow(
+        "Teamwork event log",
+      );
+      await expect(readTeamworkEvents("integrity")).rejects.toThrow(
+        "Teamwork event log",
+      );
+      await expect(readLastSeq("integrity")).rejects.toThrow(
+        "Teamwork event log",
+      );
+      await expect(
+        appendEvent("integrity", { kind: "message", by: "main", text: "next" }),
+      ).rejects.toThrow("Teamwork event log");
+      expect(fs.readFileSync(file)).toEqual(before);
+      expect(fs.readFileSync(sidecar, "utf8")).toBe("99\n");
+    },
+  );
+
+  it("refuses same-kind idempotency with different business payload", async () => {
+    const first = await appendEvent("integrity", {
+      kind: "message",
+      by: "main",
+      text: "original",
+      to: "first",
+      idempotencyKey: "once",
+    });
+    const file = eventsPath("integrity");
+    const before = fs.readFileSync(file);
+    for (const replacement of [
+      { text: "replacement", to: "first" },
+      { text: "original", to: "other" },
+    ]) {
+      await expect(
+        appendEvent("integrity", {
+          kind: "message",
+          by: "main",
+          ...replacement,
+          idempotencyKey: "once",
+        }),
+      ).rejects.toThrow("Idempotency");
+      expect(fs.readFileSync(file)).toEqual(before);
+    }
+    expect((await readTeamworkEvents("integrity"))[0]).toEqual(first);
+  });
+
+  it("keeps semantic replays idempotent across JSON property order and generated timestamps", async () => {
+    const first = await appendEvent("integrity", {
+      kind: "message",
+      by: "main",
+      text: "original",
+      meta: { a: 1, b: 2 },
+      idempotencyKey: "once",
+    });
+    const again = await appendEvent("integrity", {
+      kind: "message",
+      by: "main",
+      meta: { b: 2, a: 1 },
+      text: "original",
+      ts: "2026-12-29T00:00:00.000Z",
+      idempotencyKey: "once",
+    });
+    expect(again).toEqual(first);
+  });
+
+  it("admits only one concurrent native session creation", async () => {
+    const results = await Promise.allSettled([
+      createTeamworkSession({ sessionId: "integrity", by: "first" }),
+      createTeamworkSession({ sessionId: "integrity", by: "second" }),
+    ]);
+    expect(
+      results.filter((result) => result.status === "fulfilled"),
+    ).toHaveLength(1);
+    expect(
+      results.filter((result) => result.status === "rejected"),
+    ).toHaveLength(1);
+    const events = await readTeamworkEvents("integrity");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ kind: "create", seq: 1 });
+  });
+
+  it.each([-1, NaN, Infinity, 0.5])(
+    "rejects an invalid event cursor (%s)",
+    async (cursor) => {
+      seed(JSON.stringify(row(1)) + "\n");
+      await expect(
+        readTeamworkEvents("integrity", undefined, { afterSeq: cursor }),
+      ).rejects.toThrow("cursor must be a non-negative safe integer");
+    },
+  );
+});

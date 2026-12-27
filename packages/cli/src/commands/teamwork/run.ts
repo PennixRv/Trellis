@@ -22,7 +22,7 @@ import { teamworkSessionKill } from "./kill.js";
 import { resolveTeamworkSessionTextBody } from "./text-body.js";
 import { parseTeammateContent, type TeamworkResult } from "./result.js";
 import { sessionDir, eventsPath, workerFile } from "./store/paths.js";
-import { readLastSeq, type TeamworkEvent } from "./store/events.js";
+import { readLastSeq, readTeamworkEvents } from "./store/events.js";
 import { watchEvents } from "./store/watch.js";
 
 export interface RunOptions {
@@ -273,18 +273,7 @@ async function readFinalMessage(
   const file = eventsPath(sessionId);
   if (!fs.existsSync(file))
     throw new Error("Teammate produced no final message");
-  const lines = fs
-    .readFileSync(file, "utf-8")
-    .split("\n")
-    .filter((l) => l.trim());
-  const events: TeamworkEvent[] = [];
-  for (const l of lines) {
-    try {
-      events.push(JSON.parse(l) as TeamworkEvent);
-    } catch {
-      // ignore
-    }
-  }
+  const events = await readTeamworkEvents(sessionId);
   const candidate = events
     .filter((e) => e.kind === "message" && e.by === workerName)
     .pop();

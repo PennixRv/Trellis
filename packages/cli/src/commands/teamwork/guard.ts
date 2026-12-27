@@ -19,7 +19,7 @@ import path from "node:path";
 
 import {
   reduceWorkerRegistry,
-  type TeamworkEvent,
+  parseTeamworkEvents,
   type WorkerState,
 } from "@pennixrv/trellis-core/teamwork";
 
@@ -396,7 +396,9 @@ export function scanLiveWorkers(
     }
     const events = path.join(dir, "events.jsonl");
     if (!fs.existsSync(events)) continue;
-    const workers = reduceWorkerRegistry(readFileEventsSync(events)).workers;
+    const workers = reduceWorkerRegistry(
+      parseTeamworkEvents(fs.readFileSync(events), events),
+    ).workers;
     for (const state of workers) {
       const supervisorPid = readPid(
         workerFile(entry, state.workerId, "pid", project),
@@ -499,20 +501,6 @@ function readReservationWorkers(
     updatedAt: new Date(0).toISOString(),
     lastSeq: 0,
   }));
-}
-
-function readFileEventsSync(file: string): TeamworkEvent[] {
-  const text = fs.readFileSync(file, "utf-8");
-  const events: TeamworkEvent[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      events.push(JSON.parse(line) as TeamworkEvent);
-    } catch {
-      continue;
-    }
-  }
-  return events;
 }
 
 function readPid(p: string): number | undefined {

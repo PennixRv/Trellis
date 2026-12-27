@@ -4,22 +4,17 @@
  * Canonical types, reducers, and seq-allocating append come from
  * `@pennixrv/trellis-core`. Supervisor / spawn / kill still import
  * `appendEvent` from here so their call sites stay stable; the
- * implementation is core's, including torn-tail seq recovery.
- *
- * `readTeamworkEvents` stays a CLI-local full-file reader until those
- * callers move to core's paginated API.
+ * implementation and unfiltered event integrity checks are Core-owned.
  */
 
-import fs from "node:fs";
-import fsp from "node:fs/promises";
-
 import {
+  readTeamworkEvents as readCoreEvents,
   reduceTeamworkSessionMetadata,
   type TeamworkEvent,
   type TeamworkSessionMetadata,
 } from "@pennixrv/trellis-core/teamwork";
 
-import { eventsPath } from "./paths.js";
+import { currentProjectKey } from "./paths.js";
 
 export {
   TEAMWORK_EVENT_KINDS,
@@ -32,6 +27,8 @@ export {
   reduceTeamworkSessionMetadata,
   appendEvent,
   readLastSeq,
+  TeamworkEventLogError,
+  parseTeamworkEvents,
 } from "@pennixrv/trellis-core/teamwork";
 
 export type {
@@ -55,19 +52,10 @@ export async function readTeamworkEvents(
   name: string,
   project?: string,
 ): Promise<TeamworkEvent[]> {
-  const file = eventsPath(name, project);
-  if (!fs.existsSync(file)) return [];
-  const text = await fsp.readFile(file, "utf-8");
-  const events: TeamworkEvent[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      events.push(JSON.parse(line) as TeamworkEvent);
-    } catch {
-      continue;
-    }
-  }
-  return events;
+  return readCoreEvents({
+    sessionId: name,
+    projectKey: project ?? currentProjectKey(),
+  });
 }
 
 /**

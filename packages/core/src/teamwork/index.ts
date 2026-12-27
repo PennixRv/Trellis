@@ -112,6 +112,8 @@ export {
   isCoordinationEvent,
   appendEvent,
   readLastSeq,
+  TeamworkEventLogError,
+  parseTeamworkEvents,
 } from "./internal/store/events.js";
 
 export type {

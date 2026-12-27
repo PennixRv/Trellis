@@ -125,9 +125,29 @@ The CLI owns provider invocation and process-specific behavior. Files under `pac
 
 ## Event and persistence contract
 
-Every event has `seq`, `ts`, `kind`, and `by`; optional shared fields include `idempotencyKey`, `to`, `origin`, and `meta`. The Core event-kind set is `create`, `join`, `leave`, `message`, `thread`, `context`, `teamwork`, `spawned`, `killed`, `respawned`, `progress`, `done`, `error`, `waiting`, `awake`, `undeliverable`, `interrupt_requested`, `turn_started`, `turn_finished`, `interrupted`, `supervisor_warning`, and `coordination`.
+Every event has `seq`, `ts`, `kind`, and `by`; optional shared fields include `idempotencyKey`, `to`, `origin`, and `meta`. The Core event-kind set is `create`, `join`, `leave`, `message`, `thread`, `context`, `teamwork`, `spawned`, `killed`, `respawned`, `session_bound`, `progress`, `done`, `error`, `waiting`, `awake`, `undeliverable`, `interrupt_requested`, `turn_started`, `turn_finished`, `interrupted`, `supervisor_warning`, and `coordination`.
 
-Append and sequence allocation are serialized by the session lock. The `.seq` sidecar is reconciled with the JSONL tail before the next append. A final record without a newline is a torn append and is truncated to the last complete record; complete but unparsable lines remain as evidence of mid-file damage. If a nonempty log has no recoverable sequence, append fails instead of guessing and risking duplicate sequence numbers. Idempotency checks, event validation, and projections belong to Core APIs.
+Append and sequence allocation are serialized by the session lock. Before any
+append, Core validates the complete unfiltered snapshot: UTF-8, JSON objects,
+base fields, coordination identity and contiguous safe-integer sequences.
+Unknown fields remain intact. A valid complete EOF event may gain its newline;
+an invalid middle or tail record is retained and blocks append, sequence
+observation and decision reads. `.seq` is only a projection written after
+append; a stale or malformed sidecar never authorizes skipping damaged history.
+
+`parseTeamworkEvents` provides the same decoder for already captured bytes,
+including the synchronous capacity guard and cleanup preview. Decoder failures
+use `TeamworkEventLogError`; missing files remain distinct from unreadable or
+invalid sources. Paginated reads retain only the requested page but validate
+the entire unfiltered snapshot, so their I/O grows with log size. A page limit
+is not proof that only that many records were inspected.
+
+Keyed replays compare the persisted business payload, excluding generated
+sequence and timestamp. Same meaning returns the original fact; changed
+recipient, thread, input or digest is a conflict, even for the same event kind.
+Recovery reuses a matching recorded reconciliation receipt instead of
+rewriting it with a newly worded reason. Watch reads share the native session
+lock so an active writer's split append is not mistaken for damaged history.
 
 CLI and Core advisory locks preserve empty or malformed holder files and any
 liveness result other than a verified `ESRCH`. An empty file may be a live

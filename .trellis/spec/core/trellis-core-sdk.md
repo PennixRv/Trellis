@@ -115,7 +115,8 @@ For Teamwork Session and thread work:
 - event append and sequence allocation belong to core
 - durable idempotency for keyed mutation replays belongs to Core; keyed
   writes must check the persisted Teamwork Session event log inside the append lock and
-  return the original same-kind event instead of duplicating JSONL rows
+  return the original event only for the same business payload, excluding
+  generated sequence/timestamp; same-kind conflicting replays fail
 - reducers that compute session, thread, worker, and coordination projections belong to Core
 - CLI commands call Core APIs and render results
 
@@ -140,6 +141,8 @@ Core owns:
   observation, kept separate from the durable projection;
   `reconcileWorkerLiveness` defaults to no durable writes
 - `readTeamworkEvents` and `watchTeamworkEvents` — session event reads and watches
+- `parseTeamworkEvents` + `TeamworkEventLogError` — shared unfiltered snapshot
+  decoder for captured bytes, without a separate CLI schema
 - `watchTeamworkSessions` + `teamworkSessionCursorKey` — cross-session event
   fan-in with per-session cursors and dynamic project/global discovery
 - `matchesInboxPolicy` + delivery modes (`classifyDelivery`,

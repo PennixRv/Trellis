@@ -238,8 +238,11 @@ describe("teamworkSessionWait kind union (CLI)", () => {
     expect(console.log).toHaveBeenCalledTimes(2);
     const emitted = vi
       .mocked(console.log)
-      .mock.calls.map(([line]) => JSON.parse(String(line)) as { kind: string });
-    expect(emitted.map((e) => e.kind)).toEqual(["killed", "done"]);
+      .mock.calls.map(([line]) => JSON.parse(String(line)) as { kind: string; seq: number });
+    const durable = (await readTeamworkEvents("wait-all-union"))
+      .filter(event => event.kind === "killed" || event.kind === "done");
+    expect(emitted.map(event => event.seq)).toEqual(durable.map(event => event.seq));
+    expect(emitted.map(event => event.kind).sort()).toEqual(["done", "killed"]);
   });
 
   it("plain wait (no --kind) does not wake on supervisor_warning", async () => {

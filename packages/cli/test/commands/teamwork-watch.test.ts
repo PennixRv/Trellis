@@ -4,7 +4,14 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createTeamworkSession } from "../../src/commands/teamwork/create.js";
-import { eventsPath } from "../../src/commands/teamwork/store/paths.js";
+import {
+  eventsPath,
+  lockPath,
+} from "../../src/commands/teamwork/store/paths.js";
+import {
+  acquireLock,
+  releaseLock,
+} from "../../src/commands/teamwork/store/lock.js";
 import { watchEvents } from "../../src/commands/teamwork/store/watch.js";
 
 describe("watchEvents", () => {
@@ -34,7 +41,7 @@ describe("watchEvents", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("preserves UTF-8 characters split across incremental reads", async () => {
+  it("waits for the native writer lock before observing a split UTF-8 append", async () => {
     const sessionId = "utf8-boundary";
     await createTeamworkSession(sessionId, { by: "main" });
 
@@ -52,7 +59,6 @@ describe("watchEvents", () => {
     expect(characterStart).toBeGreaterThanOrEqual(0);
 
     const file = eventsPath(sessionId);
-    fs.appendFileSync(file, messageLine.subarray(0, characterStart + 1));
 
     const abortController = new AbortController();
     const events = watchEvents(
@@ -65,8 +71,15 @@ describe("watchEvents", () => {
       const first = await events.next();
       expect(first.value).toMatchObject({ kind: "create" });
 
-      const secondEvent = events.next();
-      fs.appendFileSync(file, messageLine.subarray(characterStart + 1));
+      await acquireLock(lockPath(sessionId));
+      let secondEvent: ReturnType<typeof events.next>;
+      try {
+        fs.appendFileSync(file, messageLine.subarray(0, characterStart + 1));
+        secondEvent = events.next();
+        fs.appendFileSync(file, messageLine.subarray(characterStart + 1));
+      } finally {
+        releaseLock(lockPath(sessionId));
+      }
 
       await expect(secondEvent).resolves.toMatchObject({
         done: false,
@@ -83,7 +96,13 @@ describe("watchEvents", () => {
     const file = eventsPath(sessionId);
     fs.appendFileSync(
       file,
-      JSON.stringify({ seq: 2, kind: "message", by: "worker", text: "EOF" }),
+      JSON.stringify({
+        seq: 2,
+        ts: "2026-08-18T00:00:00.000Z",
+        kind: "message",
+        by: "worker",
+        text: "EOF",
+      }),
     );
     const abort = new AbortController();
     const events = watchEvents(
@@ -102,6 +121,7 @@ describe("watchEvents", () => {
         "\n" +
           JSON.stringify({
             seq: 3,
+            ts: "2026-08-18T00:00:01.000Z",
             kind: "message",
             by: "worker",
             text: "next",

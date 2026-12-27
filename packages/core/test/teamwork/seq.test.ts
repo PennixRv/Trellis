@@ -31,12 +31,17 @@ describe("appendEvent + .seq sidecar", () => {
     const events = await readTeamworkEvents({ sessionId: "ch1" });
     expect(events.map((e) => e.seq)).toEqual([1, 2]);
 
-    const sidecar = await fsp.readFile(
-      seqSidecarPath("ch1", "_global"),
-      "utf-8",
-    ).catch(async () =>
-      fsp.readFile(seqSidecarPath("ch1", process.env.TRELLIS_TEAMWORK_PROJECT ?? "_global"), "utf-8"),
-    );
+    const sidecar = await fsp
+      .readFile(seqSidecarPath("ch1", "_global"), "utf-8")
+      .catch(async () =>
+        fsp.readFile(
+          seqSidecarPath(
+            "ch1",
+            process.env.TRELLIS_TEAMWORK_PROJECT ?? "_global",
+          ),
+          "utf-8",
+        ),
+      );
     expect(sidecar.trim()).toBe("2");
   });
 
@@ -111,49 +116,42 @@ describe("appendEvent + .seq sidecar", () => {
     expect(fs.readFileSync(sidecar, "utf-8").trim()).toBe("3");
   });
 
-  it("continues seq after a torn JSONL tail", async () => {
+  it("retains a torn tail instead of erasing unknown execution evidence", async () => {
     await createTeamworkSession({ sessionId: "torn", by: "main" });
     await sendMessage({ sessionId: "torn", by: "main", text: "one" });
-    const file = eventsPath(
-      "torn",
-      process.env.TRELLIS_TEAMWORK_PROJECT ?? "",
-    );
-    const prefix = fs.readFileSync(file);
+    const file = eventsPath("torn", process.env.TRELLIS_TEAMWORK_PROJECT ?? "");
     fs.appendFileSync(file, '{"seq":99,"kind":"progress","by":"w","text":"cut');
-    await sendMessage({ sessionId: "torn", by: "main", text: "two" });
-    const events = await readTeamworkEvents({ sessionId: "torn" });
-    expect(events.map((e) => e.seq)).toEqual([1, 2, 3]);
-    expect(events.at(-1)).toMatchObject({ kind: "message", text: "two" });
-    const after = fs.readFileSync(file);
-    expect(after.subarray(0, prefix.length).equals(prefix)).toBe(true);
-    expect(after.includes(Buffer.from('"seq":99'))).toBe(false);
+    const before = fs.readFileSync(file);
+    await expect(
+      sendMessage({ sessionId: "torn", by: "main", text: "two" }),
+    ).rejects.toThrow("Teamwork event log");
+    expect(fs.readFileSync(file)).toEqual(before);
   });
 
-  it("continues seq after a tail cut mid-multibyte character", async () => {
+  it("preserves a tail cut mid-multibyte character for reconciliation", async () => {
     await createTeamworkSession({ sessionId: "utf8-torn", by: "main" });
     await sendMessage({ sessionId: "utf8-torn", by: "main", text: "one" });
     const file = eventsPath(
       "utf8-torn",
       process.env.TRELLIS_TEAMWORK_PROJECT ?? "",
     );
-    const prefix = fs.readFileSync(file);
     // Incomplete UTF-8 for U+4E2D (中): first two bytes only.
     fs.appendFileSync(file, Buffer.from([0xe4, 0xb8]));
-    await sendMessage({ sessionId: "utf8-torn", by: "main", text: "two" });
-    const events = await readTeamworkEvents({ sessionId: "utf8-torn" });
-    expect(events.map((e) => e.seq)).toEqual([1, 2, 3]);
-    const after = fs.readFileSync(file);
-    expect(after.subarray(0, prefix.length).equals(prefix)).toBe(true);
+    const before = fs.readFileSync(file);
+    await expect(
+      sendMessage({ sessionId: "utf8-torn", by: "main", text: "two" }),
+    ).rejects.toThrow("Teamwork event log");
+    expect(fs.readFileSync(file)).toEqual(before);
   });
 
   it("fails seq recovery when JSONL has no recoverable seq", async () => {
     await createTeamworkSession({ sessionId: "bad-jsonl", by: "main" });
     const file = eventsPath("bad-jsonl");
-    fs.writeFileSync(file, "not-json\n{\"kind\":\"message\"}\n");
+    fs.writeFileSync(file, 'not-json\n{"kind":"message"}\n');
 
     await expect(
       sendMessage({ sessionId: "bad-jsonl", by: "main", text: "two" }),
-    ).rejects.toThrow("Unable to recover Teamwork Session sequence");
+    ).rejects.toThrow("Teamwork event log");
   });
 
   it("does not full-read events.jsonl on the normal append path", async () => {
@@ -185,6 +183,7 @@ describe("appendEvent + .seq sidecar", () => {
     const rows = Array.from({ length: 12000 }, (_, i) =>
       JSON.stringify({
         seq: i + 1,
+        ts: "2026-12-28T00:00:00.000Z",
         kind: "message",
         by: "main",
         text: "x".repeat(80),
@@ -193,6 +192,7 @@ describe("appendEvent + .seq sidecar", () => {
     rows.push(
       JSON.stringify({
         seq: 12001,
+        ts: "2026-12-28T00:00:00.000Z",
         kind: "message",
         by: "worker",
         text: "中".repeat(70000),

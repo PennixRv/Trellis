@@ -1,8 +1,18 @@
 import fs from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createTeamworkSession, watchTeamworkEvents } from "../../src/teamwork/index.js";
-import { eventsPath } from "../../src/teamwork/internal/store/paths.js";
+import {
+  createTeamworkSession,
+  watchTeamworkEvents,
+} from "../../src/teamwork/index.js";
+import {
+  eventsPath,
+  lockPath,
+} from "../../src/teamwork/internal/store/paths.js";
+import {
+  acquireLock,
+  releaseLock,
+} from "../../src/teamwork/internal/store/lock.js";
 import { setupTeamworkSessionTmp, type TmpEnv } from "./setup.js";
 
 describe("watchTeamworkEvents", () => {
@@ -18,7 +28,7 @@ describe("watchTeamworkEvents", () => {
     env.cleanup();
   });
 
-  it("preserves UTF-8 characters split across incremental reads", async () => {
+  it("waits for the native writer lock before observing a split UTF-8 append", async () => {
     const sessionId = "utf8-boundary";
     await createTeamworkSession({ sessionId, by: "main" });
 
@@ -36,7 +46,6 @@ describe("watchTeamworkEvents", () => {
     expect(characterStart).toBeGreaterThanOrEqual(0);
 
     const file = eventsPath(sessionId);
-    fs.appendFileSync(file, messageLine.subarray(0, characterStart + 1));
 
     const abortController = new AbortController();
     const events = watchTeamworkEvents({
@@ -49,8 +58,15 @@ describe("watchTeamworkEvents", () => {
       const first = await events.next();
       expect(first.value).toMatchObject({ kind: "create" });
 
-      const secondEvent = events.next();
-      fs.appendFileSync(file, messageLine.subarray(characterStart + 1));
+      await acquireLock(lockPath(sessionId));
+      let secondEvent: ReturnType<typeof events.next>;
+      try {
+        fs.appendFileSync(file, messageLine.subarray(0, characterStart + 1));
+        secondEvent = events.next();
+        fs.appendFileSync(file, messageLine.subarray(characterStart + 1));
+      } finally {
+        releaseLock(lockPath(sessionId));
+      }
 
       await expect(secondEvent).resolves.toMatchObject({
         done: false,
