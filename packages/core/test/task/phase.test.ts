@@ -142,6 +142,34 @@ describe("task phase identifiers", () => {
         route_dependency_admission: admission,
       }),
     ).toMatchObject({ route_dependency_admission: admission });
+    expect(
+      parseTaskWorkflowState({ ...state, route_dependencies: [] }),
+    ).toMatchObject({ route_dependencies: [] });
+    expect(
+      parseTaskWorkflowState({
+        ...state,
+        route_dependencies: ["provider-transport"],
+        route_dependency_admission: admission,
+      }),
+    ).toMatchObject({ route_dependencies: ["provider-transport"] });
+    for (const invalid of [
+      null,
+      "provider-transport",
+      [1],
+      [" "],
+      ["provider-transport", "provider-transport"],
+    ]) {
+      expect(() =>
+        parseTaskWorkflowState({ ...state, route_dependencies: invalid }),
+      ).toThrow(/route_dependencies/);
+    }
+    expect(() =>
+      parseTaskWorkflowState({
+        ...state,
+        route_dependencies: ["different-group"],
+        route_dependency_admission: admission,
+      }),
+    ).toThrow(/route_dependency_admission/);
     const boundAdmission = {
       ...admission,
       artifact_refs: ["runtime-receipt.json"],

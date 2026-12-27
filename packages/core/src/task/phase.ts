@@ -106,6 +106,8 @@ export interface TaskWorkflowState {
   current_phase_id: TaskPhaseId | null;
   input_revision: string;
   phases: Partial<Record<TaskPhaseId, TaskPhaseRecord>>;
+  /** Declared groups survive invalidation of the current probe result. */
+  route_dependencies?: string[];
   route_dependency_admission?: {
     task_route_revision: string;
     dependencies: string[];
@@ -298,6 +300,15 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
       throw new Error(`task_workflow.skip_records.${phaseId} is invalid`);
     }
   }
+  const declared = state.route_dependencies;
+  if (
+    declared !== undefined &&
+    (!isStringArray(declared) ||
+      declared.some((ref) => !ref.trim()) ||
+      new Set(declared).size !== declared.length)
+  ) {
+    throw new Error("task_workflow.route_dependencies is invalid");
+  }
   if (state.route_dependency_admission != null) {
     const admission = state.route_dependency_admission;
     if (
@@ -307,6 +318,11 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
       admission.dependencies.length === 0 ||
       admission.dependencies.some((ref) => !ref.trim()) ||
       new Set(admission.dependencies).size !== admission.dependencies.length ||
+      (declared !== undefined &&
+        (declared.length !== admission.dependencies.length ||
+          declared.some(
+            (ref) => !(admission.dependencies as string[]).includes(ref),
+          ))) ||
       typeof admission.admission_state !== "string" ||
       !["ready", "missing", "stale", "incompatible", "blocked"].includes(
         admission.admission_state,

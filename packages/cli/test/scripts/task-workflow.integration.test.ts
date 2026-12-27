@@ -894,7 +894,7 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(readState(root).implementation_authorization).toBeNull();
   });
 
-  it.each(["requirements", "contract", "admission", "stale admission evidence", "authorization", "target"])(
+  it.each(["requirements", "contract", "authorization", "target"])(
     "rejects execution rework with invalid %s without changing state",
     (invalid) => {
       prepareImplementationContract(root);
@@ -909,29 +909,6 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
           path.join(taskDirectory(root), "design.md"),
           "Changed contract\n",
         );
-      if (invalid === "admission")
-        runOk(
-          root,
-          "phase",
-          "admission",
-          TASK,
-          "--expected-route-revision",
-          "1",
-          "--dependency",
-          "git",
-          "--admission-state",
-          "blocked",
-          "--evidence-ref",
-          "check:blocked",
-        );
-      if (invalid === "stale admission evidence") {
-        const evidence = path.join(taskDirectory(root), "dependency-review.md");
-        fs.writeFileSync(evidence, "Native dependency check is ready.\n");
-        runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1",
-          "--dependency", "paseo", "--admission-state", "ready",
-          "--evidence-ref", "dependency-review.md");
-        fs.appendFileSync(evidence, "The observed daemon was replaced.\n");
-      }
       if (invalid === "authorization") {
         const taskPath = path.join(taskDirectory(root), "task.json");
         const task = JSON.parse(fs.readFileSync(taskPath, "utf-8"));
@@ -958,8 +935,6 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
         "review:defect",
       );
       expect(result.status).toBe(1);
-      if (invalid === "stale admission evidence")
-        expect(result.stderr).toContain("dependency evidence changed");
       expect(readState(root)).toEqual(before);
     },
   );
@@ -1212,6 +1187,135 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(admit("paseo").status).toBe(0);
     expect(closeout().status).toBe(0);
     expect(readState(root).implementation_authorization).toEqual(originalAuthorization);
+  });
+
+  it.each(["blocked", "stale"])("permits admission-only execution rework but withholds business progress until refresh (%s)", (problem) => {
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    const authorization = readState(root).implementation_authorization;
+    const file = path.join(taskDirectory(root), "dependency.md");
+    fs.writeFileSync(file, "Original native dependency check.");
+    runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
+      "--admission-state", problem === "blocked" ? "blocked" : "ready", "--evidence-ref", "dependency.md");
+    if (problem === "stale") fs.appendFileSync(file, " Changed native state.");
+    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1", "--return-kind", "execution_rework",
+      "--target-phase", TASK_IMPLEMENTATION, "--reason", "Recheck the same dependency only", "--evidence-ref", "review:dependency");
+    expect(readState(root).implementation_authorization).toEqual(authorization);
+    expect(readState(root)).toHaveProperty("route_dependencies", ["paseo"]);
+    expect(runTask(root, "start", TASK).stderr).toContain("dependency");
+    const revision = setArtifact(root, TASK_IMPLEMENTATION);
+    expect(runTask(root, "phase", "accept", TASK, "--expected-route-revision", "1",
+      "--artifact-revision", revision, "--result-ref", "prd.md", "--outcome-kind", "verified",
+      "--evidence-ref", "fixture:review").status).toBe(1);
+    runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
+      "--admission-state", "ready", "--evidence-ref", "dependency.md");
+    accept(root, TASK_IMPLEMENTATION, "verified");
+    expect(readState(root).implementation_authorization).toEqual(authorization);
+  });
+
+  it.each([false, true])("preserves declared dependencies when contract return clears their previous admission (legacy=%s)", (legacy) => {
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    fs.writeFileSync(path.join(taskDirectory(root), "dependency.md"), "Native dependency check.");
+    runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
+      "--admission-state", "ready", "--evidence-ref", "dependency.md");
+    if (legacy) {
+      const file = path.join(taskDirectory(root), "task.json");
+      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      delete data.meta.task_workflow.route_dependencies;
+      const original = JSON.stringify(data);
+      fs.writeFileSync(file, original);
+      runOk(root, "phase", "show", TASK);
+      expect(fs.readFileSync(file, "utf8")).toBe(original);
+    }
+    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1",
+      "--target-phase", SOLUTION_DESIGN_AND_CONVERGENCE, "--reason", "Review a changed contract", "--evidence-ref", "fixture:change");
+    expect(readState(root)).toHaveProperty("route_dependencies", ["paseo"]);
+    expect(readState(root)).toHaveProperty("route_dependency_admission", null);
+    accept(root, SOLUTION_DESIGN_AND_CONVERGENCE, "implementation_contract", [], "design.md");
+    authorizeImplementation(root, "design.md");
+    expect(runTask(root, "start", TASK).stderr).toContain("dependency admission");
+    const revision = setArtifact(root, TASK_IMPLEMENTATION);
+    expect(runTask(root, "phase", "accept", TASK, "--expected-route-revision", "1",
+      "--artifact-revision", revision, "--result-ref", "prd.md", "--outcome-kind", "verified",
+      "--evidence-ref", "fixture:review").status).toBe(1);
+  });
+
+  it("rechecks dependency evidence at complete and refreshes it in delivery rework", () => {
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    const authorization = readState(root).implementation_authorization;
+    const evidence = path.join(taskDirectory(root), "dependency.md");
+    fs.writeFileSync(evidence, "Original native check.");
+    const admit = () => runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1",
+      "--dependency", "paseo", "--admission-state", "ready", "--evidence-ref", "dependency.md");
+    admit();
+    accept(root, TASK_IMPLEMENTATION, "verified");
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"]);
+    fs.appendFileSync(evidence, " External state changed.");
+    const file = path.join(taskDirectory(root), "task.json");
+    const before = fs.readFileSync(file, "utf8");
+    const completed = runTask(root, "complete", TASK);
+    expect(completed.status).toBe(1);
+    expect(completed.stderr).toContain("dependency evidence changed");
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1", "--return-kind", "execution_rework",
+      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--reason", "Refresh the same live dependency",
+      "--evidence-ref", "review:dependency");
+    admit();
+    expect(readState(root).implementation_authorization).toEqual(authorization);
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"]);
+    expect(runTask(root, "complete", TASK).status).toBe(0);
+  });
+
+  it.each(["missing.md", ".", "../../../../outside.md"])("does not call a missing, non-file or escaping local probe opaque and ready: %s", (ref) => {
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    fs.writeFileSync(path.join(root, "outside.md"), "outside the task");
+    const file = path.join(taskDirectory(root), "task.json");
+    const before = fs.readFileSync(file, "utf8");
+    const result = runTask(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
+      "--admission-state", "ready", "--evidence-ref", ref);
+    expect(result.status).toBe(1);
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+  });
+
+  it("retains the dependency declaration without requiring a fabricated ready check for cancellation", () => {
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
+      "--admission-state", "blocked", "--evidence-ref", "probe:unavailable");
+    runOk(root, "phase", "route", TASK, "--expected-route-revision", "1", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--task-kind", "analysis",
+      "--return-kind", "withdrawal", "--reason", "User withdrew the work", "--evidence-ref", "user-message:withdrawn");
+    expect(readState(root)).toHaveProperty("route_dependencies", ["paseo"]);
+    expect(readState(root)).toHaveProperty("route_dependency_admission", null);
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "cancelled", ["--closeout-disposition", "cancelled"]);
+    expect(runTask(root, "cancel", TASK, "--reason", "User withdrew the work",
+      "--evidence-ref", "user-message:withdrawn").status).toBe(0);
+  });
+
+  it("refuses a ready dependency replaced with an outside symlink even when bytes still match", () => {
+    prepareImplementationContract(root);
+    authorizeImplementation(root, "design.md");
+    const evidence = path.join(taskDirectory(root), "dependency.md");
+    fs.writeFileSync(evidence, "Same bytes.");
+    runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
+      "--admission-state", "ready", "--evidence-ref", "dependency.md");
+    accept(root, TASK_IMPLEMENTATION, "verified");
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"]);
+    const outside = path.join(root, "outside.md");
+    fs.writeFileSync(outside, "Same bytes.");
+    fs.unlinkSync(evidence);
+    fs.symlinkSync(outside, evidence);
+    const file = path.join(taskDirectory(root), "task.json");
+    const before = fs.readFileSync(file, "utf8");
+    const result = runTask(root, "complete", TASK);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("dependency evidence changed");
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    expect(fs.readFileSync(outside, "utf8")).toBe("Same bytes.");
   });
 
   it.each([false, true])("requires the declared final proof and respects final reservations (%s)", (reserved) => {

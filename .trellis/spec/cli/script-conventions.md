@@ -1388,6 +1388,10 @@ Task移动／改名的预览和执行使用同一个布局事务；计划及首�
 
 复杂度升级启用完整覆盖时，即使阶段列表不变，也按新规则核将保留的前序接受和省略；原件漂移、覆盖或依据不足时，要求回到最早缺口，不保存半次route更新。已有完整覆盖且原件未变的接受保持，不强制重复确认。撤回后的同阶段取消审查返工保留原`return_record`撤回事实，本次返工原因／证据记入活动交付phase，不能借返工改成成功交付。
 
+依赖声明保存在`meta.task_workflow.route_dependencies`，当前核验仍由`route_dependency_admission`承载；旧无声明字段的记录沿既有admission读取，不在只读入口补写。return／route／reopen使当前核验失效时保留声明。`phase admission --dependency`显式登记实施阶段的依赖组；活动交付只刷新同一组。缺失／不ready／过期结果阻止实施准入、实施接受、委派、成功交付和complete；同合同的execution_rework可仅为重新核验回流，仍保留授权，刷新前不得业务推进。取消／no_go沿原合同，不要求伪造成功检查。
+
+ready的本地probe须是Task内可读普通文件，缺文件、目录、绝对路径、逃逸和叶链接不能降为opaque locator。相对文件引用（含`./`形式）沿原artifact入口绑定／复验；外部scheme定位符仍只绑定其声明，不自动抓取，`file:`须改为明确的Task内相对文件。成功complete再次复验，不能只信先前交付接受时的ready字段。
+
 ### Scope / Trigger
 
 Task lifecycle events (`after_create`, `after_start`, `after_finish`, `after_complete`) execute user-defined shell commands configured in `config.yaml`.

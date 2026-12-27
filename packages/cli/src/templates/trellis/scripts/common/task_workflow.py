@@ -11,7 +11,7 @@ import json
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .config import markdown_format_gate_enabled
 from .git import run_git
@@ -101,6 +101,13 @@ def _state(meta: dict) -> dict:
     if any(not isinstance(state.get(key), str) or not ROUTE_REVISION.fullmatch(state[key])
            for key in ("task_route_revision", "input_revision")):
         raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", "task phase revision is invalid")
+    declared = state.get("route_dependencies")
+    if "route_dependencies" in state and (
+        not isinstance(declared, list)
+        or any(not isinstance(value, str) or not value.strip() for value in declared)
+        or len(set(declared)) != len(declared)
+    ):
+        raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", "route dependency declaration has an invalid shape")
     admission = state.get("route_dependency_admission")
     if admission is not None and (
         not isinstance(admission, dict)
@@ -112,6 +119,7 @@ def _state(meta: dict) -> dict:
         or not admission["dependencies"]
         or any(not isinstance(value, str) or not value.strip() for value in admission["dependencies"])
         or len(set(admission["dependencies"])) != len(admission["dependencies"])
+        or declared is not None and set(declared) != set(admission["dependencies"])
         or not isinstance(admission.get("evidence_refs"), list)
         or any(not isinstance(value, str) or not value.strip() for value in admission["evidence_refs"])
         or len(set(admission["evidence_refs"])) != len(admission["evidence_refs"])
@@ -177,20 +185,34 @@ def _state(meta: dict) -> dict:
     return state
 
 
+def _declared_dependencies(state: dict) -> list[str]:
+    if "route_dependencies" in state:
+        return state["route_dependencies"]
+    return (state.get("route_dependency_admission") or {}).get("dependencies", [])
+
+
+def _reset_route_admission(state: dict) -> None:
+    state["route_dependencies"] = list(_declared_dependencies(state))
+    state["route_dependency_admission"] = None
+
+
 def require_current_route_admission(task_dir: Path, state: dict) -> None:
     admission = state.get("route_dependency_admission")
-    if admission is None:
+    declared = _declared_dependencies(state)
+    if not declared and admission is None:
         return
-    if (admission["admission_state"] != "ready" or admission["task_route_revision"] != state["task_route_revision"]):
+    if (admission is None or admission["admission_state"] != "ready"
+            or admission["task_route_revision"] != state["task_route_revision"]
+            or set(admission["dependencies"]) != set(declared) or not admission["evidence_refs"]):
         raise TaskWorkflowError("TASK_PHASE_ADMISSION_REQUIRED", "current ready dependency admission is required")
-    refs = admission.get("artifact_refs")
-    if refs:
-        try:
-            current = _artifact_digest(task_dir, refs)
-        except TaskWorkflowError:
-            current = None
-        if current != admission["artifact_revision"]:
-            raise TaskWorkflowError("TASK_PHASE_ADMISSION_REQUIRED", "dependency evidence changed; rerun the affected native checks and record admission again")
+    try:
+        refs = _local_admission_refs(admission["evidence_refs"])
+        if set(refs) != set(admission.get("artifact_refs", [])):
+            raise TaskWorkflowError("TASK_PHASE_ARTIFACT_INVALID", "local dependency evidence has no matching binding")
+        if refs and _artifact_digest(task_dir, refs) != admission.get("artifact_revision"):
+            raise TaskWorkflowError("TASK_PHASE_STALE_ARTIFACT", "local dependency evidence changed")
+    except TaskWorkflowError as error:
+        raise TaskWorkflowError("TASK_PHASE_ADMISSION_REQUIRED", f"dependency evidence changed; rerun the affected native checks and record admission again: {error}") from error
 
 
 def implementation_start_ready(data: dict, task_dir: Path) -> bool:
@@ -339,7 +361,7 @@ def _advance(state: dict, phase_id: str) -> None:
 
 
 def _invalidate_from(state: dict, first_phase: str, keep_first: bool = False) -> None:
-    state["route_dependency_admission"] = None
+    _reset_route_admission(state)
     first_index = PHASE_IDS.index(first_phase)
     for phase_id in state["phase_ids"]:
         if PHASE_IDS.index(phase_id) < first_index:
@@ -401,6 +423,17 @@ def _artifact_digest(task_dir: Path, refs: list[str], *, format_errors: list[str
         digest.update(content)
         digest.update(b"\0")
     return digest.hexdigest()
+
+
+def _local_admission_refs(refs: list[str]) -> list[str]:
+    local: list[str] = []
+    for ref in refs:
+        if Path(ref).is_absolute() or PureWindowsPath(ref).drive or ref.lower().startswith("file:"):
+            raise TaskWorkflowError("TASK_PHASE_ARTIFACT_INVALID", f"use a task-relative local dependency file: {ref}")
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", ref):
+            continue
+        local.append(ref)
+    return local
 
 
 def _check_candidate(task_dir: Path, refs: list[str], *expected_revisions: str | None) -> str:
@@ -513,6 +546,7 @@ def _init(args: argparse.Namespace, task_dir: Path, data: dict, meta: dict) -> i
         "current_phase_id": phases[0],
         "input_revision": input_revision,
         "phases": {phase: _phase_record(input_revision, "active" if phase == phases[0] else "not_started") for phase in phases},
+        "route_dependencies": [],
         "route_dependency_admission": None,
         "implementation_authorization": None,
         "closeout_disposition": None,
@@ -862,17 +896,15 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
         if args.admission_state is None:
             raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "--admission-state is required for dependency admission")
         dependencies = _refs(args.dependency, "--dependency", required=True)
-        previous = state.get("route_dependency_admission")
         # Delivery can refresh the existing gate without reopening an unchanged contract.
-        refreshing = (current == PHASE_IDS[4] and record["status"] == "active" and previous
-                      and set(dependencies) == set(previous["dependencies"]))
+        refreshing = (current == PHASE_IDS[4] and record["status"] == "active"
+                      and set(dependencies) == set(_declared_dependencies(state)))
         if current != PHASE_IDS[3] and not refreshing:
             raise TaskWorkflowError("TASK_PHASE_INVALID_TRANSITION",
                                     "record dependency admission in implementation, or refresh the same dependencies in active delivery")
         refs = _refs(args.evidence_ref, "--evidence-ref", required=True)
-        artifacts = []
-        if args.admission_state == "ready":
-            artifacts = [ref for ref in refs if ":" not in ref and (task_dir / ref).is_file()]
+        artifacts = _local_admission_refs(refs) if args.admission_state == "ready" else []
+        state["route_dependencies"] = list(dependencies)
         state["route_dependency_admission"] = {
             "task_route_revision": state["task_route_revision"],
             "dependencies": dependencies,
@@ -1025,9 +1057,8 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             _require_current_accepted_artifacts(task_dir, candidate_state)
             candidate_state["current_phase_id"] = PHASE_IDS[3]
             candidate_state["phases"][PHASE_IDS[3]]["status"] = "active"
-            if not implementation_start_ready(candidate, task_dir):
+            if not _has_current_implementation_authorization(task_dir, candidate_state):
                 raise TaskWorkflowError("TASK_PHASE_IMPLEMENTATION_NOT_AUTHORIZED", "execution_rework requires the unchanged authorized implementation contract")
-            require_current_route_admission(task_dir, state)
         state["input_revision"] = _increment(state["input_revision"])
         _invalidate_from(state, target, keep_first=True)
         if execution_rework:
@@ -1170,7 +1201,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
             }
         state["implementation_authorization"] = None
         state["closeout_disposition"] = None
-        state["route_dependency_admission"] = None
+        _reset_route_admission(state)
         state["return_record"] = {
             "from": current,
             "to": target,
@@ -1427,7 +1458,7 @@ def cmd_reopen_task(args: argparse.Namespace) -> int:
             if state is not None:
                 state = _state(meta)
                 state["implementation_authorization"] = None
-                state["route_dependency_admission"] = None
+                _reset_route_admission(state)
                 state["closeout_disposition"] = None
             recoveries.append(recovery)
             data["status"] = "planning"
@@ -1680,6 +1711,8 @@ def cmd_complete_task(args: argparse.Namespace) -> int:
             disposition = state.get("closeout_disposition")
             if disposition not in {"delivery_ready", "no_go"}:
                 raise TaskWorkflowError("TASK_PHASE_CLOSEOUT_REQUIRED", "Delivery Review and On-Site Closeout Phase must accept delivery_ready or no_go before complete")
+            if disposition == "delivery_ready":
+                require_current_route_admission(task_dir, state)
             _require_current_accepted_artifacts(task_dir, state)
             _require_current_omissions(task_dir, state)
             readiness_error = task_closeout_readiness(data, disposition)

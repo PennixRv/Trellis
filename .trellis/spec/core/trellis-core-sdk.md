@@ -233,6 +233,13 @@ containment and symlink checks. Package, attempt and transport ID limits remain
 their separate contracts. Native create → closeout → complete → reopen → rename
 regressions cover these task names.
 
+`TaskWorkflowState.route_dependencies` is the optional persisted declaration;
+the separate `route_dependency_admission` is its current check. Legacy records
+without the declaration remain readable. When both are present their unique
+nonempty dependency names must agree. The native Task CLI owns invalidation,
+evidence refresh and business admission; SDK parsing does not certify an
+external dependency as ready.
+
 Rule of thumb when changing task behavior:
 
 - New/changed `task.json` **field or shape** → update `schema.ts` AND the Python
