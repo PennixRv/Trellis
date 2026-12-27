@@ -10,6 +10,7 @@ import {
 } from "@pennixrv/trellis-core/teamwork";
 import {
   assertAdmissionBudget,
+  assertNoUnobservedAttempts,
   batchDeadline,
   readTeammateReport,
   validateTeamworkPlan,
@@ -565,6 +566,7 @@ export async function teamworkReconcile(
         throw new Error(
           "Unprojected batch evidence exists; preserve the original reservation",
         );
+      assertNoUnobservedAttempts(plan, path.resolve(options.task));
       if (!options.execute) {
         console.log(
           JSON.stringify({

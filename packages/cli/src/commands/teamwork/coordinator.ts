@@ -21,6 +21,7 @@ import {
 import {
   assertAdmissionBudget,
   attemptArtifactPath,
+  assertNoUnobservedAttempts,
   batchDeadline,
   type TeamworkPlan,
   TeammateReportReadError,
@@ -29,6 +30,7 @@ import {
   writeTeammateClaim,
   writeTeammateDisposition,
   validateTeamworkPlan,
+  type TeammateArtifactBinding,
 } from "./artifact.js";
 import type { AdapterEvent } from "./adapters/types.js";
 import {
@@ -84,6 +86,7 @@ export interface TeammateDispatchContext {
   teammateId: string;
   retryCount: number;
   providerSessionId?: string;
+  claim?: TeammateArtifactBinding;
   profile: ReturnType<typeof resolveTeammateProfile>;
   launch: TeammateLaunchSpec;
 }
@@ -918,7 +921,10 @@ export async function runTeamworkCoordinator(
   const settled = existing.batches.find(
     (batch) => batch.batchId === plan.batchId,
   );
-  if (!settled) assertAdmissionBudget(plan);
+  if (!settled) {
+    assertAdmissionBudget(plan);
+    assertNoUnobservedAttempts(plan, input.taskRoot);
+  }
   if (
     settled &&
     ["AWAITING_REVIEW", "ALL_ACCEPTED", "SETTLED_WITH_FAILURE"].includes(
@@ -947,6 +953,7 @@ export async function runTeamworkCoordinator(
     capacity,
   });
   let guardHeld = true;
+  if (!settled) assertNoUnobservedAttempts(plan, input.taskRoot);
   // Failed recovery cannot prove that an older provider process exited.
   const recovered = await recoverExistingBatch({ plan, cwd, by, capacity });
   if (recovered) {
@@ -1218,7 +1225,7 @@ export async function runTeamworkCoordinator(
       teammateId,
       payload: { provider: launch.provider },
     });
-    writeTeammateClaim({
+    context.claim = writeTeammateClaim({
       taskRoot: input.taskRoot,
       briefPath: assignment.briefPath,
       identity: {

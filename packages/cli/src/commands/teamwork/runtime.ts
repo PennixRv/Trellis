@@ -34,6 +34,7 @@ import {
   attemptArtifactPath,
   batchDeadline,
   readTeammateReport,
+  writeTeammateLaunchIntent,
 } from "./artifact.js";
 
 /** The CLI owns foreground waiting and artifact validation; write restrictions remain role obligations. */
@@ -104,6 +105,11 @@ export function createCliCoordinatorRuntime(
       );
     },
     async dispatch(context, signal): Promise<undefined> {
+      if (active.has(context.attemptId)) {
+        throw new Error(
+          "This attempt already entered dispatch; use its existing wait or continuation",
+        );
+      }
       const failBeforeStart = (error: unknown): void => {
         active.set(context.attemptId, {
           result: Promise.resolve({
@@ -125,6 +131,7 @@ export function createCliCoordinatorRuntime(
       let adapter: ReturnType<typeof getAdapter>;
       let ctx: ReturnType<typeof adapter.createCtx>;
       let child: WorkerChild;
+      let invocation: ReturnType<typeof scopedProviderCommand>;
       let scope: ReturnType<NonNullable<typeof scopeForHost>> | undefined;
       const view = {
         cwd,
@@ -144,11 +151,36 @@ export function createCliCoordinatorRuntime(
         signal?.throwIfAborted();
         if (batchDeadline(context.plan) <= Date.now())
           throw new Error("deadline elapsed before provider start");
-        const invocation = scopedProviderCommand(
-          executable.command,
-          args,
-          scope,
-        );
+        invocation = scopedProviderCommand(executable.command, args, scope);
+      } catch (error) {
+        failBeforeStart(error);
+        return;
+      }
+      const claim = context.claim;
+      if (!claim)
+        throw new Error("Dispatch requires its native published claim binding");
+      const claimSha256 = claim.sha256;
+      const launchIntent = writeTeammateLaunchIntent({
+        taskRoot,
+        briefPath: context.assignment.briefPath,
+        identity: {
+          taskId: context.plan.taskId,
+          batchId: context.plan.batchId,
+          assignmentId: context.assignment.assignmentId,
+          attemptId: context.attemptId,
+          teammateId: context.teammateId,
+        },
+        planHash: context.plan.planHash,
+        sourceDigest: context.assignment.sourceDigest,
+        briefDigest: context.assignment.briefDigest,
+        claim,
+        invocation,
+        scope,
+      });
+      try {
+        signal?.throwIfAborted();
+        if (batchDeadline(context.plan) <= Date.now())
+          throw new Error("deadline elapsed before provider start");
         child = spawn(invocation.command, invocation.args, {
           cwd,
           stdio: ["pipe", "pipe", "pipe"],
@@ -325,6 +357,8 @@ export function createCliCoordinatorRuntime(
               planHash: context.plan.planHash,
               payload: {
                 pid: child.pid,
+                launchIntentSha256: launchIntent.sha256,
+                claimSha256,
                 ...(reportSha256
                   ? { reportSha256, observedAt: stoppedAt }
                   : {}),
@@ -546,6 +580,8 @@ export function createCliCoordinatorRuntime(
             planHash: context.plan.planHash,
             payload: {
               pid: child.pid,
+              launchIntentSha256: launchIntent.sha256,
+              claimSha256,
               processIdentity: readProcessIdentity(child.pid),
               ...(scope
                 ? { processScope: scope.unit, processScopeBoot: scope.boot }

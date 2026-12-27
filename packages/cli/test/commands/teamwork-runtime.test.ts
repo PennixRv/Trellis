@@ -10,6 +10,7 @@ import type { WorkerChild } from "../../src/commands/teamwork/adapters/index.js"
 import { createCliCoordinatorRuntime } from "../../src/commands/teamwork/runtime.js";
 import type { TeammateDispatchContext } from "../../src/commands/teamwork/coordinator.js";
 import { readCoordinationConfig } from "../../src/commands/teamwork/coordination.js";
+import { writeTeammateClaim } from "../../src/commands/teamwork/artifact.js";
 
 const { spawnMock, appendEventMock } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
@@ -30,6 +31,28 @@ vi.mock("../../src/commands/teamwork/supervisor.js", () => ({
 }));
 
 const temporary: string[] = [];
+
+function publishClaim(
+  taskRoot: string,
+  context: TeammateDispatchContext,
+): void {
+  context.claim = writeTeammateClaim({
+    taskRoot,
+    briefPath: context.assignment.briefPath,
+    identity: {
+      taskId: context.plan.taskId,
+      batchId: context.plan.batchId,
+      assignmentId: context.assignment.assignmentId,
+      attemptId: context.attemptId,
+      teammateId: context.teammateId,
+    },
+    planHash: context.plan.planHash,
+    sourceDigest: context.assignment.sourceDigest,
+    briefDigest: context.assignment.briefDigest,
+    slot: 0,
+  });
+}
+
 afterEach(() => {
   vi.resetAllMocks();
   for (const root of temporary.splice(0))
@@ -102,6 +125,7 @@ describe("CLI Teamwork coordinator runtime", () => {
         acceptance: ["Provide cited findings"],
         lens: "Inspect the assigned source",
         sourceDigest: "b".repeat(64),
+        briefDigest: "c".repeat(64),
       },
       attemptId: "attempt-runtime-test",
       teammateId: "teammate-runtime-test",
@@ -111,7 +135,28 @@ describe("CLI Teamwork coordinator runtime", () => {
     } as unknown as TeammateDispatchContext;
     const stdin: string[] = [];
     child.stdin.on("data", (chunk: Buffer) => stdin.push(chunk.toString()));
-    const runtime = createCliCoordinatorRuntime("/tmp", "/tmp/task");
+    const taskRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "trellis-runtime-claim-"),
+    );
+    temporary.push(taskRoot);
+    publishClaim(taskRoot, context);
+    const intentFile = path.join(
+      taskRoot,
+      path.dirname(context.assignment.briefPath),
+      "attempts",
+      context.attemptId,
+      "launch-intent.json",
+    );
+    spawnMock.mockImplementation(() => {
+      expect(JSON.parse(fs.readFileSync(intentFile, "utf8"))).toMatchObject({
+        status: "dispatch_intent",
+        claim_sha256: context.claim?.sha256,
+        process_scope: null,
+        plan_hash: context.plan.planHash,
+      });
+      return child;
+    });
+    const runtime = createCliCoordinatorRuntime("/tmp", taskRoot);
 
     await runtime.dispatch(context);
     const firstPrompt = stdin.join("");
@@ -120,6 +165,10 @@ describe("CLI Teamwork coordinator runtime", () => {
     expect(await runtime.continue(context)).toMatchObject({ kind: "timeout" });
     expect(spawnMock).toHaveBeenCalledTimes(1);
     expect(stdin.join("")).toBe(firstPrompt);
+    await expect(runtime.dispatch(context)).rejects.toThrow(
+      "already entered dispatch",
+    );
+    expect(spawnMock).toHaveBeenCalledTimes(1);
     expect(await runtime.cancel(context)).toMatchObject({
       kind: "cancelled",
       terminal: true,
@@ -152,8 +201,15 @@ describe("CLI Teamwork coordinator runtime", () => {
           coordinationMode: "general",
           coordinationDigest: readCoordinationConfig(taskRoot).configDigest,
           batchId: "diagnostic-batch",
+          taskId: "diagnostic-task",
+          planHash: "a".repeat(64),
         },
-        assignment: { briefPath: "brief.json" },
+        assignment: {
+          briefPath: "brief.json",
+          assignmentId: "diagnostic-work",
+          sourceDigest: "b".repeat(64),
+          briefDigest: "c".repeat(64),
+        },
         attemptId: "diagnostic-attempt",
         teammateId: "diagnostic-worker",
         profile: { provider: "claude", options: {} },
@@ -161,6 +217,7 @@ describe("CLI Teamwork coordinator runtime", () => {
       } as unknown as TeammateDispatchContext;
       const attemptRoot = path.join(taskRoot, "attempts", "diagnostic-attempt");
       fs.mkdirSync(attemptRoot, { recursive: true });
+      publishClaim(taskRoot, context);
       const runtime = createCliCoordinatorRuntime(
         taskRoot,
         taskRoot,
@@ -168,6 +225,16 @@ describe("CLI Teamwork coordinator runtime", () => {
         "diagnostic-project",
       );
       await runtime.dispatch(context);
+      const restarted = createCliCoordinatorRuntime(
+        taskRoot,
+        taskRoot,
+        undefined,
+        "diagnostic-project",
+      );
+      await expect(restarted.dispatch(context)).rejects.toThrow(
+        "artifact already exists",
+      );
+      expect(spawnMock).toHaveBeenCalledTimes(1);
       child.stdout.write(
         JSON.stringify({
           type: "system",

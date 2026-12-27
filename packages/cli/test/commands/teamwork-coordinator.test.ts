@@ -12,6 +12,7 @@ import {
   computeTeamworkPlanHash,
   validateTeamworkPlan,
   writeTeammateDisposition,
+  writeTeammateQueueFact,
   type TeammateReport,
 } from "../../src/commands/teamwork/artifact.js";
 import {
@@ -1166,6 +1167,15 @@ describe("TeamworkSession teammate coordinator", () => {
       teamworkReconcile(file, { ...options, execute: true }),
     ).rejects.toThrow(/still alive/);
     writeBatchReservation(bucket, { ...record, ownerPid: 99999999 });
+    const independentAttempts = path.join(env.taskRoot, path.dirname(plan.assignments[0].briefPath), "attempts");
+    fs.mkdirSync(independentAttempts);
+    for (const execute of [false, true]) {
+      await expect(teamworkReconcile(file, { ...options, execute }))
+        .rejects.toThrow(/independent attempt evidence/);
+      expect(readBatchReservations(bucket)).toHaveLength(1);
+      expect(fs.existsSync(hold)).toBe(true);
+    }
+    fs.rmdirSync(independentAttempts);
     await teamworkReconcile(file, options);
     expect(readBatchReservations(bucket)).toHaveLength(1);
     expect(fs.existsSync(hold)).toBe(true);
@@ -3468,11 +3478,45 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(guard.release).toHaveBeenCalledTimes(releasedBefore);
     expect(fs.readFileSync(eventFile)).toEqual(damaged);
+    const createOnly = Buffer.from(originalEvents.toString("utf8").split("\n")[0] + "\n");
+    fs.writeFileSync(eventFile, createOnly);
+    const admittedBefore = guard.acquire.mock.calls.length;
+    await expect(recover()).rejects.toThrow(/independent attempt evidence/);
+    expect(guard.acquire).toHaveBeenCalledTimes(admittedBefore);
+    expect(guard.release).toHaveBeenCalledTimes(releasedBefore);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(eventFile)).toEqual(createOnly);
     fs.writeFileSync(eventFile, originalEvents);
     const recovered = await recover();
     expect(recovered.status).toBe("RECONCILIATION_REQUIRED");
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(fs.readFileSync(eventFile)).toEqual(originalEvents);
+  });
+
+  it("reenters the same durable queue before PREPARED without treating it as a dispatched attempt", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a"]);
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    for (const [queueIndex, assignment] of plan.assignments.entries()) {
+      writeTeammateQueueFact({
+        taskRoot: env.taskRoot, briefPath: assignment.briefPath,
+        taskId: plan.taskId, batchId: plan.batchId, assignmentId: assignment.assignmentId,
+        planHash: plan.planHash, briefDigest: assignment.briefDigest,
+        sourceDigest: assignment.sourceDigest, queueIndex,
+      });
+    }
+    const dispatch = vi.fn(async () => {
+      throw new Error("fixture dispatch outcome is unknown");
+    });
+    const receipt = await runTeamworkCoordinator({
+      plan: raw, taskRoot: env.taskRoot, cwd: env.projectDir, host, guard, config,
+      runtime: {
+        dispatch,
+        async wait() { throw new Error("must not wait after uncertain dispatch"); },
+        async continue() { throw new Error("unused"); },
+      },
+    });
+    expect(receipt.status).toBe("RECONCILIATION_REQUIRED");
+    expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
   it("refuses terminal recovery while a conflicting capacity lease remains", async () => {

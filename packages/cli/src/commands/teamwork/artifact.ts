@@ -12,6 +12,7 @@ import {
 } from "./coordination.js";
 import { REASONING_EFFORTS, type ReasoningEffort } from "./profiles.js";
 import { teammateContentSchema, type TeammateContent } from "./result.js";
+import type { ProviderScope } from "./process-scope.js";
 
 export type ReportStatus = "complete" | "blocked" | "incomplete" | "error";
 
@@ -137,6 +138,11 @@ interface TeammateIdentity {
 export type TeammateDispositionStatus = "accepted" | "final_failed";
 
 export type TeammateArtifactIdentity = TeammateIdentity;
+
+export interface TeammateArtifactBinding {
+  sha256: string;
+  bytes: number;
+}
 
 export interface TeammateClaim extends TeammateIdentity {
   schemaVersion: 2;
@@ -269,6 +275,23 @@ export function attemptArtifactPath(
     taskRoot,
     path.join(path.dirname(briefPath), "attempts", attemptId, fileName),
   );
+}
+
+export function assertNoUnobservedAttempts(
+  plan: TeamworkPlan,
+  taskRoot: string,
+): void {
+  for (const assignment of plan.assignments) {
+    const directory = safePath(
+      taskRoot,
+      path.join(path.dirname(assignment.briefPath), "attempts"),
+    );
+    if (fs.lstatSync(directory, { throwIfNoEntry: false })) {
+      throw new Error(
+        `Batch '${plan.batchId}' is absent from its event log but has independent attempt evidence at ${directory}; preserve its reservation and inspect the original plan, queue, claim and launch intent before reconciliation`,
+      );
+    }
+  }
 }
 
 function writeImmutableJson(
@@ -1293,7 +1316,7 @@ export function writeTeammateClaim(input: {
   sourceDigest: string;
   slot: number;
   launch?: TeammateLaunchSpec;
-}): void {
+}): TeammateArtifactBinding {
   const execution = input.launch
     ? {
         configuration: input.launch.configuration,
@@ -1332,6 +1355,39 @@ export function writeTeammateClaim(input: {
     input.sourceDigest,
     input.briefDigest,
   );
+  const document = {
+    schema_version: claim.schemaVersion,
+    task_id: claim.taskId,
+    batch_id: claim.batchId,
+    assignment_id: claim.assignmentId,
+    attempt_id: claim.attemptId,
+    teammate_id: claim.teammateId,
+    plan_hash: claim.planHash,
+    ...(claim.briefDigest ? { brief_digest: claim.briefDigest } : {}),
+    source_digest: claim.sourceDigest,
+    slot: claim.slot,
+    status: claim.status,
+    ...(claim.execution
+      ? {
+          configuration: claim.execution.configuration,
+          provider: claim.execution.provider,
+          ...(claim.execution.profile
+            ? { profile: claim.execution.profile }
+            : {}),
+          ...(claim.execution.model ? { model: claim.execution.model } : {}),
+          ...(claim.execution.reasoningEffort
+            ? { reasoning_effort: claim.execution.reasoningEffort }
+            : {}),
+          options: claim.execution.options,
+          ...(claim.execution.profileDigest
+            ? { profile_digest: claim.execution.profileDigest }
+            : {}),
+          role_digest: claim.execution.roleDigest,
+          context_digest: claim.execution.contextDigest,
+          capability_digest: claim.execution.capabilityDigest,
+        }
+      : {}),
+  };
   writeImmutableJson(
     attemptArtifactPath(
       input.taskRoot,
@@ -1339,40 +1395,88 @@ export function writeTeammateClaim(input: {
       input.identity.attemptId,
       "claim.json",
     ),
-    {
-      schema_version: claim.schemaVersion,
-      task_id: claim.taskId,
-      batch_id: claim.batchId,
-      assignment_id: claim.assignmentId,
-      attempt_id: claim.attemptId,
-      teammate_id: claim.teammateId,
-      plan_hash: claim.planHash,
-      ...(claim.briefDigest ? { brief_digest: claim.briefDigest } : {}),
-      source_digest: claim.sourceDigest,
-      slot: claim.slot,
-      status: claim.status,
-      ...(claim.execution
-        ? {
-            configuration: claim.execution.configuration,
-            provider: claim.execution.provider,
-            ...(claim.execution.profile
-              ? { profile: claim.execution.profile }
-              : {}),
-            ...(claim.execution.model ? { model: claim.execution.model } : {}),
-            ...(claim.execution.reasoningEffort
-              ? { reasoning_effort: claim.execution.reasoningEffort }
-              : {}),
-            options: claim.execution.options,
-            ...(claim.execution.profileDigest
-              ? { profile_digest: claim.execution.profileDigest }
-              : {}),
-            role_digest: claim.execution.roleDigest,
-            context_digest: claim.execution.contextDigest,
-            capability_digest: claim.execution.capabilityDigest,
-          }
-        : {}),
-    },
+    document,
   );
+  return jsonBinding(document);
+}
+
+function jsonBinding(value: unknown): TeammateArtifactBinding {
+  const bytes = Buffer.from(JSON.stringify(value) + "\n");
+  return {
+    sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+    bytes: bytes.length,
+  };
+}
+
+export function writeTeammateLaunchIntent(input: {
+  taskRoot: string;
+  briefPath: string;
+  identity: TeammateArtifactIdentity;
+  planHash: string;
+  sourceDigest: string;
+  briefDigest: string;
+  claim: TeammateArtifactBinding;
+  invocation: { command: string; args: string[] };
+  scope?: ProviderScope;
+}): TeammateArtifactBinding {
+  const claimFile = attemptArtifactPath(
+    input.taskRoot,
+    input.briefPath,
+    input.identity.attemptId,
+    "claim.json",
+  );
+  const fd = fs.openSync(
+    claimFile,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+  );
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size !== input.claim.bytes)
+      throw new Error("Launch claim changed before dispatch");
+    const raw = fs.readFileSync(fd);
+    if (
+      crypto.createHash("sha256").update(raw).digest("hex") !==
+      input.claim.sha256
+    ) {
+      throw new Error("Launch claim changed before dispatch");
+    }
+    validateTeammateClaim(
+      JSON.parse(raw.toString("utf8")),
+      input.identity,
+      input.planHash,
+      input.sourceDigest,
+      input.briefDigest,
+    );
+  } finally {
+    fs.closeSync(fd);
+  }
+  const document = {
+    schema_version: 1,
+    task_id: input.identity.taskId,
+    batch_id: input.identity.batchId,
+    assignment_id: input.identity.assignmentId,
+    attempt_id: input.identity.attemptId,
+    teammate_id: input.identity.teammateId,
+    plan_hash: input.planHash,
+    claim_sha256: input.claim.sha256,
+    claim_bytes: input.claim.bytes,
+    invocation_sha256: crypto
+      .createHash("sha256")
+      .update(canonicalJson(input.invocation))
+      .digest("hex"),
+    process_scope: input.scope ?? null,
+    status: "dispatch_intent",
+  };
+  writeImmutableJson(
+    attemptArtifactPath(
+      input.taskRoot,
+      input.briefPath,
+      input.identity.attemptId,
+      "launch-intent.json",
+    ),
+    document,
+  );
+  return jsonBinding(document);
 }
 
 export function writeTeammateQueueFact(input: {
@@ -1425,6 +1529,7 @@ export function writeTeammateQueueFact(input: {
       queue_index: queue.queueIndex,
       status: queue.status,
     },
+    true,
   );
 }
 
