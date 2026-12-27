@@ -46,7 +46,9 @@ def save(path: Path, value: dict):
 
 
 def runtime_path(root: Path, task_id: str) -> Path:
-    if not SAFE_ID.fullmatch(task_id):
+    # Task filenames and package/protocol IDs have different native contracts.
+    if (not isinstance(task_id, str) or not task_id or task_id in {".", ".."}
+            or any(char in task_id for char in ("/", "\\", "\0"))):
         fail("unsafe task identity")
     path = root / ".trellis/.runtime/delegation" / task_id / "record.json"
     if path.resolve() != path.absolute():

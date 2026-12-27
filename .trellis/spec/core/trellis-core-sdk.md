@@ -225,6 +225,14 @@ Malformed persisted input is rejected without mutation. Shared record fixtures
 and dual-reader regressions exercise these boundaries without giving the Core
 writer ownership of lifecycle transitions.
 
+Task directory validation accepts the native `MM-DD-<plain slug>` contract,
+including explicit Unicode, spaces and lengths already accepted by the
+filesystem; it does not substitute a protocol ID's ASCII/128-character limit.
+Delegation runtime lookup uses the literal safe task filename, retaining parent
+containment and symlink checks. Package, attempt and transport ID limits remain
+their separate contracts. Native create → closeout → complete → reopen → rename
+regressions cover these task names.
+
 Rule of thumb when changing task behavior:
 
 - New/changed `task.json` **field or shape** → update `schema.ts` AND the Python

@@ -380,6 +380,58 @@ with task_move.layout_lock(root):
         self.assertTrue((children[0] / "prd.md").is_file())
         self.assertFalse(task_move.journal_path(self.root).exists())
 
+    def test_native_created_unicode_space_and_long_task_names_can_be_renamed(self):
+        (self.root / ".trellis/.developer").write_text("name=tester\n")
+        command = [sys.executable, str(SCRIPTS / "task.py")]
+        for index, slug in enumerate(("中文任务", "spaced task", "x" * 180)):
+            with self.subTest(slug=slug):
+                created = subprocess.run(command + ["create", slug, "--description", "name fixture",
+                                                   "--slug", slug, "--no-start"],
+                                         cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(created.returncode, 0, created.stderr)
+                directory = self.root / created.stdout.strip()
+                with mock.patch.object(worktree_delegation, "adapter") as provider:
+                    self.assertIsNone(worktree_delegation.resolve_record(self.root, directory,
+                                                                        json.loads((directory / "task.json").read_text())))
+                    provider.assert_not_called()
+                def run_ok(*args):
+                    result = subprocess.run(command + list(args), cwd=self.root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return result.stdout
+
+                run_ok("phase", "init", str(directory), "--task-kind", "analysis", "--complexity", "simple",
+                       "--project-context", "existing", "--phase-ids",
+                       "goal_exploration_and_requirements,delivery_review_and_closeout",
+                       "--route-reason", "bounded name fixture", "--route-evidence-ref", "prd.md")
+                for outcome in ("accepted", "delivery_ready"):
+                    artifact = json.loads(run_ok("phase", "artifact", str(directory),
+                                                 "--expected-route-revision", "1", "--artifact-ref", "prd.md"))
+                    extra = ["--closeout-disposition", "delivery_ready"] if outcome == "delivery_ready" else []
+                    run_ok("phase", "accept", str(directory), "--expected-route-revision", "1",
+                           "--artifact-revision", artifact["artifact_revision"], "--result-ref", "prd.md",
+                           "--outcome-kind", outcome, "--evidence-ref", "prd.md", *extra)
+                self.assertEqual(json.loads(run_ok("complete", str(directory)))["status"], "completed")
+                completed = list((self.tasks / "completed").glob(f"*/{directory.name}"))
+                self.assertEqual(len(completed), 1)
+                run_ok("reopen", str(completed[0]), "--reason", "name fixture recovery", "--evidence-ref", "prd.md")
+                self.assertTrue(directory.is_dir())
+                renamed = subprocess.run(command + ["rename", str(directory), f"renamed-{index}"],
+                                         cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(renamed.returncode, 0, renamed.stderr)
+                self.assertFalse(directory.exists())
+
+    def test_delegation_runtime_names_retain_literal_path_and_symlink_guards(self):
+        for name in ("", ".", "..", "../outside", "/outside", "a/b", "a\\b", "a\0b"):
+            with self.subTest(name=name), self.assertRaises(task_workflow.TaskWorkflowError):
+                worktree_delegation.runtime_path(self.root, name)
+        target = self.root / "redirected"
+        target.mkdir()
+        parent = self.root / ".trellis/.runtime/delegation"
+        parent.mkdir(parents=True)
+        (parent / "中文任务").symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(task_workflow.TaskWorkflowError, "redirected"):
+            worktree_delegation.runtime_path(self.root, "中文任务")
+
 
 if __name__ == "__main__":
     unittest.main()

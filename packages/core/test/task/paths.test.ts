@@ -43,12 +43,25 @@ describe("validateTaskDirName", () => {
     expect(validateTaskDirName("02-00-foo")).toBeNull();
   });
 
-  it("rejects malformed slugs and prefixes", () => {
+  it("accepts the explicit slug forms allowed by native task creation", () => {
+    for (const slug of [
+      "中文任务",
+      "spaced task",
+      "Foo",
+      "foo-",
+      "-foo",
+      "a".repeat(180),
+    ]) {
+      expect(validateTaskDirName(`05-13-${slug}`)?.slug).toBe(slug);
+    }
+  });
+
+  it("rejects unsafe slugs and malformed prefixes", () => {
     expect(validateTaskDirName("5-13-foo")).toBeNull();
-    expect(validateTaskDirName("05-13-Foo")).toBeNull();
     expect(validateTaskDirName("05-13-")).toBeNull();
-    expect(validateTaskDirName("05-13-foo-")).toBeNull();
-    expect(validateTaskDirName("05-13--foo")).toBeNull();
+    expect(validateTaskDirName("05-13-../foo")).toBeNull();
+    expect(validateTaskDirName("05-13-a\\b")).toBeNull();
+    expect(validateTaskDirName("05-13-a\0b")).toBeNull();
     expect(validateTaskDirName("00-Join-New-Developer")).toBeNull();
     expect(validateTaskDirName("00-join-")).toBeNull();
     expect(validateTaskDirName("00-join--new-developer")).toBeNull();

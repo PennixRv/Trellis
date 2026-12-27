@@ -13,6 +13,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { validateTaskDirName } from "@pennixrv/trellis-core/task";
 
 const TEMPLATE_SCRIPTS = path.resolve(
   __dirname,
@@ -236,6 +237,25 @@ describe.skipIf(!hasPython())("task.py meta (task.json.meta access)", () => {
       expect(actual[key]).toEqual(fixture.unknown[key]);
     }
   });
+
+  it.each(["中文任务", "spaced task", "x".repeat(180)])(
+    "Core accepts the native created directory for %s",
+    (slug) => {
+      const created = runTask(
+        tmp,
+        "create",
+        slug,
+        "--description",
+        "shared native identity fixture",
+        "--slug",
+        slug,
+        "--no-start",
+      );
+      expect(created.status).toBe(0);
+      const directory = path.basename(created.stdout.trim());
+      expect(validateTaskDirName(directory)?.slug).toBe(slug);
+    },
+  );
 
   it("create --meta cannot seed Trellis-managed lifecycle metadata", () => {
     const result = runTask(

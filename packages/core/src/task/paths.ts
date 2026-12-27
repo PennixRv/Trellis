@@ -10,11 +10,10 @@
  * `00-slug` prefix, such as `00-bootstrap-guidelines` and `00-join-new-developer`.
  *
  * `MM` is the two-digit month, `DD` is the two-digit day, and `slug` is
- * a lower-kebab-case identifier composed of `[a-z0-9-]+` characters.
+ * a plain slug accepted by native creation, including Unicode and spaces.
  */
 
-const DATED_TASK_DIR_RE =
-  /^(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])-([a-z0-9]+(?:-[a-z0-9]+)*)$/;
+const DATED_TASK_DIR_RE = /^(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])-([^\0/\\]+)$/;
 const SYSTEM_TASK_DIR_RE =
   /^00-(bootstrap-guidelines|join-[a-z0-9]+(?:-[a-z0-9]+)*)$/;
 
@@ -43,6 +42,7 @@ export function validateTaskDirName(name: string): TaskDirParts | null {
   if (typeof name !== "string") {
     throw new TypeError("task directory name must be a string");
   }
+  if (name.includes("..")) return null;
   const dated = DATED_TASK_DIR_RE.exec(name);
   if (dated) {
     const [, month, day, slug] = dated;
