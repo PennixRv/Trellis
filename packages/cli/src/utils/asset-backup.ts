@@ -9,7 +9,7 @@ import {
   getConfiguredPlatforms,
 } from "../configurators/index.js";
 import { getAllMigrations } from "../migrations/index.js";
-import { loadHashes } from "./template-hash.js";
+import { computeHash, loadHashes } from "./template-hash.js";
 import { writeFileAtomic } from "./atomic-write.js";
 import { TRELLIS_BLOCK_START, TRELLIS_BLOCK_END } from "./managed-paths.js";
 import { managedBlock, readManagedMarkdown } from "./managed-markdown.js";
@@ -99,7 +99,7 @@ const RUNTIME = [
 const PROTECTED =
   /(?:^|\/)(?:tasks|spec|workspace|backlog|session-handoffs|sessions|history|logs?|cache|node_modules|worktrees?|agent-traces|\.runtime|\.git|credentials?|secrets?)(?:\/|$)|(?:^|\/)\.backup-|(?:^|\/)\.env(?:\.|$)|(?:^|\/)(?:\.developer|\.task-layout-migration\.json)$/i;
 
-/** Permit managed symlinks only when their resolved target stays in-project. */
+/** Asset aliases may not enter protected data; backup storage is never aliased. */
 function safePath(root: string, relative: string): string {
   validateManagedRelativePath(relative);
   root = canonicalProjectRoot(root);
@@ -114,7 +114,23 @@ function safePath(root: string, relative: string): string {
     cursor = path.join(cursor, part);
     try {
       const stat = fs.lstatSync(cursor);
-      const resolved = fs.realpathSync(cursor);
+      if (
+        stat.isSymbolicLink() &&
+        (part.startsWith(".backup-") ||
+          path.basename(root).startsWith(".backup-"))
+      )
+        throw new Error(`Symlink in backup storage: ${relative}`);
+      let resolved: string;
+      try {
+        resolved = fs.realpathSync(cursor);
+      } catch (error) {
+        if (
+          stat.isSymbolicLink() &&
+          (error as NodeJS.ErrnoException).code === "ENOENT"
+        )
+          throw new Error(`Dangling asset symlink: ${relative}`);
+        throw error;
+      }
       const rel = path.relative(root, resolved);
       if (
         rel === ".." ||
@@ -122,6 +138,11 @@ function safePath(root: string, relative: string): string {
         path.isAbsolute(rel)
       )
         throw new Error(`Asset path escapes project root: ${relative}`);
+      if (
+        stat.isSymbolicLink() &&
+        PROTECTED.test(rel.split(path.sep).join("/"))
+      )
+        throw new Error(`Asset alias enters protected data: ${relative}`);
       const targetStat = stat.isSymbolicLink() ? fs.statSync(cursor) : stat;
       if (cursor !== path.join(root, relative) && !targetStat.isDirectory())
         throw new Error(`Invalid asset parent: ${relative}`);
@@ -384,11 +405,52 @@ function treeSize(root: string): { bytes: number; files: number } {
   return total;
 }
 
+function verifyLegacyBackup(root: string): void {
+  const version = fs
+    .readFileSync(path.join(root, ".backup-complete"), "utf-8")
+    .trim();
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version))
+    throw new Error("Unknown legacy completion marker.");
+  const hashes = loadHashes(root);
+  if (!Object.keys(hashes).length)
+    throw new Error("Legacy backup ownership cannot be verified; retained.");
+  const visit = (relative: string): void => {
+    const absolute = path.join(root, relative);
+    const stat = fs.lstatSync(absolute);
+    if (stat.isSymbolicLink())
+      throw new Error("Symlink in legacy backup storage.");
+    if (relative === ".backup-complete" || META.includes(relative)) {
+      if (!stat.isFile()) throw new Error("Invalid legacy metadata.");
+      return;
+    }
+    if (
+      relative &&
+      !assetPath(relative) &&
+      !(
+        stat.isDirectory() &&
+        !PROTECTED.test(relative) &&
+        ALL_MANAGED_DIRS.some((entry) => entry.startsWith(`${relative}/`))
+      )
+    )
+      throw new Error(`Protected or unknown legacy scope: ${relative}`);
+    if (stat.isDirectory()) {
+      for (const name of fs.readdirSync(absolute))
+        visit(relative ? `${relative}/${name}` : name);
+    } else if (
+      !stat.isFile() ||
+      hashes[relative] !== computeHash(fs.readFileSync(absolute, "utf-8"))
+    )
+      throw new Error(`Legacy backup ownership mismatch: ${relative}`);
+  };
+  visit("");
+}
+
 export function listAssetBackups(root: string): BackupInventoryItem[] {
   const workflow = safePath(root, ".trellis");
   if (!fs.existsSync(workflow)) return [];
   const result: BackupInventoryItem[] = [];
   const activeRecovery = new Set<string>();
+  const createdSidecars = new Map<string, Fingerprint>();
   for (const id of fs
     .readdirSync(workflow)
     .filter((name) => name.startsWith(".backup-"))
@@ -415,29 +477,18 @@ export function listAssetBackups(root: string): BackupInventoryItem[] {
           backup.restore?.status === "restoring"
         )
           item.problem = `Unresolved update or restore; inspect before cleanup. To recover explicitly: trellis backup restore ${id} --replace-modified`;
-        else item.kind = "complete";
+        else {
+          item.kind = "complete";
+          for (const entry of backup.entries)
+            if (
+              entry.path.endsWith(".backup") &&
+              entry.before.kind === "absent" &&
+              entry.after?.kind === "file"
+            )
+              createdSidecars.set(entry.path, entry.after);
+        }
       } else if (LEGACY_ID.test(id)) {
-        const names = fs.readdirSync(location);
-        const roots = new Set(ALL_MANAGED_DIRS.map((dir) => dir.split("/")[0]));
-        if (
-          !names.length ||
-          !names.some((name) => name === ".trellis" || name === "AGENTS.md") ||
-          names.some(
-            (name) =>
-              name !== "AGENTS.md" &&
-              name !== ".backup-complete" &&
-              !roots.has(name),
-          )
-        )
-          throw new Error("Unknown legacy backup scope.");
-        const marker = path.join(location, ".backup-complete");
-        if (
-          fs.existsSync(marker) &&
-          !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(
-            fs.readFileSync(marker, "utf-8").trim(),
-          )
-        )
-          throw new Error("Unknown legacy completion marker.");
+        verifyLegacyBackup(location);
         item.kind = "legacy";
       } else item.problem = "Unknown or incomplete backup; retained.";
     } catch (error) {
@@ -451,12 +502,14 @@ export function listAssetBackups(root: string): BackupInventoryItem[] {
       item.problem = "Unresolved restore depends on this recovery snapshot.";
     }
   }
+  const hashes = loadHashes(root);
+  const migrations = getAllMigrations();
   const owned = new Set([
-    ...Object.keys(loadHashes(root)),
-    ...getAllMigrations().flatMap((item) => [
-      item.from,
-      ...(item.to ? [item.to] : []),
-    ]),
+    ...Object.keys(hashes),
+    ...migrations.flatMap((item) => [item.from, ...(item.to ? [item.to] : [])]),
+    ...[...createdSidecars.keys()].map((relative) =>
+      relative.slice(0, -".backup".length),
+    ),
   ]);
   for (const original of owned) {
     if (!assetPath(original)) continue;
@@ -467,6 +520,18 @@ export function listAssetBackups(root: string): BackupInventoryItem[] {
       if (!fs.lstatSync(path.join(root, relative)).isFile())
         throw new Error("Migration sidecar is not a regular file; retained.");
       const size = treeSize(location);
+      const creation = createdSidecars.get(relative);
+      const known = [
+        hashes[original],
+        ...migrations
+          .filter((entry) => entry.from === original || entry.to === original)
+          .flatMap((entry) => entry.allowed_hashes ?? []),
+      ];
+      if (
+        !(creation && fingerprintsEqual(current(root, relative), creation)) &&
+        !known.includes(computeHash(fs.readFileSync(location, "utf-8")))
+      )
+        throw new Error("Migration sidecar ownership is unverified; retained.");
       result.push({
         id: relative,
         path: relative,
@@ -546,6 +611,11 @@ export function pruneAssetBackups(
             (item.kind === "legacy" || item.kind === "sidecar")),
       )
     : eligible.slice(0, Math.max(0, eligible.length - keep));
+  // Sidecars must be checked while their native creation record still exists.
+  selected.sort(
+    (left, right) =>
+      Number(right.kind === "sidecar") - Number(left.kind === "sidecar"),
+  );
   const report = {
     selected,
     protected: inventory.filter((item) => !selected.includes(item)),

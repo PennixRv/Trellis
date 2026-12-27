@@ -402,10 +402,18 @@ describe("asset snapshots", () => {
 
   it("keeps three by default, distinguishes legacy sidecars, and permits explicit full cleanup", () => {
     for (let i = 0; i < 5; i++) createAssetBackup(root, "manual", [workflow]);
-    const legacy = ".trellis/.backup-2026-11-01T01-02-03/.trellis/config.yaml";
-    write(legacy, "legacy asset");
-    saveHashes(root, { [workflow]: "hash" });
-    write(`${workflow}.backup`, "migration backup");
+    const legacy = ".trellis/.backup-2026-11-01T01-02-03";
+    write(`${legacy}/.trellis/config.yaml`, "legacy asset");
+    write(`${legacy}/.backup-complete`, "0.7.0-beta.52");
+    write(
+      `${legacy}/.trellis/.template-hashes.json`,
+      JSON.stringify({
+        __version: 2,
+        hashes: { ".trellis/config.yaml": computeHash("legacy asset") },
+      }),
+    );
+    saveHashes(root, { [workflow]: computeHash("original workflow") });
+    write(`${workflow}.backup`, "original workflow");
     write(".trellis/.backup-unknown/unknown", "do not delete");
     const preview = pruneAssetBackups(root);
     expect(preview.selected).toHaveLength(2);
@@ -434,6 +442,17 @@ describe("asset snapshots", () => {
     write(`${legacy}/.codex/config.toml`, "legacy Codex config");
     write(`${legacy}/.agents/skills/trellis-start/SKILL.md`, "legacy Skill");
     write(`${legacy}/.backup-complete`, "0.7.0-beta.52");
+    write(
+      `${legacy}/.trellis/.template-hashes.json`,
+      JSON.stringify({
+        __version: 2,
+        hashes: {
+          ".trellis/config.yaml": computeHash("legacy asset"),
+          ".codex/config.toml": computeHash("legacy Codex config"),
+          ".agents/skills/trellis-start/SKILL.md": computeHash("legacy Skill"),
+        },
+      }),
+    );
     expect(listAssetBackups(root)[0].kind).toBe("legacy");
     expect(
       pruneAssetBackups(root, { all: true, includeLegacy: true }).selected,
@@ -493,5 +512,95 @@ describe("asset snapshots", () => {
       ]),
     );
     expect(read(workflow)).toBe("original workflow");
+  });
+
+  it("retains a backup-root alias without reading or pruning its target", () => {
+    const backup = createAssetBackup(root, "manual", [workflow]);
+    const literal = path.dirname(manifest(backup.id));
+    const target = path.join(root, "retained-backup");
+    fs.renameSync(literal, target);
+    fs.symlinkSync(target, literal, "dir");
+    expect(() => loadAssetBackup(root, backup.id)).toThrow(/symlink/i);
+    const result = pruneAssetBackups(root, { all: true, yes: true });
+    expect(result.deleted).toEqual([]);
+    expect(result.protected.find((item) => item.id === backup.id)?.kind).toBe(
+      "protected",
+    );
+    expect(fs.existsSync(path.join(target, "manifest.json"))).toBe(true);
+    expect(fs.lstatSync(literal).isSymbolicLink()).toBe(true);
+  });
+
+  it("refuses asset aliases into protected task data and dangling links", () => {
+    const source = ".agents/skills/fixture/SKILL.md";
+    write(".trellis/tasks/fixture/task.json", "private task");
+    fs.mkdirSync(path.dirname(path.join(root, source)), { recursive: true });
+    fs.symlinkSync(
+      path.join(root, ".trellis/tasks/fixture/task.json"),
+      path.join(root, source),
+    );
+    expect(() => createAssetBackup(root, "manual", [source])).toThrow(
+      /protected/i,
+    );
+    fs.unlinkSync(path.join(root, source));
+    fs.symlinkSync(path.join(root, "missing"), path.join(root, source));
+    expect(() => createAssetBackup(root, "manual", [source])).toThrow(
+      /dangling/i,
+    );
+    expect(read(".trellis/tasks/fixture/task.json")).toBe("private task");
+  });
+
+  it("retains unproven sidecars and protected data under a legacy root", () => {
+    saveHashes(root, { [workflow]: computeHash("original workflow") });
+    write(`${workflow}.backup`, "user-owned notes");
+    const legacy = ".trellis/.backup-2026-11-01T01-02-03";
+    write(`${legacy}/.backup-complete`, "0.7.0-beta.52");
+    write(`${legacy}/.trellis/config.yaml`, "legacy asset");
+    write(`${legacy}/.trellis/tasks/kept/task.json`, "task evidence");
+    const result = pruneAssetBackups(root, {
+      all: true,
+      includeLegacy: true,
+      yes: true,
+    });
+    expect(result.deleted).toEqual([]);
+    expect(result.protected.map((item) => item.id)).toEqual(
+      expect.arrayContaining([path.basename(legacy), `${workflow}.backup`]),
+    );
+    expect(read(`${workflow}.backup`)).toBe("user-owned notes");
+    expect(read(`${legacy}/.trellis/tasks/kept/task.json`)).toBe(
+      "task evidence",
+    );
+  });
+
+  it("recognizes a sidecar created and bound by the native update transaction", () => {
+    const relative = `${workflow}.backup`;
+    const backup = createAssetBackup(root, "update", [workflow, relative]);
+    write(relative, "preserved user customization");
+    write(workflow, "new workflow");
+    bindAssetUpdate(root, backup.id);
+    const preview = pruneAssetBackups(root, { all: true, includeLegacy: true });
+    expect(preview.selected.find((item) => item.path === relative)?.kind).toBe(
+      "sidecar",
+    );
+    write(relative, "later user notes");
+    expect(
+      pruneAssetBackups(root, {
+        all: true,
+        includeLegacy: true,
+      }).protected.find((item) => item.path === relative)?.kind,
+    ).toBe("protected");
+  });
+
+  it("cleans attributed sidecars before the backup carrying their provenance", () => {
+    const relative = `${workflow}.backup`;
+    const backup = createAssetBackup(root, "update", [relative]);
+    write(relative, "preserved user customization");
+    bindAssetUpdate(root, backup.id);
+    const result = pruneAssetBackups(root, {
+      all: true,
+      includeLegacy: true,
+      yes: true,
+    });
+    expect(result.failed).toEqual([]);
+    expect(result.deleted).toEqual([relative, `.trellis/${backup.id}`]);
   });
 });

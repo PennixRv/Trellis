@@ -1984,6 +1984,36 @@ describe("update() integration", () => {
     expect(fs.existsSync(legacyPath)).toBe(false);
   });
 
+  it("does not overwrite an existing migration sidecar before renaming", async () => {
+    const from = ".claude/commands/owned.md";
+    const to = ".claude/skills/owned/SKILL.md";
+    fs.mkdirSync(path.dirname(path.join(tmpDir, from)), { recursive: true });
+    fs.mkdirSync(path.dirname(path.join(tmpDir, to)), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, from), "source customization");
+    fs.writeFileSync(path.join(tmpDir, `${to}.backup`), "unrelated notes");
+    await installChoiceMock("backup-rename");
+    await expect(
+      executeMigrations(
+        {
+          auto: [],
+          confirm: [{ type: "rename", from, to }],
+          conflict: [],
+          skip: [],
+        },
+        tmpDir,
+        {},
+        new Map(),
+      ),
+    ).rejects.toThrow();
+    expect(fs.readFileSync(path.join(tmpDir, from), "utf-8")).toBe(
+      "source customization",
+    );
+    expect(fs.readFileSync(path.join(tmpDir, `${to}.backup`), "utf-8")).toBe(
+      "unrelated notes",
+    );
+    expect(fs.existsSync(path.join(tmpDir, to))).toBe(false);
+  });
+
   it("#26 rename-anyway does NOT leave an inline .backup (relies on project snapshot)", async () => {
     await setupProject();
     stageLegacy040Project();

@@ -200,6 +200,13 @@ cleanup and recognized legacy sidecars require explicit options. Unknown,
 malformed, incomplete, symlink, or directory sidecars remain protected;
 report per-object failures and content bytes without claiming physical block
 reclamation. Legacy discovery is not permission to restore incompatible data.
+Backup roots and payload paths cannot be symlink aliases, including aliases to
+another in-project directory. Ordinary asset aliases must not enter protected
+task, history, runtime or backup data; dangling aliases are errors, not absence.
+Legacy cleanup requires a valid completion marker, a saved ownership baseline
+and a full-tree check. Sidecars need a matching known template baseline or a
+verified native update record of their creation; a recognized name alone is
+not ownership. Check sidecars before retiring the backup carrying that record.
 
 All asset writers use the existing project maintenance lock, held through
 asynchronous settlement. Read-only previews stay available. Only a positively

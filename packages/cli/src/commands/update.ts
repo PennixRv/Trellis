@@ -2096,7 +2096,11 @@ export async function executeMigrations(
       if (action === "backup-rename") {
         // Copy original alongside the new path before the rename overwrites nothing
         // (target dir is guaranteed fresh since `conflict` is handled elsewhere).
-        fs.copyFileSync(oldPath, newPath + ".backup");
+        fs.copyFileSync(
+          oldPath,
+          newPath + ".backup",
+          fs.constants.COPYFILE_EXCL,
+        );
       }
 
       fs.renameSync(oldPath, newPath);
@@ -2116,7 +2120,11 @@ export async function executeMigrations(
       if (action === "backup-rename") {
         // Keep a .backup copy in place before deletion so the user can recover
         // inline without digging through .trellis/.backup-*/.
-        fs.copyFileSync(filePath, filePath + ".backup");
+        fs.copyFileSync(
+          filePath,
+          filePath + ".backup",
+          fs.constants.COPYFILE_EXCL,
+        );
       }
 
       fs.unlinkSync(filePath);
