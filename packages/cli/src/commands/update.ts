@@ -61,7 +61,10 @@ import {
 import { compareVersions } from "../utils/compare-versions.js";
 import { toPosix } from "../utils/posix.js";
 import { setupProxy } from "../utils/proxy.js";
-import { emptyTaskJson } from "../utils/task-json.js";
+import {
+  applyMigrationTask,
+  prepareMigrationTask,
+} from "../utils/migration-task.js";
 import {
   assetBackupScope,
   bindAssetUpdate,
@@ -2667,6 +2670,10 @@ export async function update(options: UpdateOptions): Promise<void> {
 
       // Analyze changes (pass hashes for modification detection)
       const changes = analyzeChanges(cwd, hashes, templates);
+      const migrationTask =
+        cliVsProject > 0 && projectVersion !== "unknown"
+          ? prepareMigrationTask(cwd, projectVersion, cliVersion)
+          : undefined;
       const sharedCodex = templates.has(CODEX_CONFIG_PATH)
         ? readCodexConfig(path.join(cwd, CODEX_CONFIG_PATH))
         : undefined;
@@ -2688,6 +2695,13 @@ export async function update(options: UpdateOptions): Promise<void> {
 
       // Print summary
       printChangeSummary(changes);
+      if (migrationTask?.kind === "new") {
+        console.log(
+          chalk.cyan(
+            `  Will create migration task: ${migrationTask.relativePath}`,
+          ),
+        );
+      }
 
       // First-time hash tracking hint
       if (isFirstHashTracking && changes.changedFiles.length > 0) {
@@ -3155,138 +3169,23 @@ export async function update(options: UpdateOptions): Promise<void> {
         );
       }
 
-      // Create migration task if there are breaking changes with migration guides
-      if (cliVsProject > 0 && projectVersion !== "unknown") {
-        const metadata = getMigrationMetadata(projectVersion, cliVersion);
-
-        if (metadata.breaking && metadata.migrationGuides.length > 0) {
-          // Create task directory
-          const today = new Date();
-          const monthDay = `${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-          const taskSlug = `migrate-to-${cliVersion}`;
-          const taskDirName = `${monthDay}-${taskSlug}`;
-          const tasksDir = path.join(cwd, DIR_NAMES.WORKFLOW, DIR_NAMES.TASKS);
-          const taskDir = path.join(tasksDir, "planning", taskDirName);
-
-          // A prior migration task may have moved to another lifecycle directory.
-          const taskLocations = [
-            tasksDir,
-            ...["planning", "in_progress", "cancelled"].map((status) =>
-              path.join(tasksDir, status),
+      if (migrationTask) {
+        const directory = applyMigrationTask(cwd, migrationTask);
+        if (migrationTask.kind === "new") {
+          console.log(chalk.bgCyan.black.bold(" 📋 MIGRATION TASK CREATED "));
+          console.log(
+            chalk.cyan(
+              "A task has been created to help you complete the migration:",
             ),
-          ];
-          for (const status of ["completed", "archive"]) {
-            const statusDir = path.join(tasksDir, status);
-            if (!fs.existsSync(statusDir)) continue;
-            for (const month of fs.readdirSync(statusDir, {
-              withFileTypes: true,
-            })) {
-              if (
-                month.isDirectory() &&
-                /^\d{4}-(0[1-9]|1[0-2])$/.test(month.name)
-              ) {
-                taskLocations.push(path.join(statusDir, month.name));
-              }
-            }
-          }
-          if (
-            !taskLocations.some((directory) =>
-              fs.existsSync(path.join(directory, taskDirName)),
-            )
-          ) {
-            fs.mkdirSync(taskDir, { recursive: true });
-
-            // Get current developer for assignee.
-            // `.developer` is a key=value file (written by init_developer.py):
-            //   name=<developer-name>
-            //   initialized_at=<iso8601>
-            // Reading it raw and .trim()-ing embeds the entire file contents
-            // (including the `name=` prefix and the `initialized_at` line) into
-            // the assignee field, producing bogus assignees like
-            // "name=suyuan\ninitialized_at=2026-04-07T23:41:21.978312" that
-            // later break session-start task rendering.
-            const developerFile = path.join(
-              cwd,
-              DIR_NAMES.WORKFLOW,
-              ".developer",
-            );
-            let currentDeveloper = "unknown";
-            if (fs.existsSync(developerFile)) {
-              const raw = fs.readFileSync(developerFile, "utf-8");
-              const nameMatch = raw.match(/^\s*name\s*=\s*(.+?)\s*$/m);
-              if (nameMatch) {
-                currentDeveloper = nameMatch[1];
-              }
-            }
-
-            // Build task.json — canonical 24-field shape via shared factory.
-            const taskTitle = `Migrate to v${cliVersion}`;
-            const todayStr = today.toISOString().split("T")[0];
-            const taskJson = emptyTaskJson({
-              id: taskSlug,
-              name: taskSlug,
-              title: taskTitle,
-              description: `Breaking change migration from v${projectVersion} to v${cliVersion}`,
-              status: "planning",
-              scope: "migration",
-              priority: "P1",
-              creator: "trellis-update",
-              assignee: currentDeveloper,
-              createdAt: todayStr,
-            });
-
-            // Write task.json
-            const taskJsonPath = path.join(taskDir, "task.json");
-            fs.writeFileSync(taskJsonPath, JSON.stringify(taskJson, null, 2));
-
-            // Build PRD content
-            let prdContent = `# Migration Task: Upgrade to v${cliVersion}\n\n`;
-            prdContent += `**Created**: ${todayStr}\n`;
-            prdContent += `**From Version**: ${projectVersion}\n`;
-            prdContent += `**To Version**: ${cliVersion}\n`;
-            prdContent += `**Assignee**: ${currentDeveloper}\n\n`;
-            prdContent += `## Status\n\n- [ ] Review migration guide\n- [ ] Update custom files\n- [ ] Run \`trellis update --migrate\`\n- [ ] Test workflows\n\n`;
-
-            for (const {
-              version,
-              guide,
-              aiInstructions,
-            } of metadata.migrationGuides) {
-              prdContent += `---\n\n## v${version} Migration Guide\n\n`;
-              prdContent += guide;
-              prdContent += "\n\n";
-
-              if (aiInstructions) {
-                prdContent += `### AI Assistant Instructions\n\n`;
-                prdContent += `When helping with this migration:\n\n`;
-                prdContent += aiInstructions;
-                prdContent += "\n\n";
-              }
-            }
-
-            // Write PRD
-            const prdPath = path.join(taskDir, "prd.md");
-            fs.writeFileSync(prdPath, prdContent);
-
-            console.log("");
-            console.log(chalk.bgCyan.black.bold(" 📋 MIGRATION TASK CREATED "));
-            console.log(
-              chalk.cyan(
-                `A task has been created to help you complete the migration:`,
-              ),
-            );
-            console.log(
-              chalk.white(
-                `   ${DIR_NAMES.WORKFLOW}/${DIR_NAMES.TASKS}/planning/${taskDirName}/`,
-              ),
-            );
-            console.log("");
-            console.log(
-              chalk.gray(
-                "Use AI to help: Ask Claude/Cursor to read the task and fix your custom files.",
-              ),
-            );
-          }
+          );
+          console.log(
+            chalk.white(`   ${toPosix(path.relative(cwd, directory))}/`),
+          );
+          console.log(
+            chalk.gray(
+              "Use AI to help: Ask Claude/Cursor to read the task and fix your custom files.",
+            ),
+          );
         }
       }
 

@@ -486,6 +486,8 @@ describe("update() integration", () => {
       ? directory
       : "completed";
     const task = JSON.stringify({
+      id: `migrate-to-${VERSION}`,
+      name: `migrate-to-${VERSION}`,
       status,
       notes: "preserve existing migration",
     });

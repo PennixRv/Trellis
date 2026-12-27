@@ -99,6 +99,10 @@ import {
 import { setupProxy, maskProxyUrl } from "../utils/proxy.js";
 import { updateHashes } from "../utils/template-hash.js";
 import { getTaskProgress } from "./task-progress.js";
+import {
+  assertCompleteTaskSkeleton,
+  publishTaskSkeleton,
+} from "../utils/task-skeleton.js";
 
 function tasksAreEmpty(cwd: string): boolean {
   const progress = getTaskProgress(cwd);
@@ -152,33 +156,6 @@ function logPythonAdaptationNotice(command: string): void {
 
 const BOOTSTRAP_TASK_NAME = "00-bootstrap-guidelines";
 
-function assertCompleteTaskSkeleton(directory: string, taskName: string): void {
-  try {
-    const json = path.join(directory, FILE_NAMES.TASK_JSON);
-    const prd = path.join(directory, FILE_NAMES.PRD);
-    if (
-      !fs.lstatSync(directory).isDirectory() ||
-      !fs.lstatSync(json).isFile() ||
-      !fs.lstatSync(prd).isFile()
-    ) {
-      throw new Error("Task skeleton must contain regular files");
-    }
-    const record = JSON.parse(fs.readFileSync(json, "utf8")) as TaskJson;
-    if (
-      record.id !== taskName ||
-      record.name !== taskName ||
-      fs.readFileSync(prd, "utf8").trim().length === 0
-    ) {
-      throw new Error("Task skeleton identity or PRD is invalid");
-    }
-  } catch (error) {
-    throw new Error(
-      `Incomplete or invalid task skeleton: ${directory}; restore task.json/prd.md before retrying initialization`,
-      { cause: error },
-    );
-  }
-}
-
 /**
  * Slugify a developer name for safe use in task directory names.
  *
@@ -229,35 +206,11 @@ function writeTaskSkeleton(
     return true;
   }
 
-  let staging: string | undefined;
   try {
-    fs.mkdirSync(path.dirname(taskDir), { recursive: true });
-    staging = fs.mkdtempSync(
-      path.join(path.dirname(taskDir), `.${taskName}.preparing-`),
-    );
-    const json = JSON.stringify(taskJson, null, 2);
-    fs.writeFileSync(path.join(staging, FILE_NAMES.TASK_JSON), json, {
-      encoding: "utf-8",
-      flag: "wx",
-    });
-    fs.writeFileSync(path.join(staging, FILE_NAMES.PRD), prdContent, {
-      encoding: "utf-8",
-      flag: "wx",
-    });
-    if (
-      fs.readFileSync(path.join(staging, FILE_NAMES.TASK_JSON), "utf8") !==
-        json ||
-      fs.readFileSync(path.join(staging, FILE_NAMES.PRD), "utf8") !== prdContent
-    ) {
-      throw new Error(`Task skeleton failed verification: ${taskName}`);
-    }
-    fs.renameSync(staging, taskDir);
+    publishTaskSkeleton(taskDir, taskJson, prdContent);
     return true;
   } catch {
     return false;
-  } finally {
-    if (staging && fs.existsSync(staging))
-      fs.rmSync(staging, { recursive: true, force: true });
   }
 }
 
