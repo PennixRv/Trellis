@@ -16,7 +16,16 @@ import {
 import { teamworkSessionInterrupt } from "../../src/commands/teamwork/interrupt.js";
 import { teamworkSessionMessages } from "../../src/commands/teamwork/messages.js";
 import { teamworkSessionSend } from "../../src/commands/teamwork/send.js";
-import { finalizeSupervisorExit } from "../../src/commands/teamwork/supervisor.js";
+import {
+  finalizeSupervisorExit,
+  runSupervisorInbox,
+  cleanupSupervisorRuntime,
+} from "../../src/commands/teamwork/supervisor.js";
+import { createShutdown } from "../../src/commands/teamwork/supervisor/shutdown.js";
+import {
+  acquireLock,
+  releaseLock,
+} from "../../src/commands/teamwork/store/lock.js";
 import { runInboxWatcher } from "../../src/commands/teamwork/supervisor/inbox.js";
 import {
   applyParseResult,
@@ -603,15 +612,17 @@ describe("Teamwork Session storage and forums", () => {
     });
     const tracker = new TurnTracker();
     const deliver = vi.fn();
-    await runInboxWatcher({
-      sessionId: "cursor-failure",
-      workerName: "worker",
-      ctx: undefined,
-      child: { stdin: { write: vi.fn() } } as never,
-      signal: new AbortController().signal,
-      turnTracker: tracker,
-      adapter: { isReady: () => true, deliverMessage: deliver } as never,
-    });
+    await expect(
+      runInboxWatcher({
+        sessionId: "cursor-failure",
+        workerName: "worker",
+        ctx: undefined,
+        child: { stdin: { write: vi.fn() } } as never,
+        signal: new AbortController().signal,
+        turnTracker: tracker,
+        adapter: { isReady: () => true, deliverMessage: deliver } as never,
+      }),
+    ).rejects.toThrow("cursor persistence failed after delivery");
     expect(deliver).toHaveBeenCalledTimes(1);
     const events = await readTeamworkEvents("cursor-failure");
     expect(events.at(-1)).toMatchObject({
@@ -622,19 +633,187 @@ describe("Teamwork Session storage and forums", () => {
     });
     expect(events.some((event) => event.kind === "turn_finished")).toBe(false);
     expect(tracker.current()).toBeDefined();
-    await runInboxWatcher({
-      sessionId: "cursor-failure",
-      workerName: "worker",
-      ctx: undefined,
-      child: { stdin: { write: vi.fn() } } as never,
-      signal: new AbortController().signal,
-      adapter: { isReady: () => true, deliverMessage: deliver } as never,
-    });
+    await expect(
+      runInboxWatcher({
+        sessionId: "cursor-failure",
+        workerName: "worker",
+        ctx: undefined,
+        child: { stdin: { write: vi.fn() } } as never,
+        signal: new AbortController().signal,
+        adapter: { isReady: () => true, deliverMessage: deliver } as never,
+      }),
+    ).rejects.toThrow("delivery outcome is unknown");
     expect(deliver).toHaveBeenCalledTimes(1);
     expect((await readTeamworkEvents("cursor-failure")).at(-1)).toMatchObject({
       kind: "error",
       message: expect.stringContaining("delivery outcome is unknown"),
     });
+  });
+
+  it("rejects a failed delivery instead of silently ending the supervised watcher", async () => {
+    await createTeamworkSession("failed-watcher", { by: "main" });
+    await appendEvent("failed-watcher", {
+      kind: "message",
+      by: "main",
+      to: "worker",
+      text: "work",
+    });
+    const tracker = new TurnTracker();
+    await expect(
+      runInboxWatcher({
+        sessionId: "failed-watcher",
+        workerName: "worker",
+        ctx: undefined,
+        child: { stdin: { write: vi.fn() } } as never,
+        signal: new AbortController().signal,
+        turnTracker: tracker,
+        adapter: {
+          isReady: () => true,
+          deliverMessage: () => {
+            throw new Error("provider delivery failed");
+          },
+        } as never,
+      }),
+    ).rejects.toThrow("provider delivery failed");
+    expect(tracker.current()).toBeDefined();
+    expect(
+      (await readTeamworkEvents("failed-watcher")).some(
+        (event) => event.kind === "turn_finished",
+      ),
+    ).toBe(false);
+  });
+
+  it.each(["delivery", "event stream"] as const)(
+    "stops its actual child when the inbox fails at %s and retains unverified scope evidence",
+    async (failure) => {
+      const sessionId = "supervised-failure";
+      await createTeamworkSession(sessionId, { by: "main" });
+      if (failure === "delivery")
+        await appendEvent(sessionId, {
+          kind: "message",
+          by: "main",
+          to: "worker",
+          text: "work",
+        });
+      else fs.appendFileSync(eventsPath(sessionId), "{broken}\n");
+      const original = fs.readFileSync(eventsPath(sessionId));
+      const marker = workerFile(
+        sessionId,
+        "worker",
+        "provider-exit-unverified",
+      );
+      fs.writeFileSync(marker, "scope unverified\n");
+      const child = spawnChild(
+        process.execPath,
+        ["-e", "process.stdin.resume(); setInterval(() => {}, 1000)"],
+        {
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      );
+      const abort = new AbortController();
+      try {
+        await once(child, "spawn");
+        const exited = once(child, "exit");
+        const messages: string[] = [];
+        const log = {
+          write: (message: string): void => {
+            messages.push(message);
+          },
+        };
+        const shutdown = createShutdown({
+          sessionId,
+          workerName: "worker",
+          log,
+          getChild: () => child,
+          graceMs: 5,
+        });
+        await runSupervisorInbox(
+          {
+            sessionId,
+            workerName: "worker",
+            ctx: undefined,
+            child,
+            signal: abort.signal,
+            adapter: {
+              isReady: () => true,
+              deliverMessage: () => {
+                throw new Error("delivery rejected");
+              },
+            } as never,
+          },
+          shutdown,
+          log,
+        );
+        await exited;
+        expect(shutdown.isShuttingDown()).toBe(true);
+        expect(child.signalCode).toBe("SIGTERM");
+        expect(fs.readFileSync(marker, "utf8")).toBe("scope unverified\n");
+        expect(messages.join("")).toContain("inbox watcher failed");
+        if (failure === "event stream")
+          expect(fs.readFileSync(eventsPath(sessionId)).equals(original)).toBe(
+            true,
+          );
+      } finally {
+        abort.abort();
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          await once(child, "exit");
+        }
+      }
+    },
+  );
+
+  it("leaves a live CLI spawn lock to the exact holder during supervisor cleanup", async () => {
+    const sessionId = "cleanup-lock";
+    await createTeamworkSession(sessionId, { by: "main" });
+    const lock = workerFile(sessionId, "worker", "spawnlock");
+    const handle = await acquireLock(lock);
+    const prompt = workerFile(sessionId, "worker", "system-prompt.md");
+    fs.writeFileSync(prompt, "fixture");
+    try {
+      await cleanupSupervisorRuntime(sessionId, "worker");
+      expect(fs.existsSync(lock)).toBe(true);
+      expect(fs.existsSync(prompt)).toBe(false);
+    } finally {
+      releaseLock(lock, handle);
+    }
+  });
+
+  it("keeps shutdown and escalation independent of diagnostic writes", async () => {
+    await createTeamworkSession("shutdown-log-failure", { by: "main" });
+    vi.useFakeTimers();
+    const child = {
+      exitCode: null,
+      signalCode: null,
+      stdin: { end: vi.fn() },
+      kill: vi.fn(),
+    };
+    try {
+      const shutdown = createShutdown({
+        sessionId: "shutdown-log-failure",
+        workerName: "worker",
+        log: {
+          write: () => {
+            throw new Error("diagnostic write failed");
+          },
+        },
+        getChild: () => child as never,
+        graceMs: 5,
+      });
+      await shutdown.request("SIGTERM", "crash");
+      expect(child.stdin.end).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(child.kill.mock.calls).toEqual([["SIGTERM"], ["SIGKILL"]]);
+      await shutdown.finalizeOnExit(null, "SIGKILL");
+      expect(
+        (await readTeamworkEvents("shutdown-log-failure")).at(-1),
+      ).toMatchObject({
+        kind: "killed",
+        reason: "crash",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("validates the original stream before refusing an ambiguous queued message replay", async () => {
@@ -678,14 +857,16 @@ describe("Teamwork Session storage and forums", () => {
     const syncRead = vi.spyOn(fs, "readFileSync");
     const asyncRead = vi.spyOn(fsp, "readFile");
     const deliver = vi.fn();
-    await runInboxWatcher({
-      sessionId,
-      workerName: "worker",
-      ctx: undefined,
-      child: { stdin: { write: vi.fn() } } as never,
-      signal: AbortSignal.timeout(1000),
-      adapter: { isReady: () => true, deliverMessage: deliver } as never,
-    });
+    await expect(
+      runInboxWatcher({
+        sessionId,
+        workerName: "worker",
+        ctx: undefined,
+        child: { stdin: { write: vi.fn() } } as never,
+        signal: AbortSignal.timeout(1000),
+        adapter: { isReady: () => true, deliverMessage: deliver } as never,
+      }),
+    ).rejects.toThrow("delivery outcome is unknown");
     expect(deliver).not.toHaveBeenCalled();
     expect(syncRead.mock.calls.filter(([target]) => target === file)).toEqual(
       [],

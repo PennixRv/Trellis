@@ -95,6 +95,14 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
   let terminalEmitted = false;
   let killedPromise: Promise<void> | null = null;
 
+  const writeDiagnostic = (message: string): void => {
+    try {
+      log.write(message);
+    } catch {
+      // Diagnostic storage must not disable shutdown or escalation.
+    }
+  };
+
   const childStillRunning = (child: Child): boolean =>
     child.exitCode === null && child.signalCode === null;
 
@@ -106,7 +114,7 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     }
     setTimeout(() => {
       if (childStillRunning(child)) {
-        log.write(`[supervisor] grace expired, SIGTERM worker\n`);
+        writeDiagnostic(`[supervisor] grace expired, SIGTERM worker\n`);
         try {
           child.kill("SIGTERM");
         } catch {
@@ -114,7 +122,7 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
         }
         setTimeout(() => {
           if (childStillRunning(child)) {
-            log.write(`[supervisor] still alive, SIGKILL worker\n`);
+            writeDiagnostic(`[supervisor] still alive, SIGKILL worker\n`);
             try {
               child.kill("SIGKILL");
             } catch {
@@ -161,7 +169,7 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     }
     shutdownReason ??= reason;
     requestSignal ??= signal;
-    log.write(
+    writeDiagnostic(
       `[supervisor] shutting down worker (reason=${shutdownReason}, signal=${requestSignal})\n`,
     );
     startKillLadder(getChild());
@@ -173,7 +181,7 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     code: number | null,
     signal: NodeJS.Signals | null,
   ): Promise<void> => {
-    log.write(
+    writeDiagnostic(
       `[supervisor] worker exit code=${code ?? "null"} signal=${signal ?? "null"}\n`,
     );
     // #1 fix: synthesise a terminal event so consumers blocked on

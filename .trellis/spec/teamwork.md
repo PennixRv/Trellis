@@ -191,6 +191,12 @@ guard remains for explicit inspection; callers time out without stealing it.
 
 Do not make terminal status depend only on a provider process exiting: adapters may emit terminal events, while the supervisor reconciles missing terminal facts and records exit details. Preserve this ordering when changing adapters or shutdown handling.
 
+收件监听器的读取、发送及cursor持久化失败由supervisor接管停机，不以监听器
+返回或error事件证明provider退出。发送结果未知时保留原turn及输入，不能补造
+turn_finished或自动重放；原进程scope未确证退出时保留恢复文件和容量。
+诊断日志失败不能阻断关闭stdin、SIGTERM／SIGKILL升级或退出收尾。
+spawnlock只由持有准确handle的CLI释放，supervisor不能按路径代删。
+
 ### 清理与诊断边界
 
 `rm` 默认返回预览，只有精确 `--confirm` 摘要才退出已证明无活动、无恢复及

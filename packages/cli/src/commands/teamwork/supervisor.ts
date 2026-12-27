@@ -39,8 +39,12 @@ import {
 } from "./process-scope.js";
 import { workerFile } from "./store/paths.js";
 import { scheduleSupervisorIdleTimer } from "./supervisor/idle.js";
-import { runInboxWatcher } from "./supervisor/inbox.js";
-import { createShutdown, type ShutdownReason } from "./supervisor/shutdown.js";
+import { runInboxWatcher, type InboxWatcherArgs } from "./supervisor/inbox.js";
+import {
+  createShutdown,
+  type ShutdownReason,
+  type ShutdownController,
+} from "./supervisor/shutdown.js";
 import {
   createStdoutDrainControl,
   startStdoutPump,
@@ -135,6 +139,59 @@ export async function finalizeSupervisorExit(args: {
   await args.finalizeOnExit().catch(() => undefined);
   await args.cleanup().catch(() => undefined);
   args.exit();
+}
+
+export async function runSupervisorInbox(
+  args: InboxWatcherArgs,
+  shutdown: ShutdownController,
+  log: { write: (data: string) => void },
+): Promise<void> {
+  try {
+    await runInboxWatcher(args);
+    if (
+      !args.signal.aborted &&
+      !shutdown.isShuttingDown() &&
+      args.child.exitCode === null &&
+      args.child.signalCode === null
+    )
+      throw new Error("inbox watcher stopped before provider shutdown");
+  } catch (error) {
+    if (
+      args.signal.aborted ||
+      shutdown.isShuttingDown() ||
+      args.child.exitCode !== null ||
+      args.child.signalCode !== null
+    )
+      return;
+    shutdown.claim("crash");
+    const warn = (message: string): void => {
+      try {
+        log.write(redactDiagnostic(`[supervisor] ${message}\n`));
+      } catch {
+        /* Preserve shutdown when diagnostics fail. */
+      }
+    };
+    const message = `inbox watcher failed: ${error instanceof Error ? error.message : String(error)}`;
+    warn(message);
+    try {
+      await appendEvent(args.sessionId, {
+        kind: "error",
+        by: `supervisor:${args.workerName}`,
+        worker: args.workerName,
+        message,
+        detail: { source: "inbox" },
+      });
+    } catch {
+      /* The original stream may itself be unavailable or damaged. */
+    }
+    try {
+      await shutdown.request("SIGTERM", "crash");
+    } catch (failure) {
+      warn(
+        `shutdown evidence unavailable; preserve provider recovery files: ${failure instanceof Error ? failure.message : String(failure)}`,
+      );
+    }
+  }
 }
 
 /**
@@ -372,7 +429,9 @@ export async function runSupervisor(
         } catch {
           // ignore — we're exiting anyway
         }
-        await cleanup(sessionId, workerName).catch(() => undefined);
+        await cleanupSupervisorRuntime(sessionId, workerName).catch(
+          () => undefined,
+        );
         process.exit(1);
       })();
       return;
@@ -433,7 +492,7 @@ export async function runSupervisor(
           );
           return;
         }
-        await cleanup(sessionId, workerName);
+        await cleanupSupervisorRuntime(sessionId, workerName);
       },
       exit: () => process.exit(0),
     });
@@ -559,18 +618,22 @@ export async function runSupervisor(
   // inside runInboxWatcher; codex blocks there until thread/start lands.
   const abort = new AbortController();
   process.on("exit", () => abort.abort());
-  void runInboxWatcher({
-    sessionId,
-    workerName,
-    adapter,
-    ctx: adapterCtx,
-    child,
-    signal: abort.signal,
-    inboxPolicy: config.inboxPolicy ?? DEFAULT_INBOX_POLICY,
-    workerSpawnSeq,
-    turnTracker,
-    context: config.context,
-  });
+  void runSupervisorInbox(
+    {
+      sessionId,
+      workerName,
+      adapter,
+      ctx: adapterCtx,
+      child,
+      signal: abort.signal,
+      inboxPolicy: config.inboxPolicy ?? DEFAULT_INBOX_POLICY,
+      workerSpawnSeq,
+      turnTracker,
+      context: config.context,
+    },
+    shutdown,
+    log,
+  );
 
   // ── adapter handshake (no initial user prompt) ──
   if (adapter.handshake) {
@@ -606,11 +669,12 @@ export async function runSupervisor(
   }
 }
 
-async function cleanup(sessionId: string, workerName: string): Promise<void> {
+export async function cleanupSupervisorRuntime(
+  sessionId: string,
+  workerName: string,
+): Promise<void> {
   // Remove ephemeral runtime files. Keep `log` (forensic), `session-id` /
-  // `thread-id` (future resume). The .spawnlock should already be gone
-  // because `withLock` released it; we delete it defensively in case the
-  // CLI crashed mid-spawn and left a stale one.
+  // `thread-id` (future resume). The spawn lock belongs to the CLI holder.
   // Keep `log` (forensic), `session-id` / `thread-id` (future resume).
   // `inbox-cursor` is kept so a respawn (same teammate name without
   // killing the Teamwork Session) doesn't replay messages.
@@ -623,7 +687,6 @@ async function cleanup(sessionId: string, workerName: string): Promise<void> {
     "worker-identity",
     "config",
     "system-prompt.md",
-    "spawnlock",
     "shutdown-reason",
     "reservation",
     unknownProviderExitSuffix,

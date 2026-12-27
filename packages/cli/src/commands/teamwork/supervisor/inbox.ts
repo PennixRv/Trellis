@@ -64,7 +64,9 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
       inputSeq: unresolved.inputSeq,
       message: `inbox delivery outcome is unknown for input ${unresolved.inputSeq}; reconcile before replay`,
     });
-    return;
+    throw new Error(
+      `inbox delivery outcome is unknown for input ${unresolved.inputSeq}; reconcile before replay`,
+    );
   }
   const shared: { interrupting?: Promise<void> } = {};
   const lanes = new AbortController();
@@ -172,7 +174,9 @@ async function runInboxLane(
           message:
             "task delivery failed: provider did not become ready before the delivery deadline",
         });
-        return;
+        throw new Error(
+          "provider did not become ready before the delivery deadline",
+        );
       }
     }
 
@@ -268,20 +272,7 @@ async function runInboxLane(
         inputSeq: ev.seq,
         message: `task delivery failed: ${error instanceof Error ? error.message : String(error)}`,
       }).catch(() => undefined);
-      if (turn) {
-        args.turnTracker?.abortCurrent();
-        await appendEvent(sessionId, {
-          kind: "turn_finished",
-          by: workerName,
-          worker: workerName,
-          inputSeq: turn.inputSeq,
-          turnId: turn.turnId,
-          outcome: "aborted",
-        }).catch(() => undefined);
-        turn = undefined;
-      }
-      // stdin closed, worker exiting — bail out
-      return;
+      throw error;
     } finally {
       if (releaseInterrupt) {
         shared.interrupting = undefined;
@@ -298,7 +289,10 @@ async function runInboxLane(
         inputSeq: ev.seq,
         message: `inbox cursor persistence failed after delivery; preserve the input for reconciliation: ${error instanceof Error ? error.message : String(error)}`,
       });
-      return;
+      throw new Error(
+        `inbox cursor persistence failed after delivery; preserve the input for reconciliation: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
     }
   }
 }
