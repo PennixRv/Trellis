@@ -100,6 +100,159 @@ describe("unfiltered Teamwork event integrity", () => {
     },
   );
 
+  const assigned = {
+    kind: "coordination",
+    batchId: "batch",
+    entity: "attempt",
+    action: "state_transition",
+    state: "ASSIGNED",
+    attemptId: "attempt",
+    assignmentId: "work",
+    teammateId: "teammate",
+    providerSessionId: "native-thread",
+  };
+  const identityConflicts: [
+    string,
+    Record<string, unknown>,
+    Record<string, unknown>,
+  ][] = [
+    [
+      "attempt assignment",
+      assigned,
+      { ...assigned, state: "RUNNING", assignmentId: "other-work" },
+    ],
+    [
+      "attempt teammate",
+      assigned,
+      { ...assigned, state: "RUNNING", teammateId: "other-teammate" },
+    ],
+    [
+      "native thread",
+      assigned,
+      { ...assigned, state: "RUNNING", providerSessionId: "other-thread" },
+    ],
+    [
+      "native binding",
+      assigned,
+      {
+        kind: "session_bound",
+        batchId: "batch",
+        worker: "teammate",
+        attemptId: "attempt",
+        sessionId: "other-thread",
+      },
+    ],
+    [
+      "batch plan",
+      {
+        kind: "coordination",
+        batchId: "batch",
+        entity: "batch",
+        action: "state_transition",
+        state: "PREPARED",
+        planHash: "a".repeat(64),
+      },
+      {
+        kind: "coordination",
+        batchId: "batch",
+        entity: "batch",
+        action: "state_transition",
+        state: "VALIDATING_PLAN",
+        planHash: "b".repeat(64),
+      },
+    ],
+    [
+      "command input",
+      {
+        kind: "coordination",
+        batchId: "batch",
+        entity: "attempt",
+        action: "command_issued",
+        commandId: "command",
+        payload: { input: "first" },
+      },
+      {
+        kind: "coordination",
+        batchId: "batch",
+        entity: "attempt",
+        action: "command_issued",
+        commandId: "command",
+        payload: { input: "second" },
+      },
+    ],
+    [
+      "exit report digest",
+      {
+        kind: "coordination",
+        batchId: "batch",
+        entity: "attempt",
+        action: "process_exited",
+        attemptId: "attempt",
+        payload: { pid: 123, reportSha256: "a".repeat(64) },
+      },
+      {
+        kind: "coordination",
+        batchId: "batch",
+        entity: "attempt",
+        action: "process_exited",
+        attemptId: "attempt",
+        payload: { pid: 123, reportSha256: "b".repeat(64) },
+      },
+    ],
+  ];
+
+  it.each(identityConflicts)(
+    "rejects conflicting %s without relying on an idempotency key",
+    async (_label, first, next) => {
+      const body = JSON.stringify(row(1, first)) + "\n";
+      const file = seed(body);
+      await expect(
+        appendEvent("integrity", {
+          ...next,
+          kind: next.kind as "coordination" | "session_bound",
+          by: "main",
+          text: "original",
+        }),
+      ).rejects.toThrow(/identity|conflicting/);
+      expect(fs.readFileSync(file, "utf8")).toBe(body);
+      expect(fs.existsSync(seqSidecarPath("integrity"))).toBe(false);
+      const conflict = body + JSON.stringify(row(2, next)) + "\n";
+      fs.writeFileSync(file, conflict);
+      await expect(readTeamworkEvents("integrity")).rejects.toThrow(
+        "Teamwork event log",
+      );
+      await expect(readLastSeq("integrity")).rejects.toThrow(
+        "Teamwork event log",
+      );
+      expect(fs.readFileSync(file, "utf8")).toBe(conflict);
+    },
+  );
+
+  it("returns the original command fact when a semantic replay uses another transport key", async () => {
+    const command = {
+      kind: "coordination",
+      batchId: "batch",
+      entity: "attempt",
+      action: "command_issued",
+      commandId: "command",
+      payload: { input: "original" },
+    };
+    const body = JSON.stringify(row(1, command)) + "\n";
+    const file = seed(body);
+    expect(
+      (
+        await appendEvent("integrity", {
+          ...command,
+          kind: "coordination",
+          by: "main",
+          text: "original",
+          idempotencyKey: "another-transport-key",
+        })
+      ).seq,
+    ).toBe(1);
+    expect(fs.readFileSync(file, "utf8")).toBe(body);
+  });
+
   const cases: [string, string | Buffer][] = [
     [
       "bad middle JSON",
@@ -117,6 +270,8 @@ describe("unfiltered Teamwork event integrity", () => {
       ]),
     ],
     ["nonobject", `${JSON.stringify(row(1))}\nnull\n`],
+    ["missing native binding", `${JSON.stringify(row(1, { kind: "session_bound", worker: "worker" }))}\n`],
+    ["invalid binding attempt", `${JSON.stringify(row(1, { kind: "session_bound", worker: "worker", sessionId: "native", attemptId: 42 }))}\n`],
     [
       "wrong actor type",
       `${JSON.stringify(row(1))}\n${JSON.stringify(row(2, { by: [] }))}\n`,

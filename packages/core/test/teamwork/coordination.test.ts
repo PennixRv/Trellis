@@ -18,6 +18,52 @@ function event(seq: number, extra: Record<string, unknown>): TeamworkEvent {
 }
 
 describe("coordination projection", () => {
+  it("preserves omitted immutable fields and rejects a conflicting identity without replacing it", () => {
+    const state = reduceCoordinationState([
+      event(1, {
+        action: "state_transition",
+        entity: "attempt",
+        batchId: "batch",
+        state: "ASSIGNED",
+        attemptId: "attempt",
+        assignmentId: "work",
+        teammateId: "teammate",
+        providerSessionId: "native",
+        retryCount: 1,
+      }),
+      event(2, {
+        action: "state_transition",
+        entity: "attempt",
+        batchId: "batch",
+        state: "RUNNING",
+        attemptId: "attempt",
+      }),
+      event(3, {
+        action: "terminal_observed",
+        entity: "attempt",
+        batchId: "batch",
+        attemptId: "attempt",
+        teammateId: "other",
+        terminal: true,
+      }),
+    ]);
+    expect(state.attempts).toEqual([
+      expect.objectContaining({
+        attemptId: "attempt",
+        assignmentId: "work",
+        teammateId: "teammate",
+        providerSessionId: "native",
+        retryCount: 1,
+        state: "RUNNING",
+        lastSeq: 2,
+      }),
+    ]);
+    expect(state.attempts[0]).not.toHaveProperty("terminal");
+    expect(state.invalidHistory).toEqual([
+      expect.stringMatching(/conflicting attempt identity/),
+    ]);
+  });
+
   it("accepts the approved batch, work, attempt and teammate paths", () => {
     const state = reduceCoordinationState([
       event(1, {

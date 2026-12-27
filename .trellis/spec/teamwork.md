@@ -159,6 +159,13 @@ Recovery reuses a matching recorded reconciliation receipt instead of
 rewriting it with a newly worded reason. Watch reads share the native session
 lock so an active writer's split append is not mistaken for damaged history.
 
+领域身份独立于transport幂等键：同批次planHash、attempt的assignment／teammate／
+provider线程及retryCount、teammate的attempt／线程一旦出现就不能改指。省略字段
+保留原绑定；managed session_bound参与同一检查。claim／command／receipt及同attempt
+启动／退出的逻辑事实按原业务载荷核对，改用另一个transport key不能补写另一摘要或
+输入；完全同义重放返回原事实。历史原流、追加前校验及纯coordination reducer共用
+同一身份检查，坏历史保留，展示归约报告invalidHistory而不覆盖原投影身份。
+
 CLI and Core advisory locks preserve empty or malformed holder files and any
 liveness result other than a verified `ESRCH`. An empty file may be a live
 holder's create-before-write window. Stale recovery serializes through an

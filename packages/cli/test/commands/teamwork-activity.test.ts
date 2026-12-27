@@ -128,8 +128,11 @@ it("projects new timeout facts and corroborated historical budget expiry, not si
   ] as const) {
     log(projectKey(cwd), channel, "thread", [admitted, ...active, ...history]);
   }
-  const rows = readTeamworkActivity(cwd, "thread", 2).history;
-  expect(rows?.filter((row) => row.assignment === "work")).toHaveLength(6);
+  const activity = readTeamworkActivity(cwd, "thread", 2);
+  const rows = activity.history;
+  expect(activity.coverage).toBe("partial");
+  expect(rows?.filter((row) => row.assignment === "work")).toHaveLength(5);
+  expect(rows?.some((row) => row.channel === "wrong-plan")).toBe(false);
   expect(
     rows
       ?.filter((row) => row.termination)
@@ -165,6 +168,7 @@ it("projects only the exact unambiguous Codex binding for a teammate attempt", (
     { ...binding, sessionId: "other-session" },
   ]);
   const v2 = readTeamworkActivity(cwd, "thread", 2);
+  expect(v2.coverage).toBe("partial");
   expect(
     v2.rows
       .filter((row) => row.codexSessionId)

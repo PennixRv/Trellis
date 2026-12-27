@@ -3,6 +3,7 @@ import fsp from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 
 import { readJsonlForward } from "./jsonl.js";
+import { createCoordinationIdentityGuard } from "./coordination-identity.js";
 import { withLock } from "./lock.js";
 import { recordSessionBinding } from "./session-relations.js";
 import { redactDiagnostic } from "./diagnostics.js";
@@ -187,6 +188,7 @@ export interface SessionBoundTeamworkEvent extends BaseTeamworkEvent<"session_bo
   worker: string;
   sessionId: string;
   batchId?: string;
+  attemptId?: string;
 }
 
 export interface KilledTeamworkEvent extends BaseTeamworkEvent<"killed"> {
@@ -552,7 +554,8 @@ export async function appendEvent(
     let lastSeq = 0;
     const bindingHistory =
       partial.kind === "session_bound" ? ([] as TeamworkEvent[]) : undefined;
-    for await (const priorEvent of readValidatedEvents(jsonl)) {
+    const observeIdentity = createCoordinationIdentityGuard();
+    for await (const priorEvent of readValidatedEvents(jsonl, observeIdentity)) {
       lastSeq = priorEvent.seq;
       bindingHistory?.push(priorEvent);
       if (
@@ -599,6 +602,13 @@ export async function appendEvent(
       ts: partial.ts ?? new Date().toISOString(),
     } as TeamworkEvent;
     validateEvent(event);
+    const replay = observeIdentity(event);
+    if (replay) {
+      assertSessionDirectory(dir, identity);
+      if (!prior) throw new Error("Teamwork event log changed before replay");
+      assertEventFile(jsonl, prior);
+      return replay;
+    }
     if (bindingHistory) {
       await recordSessionBinding(bindingHistory, partial);
     }
@@ -768,6 +778,14 @@ function validateEvent(value: unknown): asserts value is TeamworkEvent {
   ) {
     throw new Error("turn start is missing its input sequence");
   }
+  if (event.kind === "session_bound") {
+    if (typeof event.sessionId !== "string" || !event.sessionId.trim())
+      throw new Error("session binding is missing its native session identity");
+    for (const key of ["batchId", "attemptId"] as const)
+      if (event[key] !== undefined &&
+          (typeof event[key] !== "string" || !event[key]?.trim()))
+        throw new Error(`invalid session binding ${key}`);
+  }
   if (event.kind === "coordination") {
     if (
       !isCoordinationAction(event.action) ||
@@ -843,6 +861,7 @@ export class TeamworkEventLogError extends Error {
 
 function eventDecoder(
   file: string,
+  observeIdentity = createCoordinationIdentityGuard(),
 ): (text: string, line: number) => TeamworkEvent | undefined {
   let expected = 1;
   const keyed = new Map<string, TeamworkEvent>();
@@ -869,6 +888,7 @@ function eventDecoder(
         }
         keyed.set(event.idempotencyKey, event);
       }
+      observeIdentity(event);
       return event;
     } catch (error) {
       throw new TeamworkEventLogError(
@@ -903,9 +923,10 @@ export function parseTeamworkEvents(
 
 async function* readValidatedEvents(
   file: string,
+  observeIdentity = createCoordinationIdentityGuard(),
 ): AsyncGenerator<TeamworkEvent> {
   let line = 0;
-  const decode = eventDecoder(file);
+  const decode = eventDecoder(file, observeIdentity);
   try {
     for await (const text of readJsonlForward(file)) {
       const event = decode(text, ++line);

@@ -899,12 +899,17 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(await reconcileTeamworkBatch(request)).toMatchObject({
       status: "blocked",
     });
-    await recordCoordinationEvent({
-      ...identity,
-      action: "process_exited",
-      payload: scope,
+    await expect(recordCoordinationEvent({
+      ...identity, action: "process_exited", payload: scope,
       idempotencyKey: "fixture-exit",
-    });
+    })).rejects.toThrow(/conflicting coordination fact/);
+    // The complete-exit positive case has no earlier incomplete exit observation.
+    const file = eventsPath(plan.sessionId, projectKey(env.projectDir));
+    const lines = fs.readFileSync(file, "utf8").trimEnd().split("\n");
+    const incomplete = JSON.parse(lines.pop() ?? "{}");
+    expect(incomplete.idempotencyKey).toBe("legacy-exit");
+    fs.writeFileSync(file, lines.join("\n") + "\n");
+    await recordCoordinationEvent({ ...identity, action: "process_exited", payload: scope, idempotencyKey: "fixture-exit" });
     expect(await reconcileTeamworkBatch(request)).toEqual({
       status: "ready",
       blockers: [],

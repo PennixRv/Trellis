@@ -10,6 +10,7 @@ import {
   type CoordinationTeammateState,
   type CoordinationAssignmentState,
 } from "./events.js";
+import { createCoordinationIdentityGuard } from "./coordination-identity.js";
 
 export interface CoordinationBatchProjection {
   batchId: string;
@@ -233,8 +234,15 @@ export function reduceCoordinationState(
   const issues: string[] = [];
   const reconciliations = new Map<string, string>();
   const batchSequences = new Map<string, number>();
+  const observeIdentity = createCoordinationIdentityGuard();
 
   for (const event of events) {
+    try {
+      observeIdentity(event);
+    } catch (error) {
+      issues.push(`${event.seq}: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
     if (!isCoordinationEvent(event)) continue;
     const priorSeq = batchSequences.get(event.batchId);
     batchSequences.set(event.batchId, event.seq);
@@ -446,10 +454,14 @@ export function reduceCoordinationState(
       const previous = attempts.get(key);
       attempts.set(key, {
         batchId: event.batchId,
-        ...(event.assignmentId ? { assignmentId: event.assignmentId } : {}),
+        ...(event.assignmentId ?? previous?.assignmentId
+          ? { assignmentId: event.assignmentId ?? previous?.assignmentId }
+          : {}),
         attemptId: id,
         state: event.state as CoordinationAttemptState,
-        ...(event.teammateId ? { teammateId: event.teammateId } : {}),
+        ...(event.teammateId ?? previous?.teammateId
+          ? { teammateId: event.teammateId ?? previous?.teammateId }
+          : {}),
         ...(event.providerSessionId
           ? { providerSessionId: event.providerSessionId }
           : previous?.providerSessionId
@@ -460,7 +472,7 @@ export function reduceCoordinationState(
           : previous?.terminal !== undefined
             ? { terminal: previous.terminal }
             : {}),
-        retryCount: event.retryCount ?? 0,
+        retryCount: event.retryCount ?? previous?.retryCount ?? 0,
         lastSeq: event.seq,
       });
     } else {
@@ -470,7 +482,9 @@ export function reduceCoordinationState(
         batchId: event.batchId,
         teammateId: id,
         state: event.state as CoordinationTeammateState,
-        ...(event.attemptId ? { attemptId: event.attemptId } : {}),
+        ...(event.attemptId ?? previous?.attemptId
+          ? { attemptId: event.attemptId ?? previous?.attemptId }
+          : {}),
         ...(event.providerSessionId
           ? { providerSessionId: event.providerSessionId }
           : previous?.providerSessionId
