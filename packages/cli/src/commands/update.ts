@@ -10,7 +10,17 @@ import {
 } from "../utils/managed-markdown.js";
 import { writeFileAtomic } from "../utils/atomic-write.js";
 import {
+  fingerprintPath,
+  fingerprintsEqual,
+  type PathFingerprint,
+} from "../utils/ablation-store.js";
+import {
+  assertSafeManagedPath,
+  lstatIfPresent,
+} from "../utils/managed-removal.js";
+import {
   patchProjectConfigScalar,
+  parseProjectConfig,
   readProjectConfig,
 } from "../utils/project-config.js";
 import { resolveSupportedPython } from "../utils/python-command.js";
@@ -136,7 +146,8 @@ interface FileChange {
   status: "new" | "unchanged" | "changed";
 }
 
-function writeUpdateFile(file: FileChange): boolean {
+function writeUpdateFile(cwd: string, file: FileChange): boolean {
+  assertSafeManagedPath(cwd, file.relativePath);
   if (file.relativePath === CODEX_CONFIG_PATH) {
     if (readCodexConfig(file.path) === file.previousContent) {
       try {
@@ -160,22 +171,16 @@ function writeUpdateFile(file: FileChange): boolean {
     );
     return false;
   }
-  if (file.previousContent === undefined) {
-    fs.writeFileSync(file.path, file.newContent);
-    return true;
-  }
-  if (
-    file.previousContent !== undefined &&
-    readManagedMarkdown(file.path) !== file.previousContent
-  ) {
-    throw new Error(
-      `Managed Markdown changed before write: ${file.relativePath}`,
-    );
+  if (file.previousContent === undefined)
+    throw new Error(`Missing update snapshot: ${file.relativePath}`);
+  if (readManagedMarkdown(file.path) !== file.previousContent) {
+    throw new Error(`Managed asset changed before write: ${file.relativePath}`);
   }
   writeFileAtomic(
     file.path,
     file.newContent,
     file.previousContent === null ? undefined : fs.statSync(file.path).mode,
+    file.previousContent === null,
   );
   return true;
 }
@@ -355,6 +360,8 @@ function isProtectedPath(filePath: string): boolean {
 /** Classified safe-file-delete item with reason */
 interface SafeFileDeleteClassified {
   item: MigrationItem;
+  before?: PathFingerprint;
+  cacheSource?: { path: string; before: PathFingerprint };
   action:
     | "delete"
     | "skip-missing"
@@ -394,11 +401,16 @@ function collectSafeFileDeletes(
   const results: SafeFileDeleteClassified[] = [];
 
   for (const item of safeDeletes) {
-    const fullPath = path.join(cwd, item.from);
+    const fullPath = assertSafeManagedPath(cwd, item.from);
 
     // Check: file exists?
-    if (!fs.existsSync(fullPath)) {
+    const stat = lstatIfPresent(fullPath);
+    if (!stat) {
       results.push({ item, action: "skip-missing" });
+      continue;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      results.push({ item, action: "skip-modified" });
       continue;
     }
 
@@ -432,7 +444,11 @@ function collectSafeFileDeletes(
       const content = fs.readFileSync(fullPath, "utf-8");
       const fileHash = computeHash(content);
       if (item.allowed_hashes.includes(fileHash)) {
-        results.push({ item, action: "delete" });
+        results.push({
+          item,
+          action: "delete",
+          before: fingerprintPath(fullPath),
+        });
       } else {
         results.push({ item, action: "skip-modified" });
       }
@@ -441,7 +457,7 @@ function collectSafeFileDeletes(
     }
   }
 
-  for (const { item, action } of [...results]) {
+  for (const { item, action, before } of [...results]) {
     if (
       !item.from.startsWith(".trellis/scripts/") ||
       !item.from.endsWith(".py") ||
@@ -452,6 +468,16 @@ function collectSafeFileDeletes(
         ))
     )
       continue;
+    const sourceBefore = fingerprintPath(assertSafeManagedPath(cwd, item.from));
+    if (
+      action === "delete"
+        ? !before || !fingerprintsEqual(sourceBefore, before)
+        : sourceBefore.kind !== "absent"
+    ) {
+      throw new Error(
+        `Retired script changed during cache classification: ${item.from}`,
+      );
+    }
     const cacheDir = path.join(path.dirname(item.from), "__pycache__");
     try {
       const fullCacheDir = path.join(cwd, cacheDir);
@@ -490,6 +516,8 @@ function collectSafeFileDeletes(
             from,
             description: "Bytecode cache of a retired generated script",
           },
+          before: fingerprintPath(path.join(fullCacheDir, entry.name)),
+          cacheSource: { path: item.from, before: sourceBefore },
           action: skipped ? "skip-update-skip" : "delete",
         });
       }
@@ -555,17 +583,43 @@ function executeSafeFileDeletes(
 ): number {
   const toDelete = classified.filter((c) => c.action === "delete");
   let deleted = 0;
+  const removed = new Set<string>();
 
   for (const c of toDelete) {
-    const fullPath = path.join(cwd, c.item.from);
-    try {
-      fs.unlinkSync(fullPath);
-      removeHash(cwd, c.item.from);
-      cleanupEmptyDirs(cwd, path.dirname(c.item.from));
-      deleted++;
-    } catch {
-      // File may have been removed between classify and execute
+    const fullPath = assertSafeManagedPath(cwd, c.item.from);
+    const actual = fingerprintPath(fullPath);
+    if (actual.kind === "absent") continue;
+    if (c.cacheSource) {
+      const source = fingerprintPath(
+        assertSafeManagedPath(cwd, c.cacheSource.path),
+      );
+      if (
+        removed.has(c.cacheSource.path)
+          ? source.kind !== "absent"
+          : !fingerprintsEqual(source, c.cacheSource.before)
+      ) {
+        throw new Error(
+          `Retired script changed before cache deletion: ${c.cacheSource.path}`,
+        );
+      }
     }
+    if (
+      c.before?.kind !== "file" ||
+      !fingerprintsEqual(actual, c.before) ||
+      (c.item.allowed_hashes &&
+        !c.item.allowed_hashes.includes(
+          computeHash(readManagedMarkdown(fullPath) ?? ""),
+        ))
+    ) {
+      throw new Error(
+        `Deprecated asset changed before deletion: ${c.item.from}`,
+      );
+    }
+    fs.unlinkSync(fullPath);
+    removed.add(c.item.from);
+    removeHash(cwd, c.item.from);
+    cleanupEmptyDirs(cwd, path.dirname(c.item.from));
+    deleted++;
   }
 
   return deleted;
@@ -714,15 +768,9 @@ export function applyConfigSectionsAdded(
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
-    const targetPath = path.join(cwd, entry.file);
-    if (!fs.existsSync(targetPath)) continue;
-
-    let userContent: string;
-    try {
-      userContent = fs.readFileSync(targetPath, "utf-8");
-    } catch {
-      continue;
-    }
+    const targetPath = assertSafeManagedPath(cwd, entry.file);
+    const userContent = readManagedMarkdown(targetPath);
+    if (userContent === null) continue;
     if (userContent.includes(entry.sentinel)) continue;
 
     const template = bundledTemplates.get(entry.file);
@@ -731,12 +779,21 @@ export function applyConfigSectionsAdded(
     const section = extractConfigSection(template, entry.sectionHeading);
     if (!section) continue;
 
-    const separator = userContent.endsWith("\n") ? "\n" : "\n\n";
-    const newContent = userContent + separator + section + "\n";
-    try {
-      fs.writeFileSync(targetPath, newContent);
-    } catch {
-      continue;
+    const newline = userContent.includes("\r\n") ? "\r\n" : "\n";
+    const separator = userContent.endsWith("\n") ? newline : newline + newline;
+    const newContent =
+      userContent + separator + section.replaceAll("\n", newline) + newline;
+    if (entry.file === ".trellis/config.yaml") parseProjectConfig(newContent);
+    if (readManagedMarkdown(targetPath) !== userContent) {
+      throw new Error(
+        `Configuration changed before section append: ${entry.file}`,
+      );
+    }
+    writeFileAtomic(targetPath, newContent, fs.statSync(targetPath).mode);
+    if (readManagedMarkdown(targetPath) !== newContent) {
+      throw new Error(
+        `Configuration section failed verification: ${entry.file}`,
+      );
     }
     console.log(
       chalk.green(
@@ -1103,7 +1160,7 @@ function analyzeChanges(
   };
 
   for (const [relativePath, newContent] of templates) {
-    const fullPath = path.join(cwd, relativePath);
+    const fullPath = assertSafeManagedPath(cwd, relativePath);
     if (relativePath === CODEX_CONFIG_PATH) {
       const current = readCodexConfig(fullPath);
       const seed = splitCodexConfig(newContent);
@@ -1142,16 +1199,14 @@ function analyzeChanges(
       }
       continue;
     }
-    const exists = fs.existsSync(fullPath);
+    const current = readManagedMarkdown(fullPath);
+    const exists = current !== null;
 
     const change: FileChange = {
       path: fullPath,
       relativePath,
       newContent,
-      previousContent:
-        relativePath === FILE_NAMES.AGENTS
-          ? readManagedMarkdown(fullPath)
-          : undefined,
+      previousContent: current,
       status: "new",
     };
 
@@ -1165,7 +1220,7 @@ function analyzeChanges(
         result.newFiles.push(change);
       }
     } else {
-      const existingContent = fs.readFileSync(fullPath, "utf-8");
+      const existingContent = current;
       if (existingContent === newContent) {
         // Content same as template - already up to date
         change.status = "unchanged";
@@ -1462,8 +1517,17 @@ function createFullBackup(cwd: string, scope: Iterable<string>): string {
  * Update version file
  */
 function updateVersionFile(cwd: string): void {
-  const versionPath = path.join(cwd, DIR_NAMES.WORKFLOW, ".version");
-  fs.writeFileSync(versionPath, VERSION);
+  const versionPath = assertSafeManagedPath(cwd, ".trellis/.version");
+  const previous = readManagedMarkdown(versionPath);
+  writeFileAtomic(
+    versionPath,
+    VERSION,
+    previous === null ? undefined : fs.statSync(versionPath).mode,
+    previous === null,
+  );
+  if (readManagedMarkdown(versionPath) !== VERSION) {
+    throw new Error("Update version stamp failed verification");
+  }
 }
 
 /**
@@ -2901,7 +2965,7 @@ export async function update(options: UpdateOptions): Promise<void> {
         for (const file of changes.newFiles) {
           const dir = path.dirname(file.path);
           fs.mkdirSync(dir, { recursive: true });
-          if (!writeUpdateFile(file)) {
+          if (!writeUpdateFile(cwd, file)) {
             skippedWrites.add(file.relativePath);
             skipped++;
             continue;
@@ -2924,7 +2988,7 @@ export async function update(options: UpdateOptions): Promise<void> {
       if (changes.autoUpdateFiles.length > 0) {
         console.log(chalk.blue("\nAuto-updating template files..."));
         for (const file of changes.autoUpdateFiles) {
-          if (!writeUpdateFile(file)) {
+          if (!writeUpdateFile(cwd, file)) {
             skippedWrites.add(file.relativePath);
             skipped++;
             continue;
@@ -2957,7 +3021,11 @@ export async function update(options: UpdateOptions): Promise<void> {
           );
 
           if (action === "overwrite") {
-            writeUpdateFile(file);
+            if (!writeUpdateFile(cwd, file)) {
+              skippedWrites.add(file.relativePath);
+              skipped++;
+              continue;
+            }
             if (
               file.relativePath.endsWith(".sh") ||
               file.relativePath.endsWith(".py")
@@ -2967,8 +3035,16 @@ export async function update(options: UpdateOptions): Promise<void> {
             console.log(chalk.yellow(`  ✓ Overwritten: ${file.relativePath}`));
             updated++;
           } else if (action === "create-new") {
-            const newPath = file.path + ".new";
-            fs.writeFileSync(newPath, file.newContent);
+            const newPath = assertSafeManagedPath(
+              cwd,
+              `${file.relativePath}.new`,
+            );
+            if (lstatIfPresent(newPath)) {
+              throw new Error(
+                `Existing update conflict copy must be preserved: ${file.relativePath}.new`,
+              );
+            }
+            writeFileAtomic(newPath, file.newContent, undefined, true);
             console.log(chalk.blue(`  ✓ Created: ${file.relativePath}.new`));
             createdNew++;
           } else {
@@ -3002,7 +3078,6 @@ export async function update(options: UpdateOptions): Promise<void> {
 
       // Update version file
       assertCurrentExecutionTree(cwd);
-      updateVersionFile(cwd);
 
       // Update template hashes for new, auto-updated, and overwritten files
       const filesToHash = new Map<string, string>(unchangedFileHashRepairs);
@@ -3071,13 +3146,6 @@ export async function update(options: UpdateOptions): Promise<void> {
       if (backupDir) {
         console.log(`  Backup: ${path.relative(cwd, backupDir)}/`);
       }
-
-      const actionWord = isDowngrade ? "Downgrade" : "Update";
-      console.log(
-        chalk.green(
-          `\n✅ ${actionWord} complete! (${projectVersion} → ${cliVersion})`,
-        ),
-      );
 
       if (createdNew > 0) {
         console.log(
@@ -3222,7 +3290,14 @@ export async function update(options: UpdateOptions): Promise<void> {
         }
       }
 
+      updateVersionFile(cwd);
       bindAssetUpdate(cwd, path.basename(backupDir));
+      const actionWord = isDowngrade ? "Downgrade" : "Update";
+      console.log(
+        chalk.green(
+          `\n✅ ${actionWord} complete! (${projectVersion} → ${cliVersion})`,
+        ),
+      );
       if (zcodeConfigured) printZcodeSetupHint();
 
       // Display breaking change warnings at the very end (so they don't scroll off screen)

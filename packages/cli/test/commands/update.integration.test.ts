@@ -610,6 +610,10 @@ describe("update() integration", () => {
     for (const file of [...obsolete, ...preserved]) {
       writeProjectFile(cache + file, "cached bytecode");
     }
+    fs.writeFileSync(
+      projectFile(cache + obsolete[0]),
+      Buffer.from([0xa7, 0x0d, 0xff, 0x00]),
+    );
     writeProjectFile(
       ".trellis/scripts/common/task_migration.py",
       "user script",
@@ -640,6 +644,23 @@ describe("update() integration", () => {
     expect(readProjectFile(".trellis/scripts/common/task_migration.py")).toBe(
       "user script",
     );
+  });
+
+  it("retains a retired-script cache when its previously absent source reappears during confirmation", async () => {
+    await setupProject();
+    const cache =
+      ".trellis/scripts/common/__pycache__/task_planning.cpython-314.pyc";
+    const script = ".trellis/scripts/common/task_planning.py";
+    writeProjectFile(cache, "cached bytecode");
+    vi.mocked(inquirer.prompt).mockImplementationOnce(async () => {
+      writeProjectFile(script, "# user-owned replacement\n");
+      return { proceed: true };
+    });
+    await expect(update({})).rejects.toThrow(
+      /script changed before cache deletion/,
+    );
+    expect(readProjectFile(cache)).toBe("cached bytecode");
+    expect(readProjectFile(script)).toBe("# user-owned replacement\n");
   });
 
   it("#1 same version update is a true no-op (zero file changes, no backup)", async () => {
@@ -998,6 +1019,98 @@ describe("update() integration", () => {
           ) === original,
       ),
     ).toBe(true);
+  });
+
+  it("refuses a newly created user file after preview instead of overwriting it", async () => {
+    await setupProject();
+    writeProjectFile(".trellis/.version", "0.7.2-beta.72");
+    fs.unlinkSync(projectFile(MANAGED_FILE));
+    writeHashesV2(
+      hashFilePath(),
+      removeHashEntry(readHashesV2(hashFilePath()), MANAGED_FILE) as Record<
+        string,
+        string
+      >,
+    );
+    vi.mocked(inquirer.prompt).mockImplementationOnce(async () => {
+      writeProjectFile(MANAGED_FILE, "# user-created during confirmation\n");
+      return { proceed: true };
+    });
+    await expect(update({})).rejects.toThrow(/changed before write/);
+    expect(readProjectFile(MANAGED_FILE)).toBe(
+      "# user-created during confirmation\n",
+    );
+    expect(readProjectFile(".trellis/.version")).toBe("0.7.2-beta.72");
+    expect(vi.mocked(console.log).mock.calls.flat().join("\n")).not.toContain(
+      "Update complete!",
+    );
+  });
+
+  it("refuses a modified ordinary asset after preview instead of trusting its old hash", async () => {
+    await setupProject();
+    writeProjectFile(".trellis/.version", "0.7.2-beta.72");
+    writeProjectFile(MANAGED_FILE, "# old managed template\n");
+    writeHashesV2(hashFilePath(), {
+      ...readHashesV2(hashFilePath()),
+      [MANAGED_FILE]: computeHash("# old managed template\n"),
+    });
+    vi.mocked(inquirer.prompt).mockImplementationOnce(async () => {
+      writeProjectFile(MANAGED_FILE, "# edited while confirming\n");
+      return { proceed: true };
+    });
+    await expect(update({})).rejects.toThrow(/changed before write/);
+    expect(readProjectFile(MANAGED_FILE)).toBe("# edited while confirming\n");
+    expect(readProjectFile(".trellis/.version")).toBe("0.7.2-beta.72");
+  });
+
+  it("does not replace an existing .new conflict copy", async () => {
+    await setupProject();
+    writeProjectFile(MANAGED_FILE, "# user customized\n");
+    writeProjectFile(`${MANAGED_FILE}.new`, "# existing merge work\n");
+    await expect(update({ createNew: true })).rejects.toThrow(
+      /conflict copy must be preserved/,
+    );
+    expect(readProjectFile(MANAGED_FILE)).toBe("# user customized\n");
+    expect(readProjectFile(`${MANAGED_FILE}.new`)).toBe(
+      "# existing merge work\n",
+    );
+  });
+
+  it("rechecks a safe-file-delete target after confirmation", async () => {
+    await setupProject();
+    const relative = ".claude/commands/trellis/check-backend.md";
+    writeProjectFile(relative, ORIGINAL_CHECK_BACKEND_CONTENT);
+    vi.mocked(inquirer.prompt).mockImplementationOnce(async () => {
+      writeProjectFile(relative, "# newer user rule\n");
+      return { proceed: true };
+    });
+    await expect(update({})).rejects.toThrow(/changed before deletion/);
+    expect(readProjectFile(relative)).toBe("# newer user rule\n");
+  });
+
+  it("does not report success or advance version when receipt publication fails", async () => {
+    await setupProject();
+    writeProjectFile(".trellis/.version", "0.7.2-beta.72");
+    writeProjectFile(MANAGED_FILE, "# earlier template\n");
+    writeHashesV2(hashFilePath(), {
+      ...readHashesV2(hashFilePath()),
+      [MANAGED_FILE]: computeHash("# earlier template\n"),
+    });
+    const rename = fs.renameSync;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(to) === hashFilePath())
+        throw Object.assign(new Error("receipt write failed"), {
+          code: "ENOSPC",
+        });
+      return rename(from, to);
+    });
+    await expect(update({ force: true })).rejects.toThrow(
+      /receipt write failed/,
+    );
+    expect(readProjectFile(".trellis/.version")).toBe("0.7.2-beta.72");
+    expect(vi.mocked(console.log).mock.calls.flat().join("\n")).not.toContain(
+      "Update complete!",
+    );
   });
 
   it("preserves shared attributes added during confirmation", async () => {

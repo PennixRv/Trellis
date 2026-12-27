@@ -5,13 +5,14 @@
  * to cover command-level behavior that was previously untested.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import {
   cleanupEmptyDirs,
+  applyConfigSectionsAdded,
   executeMigrations,
   loadUpdateSkipPaths,
   renameTracesToJournal,
@@ -19,6 +20,59 @@ import {
   sortMigrationsForExecution,
 } from "../../src/commands/update.js";
 import { computeHash, saveHashes } from "../../src/utils/template-hash.js";
+
+describe("additive config section publication", () => {
+  let root: string;
+  const entry = {
+    file: ".trellis/config.yaml",
+    sentinel: "new_setting:",
+    sectionHeading: "New Setting",
+  };
+  const bundled = new Map([
+    [
+      ".trellis/config.yaml",
+      "#---\n# New Setting\n#---\n# new_setting: true\n",
+    ],
+  ]);
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-config-section-"));
+    fs.mkdirSync(path.join(root, ".trellis"));
+    fs.writeFileSync(
+      path.join(root, ".trellis/config.yaml"),
+      "# user\r\nunknown: keep\r\n",
+    );
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  it("retains CRLF, original text and mode while publishing a section atomically", () => {
+    const file = path.join(root, entry.file);
+    fs.chmodSync(file, 0o640);
+    expect(applyConfigSectionsAdded([entry], root, bundled)).toEqual({
+      appended: 1,
+    });
+    const actual = fs.readFileSync(file, "utf8");
+    expect(actual).toBe(
+      "# user\r\nunknown: keep\r\n\r\n#---\r\n# New Setting\r\n#---\r\n# new_setting: true\r\n",
+    );
+    if (process.platform !== "win32")
+      expect(fs.statSync(file).mode & 0o777).toBe(0o640);
+    expect(applyConfigSectionsAdded([entry], root, bundled)).toEqual({
+      appended: 0,
+    });
+  });
+  it("propagates a publication failure instead of treating it as an explicit skip", () => {
+    const before = fs.readFileSync(path.join(root, entry.file), "utf8");
+    vi.spyOn(fs, "renameSync").mockImplementation(() => {
+      throw new Error("section publication failed");
+    });
+    expect(() => applyConfigSectionsAdded([entry], root, bundled)).toThrow(
+      /section publication failed/,
+    );
+    expect(fs.readFileSync(path.join(root, entry.file), "utf8")).toBe(before);
+  });
+});
 
 // =============================================================================
 // cleanupEmptyDirs

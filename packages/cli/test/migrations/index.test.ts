@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import { VERSION } from "../../src/constants/version.js";
 import {
   clearManifestCache,
   getAllMigrations,
@@ -12,7 +15,68 @@ import { compareVersions } from "../../src/utils/compare-versions.js";
 
 // Clear manifest cache before each test to ensure clean state
 afterEach(() => {
+  vi.restoreAllMocks();
   clearManifestCache();
+});
+
+describe("manifest load failures", () => {
+  it("rejects an unreadable manifest directory instead of caching an empty migration set", () => {
+    vi.spyOn(fs, "readdirSync").mockImplementation(() => {
+      throw Object.assign(new Error("manifest directory missing"), {
+        code: "ENOENT",
+      });
+    });
+    expect(() => getAllMigrationVersions()).toThrow(
+      /manifest directory missing/,
+    );
+  });
+
+  it("requires the current package's manifest", () => {
+    const read = fs.readdirSync;
+    vi.spyOn(fs, "readdirSync").mockImplementation((...args) =>
+      Reflect.apply(read, fs, args).filter(
+        (file: unknown) => file !== `${VERSION}.json`,
+      ),
+    );
+    expect(() => getAllMigrationVersions()).toThrow(
+      /Missing bundled migration manifest/,
+    );
+  });
+
+  it.each([
+    "{broken",
+    JSON.stringify({ version: VERSION, migrations: "wrong" }),
+    JSON.stringify({ version: "different-version", migrations: [] }),
+    JSON.stringify({
+      version: VERSION,
+      migrations: [{ type: "rename", from: ".claude/old" }],
+    }),
+    JSON.stringify({
+      version: VERSION,
+      migrations: [{ type: "delete", from: "../user-file" }],
+    }),
+  ])("rejects corrupt or unsafe manifest bytes %j", (content) => {
+    const read = fs.readFileSync;
+    vi.spyOn(fs, "readFileSync").mockImplementation((...args) =>
+      String(args[0]).endsWith(`${path.sep}manifests${path.sep}${VERSION}.json`)
+        ? content
+        : Reflect.apply(read, fs, args),
+    );
+    expect(() => getAllMigrationVersions()).toThrow(
+      /Failed to load migration manifest/,
+    );
+  });
+
+  it("decodes the exact three legacy changelog representations without dropping text", () => {
+    expect(getMigrationMetadata("0.2.14", "0.2.15").changelog[0]).toContain(
+      "fix(agents): Correct task directory",
+    );
+    expect(
+      getMigrationMetadata("0.7.0-beta.48", "0.7.0-beta.50").changelog.join(
+        "\n",
+      ),
+    ).toContain("Preserve trailing spaces and blank lines");
+  });
 });
 
 // =============================================================================
@@ -61,7 +125,9 @@ describe("getAllMigrations", () => {
   it("each migration has required type and from fields", () => {
     const migrations = getAllMigrations();
     for (const m of migrations) {
-      expect(["rename", "rename-dir", "delete", "safe-file-delete"]).toContain(m.type);
+      expect(["rename", "rename-dir", "delete", "safe-file-delete"]).toContain(
+        m.type,
+      );
       expect(typeof m.from).toBe("string");
       expect(m.from.length).toBeGreaterThan(0);
     }
@@ -85,7 +151,10 @@ describe("getAllMigrations", () => {
 
 describe("getMigrationsForVersion", () => {
   it("returns empty array when from === to", () => {
-    const migrations = getMigrationsForVersion("0.3.0-beta.16", "0.3.0-beta.16");
+    const migrations = getMigrationsForVersion(
+      "0.3.0-beta.16",
+      "0.3.0-beta.16",
+    );
     expect(migrations).toEqual([]);
   });
 

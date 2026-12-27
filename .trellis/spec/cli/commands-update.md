@@ -41,7 +41,7 @@ trellis update
   [--migrate]            apply pending file migrations (renames/deletes)
 ```
 
-The action handler in `cli/index.ts` constructs `UpdateOptions` and calls `commands/update.ts:update`. There is no env override surface today — flags are the only knobs. (Note: `setupProxy()` in `commands/update.ts:update` reads `HTTP_PROXY` / `HTTPS_PROXY` for the npm version check, but that's the only env input.)
+The action handler in `cli/index.ts` constructs `UpdateOptions` and calls `commands/update.ts:update`. Update policy uses these flags. Interpreter selection separately follows `TRELLIS_PYTHON_CMD`, the saved project `python_command`, then the original first-install probe; see `configurator-shared.md`. `setupProxy()` retains its existing proxy environment handling.
 
 `UpdateOptions` is the public interface:
 
@@ -69,19 +69,19 @@ Note that `force` / `skipAll` / `createNew` are mutually exclusive in spirit but
 | Source | Where the bytes come from |
 |---|---|
 | Python scripts under `.trellis/scripts/` | `templates/trellis/index.ts:getAllScripts` |
-| `.trellis/config.yaml` | `templates/trellis/index.ts:configYamlTemplate` |
+| `.trellis/config.yaml` | Existing mixed document preserved; bundled `configYamlTemplate` only for a missing document and versioned additive sections |
 | `.trellis/.gitignore` | `templates/trellis/index.ts:gitignoreTemplate` |
 | `.trellis/workflow.md` | `templates/trellis/index.ts:workflowMdTemplate` (whole-file hash-gated, see below) |
 | Root `AGENTS.md` | `commands/update.ts:buildAgentsMdTemplate` (managed-block merge) |
 | Per-platform files | `configurators/index.ts:collectPlatformTemplates` for each detected platform via `configurators/index.ts:getConfiguredPlatforms` |
 | `.claude/settings.json` `statusLine` | preserved through `commands/update.ts:preserveExistingClaudeStatusLine` |
 
-Platforms are auto-discovered by directory existence in `cwd`. There is one exception: if `commands/update.ts:needsCodexUpgrade` returns true (legacy Trellis tracked `.agents/skills/` but no `.codex/` exists yet), `commands/update.ts:update` passes `extraPlatforms: new Set(["codex"])` to force Codex template collection so the upgrade can create `.codex/`.
+Platforms are discovered from actual Trellis ownership and the platform registry, not merely native directory existence. If `commands/update.ts:needsCodexUpgrade` returns true (legacy Trellis tracked `.agents/skills/` but no `.codex/` exists yet), `commands/update.ts:update` passes `extraPlatforms: new Set(["codex"])` to include the Codex backfill.
 
-After collection, `collectTemplateFiles` runs two final passes:
+During collection, `collectTemplateFiles` applies:
 
 1. `update.skip` filtering via `commands/update.ts:loadUpdateSkipPaths` — drops paths matching the `update.skip` list in `.trellis/config.yaml`. **Bypassed** when the update is a breaking release with `recommendMigrate` (`breakingBypass`); see "Migration Trigger Semantics".
-2. `configurators/shared.ts:replacePythonCommandLiterals` is applied to every value so init-time and update-time bytes are byte-identical on the same OS. This is the load-bearing step that keeps idempotency working — see Common Pitfalls.
+2. Native Python rendering before mixed content is added: Markdown templates render before owner-block merge; platform templates render before preserving a user status line. Existing YAML, ignore rules, remote spec bytes and user suffixes are not globally rewritten.
 
 ### 2. Whole-file workflow.md update and AGENTS.md managed-block merge
 
@@ -226,21 +226,23 @@ Order of operations in `commands/update.ts:update` (after the `Proceed?` confirm
 
 3. **`safe-file-delete`** — `commands/update.ts:executeSafeFileDeletes` deletes files in the `delete` action bucket (hash matched, not protected, not in `update.skip` unless bypassed), removes their hash entries, and prunes empty parent directories. `commands/update.ts:collectSafeFileDeletes` first excludes paths owned by the current template snapshot so historical cleanup cannot conflict with a reintroduced template. `migrations.md` covers the full classification matrix.
 
-4. **New file writes** — straight `mkdir -p` + `writeFileSync`. `.sh` and `.py` get `chmod 755`.
+4. **New file writes** — safe physical parent checks, exact absent snapshot and atomic exclusive creation. A user file created after preview is a conflict, not permission to overwrite it. `.sh` and `.py` get `chmod 755`.
 
-5. **Auto-update writes** — same as new files, but the file already exists.
+5. **Auto-update writes** — recheck the exact preview text immediately before atomic replacement, preserving the original mode. Every ordinary text asset has a snapshot, not only managed Markdown. A detected change stops the write.
 
-6. **Conflict resolution** — for every `changedFiles` entry, call `commands/update.ts:promptConflictResolution`. The `applyToAll` carrier object captures `[a]` / `[s]` / `[n]` "Apply to all" choices so the user only has to decide once for a batch of similar prompts. Result is `overwrite` (write + chmod), `skip` (no-op), or `create-new` (write `<path>.new`).
+6. **Conflict resolution** — for every `changedFiles` entry, call `commands/update.ts:promptConflictResolution`. The `applyToAll` carrier object captures `[a]` / `[s]` / `[n]` choices for the current group. Result is `overwrite` (snapshot recheck + atomic write + chmod), `skip` (no-op), or `create-new` (exclusive `<path>.new` creation). An existing `.new` is preserved. A refused shared-config write is counted as skipped, not updated.
 
 7. **`configSectionsAdded`** — only on real upgrades (`cliVsProject > 0`, `projectVersion !== "unknown"`). `commands/update.ts:applyConfigSectionsAdded` walks entries from `migrations/index.ts:getConfigSectionsAddedBetween`, dedupes by `file::sentinel`, skips any whose sentinel is already present in the user's file (idempotent), and appends the named section extracted via `commands/update.ts:extractConfigSection`. This is the only path that can grow `.trellis/config.yaml` without going through the conflict prompt — by design, since users routinely edit other parts of `config.yaml` (`session_commit_message`, `packages`, etc.) and a hash-mismatch overwrite would either lose those edits (`y`) or starve the project of new sections (`n`). See `migrations.md` § `configSectionsAdded` for the schema.
 
-8. **Version stamp** — `commands/update.ts:updateVersionFile` writes `cliVersion` to `.trellis/.version`.
+8. **Hash refresh** — successful writes and proved receipt repairs are saved through `utils/template-hash.ts:updateHashes`. `.new` copies and skipped files do not claim the original's new content. Mixed YAML and Markdown are not re-attributed wholesale as native content.
 
-9. **Hash refresh** — every newly-written file (`newFiles`, `autoUpdateFiles`, overwritten `changedFiles`, plus any `missingAgentsMdHash` entry from `collectMissingAgentsMdHash`) gets its hash recomputed and saved via `utils/template-hash.ts:updateHashes`. `.new` copies and skipped files do NOT get their hash updated — the original file's recorded hash continues to drive the next-update conflict decision.
+9. **Migration task creation** — only when the upgrade crosses a manifest with `breaking: true` AND a non-empty `migrationGuide` (collected via `migrations/index.ts:getMigrationMetadata`). `update()` writes `.trellis/tasks/planning/<MM-DD>-migrate-to-<cliVersion>/` containing `task.json` (built via `utils/task-json.ts:emptyTaskJson`) and `prd.md` listing every guide and AI-instruction block. A same-name task in any lifecycle directory prevents creation; the guard also checks the flat legacy layout and bounded `archive/YYYY-MM` history so an upgrade before explicit layout migration cannot create a duplicate. Assignee is read from `.trellis/.developer` via the strict `name=<value>` regex — DO NOT change this to a raw `.trim()` (see Common Pitfalls).
 
-10. **Migration task creation** — only when the upgrade crosses a manifest with `breaking: true` AND a non-empty `migrationGuide` (collected via `migrations/index.ts:getMigrationMetadata`). `update()` writes `.trellis/tasks/planning/<MM-DD>-migrate-to-<cliVersion>/` containing `task.json` (built via `utils/task-json.ts:emptyTaskJson`) and `prd.md` listing every guide and AI-instruction block. A same-name task in any lifecycle directory prevents creation; the guard also checks the flat legacy layout and bounded `archive/YYYY-MM` history so an upgrade before explicit layout migration cannot create a duplicate. Assignee is read from `.trellis/.developer` via the strict `name=<value>` regex — DO NOT change this to a raw `.trim()` (see Common Pitfalls).
+10. **Version and settlement** — only after asset, receipt and migration-task writes, `updateVersionFile` atomically writes and verifies `.trellis/.version`, then `bindAssetUpdate` records verified after-state. The success message follows settlement; an I/O failure must not produce a success banner. Failed updates retain their pending backup and do not gain restore permission across an incompatible runtime.
 
-11. **End-of-run banners** — breaking-change banner and `--migrate` recommendation are intentionally printed last so they don't scroll off screen on long updates.
+11. **End-of-run banners** — breaking-change banner and `--migrate` recommendation remain last.
+
+Configuration append uses the bundled section source, preserves LF/CRLF and mode, rechecks its input, and propagates publication failures. Safe-file-delete rechecks exact file identity and its text ownership allowlist; binary retired-script caches use their captured file fingerprint. Missing, malformed, misidentified or unsafe bundled migration manifests stop update rather than yielding an empty or partial migration set. The loader decodes the three shipped legacy changelog representations at its boundary.
 
 ---
 

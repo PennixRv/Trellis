@@ -8,6 +8,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import { VERSION } from "../constants/version.js";
+import { validateManagedRelativePath } from "../utils/managed-removal.js";
 
 import type {
   ConfigSectionAdded,
@@ -18,6 +21,74 @@ import { compareVersions } from "../utils/compare-versions.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MANIFESTS_DIR = path.join(__dirname, "manifests");
+const relativePath = z.string().superRefine((value, context) => {
+  try {
+    validateManagedRelativePath(value);
+  } catch (error) {
+    context.addIssue({
+      code: "custom",
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+});
+const migrationSchema = z
+  .looseObject({
+    type: z.enum(["rename", "rename-dir", "delete", "safe-file-delete"]),
+    from: relativePath,
+    to: relativePath.optional(),
+    description: z.string().optional(),
+    reason: z.string().optional(),
+    allowed_hashes: z.array(z.string().regex(/^[a-f0-9]{64}$/)).optional(),
+  })
+  .refine(
+    (item) =>
+      !["rename", "rename-dir"].includes(item.type) || item.to !== undefined,
+    {
+      message: "Rename migration requires a target path",
+    },
+  );
+const manifestSchema = z.looseObject({
+  version: z.string(),
+  migrations: z.array(migrationSchema),
+  description: z.string().optional(),
+  // Three shipped manifests predate the string form; decode their actual
+  // string/object entries at this boundary rather than rejecting valid history.
+  changelog: z
+    .union([
+      z.string(),
+      z
+        .array(
+          z.union([
+            z.string(),
+            z
+              .object({
+                type: z.string(),
+                scope: z.string(),
+                description: z.string(),
+              })
+              .transform(
+                (entry) =>
+                  `${entry.type}(${entry.scope}): ${entry.description}`,
+              ),
+          ]),
+        )
+        .transform((entries) => entries.join("\n")),
+    ])
+    .optional(),
+  breaking: z.boolean().optional(),
+  recommendMigrate: z.boolean().optional(),
+  migrationGuide: z.string().optional(),
+  aiInstructions: z.string().optional(),
+  configSectionsAdded: z
+    .array(
+      z.object({
+        file: relativePath,
+        sentinel: z.string().min(1),
+        sectionHeading: z.string().min(1),
+      }),
+    )
+    .optional(),
+});
 
 /**
  * Cache for loaded manifests
@@ -34,30 +105,30 @@ function loadManifests(): Record<string, MigrationManifest> {
 
   const manifests: Record<string, MigrationManifest> = {};
 
-  // Check if manifests directory exists
-  if (!fs.existsSync(MANIFESTS_DIR)) {
-    manifestCache = manifests;
-    return manifests;
-  }
-
   // Load all JSON files from manifests directory
   const files = fs
     .readdirSync(MANIFESTS_DIR)
     .filter((f) => f.endsWith(".json"));
+  if (!files.includes(`${VERSION}.json`)) {
+    throw new Error(`Missing bundled migration manifest for ${VERSION}`);
+  }
 
   for (const file of files) {
     try {
       const filePath = path.join(MANIFESTS_DIR, file);
+      if (!fs.lstatSync(filePath).isFile())
+        throw new Error("Manifest must be a regular file");
       const content = fs.readFileSync(filePath, "utf-8");
-      const manifest = JSON.parse(content) as MigrationManifest;
+      const manifest = manifestSchema.parse(JSON.parse(content));
 
-      // Use version from manifest as key
-      if (manifest.version) {
-        manifests[manifest.version] = manifest;
+      if (manifest.version !== path.basename(file, ".json")) {
+        throw new Error("Manifest version does not match its filename");
       }
-    } catch {
-      // Skip invalid manifest files
-      console.warn(`Warning: Failed to load migration manifest ${file}`);
+      manifests[manifest.version] = manifest;
+    } catch (error) {
+      throw new Error(
+        `Failed to load migration manifest ${file}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
