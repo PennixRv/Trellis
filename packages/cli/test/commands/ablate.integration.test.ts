@@ -163,6 +163,106 @@ describe("ablate()/restore() integration", () => {
     );
   });
 
+  it("binds apply to the pre-confirmation snapshot instead of adopting late edits", async () => {
+    await initialize();
+    const agents = path.join(projectDir, "AGENTS.md");
+    vi.mocked(inquirer.prompt).mockImplementationOnce(async () => {
+      fs.appendFileSync(agents, "\nlate user policy\n");
+      return { proceed: true };
+    });
+    await expect(ablate({})).rejects.toThrow(
+      /changed during ablation preflight/,
+    );
+    expect(fs.readFileSync(agents, "utf8")).toContain("late user policy");
+    expect(fs.existsSync(path.join(projectDir, ".trellis"))).toBe(true);
+    expect(fs.existsSync(getTransactionPaths(projectDir).transactionDir)).toBe(
+      false,
+    );
+  });
+
+  it("does not compensate over a user edit made after its own mixed-file write", async () => {
+    await initialize();
+    const agents = path.join(projectDir, "AGENTS.md");
+    fs.appendFileSync(agents, "\noriginal user policy\n");
+    const unlink = fs.unlinkSync;
+    let interrupted = false;
+    vi.spyOn(fs, "unlinkSync").mockImplementation((target) => {
+      if (
+        !interrupted &&
+        String(target).startsWith(path.join(projectDir, ".codex/hooks/"))
+      ) {
+        interrupted = true;
+        fs.appendFileSync(agents, "\nnew concurrent user policy\n");
+        throw new Error("simulated unlink failure");
+      }
+      return unlink(target);
+    });
+    await expect(ablate({ yes: true })).rejects.toThrow(
+      /rollback was incomplete/,
+    );
+    expect(interrupted).toBe(true);
+    expect(fs.readFileSync(agents, "utf8")).toContain(
+      "new concurrent user policy",
+    );
+    expect(fs.readFileSync(agents, "utf8")).not.toContain(
+      "<!-- TRELLIS:START -->",
+    );
+    expect(fs.existsSync(getTransactionPaths(projectDir).stateFile)).toBe(true);
+  });
+
+  it("rejects a non-restorable execution asset before deleting project content", async () => {
+    await initialize();
+    fs.appendFileSync(
+      path.join(projectDir, ".trellis/scripts/common/config.py"),
+      "\n# trellis_subagent\n",
+    );
+    const before = projectFingerprint();
+    await expect(ablate({ yes: true })).rejects.toThrow(
+      /Retired native execution asset/,
+    );
+    expect(projectFingerprint()).toEqual(before);
+    expect(fs.existsSync(getTransactionPaths(projectDir).transactionDir)).toBe(
+      false,
+    );
+  });
+
+  it("retains identifiable recovery state after partial tree deletion without overwriting the remainder", async () => {
+    await initialize();
+    const trellis = path.join(projectDir, ".trellis");
+    const removed = path.join(trellis, "workflow.md");
+    const rm = fs.rmSync;
+    vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (String(target) === trellis) {
+        fs.unlinkSync(removed);
+        throw new Error("partial tree removal");
+      }
+      return rm(target, options);
+    });
+    await expect(ablate({ yes: true })).rejects.toThrow(
+      /rollback was incomplete/,
+    );
+    expect(fs.existsSync(removed)).toBe(false);
+    expect(
+      JSON.parse(
+        fs.readFileSync(getTransactionPaths(projectDir).stateFile, "utf8"),
+      ).status,
+    ).toBe("preparing");
+    vi.restoreAllMocks();
+    vi.spyOn(process, "cwd").mockReturnValue(projectDir);
+    vi.spyOn(console, "log").mockImplementation(noop);
+    await expect(restore({ dryRun: true })).rejects.toThrow(
+      /changed while ablated/,
+    );
+    const retained = path.join(projectDir, "retained-partial-trellis");
+    fs.renameSync(trellis, retained);
+    await restore({ yes: true });
+    expect(fs.existsSync(removed)).toBe(true);
+    expect(fs.existsSync(path.join(retained, "scripts"))).toBe(true);
+    expect(fs.existsSync(getTransactionPaths(projectDir).transactionDir)).toBe(
+      false,
+    );
+  });
+
   it("#4 restore conflict refuses every write, then succeeds after conflict cleanup", async () => {
     await initialize();
     const before = projectFingerprint();

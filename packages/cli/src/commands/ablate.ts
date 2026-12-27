@@ -18,9 +18,12 @@ import { DIR_NAMES } from "../constants/paths.js";
 import {
   ABLATION_STATE_ROOT_ENV,
   assertExternalStateRoot,
+  assertRestorableExecutionAssets,
   canonicalProjectRoot,
+  deleteAblationTransaction,
   expectedFileFingerprint,
   fingerprintPath,
+  fingerprintsEqual,
   getAblationStateRoot,
   getTransactionPaths,
   loadAblationTransaction,
@@ -43,6 +46,7 @@ import {
 } from "../utils/cwd-guard.js";
 import {
   buildManagedRemovalPlan,
+  assertSafeManagedPath,
   lstatIfPresent,
   type ManagedRemovalPlan,
 } from "../utils/managed-removal.js";
@@ -268,6 +272,15 @@ function buildAblationEntries(
 
   for (const modification of plan.modifications) {
     if (
+      modification.originalContent !== undefined &&
+      fs.readFileSync(modification.absPath, "utf8") !==
+        modification.originalContent
+    ) {
+      throw new Error(
+        `Managed configuration changed after preview: ${modification.posixPath}`,
+      );
+    }
+    if (
       modification.posixPath === CODEX_CONFIG_PATH &&
       readCodexConfig(modification.absPath) !== modification.originalContent
     )
@@ -311,11 +324,25 @@ function applyAblationPlan(
   plan: ManagedRemovalPlan,
   prunableDirectories: readonly string[],
   transaction: LoadedAblationTransaction,
+  appliedPaths: Set<string>,
 ): void {
   const preByPath = new Map(
     transaction.state.entries.map((entry) => [entry.relativePath, entry.pre]),
   );
+  const checkBefore = (relative: string): void => {
+    const pre = preByPath.get(relative);
+    if (
+      !pre ||
+      !fingerprintsEqual(
+        fingerprintPath(assertSafeManagedPath(projectRoot, relative)),
+        pre,
+      )
+    ) {
+      throw new Error(`Managed path changed before ablation: ${relative}`);
+    }
+  };
   for (const modification of plan.modifications) {
+    checkBefore(modification.posixPath);
     if (
       modification.posixPath === CODEX_CONFIG_PATH &&
       readCodexConfig(modification.absPath) !== modification.originalContent
@@ -323,15 +350,18 @@ function applyAblationPlan(
       throw new Error(
         "Shared Codex configuration changed after staging; preview again",
       );
-    writeFileAtomic(modification.absPath, modification.result.content);
     const pre = preByPath.get(modification.posixPath);
-    if (process.platform !== "win32" && pre?.kind === "file") {
-      fs.chmodSync(modification.absPath, pre.mode);
-    }
+    writeFileAtomic(
+      modification.absPath,
+      modification.result.content,
+      pre?.kind === "file" ? pre.mode : undefined,
+    );
+    appliedPaths.add(modification.posixPath);
   }
 
   for (const deletion of plan.deletions) {
     if (deletion.missing || isTrellisPath(deletion.posixPath)) continue;
+    checkBefore(deletion.posixPath);
     if (
       deletion.posixPath === CODEX_CONFIG_PATH &&
       readCodexConfig(deletion.absPath) !== deletion.originalContent
@@ -346,20 +376,37 @@ function applyAblationPlan(
       );
     }
     fs.unlinkSync(deletion.absPath);
+    appliedPaths.add(deletion.posixPath);
   }
 
   const trellisPath = path.join(projectRoot, DIR_NAMES.WORKFLOW);
+  checkBefore(DIR_NAMES.WORKFLOW);
   const trellisStat = lstatIfPresent(trellisPath);
   if (trellisStat?.isSymbolicLink()) {
     fs.unlinkSync(trellisPath);
   } else if (trellisStat) {
     fs.rmSync(trellisPath, { recursive: true, force: false });
   }
+  appliedPaths.add(DIR_NAMES.WORKFLOW);
 
   for (const relativeDir of prunableDirectories) {
-    const directory = path.join(projectRoot, ...relativeDir.split("/"));
-    if (fs.existsSync(directory) && fs.readdirSync(directory).length === 0) {
+    const directory = assertSafeManagedPath(projectRoot, relativeDir);
+    const stat = lstatIfPresent(directory);
+    if (!stat) continue;
+    const pre = preByPath.get(relativeDir);
+    if (
+      !stat.isDirectory() ||
+      stat.isSymbolicLink() ||
+      pre?.kind !== "directory" ||
+      (process.platform !== "win32" && (stat.mode & 0o7777) !== pre.mode)
+    ) {
+      throw new Error(
+        `Managed directory changed before pruning: ${relativeDir}`,
+      );
+    }
+    if (fs.readdirSync(directory).length === 0) {
       fs.rmdirSync(directory);
+      appliedPaths.add(relativeDir);
     }
   }
 }
@@ -367,10 +414,11 @@ function applyAblationPlan(
 function rollbackFailedAblation(
   transaction: LoadedAblationTransaction,
   originalError: unknown,
+  appliedPaths: ReadonlySet<string>,
   lockHeld = false,
 ): never {
   try {
-    rollbackAblationTransaction(transaction, { lockHeld });
+    rollbackAblationTransaction(transaction, { lockHeld, appliedPaths });
   } catch (rollbackError) {
     if (
       transaction.state.status !== "preparing" &&
@@ -436,6 +484,7 @@ export async function ablate(options: AblateOptions = {}): Promise<void> {
     );
   }
   const prunableDirectories = collectPrunableDirectories(projectRoot, plan);
+  const entries = buildAblationEntries(projectRoot, plan, prunableDirectories);
   renderAblatePlan(plan, prunableDirectories, transactionPaths.transactionDir);
   if (options.dryRun) {
     console.log(
@@ -455,7 +504,6 @@ export async function ablate(options: AblateOptions = {}): Promise<void> {
     }
   }
 
-  const entries = buildAblationEntries(projectRoot, plan, prunableDirectories);
   withAblationProjectLock(transactionPaths, () => {
     assertNoAssetRecovery(projectRoot);
     if (lstatIfPresent(transactionPaths.transactionDir)) {
@@ -473,11 +521,24 @@ export async function ablate(options: AblateOptions = {}): Promise<void> {
       { lockHeld: true },
     );
     try {
-      applyAblationPlan(projectRoot, plan, prunableDirectories, transaction);
+      assertRestorableExecutionAssets(transaction);
+    } catch (error) {
+      deleteAblationTransaction(transaction);
+      throw error;
+    }
+    const appliedPaths = new Set<string>();
+    try {
+      applyAblationPlan(
+        projectRoot,
+        plan,
+        prunableDirectories,
+        transaction,
+        appliedPaths,
+      );
       verifyAblatedState(transaction);
       transitionAblationState(transaction, "applied");
     } catch (error) {
-      rollbackFailedAblation(transaction, error, true);
+      rollbackFailedAblation(transaction, error, appliedPaths, true);
     }
   });
 

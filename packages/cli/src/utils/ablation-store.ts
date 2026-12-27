@@ -946,7 +946,7 @@ function restoreEntry(
 /** Restore exact backup bytes/link identity/modes without running preflight. */
 export function restoreTransactionFiles(
   transaction: LoadedAblationTransaction,
-  options: { verifyExpectedState?: boolean } = {},
+  options: { verifyExpectedState?: boolean; paths?: ReadonlySet<string> } = {},
 ): void {
   assertRestorableExecutionAssets(transaction);
   const ordered = [...transaction.state.entries].sort(
@@ -955,6 +955,7 @@ export function restoreTransactionFiles(
       right.relativePath.split("/").length,
   );
   for (const entry of ordered) {
+    if (options.paths && !options.paths.has(entry.relativePath)) continue;
     if (
       entry.relativePath === CODEX_CONFIG_PATH &&
       fingerprintsEqual(
@@ -974,7 +975,7 @@ export function restoreTransactionFiles(
   }
 }
 
-function assertRestorableExecutionAssets(
+export function assertRestorableExecutionAssets(
   transaction: LoadedAblationTransaction,
 ): void {
   function visit(absolute: string, relative: string): void {
@@ -1095,7 +1096,7 @@ export function restoreAblationTransaction(
 /** Roll back this process's partial ablation while holding the project lock. */
 export function rollbackAblationTransaction(
   transaction: LoadedAblationTransaction,
-  options: { lockHeld?: boolean } = {},
+  options: { lockHeld?: boolean; appliedPaths: ReadonlySet<string> },
 ): void {
   const projectRoot = canonicalProjectRoot(transaction.state.projectRoot);
   const paths = getTransactionPaths(projectRoot, transaction.paths.stateRoot);
@@ -1109,10 +1110,11 @@ export function rollbackAblationTransaction(
     transaction.paths = reloaded.paths;
     transaction.state = reloaded.state;
 
-    // This process is unwinding its own partially applied plan. A parent
-    // directory can temporarily match neither endpoint fingerprint, so normal
-    // user-restore conflict preflight is intentionally not used here.
-    restoreTransactionFiles(transaction);
+    // Compensate only confirmed writes, and never overwrite a later edit.
+    restoreTransactionFiles(transaction, {
+      verifyExpectedState: true,
+      paths: options.appliedPaths,
+    });
     verifyRestoredState(transaction);
     deleteAblationTransaction(transaction);
   };

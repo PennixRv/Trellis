@@ -176,24 +176,23 @@ link rather than copying its target.
 ## Ablate transaction
 
 1. Validate cwd/install/v2 manifest and reject an existing transaction.
-2. Build the shared strict removal plan and predict empty managed directories.
+2. 建立共享strict删除计划及预计空目录，在展示／确认前冻结完整前态；不能用确认后的新读内容替代已展示计划。
 3. Render the plan; dry-run exits here.
 4. Acquire the atomic per-project operation reservation and recheck that no
    transaction was published while planning or confirming.
 5. Copy exact affected paths into a temporary external transaction and verify
    every backup fingerprint.
 6. Write strict `preparing` state atomically, then rename the complete
-   transaction into place before the first project mutation.
+   transaction into place before the first project mutation. 复用restore的执行资产资格检查；不可恢复的旧执行资产在任何项目删除前拒绝，本次未使用的准备材料由原生owner回收。
 7. Atomically rewrite mixed files, unlink opaque leaves, remove `.trellis`,
    and prune predicted empty managed directories.
 8. Verify every expected ablated fingerprint, then atomically mark `applied`.
-9. On apply/verification failure, attempt exact rollback under the same
-   reservation. Delete recovery state
-   only after verified rollback; otherwise retain a `preparing`/`restoring`
-   status so a retry can safely accept paths already at either exact endpoint.
+9. 应用／验证失败时，在同锁下只补偿本进程已确认成功写入且仍匹配预期after的对象；未触对象及同期用户改动不覆盖。回滚完整验证后才删除恢复状态，否则保留`preparing`／`restoring`及准确错误。
 10. Release the reservation on every exit.
 
 The command never stages, commits, or hides Git changes.
+
+每次实际写入／删除前重核对应前态，目录清理另核对象类型和模式。递归删除若只完成部分目录，不猜测整树已删除，也不以无条件恢复覆盖剩余内容：保留可辨恢复状态。先保存剩余目录及用户改动，再沿原生`trellis restore --dry-run`核冲突；将冲突对象移出原位置后才运行`trellis restore --yes`，恢复的原件与另存内容分别保留。
 
 ## Restore transaction
 
