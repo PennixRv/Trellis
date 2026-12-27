@@ -914,6 +914,44 @@ function validateEvent(value: unknown): asserts value is TeamworkEvent {
           ))
       )
         throw new Error("provider turn has an invalid original guard token");
+      if (
+        payload.configurationSha256 !== undefined &&
+        (typeof payload.configurationSha256 !== "string" ||
+          !/^[a-f0-9]{64}$/.test(payload.configurationSha256))
+      )
+        throw new Error(
+          "provider turn has an invalid native configuration digest",
+        );
+      if (
+        payload.executableIdentity !== undefined &&
+        (typeof payload.executableIdentity !== "string" ||
+          !payload.executableIdentity.trim())
+      )
+        throw new Error(
+          "provider turn has an invalid native executable identity",
+        );
+      const predecessor = [
+        "previousAssignmentId",
+        "previousAttemptId",
+        "previousTeammateId",
+        "previousTurnId",
+      ] as const;
+      if (predecessor.some((field) => payload[field] !== undefined)) {
+        if (
+          predecessor.some(
+            (field) =>
+              typeof payload[field] !== "string" || !payload[field].trim(),
+          ) ||
+          payload.previousAttemptId === event.attemptId ||
+          payload.previousAssignmentId === event.assignmentId ||
+          payload.previousTurnId === payload.turnId ||
+          payload.configurationSha256 === undefined ||
+          payload.executableIdentity === undefined
+        )
+          throw new Error(
+            "provider reuse has an incomplete or conflicting original predecessor",
+          );
+      }
     }
   }
 }

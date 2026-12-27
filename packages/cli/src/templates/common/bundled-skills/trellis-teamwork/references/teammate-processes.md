@@ -7,7 +7,7 @@ evidence, path, secret, and symlink rules. The teammate writes only its
 current attempt artifacts. It does not modify product source, Git state, task
 status, or another teammate's artifacts.
 
-Managed schema-3 plans start an execution clock only at provider-confirmed
+Managed schema-3/4 plans start an execution clock only at provider-confirmed
 input, after queue, launch and handshake. Expiry drains that member and
 returns its slot after verified exit; it does not cancel other members. A
 permitted mechanical retry cannot replenish execution time already spent.
@@ -21,6 +21,13 @@ An uncertain command, changed host identity,
 incomplete report write, or unconfirmed cancellation enters reconciliation and
 is not automatically duplicated. Reconciliation is a runtime outcome; the
 task coordinator decides whether a later task phase needs a return.
+
+schema4的跨包Codex接续是本批已结算线程的新turn，每包仍有独立attempt、进程、
+scope、claim和报告。它不同于同包`resumeOf`，也不复用旧timer或旧包任务权限。
+新输入前核准入锁、原生idle状态、准确最后完成turn、有界工具尾页及实际配置；
+检查和握手不消耗新包执行额度。原生页不完整、未决工具、外来turn或来源变化时
+保留不确定性，不重复发送。正常`complete`交付且确证scope退出后才回到候选，
+`blocked`／`incomplete`／`error`报告不使线程具备接续资格。
 
 For an interactive Teamwork Session `wait` invoked as a host tool, resume only
 that host continuation until it resolves, times out, or errors. Do not run

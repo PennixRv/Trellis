@@ -10,6 +10,8 @@ import {
 } from "./teammate-adapters.js";
 import {
   TeamworkPolicyChangedError,
+  assertTeamworkPlanCurrent,
+  assertTeamworkReuseChain,
   type AttemptWaitResult,
   type CoordinatorRuntime,
 } from "./coordinator.js";
@@ -19,6 +21,7 @@ import { assertTeammateContextCurrent } from "./teammate-launch.js";
 import { appendEvent } from "./store/events.js";
 import {
   recordCoordinationEvent,
+  readTeamworkEvents,
   redactDiagnostic,
 } from "@pennixrv/trellis-core/teamwork";
 import { readProcessIdentity } from "./process-identity.js";
@@ -58,6 +61,56 @@ interface ActiveProcess {
   child?: WorkerChild;
   result: Promise<AttemptWaitResult>;
   cancel: (reason: string) => Promise<void>;
+}
+
+function exactCodexExecutable(
+  executable: ReturnType<typeof resolveProviderPath>,
+  cwd: string,
+): { command: string; identity: string } {
+  let command = executable.command;
+  if (!path.isAbsolute(command)) {
+    const names =
+      process.platform === "win32" ? [command, `${command}.exe`] : [command];
+    const found = (process.env.PATH ?? "")
+      .split(path.delimiter)
+      .flatMap((directory) =>
+        names.map((name) => path.resolve(cwd, directory, name)),
+      )
+      .find((file) => {
+        try {
+          fs.accessSync(file, fs.constants.X_OK);
+          return fs.statSync(file).isFile();
+        } catch (error) {
+          if (
+            ["ENOENT", "ENOTDIR", "EACCES"].includes(
+              (error as NodeJS.ErrnoException).code ?? "",
+            )
+          )
+            return false;
+          throw error;
+        }
+      });
+    if (!found)
+      throw new Error(
+        "Native Codex executable is not resolvable on the current PATH",
+      );
+    command = found;
+  }
+  const files = [command, ...executable.prefixArgs].map((file) => {
+    const physical = fs.realpathSync(file);
+    const stat = fs.statSync(physical);
+    if (!stat.isFile())
+      throw new Error("Native Codex executable is not a regular file");
+    return {
+      path: physical,
+      dev: stat.dev,
+      ino: stat.ino,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+    };
+  });
+  return { command, identity: JSON.stringify(files) };
 }
 
 export interface CliCoordinatorRuntime extends CoordinatorRuntime {
@@ -139,6 +192,9 @@ export function createCliCoordinatorRuntime(
       let ctx: ReturnType<typeof adapter.createCtx>;
       let child: WorkerChild;
       let physicalCwd: string | undefined;
+      let executableIdentity: string | undefined;
+      let codexExecutable: ReturnType<typeof resolveProviderPath> | undefined;
+      let configurationSha256: string | undefined;
       let sessionGuard: ProviderSessionGuard | undefined;
       const providerGuardToken =
         context.profile.provider === "codex" ? randomUUID() : undefined;
@@ -177,7 +233,23 @@ export function createCliCoordinatorRuntime(
           teammateId: context.teammateId,
           planHash: context.plan.planHash,
           providerSessionId: native.threadId,
-          payload: { ...native, connectionId, inputSha256, providerGuardToken },
+          payload: {
+            ...native,
+            connectionId,
+            inputSha256,
+            providerGuardToken,
+            ...(configurationSha256
+              ? { configurationSha256, executableIdentity }
+              : {}),
+            ...(context.reuse
+              ? {
+                  previousAssignmentId: context.reuse.assignmentId,
+                  previousAttemptId: context.reuse.attemptId,
+                  previousTeammateId: context.reuse.teammateId,
+                  previousTurnId: context.reuse.turnId,
+                }
+              : {}),
+          },
           idempotencyKey: `${context.plan.batchId}:${action}:${context.attemptId}`,
         });
       };
@@ -185,7 +257,8 @@ export function createCliCoordinatorRuntime(
       let scope: ReturnType<NonNullable<typeof scopeForHost>> | undefined;
       const view = {
         cwd,
-        resume: context.plan.resumeOf?.codexSessionId,
+        resume:
+          context.reuse?.threadId ?? context.plan.resumeOf?.codexSessionId,
         model: context.profile.model,
         reasoningEffort: context.profile.reasoningEffort,
         options: context.profile.options,
@@ -196,6 +269,12 @@ export function createCliCoordinatorRuntime(
         if (adapter.provider === "codex") physicalCwd = fs.realpathSync(cwd);
         ctx = adapter.createCtx();
         const executable = resolveProviderPath(adapter.provider, cwd);
+        if (connectionId) {
+          const exact = exactCodexExecutable(executable, cwd);
+          executable.command = exact.command;
+          executableIdentity = exact.identity;
+          codexExecutable = executable;
+        }
         if (scopeForHost === null) scopeForHost = providerScopeForHost();
         scope = scopeForHost?.();
         const args = [...executable.prefixArgs, ...adapter.buildArgs(view)];
@@ -238,6 +317,10 @@ export function createCliCoordinatorRuntime(
         invocation,
         scope,
         providerGuardToken,
+        providerReuse: context.reuse,
+        ...(adapter.provider === "codex" && view.resume
+          ? { providerThreadId: view.resume }
+          : {}),
       });
       try {
         if (adapter.provider === "codex" && view.resume && providerGuardToken)
@@ -554,6 +637,18 @@ export function createCliCoordinatorRuntime(
           Math.max(0, remaining),
         );
       }
+      function armExecutionStart(): void {
+        if (remaining === undefined) return;
+        startLimit = setTimeout(
+          () =>
+            void finish({
+              kind: "failed",
+              terminal: true,
+              reason: "provider did not confirm execution start",
+            }),
+          30_000,
+        );
+      }
       child.once("error", (error) => {
         // A spawn failure has no PID; other errors still require confirmed shutdown.
         if (!child.pid) {
@@ -761,11 +856,15 @@ export function createCliCoordinatorRuntime(
           context.launch.reportVersion === 2
             ? [
                 "## 当前任务",
-                ...(view.resume
+                ...(context.reuse
                   ? [
-                      "从此线程中断处续接已批准的同一工作包。保留已完成的工作；仅使用下列本次尝试身份和新报告路径。",
+                      "这是同一授权共享组中的全新工作包，不是前一工作包的恢复。此前历史仅作共享参考；动作、验收与产物路径只以下列当前brief为准。",
                     ]
-                  : []),
+                  : view.resume
+                    ? [
+                        "从此线程中断处续接已批准的同一工作包。保留已完成的工作；仅使用下列本次尝试身份和新报告路径。",
+                      ]
+                    : []),
                 context.assignment.taskInput,
                 `范围：${context.assignment.scope}`,
                 ...(context.assignment.lens
@@ -794,17 +893,7 @@ export function createCliCoordinatorRuntime(
           throw new Error("deadline elapsed before provider delivery");
         if (remaining !== undefined && remaining <= 0)
           throw new Error("member execution budget already spent");
-        if (remaining !== undefined) {
-          startLimit = setTimeout(
-            () =>
-              void finish({
-                kind: "failed",
-                terminal: true,
-                reason: "provider did not confirm execution start",
-              }),
-            30_000,
-          );
-        }
+        if (!connectionId) armExecutionStart();
         inputSent = true;
         if (adapter.deliverMessage) {
           await adapter.deliverMessage(
@@ -820,6 +909,55 @@ export function createCliCoordinatorRuntime(
                       );
                     assertProviderSessionGuard(sessionGuard);
                     if (!connectionId) return;
+                    let original:
+                      | ReturnType<typeof assertTeamworkReuseChain>
+                      | undefined;
+                    if (!context.plan.resumeOf) {
+                      const state = await adapter.inspectSession?.(
+                        ctx,
+                        context.reuse?.turnId,
+                      );
+                      if (state?.threadId !== request.threadId)
+                        throw new Error(
+                          "Native Codex session admission proof is unavailable",
+                        );
+                      configurationSha256 = state.configurationSha256;
+                    }
+                    runtime.prepare?.(context);
+                    assertTeamworkPlanCurrent(context.plan, taskRoot);
+                    if (
+                      !codexExecutable ||
+                      exactCodexExecutable(codexExecutable, cwd).identity !==
+                        executableIdentity
+                    )
+                      throw new Error(
+                        "Native Codex executable changed after process admission",
+                      );
+                    if (context.reuse)
+                      original = assertTeamworkReuseChain({
+                        plan: context.plan,
+                        taskRoot,
+                        assignment: context.assignment,
+                        reuse: context.reuse,
+                        events: await readTeamworkEvents({
+                          sessionId: context.plan.sessionId,
+                          projectKey,
+                          cwd,
+                        }),
+                      });
+                    if (
+                      original &&
+                      (configurationSha256 !== original.configurationSha256 ||
+                        executableIdentity !== original.executableIdentity)
+                    )
+                      throw new Error(
+                        "Native Codex execution configuration changed before cross-pack reuse",
+                      );
+                    signal?.throwIfAborted();
+                    if (finishing || closed)
+                      throw new Error(
+                        "Provider admission ended before input delivery",
+                      );
                     inputSha256 = createHash("sha256")
                       .update(request.wire)
                       .digest("hex");
@@ -827,6 +965,13 @@ export function createCliCoordinatorRuntime(
                       threadId: request.threadId,
                       requestId: request.requestId,
                     });
+                    assertProviderSessionGuard(sessionGuard);
+                    signal?.throwIfAborted();
+                    if (finishing || closed)
+                      throw new Error(
+                        "Provider stopped before its original input write",
+                      );
+                    armExecutionStart();
                   },
                 }
               : undefined,

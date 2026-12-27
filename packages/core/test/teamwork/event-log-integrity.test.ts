@@ -126,6 +126,8 @@ describe("unfiltered Teamwork event integrity", () => {
       requestId: 7,
       inputSha256: "b".repeat(64),
       providerGuardToken: "00000000-0000-4000-8000-000000000000",
+      configurationSha256: "e".repeat(64),
+      executableIdentity: "/native/codex:fixture",
     },
   };
   it("retains an exact provider request, native turn and successful completion as distinct facts", () => {
@@ -151,6 +153,8 @@ describe("unfiltered Teamwork event integrity", () => {
     "requestId",
     "inputSha256",
     "providerGuardToken",
+    "configurationSha256",
+    "executableIdentity",
   ] as const)("refuses a native turn that changes the original %s", (field) => {
     const started = {
       ...providerIntent,
@@ -161,7 +165,7 @@ describe("unfiltered Teamwork event integrity", () => {
         [field]:
           field === "requestId"
             ? 8
-            : field === "inputSha256"
+            : field === "inputSha256" || field === "configurationSha256"
               ? "c".repeat(64)
               : field === "providerGuardToken"
                 ? "00000000-0000-4000-8000-000000000001"
@@ -175,6 +179,48 @@ describe("unfiltered Teamwork event integrity", () => {
     expect(() => parseTeamworkEvents(body, "fixture")).toThrow(
       /provider-turn|identity/,
     );
+  });
+  const reusePayload = {
+    ...providerIntent.payload,
+    previousAssignmentId: "prior-work",
+    previousAttemptId: "prior-attempt",
+    previousTeammateId: "prior-teammate",
+    previousTurnId: "prior-turn",
+  };
+  it.each([
+    "previousAssignmentId",
+    "previousAttemptId",
+    "previousTeammateId",
+    "previousTurnId",
+  ] as const)(
+    "preserves the original cross-pack %s across provider facts",
+    (field) => {
+      const intent = { ...providerIntent, payload: reusePayload };
+      const started = {
+        ...intent,
+        action: "provider_turn_started",
+        payload: {
+          ...reusePayload,
+          turnId: "current-turn",
+          [field]: "changed-prior",
+        },
+      };
+      const body =
+        [intent, started]
+          .map((extra, index) => JSON.stringify(row(index + 1, extra)))
+          .join("\n") + "\n";
+      expect(() => parseTeamworkEvents(body, "fixture")).toThrow(/identity/);
+    },
+  );
+  it("refuses a partial cross-pack predecessor instead of treating it as a fresh thread", () => {
+    const payload: Record<string, unknown> = { ...reusePayload };
+    delete payload.previousTurnId;
+    expect(() =>
+      parseTeamworkEvents(
+        JSON.stringify(row(1, { ...providerIntent, payload })) + "\n",
+        "fixture",
+      ),
+    ).toThrow(/predecessor/);
   });
   it("refuses an invalid provider guard token at the raw fact boundary", () => {
     const body =

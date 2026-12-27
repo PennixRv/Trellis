@@ -35,6 +35,7 @@ import {
   validateTeammateQueueFact,
   safePath,
   type TeammateArtifactBinding,
+  type TeammateReuseReference,
 } from "./artifact.js";
 import type { AdapterEvent } from "./adapters/types.js";
 import {
@@ -48,7 +49,10 @@ import {
   type TeammateRuntimeConfig,
 } from "./teammate-config.js";
 import type { resolveTeammateProfile } from "./profiles.js";
-import { type TeammateLaunchSpec } from "./teammate-launch.js";
+import {
+  assertTeammateContextCurrent,
+  type TeammateLaunchSpec,
+} from "./teammate-launch.js";
 import { processBirthGone, readProcessIdentity } from "./process-identity.js";
 import { providerScopeState } from "./process-scope.js";
 import { withLock } from "./store/lock.js";
@@ -96,8 +100,41 @@ export interface TeammateDispatchContext {
   retryCount: number;
   providerSessionId?: string;
   claim?: TeammateArtifactBinding;
+  /** Cross-pack reuse is not an approved retry/resume of this assignment. */
+  reuse?: TeammateReuseReference;
   profile: ReturnType<typeof resolveTeammateProfile>;
   launch: TeammateLaunchSpec;
+}
+
+export function compatibleTeammateReuse(
+  previous: TeamworkPlan["assignments"][number],
+  next: TeamworkPlan["assignments"][number],
+): boolean {
+  if (
+    !previous.reuseGroup ||
+    previous.reuseGroup !== next.reuseGroup ||
+    previous.provider !== "codex" ||
+    next.provider !== "codex" ||
+    !isDeepStrictEqual(previous.evaluationGroup, next.evaluationGroup)
+  )
+    return false;
+  const identity = (launch: TeammateLaunchSpec): unknown => ({
+    roleId: launch.roleId,
+    roleDigest: launch.roleDigest,
+    provider: launch.provider,
+    profile: launch.profile,
+    configuration: launch.configuration,
+    profileDigest: launch.profileDigest,
+    model: launch.model,
+    reasoningEffort: launch.reasoningEffort,
+    options: launch.options,
+    instructions: launch.instructions,
+    capability: launch.capability,
+  });
+  return isDeepStrictEqual(
+    identity(previous.execution.launch),
+    identity(next.execution.launch),
+  );
 }
 
 export interface TeammateGuard {
@@ -658,7 +695,7 @@ function assertObservedBatchPrefix(
   return beforeClaim;
 }
 
-export function assertTeamworkReportDelivery(input: {
+function assertSingleTeamworkReportDelivery(input: {
   plan: TeamworkPlan;
   taskRoot: string;
   assignment: TeamworkPlan["assignments"][number];
@@ -752,6 +789,12 @@ export function assertTeamworkReportDelivery(input: {
     if (
       !identity ||
       !intent.providerGuardToken ||
+      (intent.providerThreadId !== undefined &&
+        intent.providerThreadId !== identity.threadId) ||
+      !isDeepStrictEqual(
+        intent.providerReuse,
+        previousTeammateTurn(sending.payload),
+      ) ||
       !(
         start.seq < sending.seq &&
         sending.seq < running.seq &&
@@ -776,7 +819,15 @@ export function assertTeamworkReportDelivery(input: {
           event.payload?.threadId !== identity.threadId ||
           event.payload?.requestId !== identity.requestId ||
           event.payload?.inputSha256 !== identity.inputSha256 ||
-          event.payload?.providerGuardToken !== intent.providerGuardToken,
+          event.payload?.providerGuardToken !== intent.providerGuardToken ||
+          [
+            "configurationSha256",
+            "executableIdentity",
+            "previousAssignmentId",
+            "previousAttemptId",
+            "previousTeammateId",
+            "previousTurnId",
+          ].some((field) => event.payload?.[field] !== identity[field]),
       ) ||
       completed.payload?.turnId !== identity.turnId ||
       completed.payload?.status !== "completed"
@@ -805,6 +856,188 @@ export function assertTeamworkReportDelivery(input: {
   )
     throw new Error("Submitted report does not match its original exit digest");
   return reportSha256;
+}
+
+function previousTeammateTurn(
+  payload: Record<string, unknown> | undefined,
+): TeammateReuseReference | undefined {
+  const fields = [
+    "previousAssignmentId",
+    "previousAttemptId",
+    "previousTeammateId",
+    "previousTurnId",
+  ] as const;
+  if (!fields.some((field) => payload?.[field] !== undefined)) return undefined;
+  if (
+    fields.some(
+      (field) => typeof payload?.[field] !== "string" || !payload[field].trim(),
+    ) ||
+    typeof payload?.threadId !== "string"
+  )
+    throw new Error(
+      "Provider reuse lacks its complete original predecessor identity",
+    );
+  return {
+    assignmentId: payload.previousAssignmentId as string,
+    attemptId: payload.previousAttemptId as string,
+    teammateId: payload.previousTeammateId as string,
+    turnId: payload.previousTurnId as string,
+    threadId: payload.threadId,
+  };
+}
+
+/** Validate the whole shared history from original reports, claims, turns and exits. */
+export function assertTeamworkReuseChain(input: {
+  plan: TeamworkPlan;
+  taskRoot: string;
+  assignment: TeamworkPlan["assignments"][number];
+  reuse: TeammateReuseReference;
+  events: TeamworkEvent[];
+  beforeSeq?: number;
+}): { configurationSha256: string; executableIdentity: string } {
+  const { plan, events } = input;
+  if (plan.schemaVersion !== 4 || plan.retryOf || plan.resumeOf)
+    throw new Error("Cross-pack reuse requires this original schema-4 plan");
+  const cwd = teamworkTaskProject(input.taskRoot);
+  if (!cwd) throw new Error("Provider reuse has no exact owning project");
+  const seen = new Set<string>();
+  let current: TeammateReuseReference | undefined = input.reuse;
+  let before = input.beforeSeq ?? Infinity;
+  let proof:
+    | { configurationSha256: string; executableIdentity: string }
+    | undefined;
+  while (current) {
+    const reference = current;
+    if (
+      seen.has(reference.attemptId) ||
+      reference.assignmentId === input.assignment.assignmentId
+    )
+      throw new Error(
+        "Provider reuse has a cyclic or same-assignment predecessor",
+      );
+    seen.add(reference.attemptId);
+    const assignment = plan.assignments.find(
+      (item) => item.assignmentId === reference.assignmentId,
+    );
+    if (!assignment || !compatibleTeammateReuse(assignment, input.assignment))
+      throw new Error(
+        "Provider reuse crosses a frozen sharing or execution boundary",
+      );
+    assertTeammateContextCurrent(assignment.execution.launch, cwd);
+    const facts = events.filter(
+      (event): event is CoordinationTeamworkEvent =>
+        event.kind === "coordination" &&
+        event.batchId === plan.batchId &&
+        event.attemptId === reference.attemptId,
+    );
+    const completed = facts.find(
+      (event) => event.action === "provider_turn_completed",
+    );
+    const sending = facts.find(
+      (event) => event.action === "provider_turn_intent",
+    );
+    const submitted = facts.find(
+      (event) =>
+        event.entity === "attempt" &&
+        event.state === "REPORT_SUBMITTED" &&
+        event.terminal === true,
+    );
+    const released = facts.find((event) => event.action === "lease_released");
+    const configurationSha256 = completed?.payload?.configurationSha256;
+    const executableIdentity = completed?.payload?.executableIdentity;
+    if (
+      !completed ||
+      !sending ||
+      !submitted ||
+      !released ||
+      submitted.retryCount !== 0 ||
+      released.seq <= submitted.seq ||
+      released.seq >= before ||
+      submitted.seq >= before ||
+      completed.payload?.threadId !== reference.threadId ||
+      completed.payload?.turnId !== reference.turnId ||
+      completed.teammateId !== reference.teammateId ||
+      typeof configurationSha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(configurationSha256) ||
+      typeof executableIdentity !== "string" ||
+      !executableIdentity
+    )
+      throw new Error(
+        "Provider reuse lacks its settled original native turn and configuration proof",
+      );
+    const original = { configurationSha256, executableIdentity };
+    if (proof && !isDeepStrictEqual(proof, original))
+      throw new Error(
+        "Provider reuse history changed its actual execution configuration",
+      );
+    proof ??= original;
+    const reportSha256 = assertSingleTeamworkReportDelivery({
+      plan,
+      taskRoot: input.taskRoot,
+      assignment,
+      attemptId: reference.attemptId,
+      teammateId: reference.teammateId,
+      events,
+    });
+    const report = readTeammateReport({
+      taskRoot: input.taskRoot,
+      briefPath: assignment.briefPath,
+      attemptId: reference.attemptId,
+      identity: {
+        taskId: plan.taskId,
+        batchId: plan.batchId,
+        assignmentId: assignment.assignmentId,
+        teammateId: reference.teammateId,
+        planHash: plan.planHash,
+        phaseId: plan.phaseId,
+        taskRouteRevision: plan.taskRouteRevision,
+        inputRevision: plan.inputRevision,
+      },
+      sourceDigest: assignment.sourceDigest,
+      reportSha256,
+    });
+    if (report.status !== "complete")
+      throw new Error(
+        "Only a normally delivered complete report permits thread reuse",
+      );
+    before = sending.seq;
+    current = previousTeammateTurn(sending.payload);
+    if (current && current.threadId !== reference.threadId)
+      throw new Error("Provider reuse history changed its exact native thread");
+  }
+  if (!proof) throw new Error("Provider reuse has no original execution proof");
+  return proof;
+}
+
+export function assertTeamworkReportDelivery(
+  input: Parameters<typeof assertSingleTeamworkReportDelivery>[0],
+): string {
+  const digest = assertSingleTeamworkReportDelivery(input);
+  const sending = input.events.find(
+    (event) =>
+      event.kind === "coordination" &&
+      event.batchId === input.plan.batchId &&
+      event.attemptId === input.attemptId &&
+      event.action === "provider_turn_intent",
+  );
+  if (sending?.kind === "coordination") {
+    const reuse = previousTeammateTurn(sending.payload);
+    if (reuse) {
+      const original = assertTeamworkReuseChain({
+        ...input,
+        reuse,
+        beforeSeq: sending.seq,
+      });
+      if (
+        sending.payload?.configurationSha256 !== original.configurationSha256 ||
+        sending.payload.executableIdentity !== original.executableIdentity
+      )
+        throw new Error(
+          "Reused report does not match its original native execution configuration",
+        );
+    }
+  }
+  return digest;
 }
 
 async function recoverExistingBatch(input: {
@@ -1340,6 +1573,7 @@ export async function runTeamworkCoordinator(
   const final = new Map<string, "AWAITING_REVIEW" | "FINAL_FAILED">();
   const retryCounts: Record<string, number> = {};
   const retryAt = new Map<string, number>();
+  const idleThreads: TeammateReuseReference[] = [];
   let admissionClosed = false;
   let reservedCapacity = capacity;
   let retryBudgetCheckAt = 0;
@@ -1457,6 +1691,42 @@ export async function runTeamworkCoordinator(
       profile,
       launch,
     };
+    if (
+      plan.schemaVersion === 4 &&
+      !plan.retryOf &&
+      !plan.resumeOf &&
+      retryCount === 0
+    ) {
+      const index = idleThreads.findIndex((reference) => {
+        const previous = plan.assignments.find(
+          (item) => item.assignmentId === reference.assignmentId,
+        );
+        return (
+          previous !== undefined &&
+          compatibleTeammateReuse(previous, assignment)
+        );
+      });
+      if (index !== -1) {
+        context.reuse = idleThreads.splice(index, 1)[0];
+        try {
+          assertTeamworkReuseChain({
+            plan,
+            taskRoot: input.taskRoot,
+            assignment,
+            reuse: context.reuse,
+            events: await readTeamworkEvents({
+              sessionId: plan.sessionId,
+              projectKey,
+              cwd,
+            }),
+          });
+        } catch (error) {
+          throw new TeamworkPolicyChangedError(
+            `Shared history no longer permits dispatch: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    }
     input.runtime.prepare?.(context);
     await appendTransition({
       sessionId: plan.sessionId,
@@ -2151,6 +2421,49 @@ export async function runTeamworkCoordinator(
     });
 
     await submit(activeWork);
+    if (
+      report.status === "complete" &&
+      assignment.reuseGroup &&
+      plan.schemaVersion === 4 &&
+      assignment.provider === "codex" &&
+      !plan.retryOf &&
+      !plan.resumeOf &&
+      retryCount === 0
+    ) {
+      const events = await readTeamworkEvents({
+        sessionId: plan.sessionId,
+        projectKey,
+        cwd,
+      });
+      const completed = events.find(
+        (event): event is CoordinationTeamworkEvent =>
+          event.kind === "coordination" &&
+          event.batchId === plan.batchId &&
+          event.attemptId === context.attemptId &&
+          event.action === "provider_turn_completed",
+      );
+      const threadId =
+        completed?.kind === "coordination"
+          ? completed.payload?.threadId
+          : undefined;
+      const turnId =
+        completed?.kind === "coordination"
+          ? completed.payload?.turnId
+          : undefined;
+      if (
+        typeof threadId === "string" &&
+        typeof turnId === "string" &&
+        typeof completed?.payload?.configurationSha256 === "string" &&
+        typeof completed.payload.executableIdentity === "string"
+      )
+        idleThreads.push({
+          assignmentId: assignment.assignmentId,
+          attemptId: context.attemptId,
+          teammateId: context.teammateId,
+          threadId,
+          turnId,
+        });
+    }
   }
 
   async function settle(): Promise<TeamworkReceipt> {
@@ -2643,19 +2956,19 @@ async function reconcileProviderGuards(input: {
         event.worker === start.teammateId &&
         event.attemptId === start.attemptId,
     );
-    const threadId =
+    let threadId =
       bindings[0]?.kind === "session_bound"
         ? bindings[0].sessionId
         : plan.resumeOf?.codexSessionId;
-    if (!threadId) continue;
     if (bindings.length > 1)
       throw new Error("Provider guard has an ambiguous original native thread");
-    const guard = readProviderSessionGuard(threadId);
+    let guard = threadId ? readProviderSessionGuard(threadId) : undefined;
     if (
-      guard?.owner.kind !== "managed" ||
-      guard.owner.sessionId !== plan.sessionId ||
-      guard.owner.batchId !== plan.batchId ||
-      guard.owner.attemptId !== start.attemptId
+      threadId &&
+      (guard?.owner.kind !== "managed" ||
+        guard.owner.sessionId !== plan.sessionId ||
+        guard.owner.batchId !== plan.batchId ||
+        guard.owner.attemptId !== start.attemptId)
     )
       continue;
     const command = events.find(
@@ -2681,10 +2994,12 @@ async function reconcileProviderGuards(input: {
       typeof claimSha256 !== "string" ||
       typeof claimBytes !== "number" ||
       typeof intentSha256 !== "string"
-    )
+    ) {
+      if (!threadId) continue;
       throw new Error(
         "Provider guard lacks its original launch intent and claim proof",
       );
+    }
     const intent = readTeammateLaunchIntent({
       taskRoot: input.taskRoot,
       briefPath: assignment.briefPath,
@@ -2701,6 +3016,20 @@ async function reconcileProviderGuards(input: {
       claim: { sha256: claimSha256, bytes: claimBytes },
       sha256: intentSha256,
     });
+    threadId ??= intent.providerThreadId;
+    if (!threadId) continue;
+    guard ??= readProviderSessionGuard(threadId);
+    if (
+      guard?.owner.kind !== "managed" ||
+      guard.owner.sessionId !== plan.sessionId ||
+      guard.owner.batchId !== plan.batchId ||
+      guard.owner.attemptId !== start.attemptId
+    )
+      continue;
+    if (intent.providerThreadId && intent.providerThreadId !== threadId)
+      throw new Error(
+        "Provider guard changed its original expected native thread",
+      );
     if (!intent.providerGuardToken || guard.token !== intent.providerGuardToken)
       throw new Error(
         "Provider guard token does not match its original launch intent",

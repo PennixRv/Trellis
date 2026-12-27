@@ -108,6 +108,12 @@ export function createCoordinationIdentityGuard(): (
         "requestId",
         "inputSha256",
         "providerGuardToken",
+        "configurationSha256",
+        "executableIdentity",
+        "previousAssignmentId",
+        "previousAttemptId",
+        "previousTeammateId",
+        "previousTurnId",
       ] as const) {
         const value = event.payload?.[field];
         if (typeof value === "string" || typeof value === "number")

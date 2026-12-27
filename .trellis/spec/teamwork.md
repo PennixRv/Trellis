@@ -109,6 +109,28 @@ request、thread、turn及实际发送wire摘要。发送前等待intent持久�
 交互式TurnTracker的宿主turn分开，不以日志标签替代native turn。其他provider
 仍沿已有独立进程合同，不将未证明的跨包接续写成能力。
 
+原schema4协调器保持就绪FIFO；仅在本代、本批内，从已正常提交`complete`报告且
+释放原attempt lease的线程中，按结算顺序选同`reuse_group`、同评估线和相同冻结
+执行合同的空闲候选。没有候选即新建，不等待忙线程、不固定pack与slot关系。
+任务正文、lens、验收及逐包context可以不同；共享许可及所有祖先来源须逐一复验。
+retry／resume派生不借其他包线程，失败及非complete内容不入候选。每包独立spawn、
+scope、claim、执行额度和报告，跨包关系不是`resumeOf`。
+
+Codex发送前使用原连接上的`thread/read includeTurns=false`、
+`thread/turns/list limit=1 itemsView=notLoaded`及有界`thread/items/list`核准确已完成
+尾轮与未决工具；再核实际thread响应、`config/read`、完整MCP目录及加载指令来源。
+不加载完整对话，不以model/list代替有效配置。原生页循环、超过100页、未知状态、
+未决工具／控制、外来turn及不可读来源均不写当前输入；原有source／policy和准确
+可执行对象在发送前复验，准入检查不消耗新包执行额度。配置只保存完整性摘要，
+不保存config或凭据正文。
+
+原三种provider turn事实同时绑定`configurationSha256`、`executableIdentity`及
+准确`previousAssignmentId`／`previousAttemptId`／`previousTeammateId`／
+`previousTurnId`。准入及报告交付沿原报告、claim、原生完成／scope退出和提交顺序
+迭代核整条祖先链，祖先被替换后不能接受后包；后包已经执行的事实仍保留。
+新连接将前序已结native turn标记为退休，迟到帧不能成为新包输出。预检只输出
+有条件的接续策略，真实原生核验和实际双包验证分别提供自己的证据。
+
 同一Trellis存储根内，managed和interactive Codex入口共用原生线程准入锁，
 位于`_global/.provider-thread-locks/codex.<threadId>.lock`，不跟project bucket
 或并发slot绑定。恢复在线程加载前取得，新建在线程身份返回后、输入写出前取得；

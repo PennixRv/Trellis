@@ -1,0 +1,329 @@
+import fs from "node:fs";
+import { createHash } from "node:crypto";
+import { z } from "zod";
+
+import { canonicalJson } from "../canonical-json.js";
+
+const text = z.string().min(1);
+const object = z.record(z.string(), z.unknown());
+const cursor = z.string().min(1).nullable();
+const nativeThread = z.object({
+  id: text,
+  cwd: text,
+  status: z.object({ type: z.enum(["idle", "notLoaded"]) }).strict(),
+});
+const effective = z.object({
+  model: text,
+  modelProvider: text,
+  reasoningEffort: text.nullable().optional(),
+  cwd: text,
+  approvalPolicy: z.literal("never"),
+  approvalsReviewer: text,
+  sandbox: object,
+  instructionSources: z.array(text).max(256),
+  disabledPluginIds: z.array(text),
+  collaborationMode: object.nullable().optional(),
+  serviceTier: text.nullable().optional(),
+});
+const initialization = z.object({
+  codexHome: text,
+  platformFamily: text,
+  platformOs: text,
+  userAgent: text,
+});
+
+export interface CodexSessionState {
+  threadId: string;
+  /** The exact native tail, not the number of turns or a local turn label. */
+  turnId?: string;
+  configurationSha256: string;
+}
+
+export type CodexSessionRequest = (
+  method: string,
+  params: Record<string, unknown>,
+) => Promise<unknown>;
+
+function instructionSource(file: string): { path: string; sha256: string } {
+  const physical = fs.realpathSync(file);
+  const fd = fs.openSync(
+    physical,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+  );
+  try {
+    const before = fs.fstatSync(fd);
+    if (!before.isFile() || before.size > 2 * 1024 * 1024)
+      throw new Error("Codex instruction source is not a bounded regular file");
+    const bytes = Buffer.alloc(before.size + 1);
+    const count = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    const after = fs.fstatSync(fd);
+    if (
+      count !== before.size ||
+      after.size !== before.size ||
+      after.mtimeMs !== before.mtimeMs ||
+      after.ctimeMs !== before.ctimeMs ||
+      fs.realpathSync(file) !== physical
+    )
+      throw new Error("Codex instruction source changed during inspection");
+    return {
+      path: physical,
+      sha256: createHash("sha256")
+        .update(bytes.subarray(0, count))
+        .digest("hex"),
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+async function readTail(
+  request: CodexSessionRequest,
+  threadId: string,
+): Promise<string | undefined> {
+  const response = z
+    .object({
+      data: z
+        .array(z.object({ id: text, status: z.literal("completed") }))
+        .max(1),
+      nextCursor: cursor,
+    })
+    .parse(
+      await request("thread/turns/list", {
+        threadId,
+        limit: 1,
+        sortDirection: "desc",
+        itemsView: "notLoaded",
+      }),
+    );
+  return response.data[0]?.id;
+}
+
+async function assertTerminalItems(
+  request: CodexSessionRequest,
+  threadId: string,
+  turnId: string,
+): Promise<void> {
+  const passive = new Set([
+    "userMessage",
+    "hookPrompt",
+    "agentMessage",
+    "functionCallOutput",
+    "plan",
+    "reasoning",
+    "webSearch",
+    "imageView",
+    "sleep",
+    "contextCompaction",
+  ]);
+  const terminal = new Set(["completed", "failed", "declined"]);
+  let next: string | undefined;
+  const seen = new Set<string>();
+  for (let page = 0; page < 100; page++) {
+    const response = z
+      .object({
+        data: z
+          .array(
+            z.object({
+              turnId: text,
+              item: z.object({
+                type: text,
+                status: text.optional(),
+                exitCode: z.number().int().nullable().optional(),
+              }),
+            }),
+          )
+          .max(100),
+        nextCursor: cursor,
+      })
+      .parse(
+        await request("thread/items/list", {
+          threadId,
+          turnId,
+          limit: 100,
+          sortDirection: "desc",
+          ...(next ? { cursor: next } : {}),
+        }),
+      );
+    for (const entry of response.data) {
+      if (entry.turnId !== turnId)
+        throw new Error("Codex tail page contains another native turn");
+      const item = entry.item;
+      if (passive.has(item.type)) continue;
+      if (
+        ![
+          "commandExecution",
+          "fileChange",
+          "mcpToolCall",
+          "dynamicToolCall",
+          "imageGeneration",
+        ].includes(item.type) ||
+        !item.status ||
+        !terminal.has(item.status) ||
+        (item.type === "commandExecution" &&
+          item.status === "completed" &&
+          item.exitCode == null)
+      )
+        throw new Error(
+          "Codex tail has unresolved or unsupported tool/control activity",
+        );
+    }
+    if (!response.nextCursor) return;
+    if (seen.has(response.nextCursor))
+      throw new Error("Codex tail repeated its native item cursor");
+    seen.add(response.nextCursor);
+    next = response.nextCursor;
+  }
+  throw new Error(
+    "Codex tail inspection exceeds 100 native pages; retain the thread",
+  );
+}
+
+/** Metadata and bounded native tail only; never hydrate the full conversation. */
+export async function inspectCodexSession(input: {
+  request: CodexSessionRequest;
+  initialized: unknown;
+  effective: unknown;
+  threadId: string;
+  cwd: string;
+  model?: string;
+  reasoningEffort?: string;
+  sandbox?: string;
+  previousTurnId?: string;
+}): Promise<CodexSessionState> {
+  const initialized = initialization.parse(input.initialized);
+  const actual = effective.parse(input.effective);
+  const sandbox =
+    input.sandbox === "read-only"
+      ? "readOnly"
+      : input.sandbox === "workspace-write"
+        ? "workspaceWrite"
+        : "dangerFullAccess";
+  if (
+    fs.realpathSync(actual.cwd) !== fs.realpathSync(input.cwd) ||
+    (input.model !== undefined && actual.model !== input.model) ||
+    (input.reasoningEffort !== undefined &&
+      actual.reasoningEffort !== input.reasoningEffort) ||
+    actual.sandbox.type !== sandbox
+  )
+    throw new Error(
+      "Codex effective execution configuration does not match the frozen launch",
+    );
+  const assertIdle = async (): Promise<void> => {
+    const { thread } = z.object({ thread: nativeThread }).parse(
+      await input.request("thread/read", {
+        threadId: input.threadId,
+        includeTurns: false,
+      }),
+    );
+    if (
+      thread.id !== input.threadId ||
+      fs.realpathSync(thread.cwd) !== fs.realpathSync(input.cwd)
+    )
+      throw new Error(
+        "Codex native thread changed its identity or working directory",
+      );
+  };
+  await assertIdle();
+  const tail = await readTail(input.request, input.threadId);
+  if (tail !== input.previousTurnId)
+    throw new Error(
+      "Codex native tail does not match the last authorized completed turn",
+    );
+  if (tail) await assertTerminalItems(input.request, input.threadId, tail);
+  const config = z
+    .object({
+      config: object,
+      layers: z.array(object),
+      origins: object,
+    })
+    .parse(
+      await input.request("config/read", {
+        cwd: input.cwd,
+        includeLayers: true,
+      }),
+    );
+  const servers: {
+    name: string;
+    environmentId?: string | null;
+    pluginId?: string | null;
+  }[] = [];
+  const registrations = new Set<string>();
+  let next: string | undefined;
+  const seen = new Set<string>();
+  for (let page = 0; ; page++) {
+    if (page === 100)
+      throw new Error("Codex MCP catalogue exceeds 100 native pages");
+    const response = z
+      .object({
+        data: z
+          .array(
+            z.object({
+              name: text,
+              environmentId: text.nullable().optional(),
+              pluginId: text.nullable().optional(),
+              httpOrigin: text.nullable().optional(),
+              serverInfo: object.nullable().optional(),
+              serverCapabilities: z.unknown().optional(),
+              authStatus: text,
+              tools: object,
+              resources: z.array(z.unknown()),
+              resourceTemplates: z.array(z.unknown()),
+              runtimeStatus: z.enum(["connected", "disabled"]),
+              toolsError: z.null().optional(),
+            }),
+          )
+          .max(100),
+        nextCursor: cursor,
+      })
+      .parse(
+        await input.request("mcpServerStatus/list", {
+          threadId: input.threadId,
+          limit: 100,
+          ...(next ? { cursor: next } : {}),
+        }),
+      );
+    for (const server of response.data) {
+      const registration = JSON.stringify([
+        server.name,
+        server.environmentId ?? null,
+        server.pluginId ?? null,
+      ]);
+      if (registrations.has(registration))
+        throw new Error("Codex MCP catalogue repeated a native registration");
+      registrations.add(registration);
+      servers.push(server);
+    }
+    if (!response.nextCursor) break;
+    if (seen.has(response.nextCursor))
+      throw new Error("Codex MCP catalogue repeated its cursor");
+    seen.add(response.nextCursor);
+    next = response.nextCursor;
+  }
+  const instructionSources = actual.instructionSources
+    .map(instructionSource)
+    .sort((a, b) => a.path.localeCompare(b.path));
+  await assertIdle();
+  if ((await readTail(input.request, input.threadId)) !== tail)
+    throw new Error("Codex native tail changed during admission inspection");
+  // Persist only the original configuration integrity digest, not config or credential values.
+  return {
+    threadId: input.threadId,
+    ...(tail ? { turnId: tail } : {}),
+    configurationSha256: createHash("sha256")
+      .update(
+        canonicalJson({
+          initialized,
+          actual: { ...actual, cwd: fs.realpathSync(actual.cwd) },
+          config,
+          servers: servers.sort(
+            (a, b) =>
+              a.name.localeCompare(b.name) ||
+              (a.environmentId ?? "").localeCompare(b.environmentId ?? "") ||
+              (a.pluginId ?? "").localeCompare(b.pluginId ?? ""),
+          ),
+          instructionSources,
+        }),
+      )
+      .digest("hex"),
+  };
+}

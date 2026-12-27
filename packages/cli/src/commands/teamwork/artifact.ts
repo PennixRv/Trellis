@@ -13,6 +13,7 @@ import {
 import { REASONING_EFFORTS, type ReasoningEffort } from "./profiles.js";
 import { teammateContentSchema, type TeammateContent } from "./result.js";
 import type { ProviderScope } from "./process-scope.js";
+import { canonicalJson } from "./canonical-json.js";
 
 export type ReportStatus = "complete" | "blocked" | "incomplete" | "error";
 
@@ -142,6 +143,14 @@ export type TeammateDispositionStatus = "accepted" | "final_failed";
 
 export type TeammateArtifactIdentity = TeammateIdentity;
 
+export interface TeammateReuseReference {
+  assignmentId: string;
+  attemptId: string;
+  teammateId: string;
+  threadId: string;
+  turnId: string;
+}
+
 export interface TeammateArtifactBinding {
   sha256: string;
   bytes: number;
@@ -228,6 +237,54 @@ function providerLeaseToken(value: unknown): string | undefined {
   )
     throw new Error("Launch intent has an invalid provider guard token");
   return value;
+}
+
+function providerThreadIdentity(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(value))
+    throw new Error("Launch intent has an invalid native provider thread");
+  return value;
+}
+
+function providerThreadReuse(
+  value: unknown,
+): TeammateReuseReference | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error(
+      "Launch intent has an invalid original provider predecessor",
+    );
+  const reference = value as Record<string, unknown>;
+  const fields = [
+    "assignmentId",
+    "attemptId",
+    "teammateId",
+    "threadId",
+    "turnId",
+  ];
+  if (
+    Object.keys(reference).length !== fields.length ||
+    Object.keys(reference).some((field) => !fields.includes(field))
+  )
+    throw new Error(
+      "Launch intent has an incomplete original provider predecessor",
+    );
+  const threadId = providerThreadIdentity(reference.threadId);
+  const turnId = boundedText(reference.turnId, "provider predecessor turnId");
+  if (!threadId || turnId.length > 128)
+    throw new Error(
+      "Launch intent requires bounded native predecessor identities",
+    );
+  return {
+    assignmentId: id(
+      reference.assignmentId,
+      "provider predecessor assignmentId",
+    ),
+    attemptId: id(reference.attemptId, "provider predecessor attemptId"),
+    teammateId: id(reference.teammateId, "provider predecessor teammateId"),
+    threadId,
+    turnId,
+  };
 }
 
 function relativePath(value: unknown, field: string): string {
@@ -365,17 +422,6 @@ function writeImmutableJson(
   } finally {
     fs.rmSync(temporary, { force: true });
   }
-}
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>).sort(
-      ([a], [b]) => a.localeCompare(b),
-    );
-    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
 }
 
 function withoutFields(
@@ -1519,9 +1565,17 @@ export function writeTeammateLaunchIntent(input: {
   invocation: { command: string; args: string[] };
   scope?: ProviderScope;
   providerGuardToken?: string;
+  providerThreadId?: string;
+  providerReuse?: TeammateReuseReference;
 }): TeammateArtifactBinding {
   assertLaunchClaim(input);
   const guardToken = providerLeaseToken(input.providerGuardToken);
+  const providerThreadId = providerThreadIdentity(input.providerThreadId);
+  const providerReuse = providerThreadReuse(input.providerReuse);
+  if (providerReuse && providerReuse.threadId !== providerThreadId)
+    throw new Error(
+      "Launch intent predecessor does not match its expected native thread",
+    );
   const document = {
     schema_version: 1,
     task_id: input.identity.taskId,
@@ -1538,6 +1592,8 @@ export function writeTeammateLaunchIntent(input: {
       .digest("hex"),
     process_scope: input.scope ?? null,
     ...(guardToken ? { provider_guard_token: guardToken } : {}),
+    ...(providerThreadId ? { provider_thread_id: providerThreadId } : {}),
+    ...(providerReuse ? { provider_thread_reuse: providerReuse } : {}),
     status: "dispatch_intent",
   };
   writeImmutableJson(
@@ -1603,7 +1659,12 @@ export function readTeammateLaunchIntent(input: {
   briefDigest: string;
   claim: TeammateArtifactBinding;
   sha256: string;
-}): { scope: ProviderScope | null; providerGuardToken?: string } {
+}): {
+  scope: ProviderScope | null;
+  providerGuardToken?: string;
+  providerThreadId?: string;
+  providerReuse?: TeammateReuseReference;
+} {
   const file = attemptArtifactPath(
     input.taskRoot,
     input.briefPath,
@@ -1647,8 +1708,17 @@ export function readTeammateLaunchIntent(input: {
     );
   const scope = value.process_scope;
   const providerGuardToken = providerLeaseToken(value.provider_guard_token);
-  const guard =
-    typeof providerGuardToken === "string" ? { providerGuardToken } : {};
+  const providerThreadId = providerThreadIdentity(value.provider_thread_id);
+  const providerReuse = providerThreadReuse(value.provider_thread_reuse);
+  if (providerReuse && providerReuse.threadId !== providerThreadId)
+    throw new Error(
+      "Launch intent predecessor does not match its expected native thread",
+    );
+  const guard = {
+    ...(providerGuardToken ? { providerGuardToken } : {}),
+    ...(providerThreadId ? { providerThreadId } : {}),
+    ...(providerReuse ? { providerReuse } : {}),
+  };
   if (scope === null) {
     assertLaunchClaim(input);
     return { scope: null, ...guard };

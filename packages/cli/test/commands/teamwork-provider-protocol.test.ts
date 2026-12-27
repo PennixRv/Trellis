@@ -60,6 +60,116 @@ async function until(predicate: () => boolean): Promise<void> {
 }
 
 describe("real provider transport contracts", () => {
+  it.each(["authorized", "foreign-tail"] as const)(
+    "Codex checks native %s reuse over the real RPC transport before writing a new input",
+    async (condition) => {
+      const cwd = process.cwd();
+      const fixture = wire((frame, reply) => {
+        if (frame.method === "initialize")
+          reply({
+            codexHome: cwd,
+            platformFamily: "unix",
+            platformOs: "linux",
+            userAgent: "codex/fixture",
+          });
+        if (frame.method === "thread/resume")
+          reply({
+            thread: { id: "thread-1" },
+            cwd,
+            model: "chosen",
+            modelProvider: "backend",
+            reasoningEffort: "high",
+            approvalPolicy: "never",
+            approvalsReviewer: "user",
+            sandbox: { type: "dangerFullAccess" },
+            instructionSources: [],
+            disabledPluginIds: [],
+          });
+        if (frame.method === "thread/read")
+          reply({ thread: { id: "thread-1", cwd, status: { type: "idle" } } });
+        if (frame.method === "thread/turns/list")
+          reply({
+            data: [
+              {
+                id: condition === "authorized" ? "turn-a" : "foreign-turn",
+                status: "completed",
+              },
+            ],
+            nextCursor: "older-turns",
+          });
+        if (frame.method === "thread/items/list")
+          reply({
+            data: [{ turnId: "turn-a", item: { type: "agentMessage" } }],
+            nextCursor: null,
+          });
+        if (frame.method === "config/read")
+          reply({ config: {}, layers: [], origins: {} });
+        if (frame.method === "mcpServerStatus/list")
+          reply({ data: [], nextCursor: null });
+        if (frame.method === "turn/start") {
+          fixture.send({
+            jsonrpc: "2.0",
+            method: "item/completed",
+            params: {
+              threadId: "thread-1",
+              turnId: "turn-a",
+              item: {
+                id: "late-a",
+                type: "agentMessage",
+                phase: "final_answer",
+                text: "late A",
+              },
+            },
+          });
+          reply({ turn: { id: "turn-b" } });
+        }
+      });
+      const adapter = getAdapter("codex");
+      const ctx = adapter.createCtx();
+      const results: ParseResult[] = [];
+      const lines = createInterface({ input: fixture.child.stdout });
+      lines.on("line", (line) => results.push(adapter.parseLine(line, ctx)));
+      disposers.push(() => lines.close());
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: { cwd, resume: "thread-1", systemPrompt: "fixed role" },
+      });
+      expect(
+        fixture.frames.find((frame) => frame.method === "thread/resume")?.params
+          ?.excludeTurns,
+      ).toBe(true);
+      const delivery = adapter.deliverMessage?.("new pack B", ctx, false, {
+        async beforeSend() {
+          const proof = await adapter.inspectSession?.(ctx, "turn-a");
+          expect(proof?.turnId).toBe("turn-a");
+        },
+      });
+      if (condition === "foreign-tail") {
+        await expect(delivery).rejects.toThrow(
+          "last authorized completed turn",
+        );
+        expect(
+          fixture.frames.some((frame) => frame.method === "turn/start"),
+        ).toBe(false);
+      } else {
+        await delivery;
+        expect(
+          fixture.frames.filter((frame) => frame.method === "turn/start"),
+        ).toHaveLength(1);
+        expect(adapter.turnIdentity?.(ctx)).toMatchObject({
+          threadId: "thread-1",
+          turnId: "turn-b",
+        });
+        expect(
+          results
+            .flatMap((result) => result.events)
+            .some((event) => event.payload?.text === "late A"),
+        ).toBe(false);
+      }
+    },
+  );
+
   it.each(["copilot", "dsh"] as const)(
     "%s preserves a successful turn racing a cancellation request",
     async (provider) => {

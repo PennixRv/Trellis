@@ -25,6 +25,10 @@ import type { InterruptOutcome } from "@pennixrv/trellis-core/teamwork";
 
 import type { ReasoningEffort } from "../profiles.js";
 import { createAcpAdapter } from "./acp.js";
+import {
+  inspectCodexSession,
+  type CodexSessionState,
+} from "./codex-session.js";
 
 import {
   buildClaudeArgs,
@@ -94,6 +98,10 @@ export interface WorkerAdapter<Ctx = AdapterCtx> {
   readonly provider: Provider;
   readonly transport: "claude-cli" | "codex-app-server" | "acp";
   turnIdentity?(ctx: Ctx): ProviderTurnIdentity | undefined;
+  inspectSession?(
+    ctx: Ctx,
+    previousTurnId?: string,
+  ): Promise<CodexSessionState>;
   /** Build the CLI args used to start the teammate process. */
   buildArgs(view: SupervisorView): string[];
   /** Fresh per-teammate context (e.g. JSON-RPC pending map). */
@@ -186,6 +194,9 @@ interface CodexRpcContext extends CodexCtx {
   startRequestId?: number;
   earlyDone?: boolean;
   confirmedRequestId?: number;
+  initialized?: unknown;
+  effective?: unknown;
+  view?: SupervisorView;
 }
 
 async function codexRequest(
@@ -312,7 +323,7 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
   },
   async handshake({ child, ctx, view }) {
     ctx.child = child;
-    await codexRequest(child, ctx, "initialize", {
+    ctx.initialized = await codexRequest(child, ctx, "initialize", {
       clientInfo: { name: "trellis-teamwork", version: "1" },
       capabilities: {},
     });
@@ -362,17 +373,20 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
       view.model,
       view.reasoningEffort,
     );
-    if (view.resume) params.threadId = view.resume;
+    if (view.resume) {
+      params.threadId = view.resume;
+      params.excludeTurns = true;
+    }
+    ctx.view = view;
+    ctx.effective = await codexRequest(
+      child,
+      ctx,
+      view.resume ? "thread/resume" : "thread/start",
+      params,
+    );
     const response = z
       .object({ thread: z.object({ id: z.string().min(1) }) })
-      .parse(
-        await codexRequest(
-          child,
-          ctx,
-          view.resume ? "thread/resume" : "thread/start",
-          params,
-        ),
-      );
+      .parse(ctx.effective);
     ctx.threadId = response.thread.id;
     if (view.resume && ctx.threadId !== view.resume)
       throw new Error("Codex returned a different thread for thread/resume");
@@ -382,6 +396,22 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
   },
   sessionIdentity(ctx) {
     return ctx.threadId;
+  },
+  async inspectSession(ctx, previousTurnId) {
+    const { child, view, threadId } = ctx;
+    if (!child || !view || !threadId)
+      throw new Error(
+        "Codex session inspection requires its original handshake",
+      );
+    if (previousTurnId) ctx.retiredTurns.add(previousTurnId);
+    return inspectCodexSession({
+      request: (method, params) => codexRequest(child, ctx, method, params),
+      initialized: ctx.initialized,
+      effective: ctx.effective,
+      threadId,
+      ...view,
+      previousTurnId,
+    });
   },
   turnIdentity(ctx) {
     return ctx.threadId && ctx.turnId && ctx.confirmedRequestId !== undefined

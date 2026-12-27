@@ -229,6 +229,28 @@ export async function teamworkBatch(
         capacity,
         capacityPolicy: config,
         rolePolicy: "source-and-git-read-only",
+        ...(plan.schemaVersion === 4
+          ? {
+              sessionReuse: plan.assignments.map((assignment) => ({
+                assignmentId: assignment.assignmentId,
+                reuseGroup: assignment.reuseGroup ?? null,
+                strategy:
+                  assignment.reuseGroup &&
+                  assignment.provider === "codex" &&
+                  !plan.resumeOf &&
+                  !plan.retryOf
+                    ? "compatible-idle-native-thread"
+                    : "isolated",
+                reason: !assignment.reuseGroup
+                  ? "No shared-history permission"
+                  : plan.resumeOf || plan.retryOf
+                    ? "Derived recovery does not borrow another pack's thread"
+                    : assignment.provider !== "codex"
+                      ? "Cross-pack native-session reuse is not enabled for this transport"
+                      : "Native tail and effective configuration must be verified before input",
+              })),
+            }
+          : {}),
       }),
     );
     return;

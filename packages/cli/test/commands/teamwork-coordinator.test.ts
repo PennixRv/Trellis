@@ -48,6 +48,7 @@ import {
   reconcileTeamworkBatch,
   reviewTeamworkReport,
   readSettledTeamworkReceipt,
+  compatibleTeammateReuse,
   type TeammateDispatchContext,
 } from "../../src/commands/teamwork/coordinator.js";
 import {
@@ -343,9 +344,14 @@ async function recordReportExit(
   context: TeammateDispatchContext,
   includeNative = true,
   providerGuardToken?: string,
+  nativeConfiguration = false,
+  expectedThreadId?: string,
 ): Promise<void> {
   if (!context.claim) throw new Error("missing native claim");
-  if (context.plan.schemaVersion === 4 && context.assignment.provider === "codex")
+  if (
+    context.plan.schemaVersion === 4 &&
+    context.assignment.provider === "codex"
+  )
     providerGuardToken ??= crypto.randomUUID();
   const scope = {
     unit: "trellis-provider-11111111-1111-1111-1111-111111111111.scope",
@@ -369,6 +375,10 @@ async function recordReportExit(
     invocation: { command: "fixture-provider", args: [] },
     scope,
     providerGuardToken,
+    providerReuse: context.reuse,
+    ...((context.reuse?.threadId ?? expectedThreadId)
+      ? { providerThreadId: context.reuse?.threadId ?? expectedThreadId }
+      : {}),
   });
   const payload = {
     pid: 1234,
@@ -398,7 +408,9 @@ async function recordReportExit(
     context.plan.schemaVersion === 4 &&
     context.assignment.provider === "codex"
   ) {
-    const threadId = `fixture-thread-${context.attemptId.replaceAll(".", "-")}`;
+    const threadId =
+      context.reuse?.threadId ??
+      `fixture-thread-${context.attemptId.replaceAll(".", "-")}`;
     await appendEvent(context.plan.sessionId, {
       kind: "session_bound",
       by: context.teammateId,
@@ -413,6 +425,20 @@ async function recordReportExit(
       requestId: 1,
       inputSha256: "d".repeat(64),
       providerGuardToken,
+      ...(nativeConfiguration
+        ? {
+            configurationSha256: "e".repeat(64),
+            executableIdentity: "/fixture/native/codex",
+          }
+        : {}),
+      ...(context.reuse
+        ? {
+            previousAssignmentId: context.reuse.assignmentId,
+            previousAttemptId: context.reuse.attemptId,
+            previousTeammateId: context.reuse.teammateId,
+            previousTurnId: context.reuse.turnId,
+          }
+        : {}),
     };
     await recordCoordinationEvent({
       ...base,
@@ -531,6 +557,312 @@ describe("TeamworkSession teammate coordinator", () => {
   });
 
   afterEach(() => teardown(env));
+
+  function sharedPlan(
+    groups: string[],
+    capacity: number,
+    firstContext?: string,
+  ): ReturnType<typeof constructTeamworkPlan> {
+    installTeammateAssets(env.projectDir);
+    return constructTeamworkPlan({
+      cwd: env.projectDir,
+      taskRoot: env.taskRoot,
+      output: path.join(env.taskRoot, "shared-plan.json"),
+      host: { ...host, verifiedHostCap: capacity },
+      draft: {
+        schema_version: 4,
+        task_id: "task-1",
+        batch_id: "shared-batch",
+        session_id: "parallel",
+        phase_id: "decision_space_construction_and_merging",
+        task_route_revision: "1",
+        input_revision: "1",
+        plan_summary: "Run related packs without binding them to worker slots.",
+        requested_capacity: capacity,
+        assignments: groups.map((group, index) => ({
+          assignment_id: `work-${index}`,
+          reuse_group: group,
+          profile: "research",
+          summary: `Research pack ${index}`,
+          scope: `Independent current input ${index}`,
+          input: `Return the result of pack ${index}.`,
+          selection_reason: "Same authorized research line",
+          source_digest: sourceDigest,
+          acceptance: ["Cite the current input"],
+          max_retries: 0,
+          ...(index === 0 && firstContext
+            ? { context_files: [firstContext] }
+            : {}),
+        })),
+      },
+    });
+  }
+
+  it("reports schema-4 reuse as conditional native admission, not a successful process probe", async () => {
+    sharedPlan(["research-line", "research-line"], 2);
+    const output = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    await teamworkBatch(path.join(env.taskRoot, "shared-plan.json"), {
+      task: env.taskRoot,
+      preflight: true,
+    });
+    const result = JSON.parse(String(output.mock.calls.at(-1)?.[0]));
+    expect(result.processProbe).toBe("not_run");
+    expect(
+      result.sessionReuse.map((item: { strategy: string }) => item.strategy),
+    ).toEqual([
+      "compatible-idle-native-thread",
+      "compatible-idle-native-thread",
+    ]);
+  });
+
+  it("rolls 24 packs through eight settled compatible threads and preserves executed descendants after ancestor drift", async () => {
+    const raw = sharedPlan(
+      Array.from({ length: 24 }, () => "research-line"),
+      8,
+    );
+    const contexts: TeammateDispatchContext[] = [];
+    const receipt = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host: { ...host, verifiedHostCap: 8 },
+      guard,
+      config: {
+        teammate: { maxConcurrency: 8 },
+        guard: { maxLiveTeammates: 8, nonBatchReserved: 0 },
+      },
+      runtime: {
+        async dispatch(context) {
+          contexts.push(context);
+          writeReport(env.taskRoot, context);
+          await recordReportExit(env.taskRoot, context, true, undefined, true);
+        },
+        async wait() {
+          return { kind: "report", terminal: true };
+        },
+        async continue() {
+          throw new Error("no second input");
+        },
+      },
+    });
+    expect(receipt.status).toBe("AWAITING_REVIEW");
+    expect(contexts).toHaveLength(24);
+    expect(contexts.filter((context) => !context.reuse)).toHaveLength(8);
+    expect(contexts.filter((context) => context.reuse)).toHaveLength(16);
+    const events = await readTeamworkEvents({
+      sessionId: "parallel",
+      cwd: env.projectDir,
+    });
+    const native = events.filter((event) => event.kind === "session_bound");
+    expect(new Set(native.map((event) => event.sessionId)).size).toBe(8);
+    const descendant = contexts.find((context) => context.reuse);
+    if (!descendant?.reuse) throw new Error("fixture did not reuse a thread");
+    const ancestor = contexts.find(
+      (context) => context.attemptId === descendant.reuse?.attemptId,
+    );
+    if (!ancestor) throw new Error("fixture lost its exact ancestor");
+    const reportPath = (context: TeammateDispatchContext) =>
+      path.join(
+        env.taskRoot,
+        path.dirname(context.assignment.briefPath),
+        "attempts",
+        context.attemptId,
+        "report.json",
+      );
+    const digest = crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(reportPath(descendant)))
+      .digest("hex");
+    fs.appendFileSync(reportPath(ancestor), "\n");
+    await expect(
+      reviewTeamworkReport({
+        plan: validateTeamworkPlan(raw, env.taskRoot),
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        assignmentId: descendant.assignment.assignmentId,
+        reportSha256: digest,
+        decision: "accepted",
+        reason: "Inspect the original chain",
+      }),
+    ).rejects.toThrow(/digest|changed/);
+    expect(
+      await readTeamworkEvents({ sessionId: "parallel", cwd: env.projectDir }),
+    ).toEqual(events);
+  });
+
+  it("keeps FIFO moving past a busy compatible thread and reuses an idle thread from another slot", async () => {
+    const raw = sharedPlan(["g", "h", "h", "g"], 2);
+    let releaseB = (): void => {
+      throw new Error("B not waiting");
+    };
+    let releaseC = (): void => {
+      throw new Error("C not waiting");
+    };
+    const b = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
+    const c = new Promise<void>((resolve) => {
+      releaseC = resolve;
+    });
+    const contexts: TeammateDispatchContext[] = [];
+    const receipt = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        async dispatch(context) {
+          contexts.push(context);
+          writeReport(env.taskRoot, context);
+          await recordReportExit(env.taskRoot, context, true, undefined, true);
+          if (context.assignment.assignmentId === "work-2") releaseB();
+          if (context.assignment.assignmentId === "work-3") releaseC();
+        },
+        async wait(context) {
+          if (context.assignment.assignmentId === "work-1") await b;
+          if (context.assignment.assignmentId === "work-2") await c;
+          return { kind: "report", terminal: true };
+        },
+        async continue() {
+          throw new Error("no continuation");
+        },
+      },
+    });
+    expect(receipt.status).toBe("AWAITING_REVIEW");
+    expect(contexts.map((context) => context.assignment.assignmentId)).toEqual([
+      "work-0",
+      "work-1",
+      "work-2",
+      "work-3",
+    ]);
+    expect(contexts[2]?.reuse).toBeUndefined();
+    expect(contexts[3]?.reuse?.attemptId).toBe(contexts[0]?.attemptId);
+    const slots = contexts
+      .filter((context) =>
+        ["work-0", "work-3"].includes(context.assignment.assignmentId),
+      )
+      .map(
+        (context) =>
+          JSON.parse(
+            fs.readFileSync(
+              path.join(
+                env.taskRoot,
+                path.dirname(context.assignment.briefPath),
+                "attempts",
+                context.attemptId,
+                "claim.json",
+              ),
+              "utf8",
+            ),
+          ).slot,
+      );
+    expect(slots).toEqual([0, 1]);
+    const assignments = validateTeamworkPlan(raw, env.taskRoot).assignments;
+    const first = assignments[0];
+    if (!first) throw new Error("missing fixture assignment");
+    expect(
+      compatibleTeammateReuse(first, { ...first, reuseGroup: "another-line" }),
+    ).toBe(false);
+    expect(
+      compatibleTeammateReuse(first, {
+        ...first,
+        evaluationGroup: { id: "blind-line", kind: "review_line" },
+      }),
+    ).toBe(false);
+    expect(
+      compatibleTeammateReuse(first, {
+        ...first,
+        execution: {
+          ...first.execution,
+          launch: { ...first.execution.launch, model: "another-model" },
+        },
+      }),
+    ).toBe(false);
+  });
+
+  it("stops later admission when an ancestor context changes instead of hiding it with a fresh thread", async () => {
+    const file = path.join(env.projectDir, "research-source.md");
+    fs.writeFileSync(file, "Original research source.\n");
+    const raw = sharedPlan(
+      ["research-line", "research-line"],
+      1,
+      path.basename(file),
+    );
+    const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
+      writeReport(env.taskRoot, context);
+      await recordReportExit(env.taskRoot, context, true, undefined, true);
+    });
+    const receipt = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        dispatch,
+        async wait() {
+          fs.writeFileSync(file, "Revoked source after the original exit.\n");
+          return { kind: "report", terminal: true };
+        },
+        async continue() {
+          throw new Error("no continuation");
+        },
+      },
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(
+      receipt.assignments.find((item) => item.assignmentId === "work-1")
+        ?.status,
+    ).toBe("FINAL_FAILED");
+  });
+
+  it.each(["blocked", "incomplete", "error"] as const)(
+    "does not lend a thread whose delivered content status is %s",
+    async (status) => {
+      const raw = sharedPlan(["research-line", "research-line"], 1);
+      const contexts: TeammateDispatchContext[] = [];
+      const receipt = await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(context) {
+            contexts.push(context);
+            writeReport(
+              env.taskRoot,
+              context,
+              undefined,
+              context.assignment.assignmentId === "work-0"
+                ? status
+                : "complete",
+            );
+            await recordReportExit(
+              env.taskRoot,
+              context,
+              true,
+              undefined,
+              true,
+            );
+          },
+          async wait() {
+            return { kind: "report", terminal: true };
+          },
+          async continue() {
+            throw new Error("no continuation");
+          },
+        },
+      });
+      expect(receipt.status).toBe("AWAITING_REVIEW");
+      expect(contexts).toHaveLength(2);
+      expect(contexts.every((context) => !context.reuse)).toBe(true);
+    },
+  );
 
   it("observes the original live coordinator without its host handle or another dispatch", async () => {
     const raw = createPlan(env.taskRoot, ["work-a"]);
@@ -4005,7 +4337,7 @@ describe("TeamworkSession teammate coordinator", () => {
     },
   );
 
-  it.each(["matching", "changed-token"] as const)(
+  it.each(["matching", "changed-token", "unbound"] as const)(
     "reconciles a dead native-thread guard only through its original launch intent: %s",
     async (condition) => {
       installTeammateAssets(env.projectDir);
@@ -4044,7 +4376,8 @@ describe("TeamworkSession teammate coordinator", () => {
               ...(condition === "changed-token" ? { token: crypto.randomUUID() } : {}),
             }) + "\n");
             writeReport(env.taskRoot, context);
-            await recordReportExit(env.taskRoot, context, true, token);
+            await recordReportExit(env.taskRoot, context, true, token, false, threadId);
+            if (condition === "unbound") return undefined;
             await appendEvent(context.plan.sessionId, {
               kind: "session_bound", by: context.teammateId, worker: context.teammateId,
               batchId: context.plan.batchId, attemptId: context.attemptId, sessionId: threadId,

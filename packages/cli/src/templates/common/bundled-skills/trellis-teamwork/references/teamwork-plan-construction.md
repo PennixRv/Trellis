@@ -18,7 +18,7 @@ and ordered `assignments`. Each assignment has an `assignment_id`, selected
 profile/configuration, selection reason, task input, scope, optional lens,
 source digest, acceptance criteria, and an explicit retry budget. The native
 constructor resolves the effective provider/model/effort/options and common
-plus professional instructions, then publishes schema-3 plans and briefs.
+plus professional instructions, then publishes schema-3/4 plans and briefs.
 Claims also use schema 2; new launches freeze `reportVersion: 2`. Historical
 frozen launches without it continue to read schema-1 reports. Do not hand-author frozen
 execution objects, role or capability digests, claims, or plan hashes.
@@ -53,7 +53,7 @@ trellis teamwork batch <task-dir>/plan.json --task <task-dir> --preflight
 trellis teamwork batch <task-dir>/plan.json --task <task-dir> --json
 ```
 
-The draft is a JSON object with `schema_version: 3`, the binding fields above,
+The draft is a JSON object with `schema_version: 4` (legacy isolated drafts may use `3`), the binding fields above,
 safe `batch_id` and `session_id`, optional `requested_capacity`,
 `default_execution_budget_seconds` (default `2400`) and `protected_targets`,
 and explicit `assignments`. Do not specify a batch `deadline`. A minimal member is:
@@ -91,6 +91,36 @@ and source and validates the plan without writing artifacts.
 capacity without launching a provider; `processProbe: not_run` means accounts,
 models and transport have not been tested by that command. Actual dispatch
 negotiates provider model and effort and fails explicitly if unsupported.
+
+### 同批相关工作包采用显式共享组
+
+构造者须主动判断历史共享许可，而非机械地一包一线程。允许互见资料、输入及已正常
+交付结果的连续研究包使用schema4，并在各自完整assignment中声明相同`reuse_group`，
+例如`"reuse_group": "update-recovery"`。角色、模型、effort、配置和资料许可仍须兼容；
+任务正文、lens、验收及报告路径不同是正常差异。不同包无需使用相同`source_digest`，
+但每包和累积祖先的真实context来源都必须保持有效。
+
+互相独立的审查不得共用历史。同一审查线内部允许顺序处理的包，除同一`reuse_group`
+外，须声明`"evaluation_group": {"id": "storage-line", "kind": "review_line"}`。
+不同线、committee互盲成员及其派生链保持隔离；不能用general模式取消该要求。
+未分组即隔离。存在“前包必须先被接受”的业务依赖时，拆成先后计划，不在同批借用
+尚未接受的结果跨过该前提。
+
+协调器先按原FIFO取就绪包，再选本批最早结算、空闲且兼容的线程；兼容线程仍忙时，
+有容量就新建，不阻塞队首或将线程固定给slot。并发8可滚动处理24包；不同共享组
+可能产生超过8条历史线程，但同时执行始终受原有效容量限制。资格只存在于本代
+协调器，批末丢弃资格，不删除原生历史。
+
+Codex每包仍启动独立进程和scope；接续用原生`thread/resume`，提交新turn及完整当前
+brief。原最后完成turn、实际配置／权限／工具、可执行身份、完整报告摘要链和全部
+祖先来源共同决定能否写入；未知、外来turn或来源变化不能靠换新线程掩盖。
+调用期间须保持无外部并发写入同一原生线程；Trellis共用准入锁只覆盖同一存储根内
+的managed／interactive入口。
+
+Claude、Copilot和DSH在本版本保持逐包隔离；同组声明不代表这些transport已实现跨包
+接续。Codex的真实协议核验在发送输入前执行，`--preflight`不启动provider，也不证明
+账户、原生尾页／配置或实际复用已成功。共享不是`resumeOf`，不补重试额度，不省略
+新包必需输入。失败或未知线程退出候选；进程未知、报告损坏及恢复仍走原核销入口。
 
 Invoke one foreground `trellis teamwork batch` command and wait for its
 receipt. The CLI owns FIFO admission, capacity, provider waits, retries,
