@@ -86,6 +86,21 @@ describe("Teamwork advisory lock recovery", () => {
     expect(fs.existsSync(lockFile)).toBe(false);
   });
 
+  it("retains a provider-session guard when only the coordinator PID is known dead", async () => {
+    fs.writeFileSync(lockFile, "12345");
+    const probe = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+    });
+    await expect(
+      acquireLock(lockFile, {
+        maxWaitMs: 0,
+        recoverStale: false,
+      }),
+    ).rejects.toThrow("Failed to acquire lock");
+    expect(probe).not.toHaveBeenCalled();
+    expect(fs.readFileSync(lockFile, "utf8")).toBe("12345");
+  });
+
   it("preserves another lock with the same PID after its original file was replaced", async () => {
     const handle = await acquireLock(lockFile);
     fs.renameSync(lockFile, `${lockFile}.original`);

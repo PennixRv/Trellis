@@ -37,6 +37,12 @@ import {
   readTeammateReport,
   writeTeammateLaunchIntent,
 } from "./artifact.js";
+import {
+  acquireProviderSessionGuard,
+  assertProviderSessionGuard,
+  releaseProviderSessionGuard,
+  type ProviderSessionGuard,
+} from "./provider-session-guard.js";
 
 /** The CLI owns foreground waiting and artifact validation; write restrictions remain role obligations. */
 export const CLI_TEAMMATE_HOST: TeammateHostCapabilities = {
@@ -132,6 +138,7 @@ export function createCliCoordinatorRuntime(
       let adapter: ReturnType<typeof getAdapter>;
       let ctx: ReturnType<typeof adapter.createCtx>;
       let child: WorkerChild;
+      let sessionGuard: ProviderSessionGuard | undefined;
       const connectionId =
         context.plan.schemaVersion === 4 && context.profile.provider === "codex"
           ? randomUUID()
@@ -218,6 +225,8 @@ export function createCliCoordinatorRuntime(
         scope,
       });
       try {
+        if (adapter.provider === "codex" && view.resume)
+          sessionGuard = await acquireProviderSessionGuard(view.resume);
         signal?.throwIfAborted();
         if (batchDeadline(context.plan) <= Date.now())
           throw new Error("deadline elapsed before provider start");
@@ -232,6 +241,7 @@ export function createCliCoordinatorRuntime(
           },
         }) as WorkerChild;
       } catch (error) {
+        if (sessionGuard) releaseProviderSessionGuard(sessionGuard);
         failBeforeStart(error);
         return;
       }
@@ -463,6 +473,19 @@ export function createCliCoordinatorRuntime(
             };
           }
         }
+        if (confirmed && sessionGuard) {
+          try {
+            releaseProviderSessionGuard(sessionGuard);
+            sessionGuard = undefined;
+          } catch {
+            settle({
+              kind: "reconciliation",
+              reason:
+                "Provider exited but its native session guard could not be retired",
+            });
+            return;
+          }
+        }
         settle(
           confirmed
             ? {
@@ -668,6 +691,12 @@ export function createCliCoordinatorRuntime(
           }
         }
         if (closed) return;
+        if (adapter.provider === "codex" && !sessionGuard) {
+          const identity = adapter.sessionIdentity?.(ctx);
+          if (!identity)
+            throw new Error("Provider did not confirm its native Codex thread");
+          sessionGuard = await acquireProviderSessionGuard(identity);
+        }
         if (view.resume) {
           const identity = adapter.sessionIdentity?.(ctx);
           if (identity !== view.resume)
@@ -759,9 +788,15 @@ export function createCliCoordinatorRuntime(
             input,
             ctx,
             false,
-            connectionId
+            adapter.provider === "codex"
               ? {
                   async beforeSend(request): Promise<void> {
+                    if (!sessionGuard)
+                      throw new Error(
+                        "Native Codex thread has no admission guard",
+                      );
+                    assertProviderSessionGuard(sessionGuard);
+                    if (!connectionId) return;
                     inputSha256 = createHash("sha256")
                       .update(request.wire)
                       .digest("hex");

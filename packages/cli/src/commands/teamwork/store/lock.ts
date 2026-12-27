@@ -22,6 +22,8 @@ const DEFAULT_MAX_WAIT_MS = 5000;
 interface AcquireOptions {
   retryIntervalMs?: number;
   maxWaitMs?: number;
+  /** Process exit alone cannot retire a provider thread's unknown execution. */
+  recoverStale?: boolean;
 }
 
 export interface LockHandle {
@@ -69,7 +71,8 @@ export async function acquireLock(
     }
 
     // Lock held — check liveness of the holding pid.
-    if (await checkAndStealStale(lockFile)) continue;
+    if (opts.recoverStale !== false && (await checkAndStealStale(lockFile)))
+      continue;
 
     if (Date.now() >= deadline) {
       throw new Error(

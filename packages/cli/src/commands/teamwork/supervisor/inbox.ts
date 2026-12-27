@@ -43,6 +43,8 @@ export interface InboxWatcherArgs {
   workerSpawnSeq?: number;
   turnTracker?: TurnTracker;
   context?: string;
+  isAdmissionReady?: () => boolean;
+  beforeDeliver?: () => void;
 }
 
 export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
@@ -98,6 +100,8 @@ async function runInboxLane(
   const generation =
     args.workerSpawnSeq === undefined ? {} : { spawnSeq: args.workerSpawnSeq };
   const inboxPolicy = args.inboxPolicy ?? DEFAULT_INBOX_POLICY;
+  const ready = (): boolean =>
+    adapter.isReady(ctx) && (args.isAdmissionReady?.() ?? true);
   // Resume from persisted cursor: first-time spawn → 0 (read full backlog);
   // respawn after kill → last forwarded seq (no replay).
   const cursorName = control ? "interrupt-cursor" : "inbox-cursor";
@@ -171,16 +175,12 @@ async function runInboxLane(
     // Block until the adapter says it can accept input (e.g. codex
     // thread/start has produced a threadId). Drop the message if we
     // never get ready before being aborted.
-    if (!adapter.isReady(ctx)) {
+    if (!ready()) {
       const deadline = Date.now() + 60_000;
-      while (
-        !adapter.isReady(ctx) &&
-        Date.now() < deadline &&
-        !signal.aborted
-      ) {
+      while (!ready() && Date.now() < deadline && !signal.aborted) {
         await sleep(25);
       }
-      if (!adapter.isReady(ctx)) {
+      if (!ready()) {
         if (signal.aborted) return;
         await appendEvent(sessionId, {
           kind: "error",
@@ -271,6 +271,7 @@ async function runInboxLane(
           : isInterrupt
             ? interruptText
             : text;
+      args.beforeDeliver?.();
       if (adapter.deliverMessage)
         await adapter.deliverMessage(
           input,

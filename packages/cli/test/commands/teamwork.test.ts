@@ -20,6 +20,7 @@ import {
   finalizeSupervisorExit,
   runSupervisorInbox,
   cleanupSupervisorRuntime,
+  publishSupervisorStartup,
 } from "../../src/commands/teamwork/supervisor.js";
 import { createShutdown } from "../../src/commands/teamwork/supervisor/shutdown.js";
 import {
@@ -1007,6 +1008,73 @@ describe("Teamwork Session storage and forums", () => {
     ).toBe(false);
   });
 
+  it.each(["event stream", "runtime metadata"] as const)(
+    "stops its actual child before returning a failed startup publication: %s",
+    async (failure) => {
+      const sessionId = "startup-publication";
+      await createTeamworkSession(sessionId, { by: "main" });
+      if (failure === "event stream")
+        fs.appendFileSync(eventsPath(sessionId), "{broken}\n");
+      const original = fs.readFileSync(eventsPath(sessionId));
+      const marker = workerFile(
+        sessionId,
+        "worker",
+        "provider-exit-unverified",
+      );
+      fs.writeFileSync(marker, "scope unverified\n");
+      const metadata = workerFile(sessionId, "worker", "worker-identity");
+      if (failure === "runtime metadata") fs.mkdirSync(metadata);
+      const child = spawnChild(
+        process.execPath,
+        ["-e", "process.stdin.resume(); setInterval(() => {}, 1000)"],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      try {
+        await once(child, "spawn");
+        const shutdown = createShutdown({
+          sessionId,
+          workerName: "worker",
+          log: { write: noop },
+          getChild: () => child,
+          graceMs: 5,
+        });
+        const discard = vi.fn();
+        await expect(
+          publishSupervisorStartup({
+            child,
+            shutdown,
+            discardStdout: discard,
+            publish: async () => {
+              if (failure === "runtime metadata")
+                fs.writeFileSync(metadata, "birth identity");
+              return (
+                await appendEvent(sessionId, {
+                  kind: "spawned",
+                  by: "main",
+                  as: "worker",
+                  provider: "codex",
+                  pid: child.pid,
+                })
+              ).seq;
+            },
+          }),
+        ).rejects.toThrow();
+        expect(discard).toHaveBeenCalledOnce();
+        expect(child.signalCode).toBe("SIGTERM");
+        expect(fs.readFileSync(marker, "utf8")).toBe("scope unverified\n");
+        if (failure === "event stream")
+          expect(fs.readFileSync(eventsPath(sessionId)).equals(original)).toBe(
+            true,
+          );
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          await once(child, "exit");
+        }
+      }
+    },
+  );
+
   it.each(["delivery", "event stream"] as const)(
     "stops its actual child when the inbox fails at %s and retains unverified scope evidence",
     async (failure) => {
@@ -1205,6 +1273,60 @@ describe("Teamwork Session storage and forums", () => {
       ),
     });
   });
+
+  it.each(["ready", "lost-guard"] as const)(
+    "gates an interactive input on native session admission and the current guard: %s",
+    async (admission) => {
+      const sessionId = "native-admission";
+      await createTeamworkSession(sessionId, { by: "main" });
+      await appendEvent(sessionId, {
+        kind: "message",
+        by: "main",
+        to: "worker",
+        text: "exact input",
+      });
+      const stop = new AbortController();
+      let admitted = false;
+      const order: string[] = [];
+      const deliver = vi.fn(() => {
+        order.push("send");
+      });
+      const ready = vi.fn(() => true);
+      const watcher = runInboxWatcher({
+        sessionId,
+        workerName: "worker",
+        signal: stop.signal,
+        ctx: undefined,
+        child: { stdin: { write: vi.fn() } } as never,
+        adapter: { isReady: ready, deliverMessage: deliver } as never,
+        isAdmissionReady: () => admitted,
+        beforeDeliver: () => {
+          order.push("guard");
+          if (admission === "lost-guard")
+            throw new Error("native guard owner changed");
+        },
+      });
+      void watcher.catch(() => undefined);
+      try {
+        await vi.waitUntil(() => ready.mock.calls.length > 0);
+        expect(deliver).not.toHaveBeenCalled();
+        admitted = true;
+        if (admission === "lost-guard") {
+          await expect(watcher).rejects.toThrow("guard owner changed");
+          expect(deliver).not.toHaveBeenCalled();
+          expect(
+            fs.existsSync(workerFile(sessionId, "worker", "inbox-cursor")),
+          ).toBe(false);
+        } else {
+          await vi.waitUntil(() => deliver.mock.calls.length === 1);
+          expect(order).toEqual(["guard", "send"]);
+        }
+      } finally {
+        stop.abort();
+        await watcher.catch(() => undefined);
+      }
+    },
+  );
 
   it("resumes ordinary backlog after an acknowledged control turn without sending a legacy rejection", async () => {
     const sessionId = "restart-control";

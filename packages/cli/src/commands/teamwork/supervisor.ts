@@ -51,6 +51,12 @@ import {
 } from "./supervisor/stdout.js";
 import { TurnTracker } from "./supervisor/turns.js";
 import { scheduleSupervisorTimeoutWarning } from "./supervisor/warning.js";
+import {
+  acquireProviderSessionGuard,
+  assertProviderSessionGuard,
+  releaseProviderSessionGuard,
+  type ProviderSessionGuard,
+} from "./provider-session-guard.js";
 
 export interface SupervisorConfig {
   provider: Provider;
@@ -107,6 +113,29 @@ const SHUTDOWN_GRACE_MS = 3000;
 interface ResolvedProviderPath {
   command: string;
   prefixArgs: string[];
+}
+
+/** Publication failure must stop the child before its owning supervisor returns. */
+export async function publishSupervisorStartup(args: {
+  child: Child;
+  shutdown: ShutdownController;
+  discardStdout: () => void;
+  publish: () => Promise<number>;
+}): Promise<number> {
+  try {
+    return await args.publish();
+  } catch (error) {
+    args.discardStdout();
+    const exited =
+      args.child.exitCode !== null || args.child.signalCode !== null
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            args.child.once("exit", () => resolve());
+          });
+    await args.shutdown.request("SIGTERM", "crash");
+    await exited;
+    throw error;
+  }
 }
 
 /**
@@ -341,11 +370,46 @@ export async function runSupervisor(
   );
   log.write(`[supervisor] starting ${adapter.provider}\n`);
 
-  const child = spawn(invocation.command, invocation.args, {
-    cwd: config.cwd,
-    env,
-    stdio: ["pipe", "pipe", "pipe"],
-  }) as Child;
+  let sessionGuard: ProviderSessionGuard | undefined;
+  let nativeAdmissionReady = adapter.provider !== "codex";
+  const abandonUnstarted = async (error: unknown): Promise<void> => {
+    try {
+      await appendEvent(
+        sessionId,
+        {
+          kind: "error",
+          by: `supervisor:${workerName}`,
+          worker: workerName,
+          notStarted: true,
+          processExit: false,
+          message: `teammate process start failed: ${error instanceof Error ? error.message : String(error)}`,
+          provider: config.provider,
+        },
+        project,
+      );
+    } catch {
+      /* No provider was started; preserve the existing startup failure contract. */
+    }
+    if (sessionGuard) {
+      releaseProviderSessionGuard(sessionGuard);
+      sessionGuard = undefined;
+    }
+    await cleanupSupervisorRuntime(sessionId, workerName);
+  };
+  let child: Child;
+  try {
+    if (adapter.provider === "codex" && view.resume)
+      sessionGuard = await acquireProviderSessionGuard(view.resume);
+    child = spawn(invocation.command, invocation.args, {
+      cwd: config.cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    }) as Child;
+  } catch (error) {
+    await abandonUnstarted(error);
+    log.end();
+    throw error;
+  }
 
   // ── shutdown controller declared before listener attachment ──
   // Node fires `error` on next tick when spawn fails (ENOENT / EACCES);
@@ -437,26 +501,7 @@ export async function runSupervisor(
       settleSpawn();
       stdoutDrain.discard();
       void (async () => {
-        try {
-          await appendEvent(
-            sessionId,
-            {
-              kind: "error",
-              by: `supervisor:${workerName}`,
-              worker: workerName,
-              notStarted: true,
-              processExit: false,
-              message: `teammate process start failed: ${err.message}`,
-              provider: config.provider,
-            },
-            project,
-          );
-        } catch {
-          // ignore — we're exiting anyway
-        }
-        await cleanupSupervisorRuntime(sessionId, workerName).catch(
-          () => undefined,
-        );
+        await abandonUnstarted(err).catch(() => undefined);
         process.exit(1);
       })();
       return;
@@ -520,9 +565,13 @@ export async function runSupervisor(
           );
           return;
         }
+        if (sessionGuard) {
+          releaseProviderSessionGuard(sessionGuard);
+          sessionGuard = undefined;
+        }
         await cleanupSupervisorRuntime(sessionId, workerName);
       },
-      exit: () => process.exit(0),
+      exit: () => process.exit(workerSpawnSeq === undefined ? 1 : 0),
     });
   });
 
@@ -560,45 +609,48 @@ export async function runSupervisor(
     return;
   }
 
-  try {
-    fs.writeFileSync(
-      workerFile(sessionId, workerName, "worker-pid", project),
-      String(child.pid),
-    );
-    const childIdentity = child.pid
-      ? readProcessIdentity(child.pid)
-      : undefined;
-    if (childIdentity)
+  await publishSupervisorStartup({
+    child,
+    shutdown,
+    discardStdout: stdoutDrain.discard,
+    publish: async () => {
       fs.writeFileSync(
-        workerFile(sessionId, workerName, "worker-identity", project),
-        childIdentity,
-        { mode: 0o600 },
+        workerFile(sessionId, workerName, "worker-pid", project),
+        String(child.pid),
       );
+      const childIdentity = child.pid
+        ? readProcessIdentity(child.pid)
+        : undefined;
+      if (childIdentity)
+        fs.writeFileSync(
+          workerFile(sessionId, workerName, "worker-identity", project),
+          childIdentity,
+          { mode: 0o600 },
+        );
 
-    const spawned = await appendEvent(
-      sessionId,
-      {
-        kind: "spawned",
-        by: config.spawnedBy ?? "main",
-        as: workerName,
-        provider: config.provider,
-        pid: child.pid,
-        inboxPolicy: config.inboxPolicy ?? DEFAULT_INBOX_POLICY,
-        ...(config.agent ? { agent: config.agent } : {}),
-        ...(config.contextFiles && config.contextFiles.length > 0
-          ? { files: config.contextFiles }
-          : {}),
-        ...(config.contextManifests && config.contextManifests.length > 0
-          ? { manifests: config.contextManifests }
-          : {}),
-      },
-      project,
-    );
-    workerSpawnSeq = spawned.seq;
-  } catch (err) {
-    stdoutDrain.discard();
-    throw err;
-  }
+      const spawned = await appendEvent(
+        sessionId,
+        {
+          kind: "spawned",
+          by: config.spawnedBy ?? "main",
+          as: workerName,
+          provider: config.provider,
+          pid: child.pid,
+          inboxPolicy: config.inboxPolicy ?? DEFAULT_INBOX_POLICY,
+          ...(config.agent ? { agent: config.agent } : {}),
+          ...(config.contextFiles && config.contextFiles.length > 0
+            ? { files: config.contextFiles }
+            : {}),
+          ...(config.contextManifests && config.contextManifests.length > 0
+            ? { manifests: config.contextManifests }
+            : {}),
+        },
+        project,
+      );
+      workerSpawnSeq = spawned.seq;
+      return spawned.seq;
+    },
+  });
 
   // OOM-guard idle timer: start only after `spawned` is durable. Hooks
   // wired through the TurnTracker pause it mid-turn and reset it on
@@ -656,6 +708,13 @@ export async function runSupervisor(
       workerSpawnSeq,
       turnTracker,
       context: config.context,
+      isAdmissionReady: () => nativeAdmissionReady,
+      beforeDeliver: () => {
+        if (adapter.provider !== "codex") return;
+        if (!sessionGuard)
+          throw new Error("Native Codex thread has no admission guard");
+        assertProviderSessionGuard(sessionGuard);
+      },
     },
     shutdown,
     log,
@@ -665,6 +724,13 @@ export async function runSupervisor(
   if (adapter.handshake) {
     try {
       await adapter.handshake({ child, ctx: adapterCtx, view });
+      if (adapter.provider === "codex" && !sessionGuard) {
+        const identity = adapter.sessionIdentity?.(adapterCtx);
+        if (!identity)
+          throw new Error("Provider did not confirm its native Codex thread");
+        sessionGuard = await acquireProviderSessionGuard(identity);
+      }
+      nativeAdmissionReady = true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       log.write(

@@ -109,6 +109,18 @@ request、thread、turn及实际发送wire摘要。发送前等待intent持久�
 交互式TurnTracker的宿主turn分开，不以日志标签替代native turn。其他provider
 仍沿已有独立进程合同，不将未证明的跨包接续写成能力。
 
+同一Trellis存储根内，managed和interactive Codex入口共用原生线程准入锁，
+位于`_global/.provider-thread-locks/codex.<threadId>.lock`，不跟project bucket
+或并发slot绑定。恢复在线程加载前取得，新建在线程身份返回后、输入写出前取得；
+interactive的provider-ready不能越过这一准入。每次输入复核准确持有者，
+只有本次进程scope确证退出或确证从未启动才释放。协调器PID已死不证明provider
+退出，因此该锁禁用普通锁的自动stale回收，未知占用留待原生核销／清理。
+外部客户端及另一存储命名空间不受这把锁约束，仍须遵守无并发外来写入前提。
+
+supervisor启动元数据或spawned发布失败时，先停止并等待其实际child退出，再返回
+失败；诊断或事件写失败不能让已启动child失去归属。原始错误流及未知scope材料
+保留，未成功发布启动事实不以成功退出码结束。
+
 ## Capacity policy
 
 Owner billing bindings come from the actual adapter session handshake, before
