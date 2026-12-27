@@ -79,12 +79,14 @@ export interface TeamworkPlan {
   coordinationDigest: string;
   coordinationSnapshot?: unknown;
   retryOf?: {
+    planPath?: string;
     batchId: string;
     planHash: string;
     assignmentIds: string[];
     approvalRef: string;
   };
   resumeOf?: {
+    planPath?: string;
     batchId: string;
     planHash: string;
     assignmentId: string;
@@ -256,6 +258,11 @@ export function safePath(root: string, candidate: string): string {
     }
   }
   return lexical;
+}
+
+function lineagePath(taskRoot: string, value: unknown): string {
+  const relative = relativePath(value, "lineage.plan_path");
+  return path.relative(taskRoot, safePath(taskRoot, relative));
 }
 
 function rejectSecrets(value: unknown, field: string): void {
@@ -647,6 +654,7 @@ export function validateTeamworkPlan(
         lens,
         deadline,
         execution_budget_seconds: seconds,
+        ...(schemaVersion === 3 ? { max_retries: maxRetries } : {}),
       })) {
         if (brief[field] !== expected)
           throw new Error(`brief.${field} does not match the Teamwork plan`);
@@ -834,6 +842,9 @@ export function validateTeamworkPlan(
         "Retry lineage must contain the exact selected assignment set",
       );
     retryOf = {
+      ...(retry.plan_path === undefined
+        ? {}
+        : { planPath: lineagePath(taskRoot, retry.plan_path) }),
       batchId: id(retry.batch_id, "retry_of.batch_id"),
       planHash: digest(retry.plan_hash, "retry_of.plan_hash"),
       assignmentIds: assignmentIds.map((entry) =>
@@ -872,6 +883,9 @@ export function validateTeamworkPlan(
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(codexSessionId))
       throw new Error("Invalid original Codex session id");
     resumeOf = {
+      ...(original.plan_path === undefined
+        ? {}
+        : { planPath: lineagePath(taskRoot, original.plan_path) }),
       batchId: id(original.batch_id, "resume_of.batch_id"),
       planHash: digest(original.plan_hash, "resume_of.plan_hash"),
       assignmentId: id(original.assignment_id, "resume_of.assignment_id"),

@@ -79,6 +79,16 @@ context正文及manifest解析所用UTF-8块同时进入原contextDigest，不�
 验证算法不变；manifest保留本次解码块至摘要完成，不再拼接另一份完整源字符串。
 inline、required及on-demand引用均沿这一路径，派发前仍复验当前context来源。
 
+retry／resume沿原lineage保存任务内父计划定位`plan_path`，身份仍由原batch和plan
+摘要确定。历史缺定位时只在当前任务内有界查找准确原身份，不能猜文件名或改用
+当前角色配置；找不到、越界或来源不可读均不派发。构造、已有派生文件回读、
+batch预检及实际dispatch共用继承校验，复验整条父链的输入、角色／模型／配置、
+预算及独立审查条件；原reservation或前台等待未清不能开始新恢复。schema-3 brief
+的`max_retries`必须匹配assignment，schema-2历史brief仍可缺该字段。原resume
+进程／scope退出、准确Codex线程及可恢复失败原因由同一校验供构造和派发消费；
+存在可用原报告时先恢复报告，不再请求模型。执行中发现父链变化进入原核销路径，
+不重写旧事实或绕过保留容量。父计划定位参与证据保护，不因子执行结算即删除。
+
 ## Capacity policy
 
 Owner billing bindings come from the actual adapter session handshake, before

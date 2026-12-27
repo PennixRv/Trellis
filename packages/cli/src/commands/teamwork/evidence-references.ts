@@ -308,7 +308,7 @@ export function inspectEvidenceReferences(
           }
           for (const [key, item] of Object.entries(object)) {
             const evidence =
-              /^(artifact|artifact_refs|evidence|evidence_refs|references|context|file|worklogPath|locator|result_ref|result_path|approval_ref|restore|recovery|setup_ref)$/.test(
+              /^(artifact|artifact_refs|evidence|evidence_refs|references|context|file|worklogPath|locator|result_ref|result_path|plan_path|approval_ref|restore|recovery|setup_ref)$/.test(
                 key,
               );
             // Embedded rollout history is not current control or semantic evidence.

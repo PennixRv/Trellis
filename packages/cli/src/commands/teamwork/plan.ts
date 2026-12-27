@@ -9,9 +9,7 @@ import {
   MAX_EXECUTION_BUDGET_SECONDS,
   assertExecutionBudgetMinimum,
   computeTeamworkPlanHash,
-  readTeammateReport,
   safePath,
-  TeammateReportReadError,
   validateTeamworkPlan,
 } from "./artifact.js";
 import {
@@ -39,8 +37,11 @@ import {
 import { assertFrozenCoordination } from "./coordination.js";
 import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { withLock } from "./store/lock.js";
-import { projectDir } from "./store/paths.js";
-import { findBatchReservation } from "./batch-reservation.js";
+import {
+  assertTeamworkParentReleased,
+  assertTeamworkPlanLineage,
+  verifiedTeamworkResumeThread,
+} from "./lineage.js";
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
 const text = z.string().trim().min(1).max(4096);
@@ -368,6 +369,8 @@ export async function constructTeamworkRetry(input: {
     plan.coordinationDigest,
     plan.coordinationSnapshot,
   );
+  await assertTeamworkPlanLineage(plan, input.taskRoot, input.cwd);
+  await assertTeamworkParentReleased(plan, input.cwd);
   if (input.batch === plan.batchId)
     throw new Error("Retry must use a new batch identity");
   const selected = input.assignments.split(",").map((entry) => entry.trim());
@@ -444,20 +447,11 @@ export async function constructTeamworkRetry(input: {
     plan_hash: plan.planHash,
     assignment_ids: selected,
     approval_ref: input.approvalRef,
+    plan_path: path.relative(
+      input.taskRoot,
+      safePath(input.taskRoot, path.resolve(input.planPath)),
+    ),
   };
-  if (fs.existsSync(input.output)) {
-    const existing = readPlanFile(input.output) as Record<string, unknown>;
-    const parsed = validateTeamworkPlan(existing, input.taskRoot, undefined, {
-      allowExpired: true,
-    });
-    if (
-      parsed.batchId === input.batch &&
-      JSON.stringify(existing.retry_of) === JSON.stringify(retryOf) &&
-      parsed.deadline === input.deadline
-    )
-      return existing;
-    throw new Error("Retry output already belongs to a different request");
-  }
   const pending: { file: string; data: string }[] = [];
   const assignments = (original.assignments as Record<string, unknown>[])
     .filter((entry) => selected.includes(String(entry.assignment_id)))
@@ -515,6 +509,21 @@ export async function constructTeamworkRetry(input: {
     assignments,
   };
   next.plan_hash = computeTeamworkPlanHash(next);
+  if (fs.existsSync(input.output)) {
+    const existing = readPlanFile(input.output) as Record<string, unknown>;
+    const parsed = validateTeamworkPlan(existing, input.taskRoot, undefined, {
+      allowExpired: true,
+    });
+    await assertTeamworkPlanLineage(parsed, input.taskRoot, input.cwd);
+    const expected = { ...next };
+    if (!parsed.retryOf?.planPath) {
+      const { plan_path: _locator, ...legacy } = retryOf;
+      expected.retry_of = legacy;
+    }
+    if (parsed.planHash !== computeTeamworkPlanHash(expected))
+      throw new Error("Retry output does not inherit this original request");
+    return existing;
+  }
   return publishTeamworkPlan(next, pending, input);
 }
 
@@ -545,6 +554,7 @@ export async function prepareTeamworkResume(input: {
     plan.coordinationDigest,
     plan.coordinationSnapshot,
   );
+  await assertTeamworkPlanLineage(plan, taskRoot, cwd);
   const assignment = plan.assignments.find(
     (entry) => entry.assignmentId === assignmentId,
   );
@@ -572,161 +582,21 @@ export async function prepareTeamworkResume(input: {
         throw new Error(
           "Resume requires a durable failed disposition for the original assignment",
         );
-      if (
-        findBatchReservation(
-          projectDir(projectKey),
-          plan.sessionId,
-          plan.batchId,
-        )
-      )
-        throw new Error(
-          "Original batch still holds a reservation; reconcile it before resume",
-        );
+      await assertTeamworkParentReleased(plan, cwd);
       const reader = { sessionId: plan.sessionId, projectKey, cwd };
       const state = await readCoordinationState({
         ...reader,
         batchId: plan.batchId,
       });
-      const work = state.assignments.find(
-        (entry) => entry.assignmentId === assignmentId,
-      );
-      const attempt = state.attempts.find(
-        (entry) =>
-          entry.attemptId === attemptId && entry.assignmentId === assignmentId,
-      );
-      if (
-        work?.attemptId !== attemptId ||
-        attempt?.state !== "FINAL_FAILED" ||
-        !attempt.terminal ||
-        !attempt.teammateId
-      )
-        throw new Error(
-          "Original attempt is not the assignment's confirmed terminal failure",
-        );
       const events = await readTeamworkEvents(reader);
-      const stopped = events.find(
-        (event) =>
-          event.kind === "coordination" &&
-          event.entity === "batch" &&
-          event.batchId === plan.batchId &&
-          event.state === "CANCEL_PENDING",
+      const codexSessionId = verifiedTeamworkResumeThread(
+        plan,
+        taskRoot,
+        assignmentId,
+        attemptId,
+        state,
+        events,
       );
-      if (
-        stopped?.kind === "coordination" &&
-        stopped.payload?.reason !== "batch deadline elapsed"
-      )
-        throw new Error("An explicitly stopped batch cannot be resumed");
-      const facts = events.filter(
-        (event) =>
-          event.kind === "coordination" &&
-          event.batchId === plan.batchId &&
-          event.attemptId === attemptId &&
-          event.teammateId === attempt.teammateId,
-      );
-      const started = facts.find(
-        (event) =>
-          event.kind === "coordination" && event.action === "process_started",
-      );
-      const exited = facts.find(
-        (event) =>
-          started?.kind === "coordination" &&
-          event.kind === "coordination" &&
-          event.action === "process_exited" &&
-          event.seq > started.seq &&
-          event.planHash === plan.planHash &&
-          started.planHash === plan.planHash &&
-          typeof started.payload?.processScope === "string" &&
-          typeof started.payload?.processScopeBoot === "string" &&
-          typeof started.payload?.pid === "number" &&
-          event.payload?.pid === started.payload.pid &&
-          event.payload.processScope === started.payload.processScope &&
-          event.payload.processScopeBoot === started.payload.processScopeBoot,
-      );
-      const bindings = events.filter(
-        (event) =>
-          event.kind === "session_bound" &&
-          event.batchId === plan.batchId &&
-          event.worker === attempt.teammateId &&
-          (event.attemptId === undefined || event.attemptId === attemptId),
-      );
-      const binding = bindings[0];
-      const failure = facts.find(
-        (event) =>
-          event.kind === "coordination" &&
-          event.action === "state_transition" &&
-          event.state === "FAILED",
-      );
-      const independentlyReconciled = facts.some(
-        (event) =>
-          event.kind === "coordination" &&
-          event.action === "state_transition" &&
-          event.state === "FINAL_FAILED" &&
-          event.payload?.reconciledProcessExit === true,
-      );
-      const reason =
-        failure?.kind === "coordination" ? failure.payload?.reason : undefined;
-      const category =
-        failure?.kind === "coordination"
-          ? failure.payload?.failureCategory
-          : undefined;
-      if (
-        !exited ||
-        !started ||
-        bindings.length !== 1 ||
-        binding?.kind !== "session_bound" ||
-        binding.seq <= started.seq ||
-        binding.seq >= exited.seq ||
-        !/^[a-zA-Z0-9_-]{1,128}$/.test(binding.sessionId) ||
-        (attempt.providerSessionId !== undefined &&
-          attempt.providerSessionId !== binding.sessionId)
-      )
-        throw new Error(
-          "Original process exit or exact Codex thread is not verified",
-        );
-      if (
-        category === "policy" ||
-        category === "permission" ||
-        (!independentlyReconciled &&
-          (typeof reason !== "string" ||
-            (!/^(member execution budget elapsed|batch deadline elapsed|provider stream ended|provider input failed|provider failure:|Codex .+ connection closed)/.test(
-              reason,
-            ) &&
-              !(
-                stopped?.kind === "coordination" &&
-                stopped.payload?.reason === "batch deadline elapsed" &&
-                reason === "provider cancelled by coordinator"
-              ))))
-      )
-        throw new Error(
-          "Original attempt is not a verified resumable interruption or timeout",
-        );
-      try {
-        readTeammateReport({
-          taskRoot,
-          briefPath: assignment.briefPath,
-          attemptId,
-          identity: {
-            taskId: plan.taskId,
-            batchId: plan.batchId,
-            assignmentId,
-            teammateId: attempt.teammateId,
-            planHash: plan.planHash,
-            phaseId: plan.phaseId,
-            taskRouteRevision: plan.taskRouteRevision,
-            inputRevision: plan.inputRevision,
-          },
-          sourceDigest: assignment.sourceDigest,
-        });
-        throw new Error(
-          "Original attempt has a usable report; recover the report instead",
-        );
-      } catch (error) {
-        if (
-          !(error instanceof TeammateReportReadError) ||
-          error.kind !== "missing"
-        )
-          throw error;
-      }
       assertTeammateContextCurrent(assignment.execution.launch, cwd);
       assertTeamworkPlanCurrent(plan, taskRoot);
       const resumeOf = {
@@ -734,20 +604,10 @@ export async function prepareTeamworkResume(input: {
         plan_hash: plan.planHash,
         assignment_id: assignmentId,
         attempt_id: attemptId,
-        codex_session_id: binding.sessionId,
+        codex_session_id: codexSessionId,
         approval_ref: approvalRef,
+        plan_path: path.relative(taskRoot, oldPath),
       };
-      if (fs.existsSync(output)) {
-        const existing = readPlanFile(output) as Record<string, unknown>;
-        if (JSON.stringify(existing.resume_of) !== JSON.stringify(resumeOf))
-          throw new Error(
-            "This original attempt already has a different managed resume",
-          );
-        return {
-          planPath: output,
-          planHash: validateTeamworkPlan(existing, taskRoot).planHash,
-        };
-      }
       const raw = (original.assignments as Record<string, unknown>[]).find(
         (entry) => entry.assignment_id === assignmentId,
       );
@@ -798,6 +658,20 @@ export async function prepareTeamworkResume(input: {
       };
       const planHash = computeTeamworkPlanHash(next);
       next.plan_hash = planHash;
+      if (fs.existsSync(output)) {
+        const existing = validateTeamworkPlan(readPlanFile(output), taskRoot);
+        await assertTeamworkPlanLineage(existing, taskRoot, cwd);
+        const expected = { ...next };
+        if (!existing.resumeOf?.planPath) {
+          const { plan_path: _locator, ...legacy } = resumeOf;
+          expected.resume_of = legacy;
+        }
+        if (existing.planHash !== computeTeamworkPlanHash(expected))
+          throw new Error(
+            "Managed resume does not inherit this original request",
+          );
+        return { planPath: output, planHash: existing.planHash };
+      }
       publishTeamworkPlan(
         next,
         [

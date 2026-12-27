@@ -70,6 +70,7 @@ import {
 } from "./task-relocation.js";
 import { readProcessIdentity } from "./process-identity.js";
 import { settleHistoricalTeamwork } from "./historical-settlement.js";
+import { assertTeamworkPlanLineage } from "./lineage.js";
 
 export async function teamworkBatch(
   planPath: string,
@@ -162,6 +163,7 @@ export async function teamworkBatch(
       "Revalidate this managed attempt through teamwork resume with its original plan",
     );
   assertTeamworkPlanCurrent(plan, taskRoot);
+  await assertTeamworkPlanLineage(plan, taskRoot, cwd);
   assertFrozenCoordination(
     cwd,
     plan.coordinationDigest,

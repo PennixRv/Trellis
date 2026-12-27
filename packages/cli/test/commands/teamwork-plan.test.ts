@@ -98,6 +98,51 @@ describe("configurable professional roles and immutable plans", () => {
     };
   }
 
+  it("rejects a self-consistent schema-3 brief with a different retry contract", () => {
+    const raw = constructTeamworkPlan({
+      draft: draft(),
+      cwd,
+      taskRoot,
+      output: path.join(taskRoot, "plan.json"),
+      host: CLI_TEAMMATE_HOST,
+    });
+    const member = (raw.assignments as Record<string, unknown>[])[0];
+    const file = path.join(taskRoot, String(member.brief_path));
+    const brief = JSON.parse(fs.readFileSync(file, "utf8"));
+    brief.max_retries = 1;
+    fs.writeFileSync(file, JSON.stringify(brief));
+    member.brief_digest = computeTeamworkPlanHash(brief);
+    raw.plan_hash = computeTeamworkPlanHash(raw);
+    expect(() => validateTeamworkPlan(raw, taskRoot)).toThrow(/max_retries/);
+  });
+
+  it.each([".", "../outside.json", "/outside.json", ""] as const)(
+    "rejects a derived original-plan locator outside a task file: %s",
+    (locator) => {
+      const raw = constructTeamworkPlan({
+        draft: draft(),
+        cwd,
+        taskRoot,
+        output: path.join(taskRoot, "plan.json"),
+        host: CLI_TEAMMATE_HOST,
+      });
+      const derived = {
+        ...raw,
+        retry_of: {
+          batch_id: "original",
+          plan_hash: "a".repeat(64),
+          assignment_ids: ["a1"],
+          approval_ref: "approved",
+          plan_path: locator,
+        },
+      };
+      derived.plan_hash = computeTeamworkPlanHash(derived);
+      expect(() => validateTeamworkPlan(derived, taskRoot)).toThrow(
+        /lineage.plan_path/,
+      );
+    },
+  );
+
   it("freezes the budget floor, reports its source and rejects low overrides before writing", () => {
     const raw = draft();
     const input = {

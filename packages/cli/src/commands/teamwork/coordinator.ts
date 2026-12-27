@@ -58,6 +58,7 @@ import {
   teamworkTaskProject,
 } from "./task-relocation.js";
 import { isCleanupEligibleState } from "./cleanup-policy.js";
+import { assertTeamworkPlanLineage } from "./lineage.js";
 
 export type AttemptWaitResult =
   | {
@@ -1097,6 +1098,7 @@ export async function runTeamworkCoordinator(
   assertTeamworkPlanCurrent(plan, input.taskRoot);
   const cwd =
     teamworkTaskProject(input.taskRoot) ?? input.cwd ?? input.taskRoot;
+  await assertTeamworkPlanLineage(plan, input.taskRoot, cwd);
   const { project: projectKey } = await resolveTeamworkBatchSession({
     sessionId: plan.sessionId,
     batchId: plan.batchId,
@@ -1511,14 +1513,15 @@ export async function runTeamworkCoordinator(
     waits.set(
       slot,
       Promise.resolve()
-        .then(() =>
-          input.runtime.dispatch(
+        .then(async () => {
+          await assertTeamworkPlanLineage(plan, input.taskRoot, cwd);
+          return input.runtime.dispatch(
             context,
             input.signal
               ? AbortSignal.any([input.signal, launchAbort.signal])
               : launchAbort.signal,
-          ),
-        )
+          );
+        })
         .then((launched) => ({ slot, launched }))
         .catch((error: unknown) => ({
           slot,

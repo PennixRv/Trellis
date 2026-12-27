@@ -85,6 +85,29 @@ it("resolves task-relative accepted evidence from nested documents and ignores s
   ).toBe(false);
 });
 
+it("retains the task-relative original plan required by a derived recovery", () => {
+  const parent = path.join(task, "original-plan.json");
+  fs.writeFileSync(parent, "{}");
+  fs.writeFileSync(
+    path.join(task, "derived.json"),
+    JSON.stringify({
+      retry_of: {
+        batch_id: "old",
+        plan_hash: "a".repeat(64),
+        plan_path: "original-plan.json",
+      },
+    }),
+  );
+  const checked = inspectEvidenceReferences(root, [parent]);
+  expect(checked.complete).toBe(true);
+  expect(checked.protected).toContainEqual(
+    expect.objectContaining({
+      target: parent,
+      role: "plan_path",
+    }),
+  );
+});
+
 it("distinguishes evidence links from inventory links", () => {
   fs.writeFileSync(path.join(root, "inventory.md"), `[inventory](${report})\n`);
   expect(inspectEvidenceReferences(root, [report]).protected).toHaveLength(0);
