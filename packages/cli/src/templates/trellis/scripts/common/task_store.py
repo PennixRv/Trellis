@@ -688,7 +688,6 @@ class _RenamePlan:
     new_name: str
     old_rel: str
     new_rel: str
-    task_json_path: Path
     task_data: dict
     # (field, current value, new value) for each identity field that changes.
     identity: list[tuple[str, object, str]] = field(default_factory=list)
@@ -701,6 +700,7 @@ class _RenamePlan:
     # Task dirs whose task.json could not be read, so back-refs in them are
     # neither rewritten nor ruled out.
     unreadable: list[Path] = field(default_factory=list)
+    transaction: dict | None = None
 
 
 def _split_date_prefix(dir_name: str) -> tuple[str, str]:
@@ -769,26 +769,18 @@ def _plan_jsonl_rewrites(
     Matching on ``<old path>/`` rather than the bare path keeps a sibling task
     whose name merely starts with this one's out of the rewrite.
     """
+    from .task_move import rewrite_context_file
+
     rewrites: list[tuple[Path, list[int], str]] = []
-    needle = f"{old_rel}/"
-    replacement = f"{new_rel}/"
+    mapping = {old_rel: new_rel, str(task_dir): str(task_dir.with_name(Path(new_rel).name))}
 
     for jsonl_name in _JSONL_NAMES:
         jsonl_path = task_dir / jsonl_name
-        if not jsonl_path.is_file():
+        if not jsonl_path.exists() and not jsonl_path.is_symlink():
             continue
-        try:
-            lines = jsonl_path.read_text(encoding="utf-8").splitlines(keepends=True)
-        except (OSError, UnicodeDecodeError):
-            continue
-
-        changed: list[int] = []
-        for index, line in enumerate(lines):
-            if needle in line:
-                lines[index] = line.replace(needle, replacement)
-                changed.append(index + 1)
+        text, changed = rewrite_context_file(jsonl_path, mapping)
         if changed:
-            rewrites.append((jsonl_path, changed, "".join(lines)))
+            rewrites.append((jsonl_path, changed, text))
 
     return rewrites
 
@@ -818,6 +810,8 @@ def _plan_backrefs(
         data, _reason = read_json_checked(json_path)
         if data is None:
             unreadable.append(json_path)
+            continue
+        if data.get("status") in {"completed", "cancelled"}:
             continue
 
         labels: list[str] = []
@@ -915,38 +909,19 @@ def _render_rename_plan(plan: _RenamePlan, repo_root: Path) -> list[str]:
     lines.append(
         f"  sessions: any active-task pointer at {plan.old_rel} is repointed to {plan.new_rel}"
     )
+    if plan.transaction:
+        lines.extend(f"  transaction write: {relative}" for relative in sorted(plan.transaction["after"]))
     return lines
-
-
-def _rename_interrupted(plan: _RenamePlan) -> None:
-    """Explain how to finish a rename that stopped part-way through."""
-    print(
-        f"The task is still at {plan.old_rel} and was NOT moved. Every step up to "
-        f"this one is idempotent: fix the write failure, then run the same rename "
-        f"again to finish it.",
-        file=sys.stderr,
-    )
 
 
 def _apply_rename(plan: _RenamePlan, repo_root: Path) -> int:
     """Apply rename through the same recoverable transaction as status moves."""
-    from .task_move import _plan, apply_plan
+    from .task_move import apply_plan
 
-    if not _task_mutation_allowed(repo_root, plan.task_dir, plan.task_data):
-        return 1
-    if plan.identity and not _task_identity_change_allowed(repo_root, plan.task_dir, plan.task_data):
-        return 1
-    if plan.unreadable:
-        print("Error: unreadable task back-references; nothing renamed", file=sys.stderr)
-        return 1
-    data = dict(plan.task_data)
-    for field_name, _old_value, new_value in plan.identity:
-        data[field_name] = new_value
-    updates = {plan.task_dir: data}
-    updates.update({path.parent: value for path, value, _labels in plan.backrefs})
+    if plan.transaction is None:
+        raise ValueError("Rename requires its previewed transaction")
     try:
-        transaction = _plan(repo_root, [(plan.task_dir, plan.new_dir)], updates)
-        apply_plan(repo_root, transaction)
+        apply_plan(repo_root, plan.transaction)
     except (OSError, ValueError) as error:
         print(f"Error: rename withheld: {error}", file=sys.stderr)
         return 1
@@ -1028,7 +1003,6 @@ def cmd_rename(args: argparse.Namespace) -> int:
         new_name=new_name,
         old_rel=_repo_relative_path(task_dir, repo_root),
         new_rel=_repo_relative_path(new_dir, repo_root),
-        task_json_path=task_json_path,
         task_data=task_data,
     )
     plan.identity = [
@@ -1044,9 +1018,6 @@ def cmd_rename(args: argparse.Namespace) -> int:
     rewritten.update(path for path, _data, _labels in plan.backrefs)
     plan.reported = _plan_reported_refs(repo_root, task_dir, rewritten, old_name)
 
-    for line in _render_rename_plan(plan, repo_root):
-        print(line)
-
     for json_path in plan.unreadable:
         print(
             colored(
@@ -1056,6 +1027,27 @@ def cmd_rename(args: argparse.Namespace) -> int:
             ),
             file=sys.stderr,
         )
+
+    if not _task_mutation_allowed(repo_root, plan.task_dir, plan.task_data):
+        return 1
+    if plan.identity and not _task_identity_change_allowed(repo_root, plan.task_dir, plan.task_data):
+        return 1
+    if plan.unreadable:
+        print("Error: unreadable task back-references; nothing renamed", file=sys.stderr)
+        return 1
+    data = dict(plan.task_data)
+    for field_name, _old_value, new_value in plan.identity:
+        data[field_name] = new_value
+    updates = {plan.task_dir: data}
+    updates.update({path.parent: value for path, value, _labels in plan.backrefs})
+    from .task_move import _plan
+    try:
+        plan.transaction = _plan(repo_root, [(plan.task_dir, plan.new_dir)], updates)
+    except (OSError, ValueError) as error:
+        print(f"Error: rename withheld: {error}", file=sys.stderr)
+        return 1
+    for line in _render_rename_plan(plan, repo_root):
+        print(line)
 
     if getattr(args, "dry_run", False):
         print(colored("Dry run: nothing was written.", Colors.YELLOW), file=sys.stderr)

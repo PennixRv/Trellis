@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -249,7 +251,8 @@ class TaskLayoutTest(unittest.TestCase):
         self.assertTrue(_write_owner(old_owner, record))
         old_fence = _ownership_fence_path(old_owner)
         active = SimpleNamespace(context_key="target", task_path=relative)
-        with mock.patch("common.active_task.resolve_active_task", return_value=active):
+        with mock.patch("common.active_task.resolve_active_task", return_value=active), \
+                mock.patch("common.task_continuity.resolve_active_task", return_value=active):
             apply_plan(self.root, _plan(self.root, [(directory, destination)], {}))
         self.assertFalse(old_owner.exists())
         new_owner = owners / (hashlib.sha256(new_relative.encode()).hexdigest() + ".json")
@@ -261,7 +264,8 @@ class TaskLayoutTest(unittest.TestCase):
         active.task_path = new_relative
         data = json.loads((destination / "task.json").read_text())
         data["status"] = "cancelled"
-        with mock.patch("common.active_task.resolve_active_task", return_value=active):
+        with mock.patch("common.active_task.resolve_active_task", return_value=active), \
+                mock.patch("common.task_continuity.resolve_active_task", return_value=active):
             relocate_task(self.root, destination, data)
         self.assertFalse(new_owner.exists())
         self.assertFalse(_ownership_fence_path(new_owner).exists())
@@ -353,6 +357,153 @@ class TaskLayoutTest(unittest.TestCase):
         self.assertEqual(json.loads((destination / "task.json").read_text())["status"], "planning")
         self.assertEqual(json.loads(session.read_text()), {"current_run": {"run_id": "other"}})
         self.assertEqual(list(continuity.iterdir()), [])
+
+    def ready_owner(self, directory):
+        relative = directory.relative_to(self.root).as_posix()
+        owner = self.root / ".trellis/.runtime/task-ownership" / (hashlib.sha256(relative.encode()).hexdigest() + ".json")
+        owner.parent.mkdir(parents=True, exist_ok=True)
+        self.assertTrue(_write_owner(owner, {
+            "schema_version": 1, "task_id": directory.name, "task_path": relative,
+            "package_id": "frozen-peer", "package_digest": "a" * 64, "generation": 1,
+            "status": "ready", "source_session_id": "source", "target_session_id": None,
+            "continuity_digest": "b" * 64, "route": {},
+        }))
+
+    def test_relocation_changes_only_active_machine_reference_fields(self):
+        source = self.task("01-source")
+        peer = self.task("planning/02-peer", description=".trellis/tasks/01-source/prd.md",
+                         relatedFiles=[".trellis/tasks/01-source/prd.md"],
+                         meta={"free_text": ".trellis/tasks/01-source/prd.md"})
+        old, new = ".trellis/tasks/01-source", ".trellis/tasks/planning/01-source"
+        context = {"file": old + "/prd.md", "reason": old + "/unchanged-note",
+                   "metadata": {"file": old + "/not-a-context-reference"}}
+        (peer / "implement.jsonl").write_text(json.dumps(context) + "\n")
+        history = peer / "history.jsonl"
+        history.write_text("opaque historical text, not JSON\n")
+        session = self.root / ".trellis/.runtime/sessions/test.json"
+        session.parent.mkdir(parents=True)
+        record = {"current_task": old, "free_text": old, "current_run": {"description": old},
+                  "turn": {"observed_task": old, "evidence": {"result": old}}}
+        session.write_text(json.dumps(record))
+        plan = _plan(self.root, [(source, self.root / new)], {})
+        apply_plan(self.root, plan)
+        actual = json.loads((peer / "task.json").read_text())
+        self.assertEqual(actual["relatedFiles"], [new + "/prd.md"])
+        self.assertEqual(actual["description"], old + "/prd.md")
+        self.assertEqual(actual["meta"], {"free_text": old + "/prd.md"})
+        self.assertEqual(json.loads((peer / "implement.jsonl").read_text()), {**context, "file": new + "/prd.md"})
+        self.assertEqual(history.read_text(), "opaque historical text, not JSON\n")
+        self.assertEqual(json.loads(session.read_text()), {**record, "current_task": new,
+                         "turn": {**record["turn"], "observed_task": new}})
+
+    def test_other_terminal_task_records_and_contexts_remain_byte_identical(self):
+        source = self.task("01-source")
+        done = self.task("completed/2026-01/02-done", "completed",
+                         relatedFiles=[".trellis/tasks/01-source/prd.md"],
+                         meta={"historical": ".trellis/tasks/01-source/prd.md"})
+        context = done / "implement.jsonl"
+        context.write_bytes(b'{"file":".trellis/tasks/01-source/prd.md"}\r\n')
+        before = {path: path.read_bytes() for path in (done / "task.json", context)}
+        apply_plan(self.root, _plan(self.root, [(source, self.tasks / "planning/01-source")], {}))
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_every_changed_peer_is_ownership_checked_before_preview_or_apply(self):
+        source = self.task("01-source")
+        peer = self.task("planning/02-peer", relatedFiles=[".trellis/tasks/01-source/prd.md"])
+        before = {path: path.read_bytes() for path in (source / "task.json", peer / "task.json")}
+        plan = _plan(self.root, [(source, self.tasks / "planning/01-source")], {})
+        self.ready_owner(peer)
+        with self.assertRaisesRegex(ValueError, "[Oo]wnership"):
+            _plan(self.root, [(source, self.tasks / "planning/01-source")], {})
+        with self.assertRaisesRegex(ValueError, "[Oo]wnership"):
+            apply_plan(self.root, plan)
+        self.assertTrue(source.is_dir())
+        self.assertFalse(journal_path(self.root).exists())
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_an_unrelated_incomplete_shell_does_not_block_a_valid_move(self):
+        source = self.task("planning/01-source")
+        shell = self.tasks / "planning/02-incomplete"
+        shell.mkdir()
+        (shell / "prd.md").write_text("partial creation, retain\n")
+        data = json.loads((source / "task.json").read_text())
+        data["status"] = "in_progress"
+        with contextlib.redirect_stderr(io.StringIO()) as output:
+            destination = relocate_task(self.root, source, data)
+        self.assertTrue(destination.is_dir())
+        self.assertTrue((shell / "prd.md").is_file())
+        self.assertIn("missing task.json", output.getvalue())
+
+    def test_new_destination_after_preview_is_not_replaced_even_when_empty(self):
+        source = self.task("planning/01-source")
+        target = self.tasks / "in_progress/01-source"
+        data = json.loads((source / "task.json").read_text())
+        updated = {**data, "status": "in_progress"}
+        plan = _plan(self.root, [(source, target)], {source: updated})
+        target.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "destination conflict"):
+            apply_plan(self.root, plan)
+        self.assertTrue(target.is_dir())
+        self.assertEqual(json.loads((source / "task.json").read_text()), data)
+        self.assertFalse(journal_path(self.root).exists())
+
+    def test_changed_record_after_preview_stops_before_the_journal_or_any_write(self):
+        source = self.task("planning/01-source")
+        target = self.tasks / "in_progress/01-source"
+        data = json.loads((source / "task.json").read_text())
+        plan = _plan(self.root, [(source, target)], {source: {**data, "status": "in_progress"}})
+        path = source / "task.json"
+        current = json.dumps({**data, "notes": "new user edit"})
+        path.write_text(current)
+        with self.assertRaisesRegex(ValueError, "input changed after preview"):
+            apply_plan(self.root, plan)
+        self.assertEqual(path.read_text(), current)
+        self.assertFalse(target.exists())
+        self.assertFalse(journal_path(self.root).exists())
+
+    def test_rename_preview_rejects_a_frozen_back_reference_writer(self):
+        source = self.task("planning/12-27-source")
+        peer = self.task("planning/12-27-peer", children=[source.name])
+        self.ready_owner(peer)
+        before = {path: path.read_bytes() for path in (source / "task.json", peer / "task.json")}
+        result = self.run_cli("rename", source.name, "revised", "--dry-run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ownership", result.stderr)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_rename_preview_and_apply_use_one_field_scoped_transaction(self):
+        source = self.task("planning/12-27-source")
+        old = source.relative_to(self.root).as_posix()
+        new = ".trellis/tasks/planning/12-27-revised"
+        peer = self.task("planning/12-27-peer", children=[source.name],
+                         description=old, meta={"historical": old})
+        done = self.task("completed/2026-01/12-27-done", "completed", children=[source.name])
+        terminal_before = (done / "task.json").read_bytes()
+        context = {"file": old + "/prd.md", "reason": old + "/do-not-rewrite"}
+        (source / "implement.jsonl").write_text(json.dumps(context) + "\n")
+        preview = self.run_cli("rename", source.name, "revised", "--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        applied = self.run_cli("rename", source.name, "revised")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual(preview.stdout, applied.stdout)
+        self.assertIn("transaction write:", applied.stdout)
+        self.assertEqual(json.loads((self.root / new / "implement.jsonl").read_text()),
+                         {**context, "file": new + "/prd.md"})
+        record = json.loads((peer / "task.json").read_text())
+        self.assertEqual(record["children"], ["12-27-revised"])
+        self.assertEqual(record["description"], old)
+        self.assertEqual(record["meta"], {"historical": old})
+        self.assertEqual((done / "task.json").read_bytes(), terminal_before)
+
+    def test_delegated_context_cannot_use_terminal_reopen_as_an_ownership_bypass(self):
+        directory = self.task("completed/2026-01/01-done", "completed")
+        destination = self.tasks / "planning/01-done"
+        data = {**json.loads((directory / "task.json").read_text()), "status": "planning"}
+        with mock.patch.dict(os.environ, {"TRELLIS_DELEGATION_CONTEXT": "fixture"}), \
+                self.assertRaisesRegex(ValueError, "ownership"):
+            _plan(self.root, [(directory, destination)], {directory: data}, reopen=(directory, destination))
+        self.assertTrue(directory.is_dir())
+        self.assertFalse(destination.exists())
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -59,17 +60,54 @@ def _json(data: object) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
-def _rewrite(value, mapping: dict[str, str]):
-    if isinstance(value, str):
-        for old, new in mapping.items():
-            if value == old or value.startswith(old + "/"):
-                return new + value[len(old):]
-        return value
-    if isinstance(value, list):
-        return [_rewrite(item, mapping) for item in value]
-    if isinstance(value, dict):
-        return {key: _rewrite(item, mapping) for key, item in value.items()}
+def _rewrite(value: str, mapping: dict[str, str]) -> str:
+    for old, new in mapping.items():
+        if value == old or value.startswith(old + "/"):
+            return new + value[len(old):]
     return value
+
+
+def rewrite_context_file(path: Path, mapping: dict[str, str]) -> tuple[str, list[int]]:
+    """Only the declared context row's file field is a mutable reference."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Invalid task context file: {path}")
+    lines = path.read_bytes().decode("utf-8").splitlines(keepends=True)
+    changed: list[int] = []
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if not isinstance(record, dict) or not isinstance(record.get("file"), str):
+            continue
+        replacement = _rewrite(record["file"], mapping)
+        if replacement != record["file"]:
+            ending = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+            lines[index] = json.dumps({**record, "file": replacement}, ensure_ascii=False) + ending
+            changed.append(index + 1)
+    return "".join(lines), changed
+
+
+def _assert_write_admission(root: Path, plan: dict) -> None:
+    from .task_continuity import task_mutation_allowed
+
+    directories = {_safe_path(root, relative) for relative in plan["moves"]}
+    directories.update(
+        _safe_path(root, relative).parent for relative in plan["before"]
+        if Path(relative).parts[:2] == (".trellis", "tasks")
+    )
+    for directory in sorted(directories):
+        data = _read(directory / "task.json")
+        relative = directory.relative_to(root).as_posix()
+        updated = json.loads(plan["after"].get(f"{relative}/task.json") or "null")
+        # Native terminal reopen retires old runtime authority, never adopts it.
+        reopening = (
+            not os.environ.get("TRELLIS_DELEGATION_CONTEXT")
+            and data.get("status") in ("completed", "cancelled")
+            and isinstance(updated, dict) and updated.get("status") == "planning"
+            and plan["moves"].get(relative) == task_location(get_tasks_dir(root), directory.name, "planning").relative_to(root).as_posix()
+        )
+        if not reopening and not task_mutation_allowed(root, directory, data):
+            raise ValueError(f"Task ownership prevents transaction writes: {directory}")
 
 
 def _safe_path(root: Path, relative: str) -> Path:
@@ -178,32 +216,31 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
 
     directories = iter_task_dirs(get_tasks_dir(root), legacy=True) if mapping else iter(updates)
     for directory in directories:
-        data = updates.get(directory, _read(directory / "task.json"))
+        record_path = directory / "task.json"
+        if directory not in updates and not record_path.exists() and not record_path.is_symlink():
+            print(f"Warning: skipping incomplete task shell with missing task.json: {directory}; retained for inspection.", file=sys.stderr)
+            continue
+        data = updates[directory] if directory in updates else _read(record_path)
+        if directory not in updates and data.get("status") in {"completed", "cancelled"}:
+            continue
         preserve_history = directory in terminal_moves
-        replacement = data if preserve_history else _rewrite(data, rewrites)
-        meta = data.get("meta")
-        rewritten_meta = replacement.get("meta") if isinstance(replacement, dict) else None
-        if (not preserve_history and isinstance(meta, dict) and isinstance(meta.get("task_workflow"), dict)
-                and isinstance(rewritten_meta, dict)):
-            # Phase bindings describe evidence already shown to the user.
-            rewritten_meta["task_workflow"] = meta["task_workflow"]
+        replacement = dict(data)
+        if not preserve_history and isinstance(data.get("relatedFiles"), list):
+            replacement["relatedFiles"] = [
+                _rewrite(ref, rewrites) if isinstance(ref, str) else ref for ref in data["relatedFiles"]
+            ]
         if directory in updates or replacement != data:
             change(directory / "task.json", _json(replacement))
         if preserve_history:
             continue
-        for path in sorted(directory.glob("*.jsonl")):
-            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-            changed = False
-            for index, line in enumerate(lines):
-                if not line.strip():
-                    continue
-                record = json.loads(line)
-                updated = _rewrite(record, rewrites)
-                if updated != record:
-                    lines[index] = json.dumps(updated, ensure_ascii=False) + "\n"
-                    changed = True
+        for name in ("implement.jsonl", "check.jsonl"):
+            path = directory / name
+            if not path.exists() and not path.is_symlink():
+                continue
+            _safe_path(root, path.relative_to(root).as_posix())
+            text, changed = rewrite_context_file(path, rewrites)
             if changed:
-                change(path, "".join(lines))
+                change(path, text)
 
     runtime = root / ".trellis/.runtime"
     terminal = {directory.relative_to(root).as_posix() for directory, data in updates.items()
@@ -231,13 +268,20 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
                             {"session_id": turn["session_id"]}, platform="codex", allow_environment_context=False
                         ) == finishing_session:
                             # Retain the terminal target for the completing session's current turn.
-                            updated["turn"] = {**turn, "observed_task": binding}
-                change(path, _json(_rewrite(updated, rewrites)) if updated else None)
+                            updated["turn"] = {**turn, "observed_task": _rewrite(binding, rewrites)}
+                change(path, _json(updated) if updated else None)
                 continue
             if folder != "sessions" and path.stem in terminal_hashes:
                 change(path, None)
                 continue
-            updated = _rewrite(record, rewrites)
+            updated = dict(record)
+            field = "current_task" if folder == "sessions" else "task_path"
+            if isinstance(record.get(field), str):
+                updated[field] = _rewrite(record[field], rewrites)
+            if folder == "sessions" and isinstance(record.get("turn"), dict):
+                turn = record["turn"]
+                if isinstance(turn.get("observed_task"), str):
+                    updated["turn"] = {**turn, "observed_task": _rewrite(turn["observed_task"], rewrites)}
             target = path
             if folder != "sessions":
                 for old, new in mapping.items():
@@ -251,7 +295,9 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
                 change(target, _json(updated))
             elif updated != record:
                 change(path, _json(updated))
-    return {"schema_version": 1, "state": "pending", "moves": mapping, "before": before, "after": after}
+    plan = {"schema_version": 1, "state": "pending", "moves": mapping, "before": before, "after": after}
+    _assert_write_admission(root, plan)
+    return plan
 
 
 def _write(path: Path, text: str | None) -> None:
@@ -339,6 +385,16 @@ def apply_plan(root: Path, plan: dict) -> None:
     require_settled_layout(root)
     if not plan["moves"] and not plan["before"]:
         return
+    _assert_write_admission(root, plan)
+    for old, new in plan["moves"].items():
+        source, target = _safe_path(root, old), _safe_path(root, new)
+        if not source.is_dir() or target.exists():
+            raise ValueError(f"Missing source or destination conflict after preview: {old} -> {new}")
+    for relative, expected in plan["before"].items():
+        target = _safe_path(root, relative)
+        actual = target.read_bytes().decode("utf-8") if target.exists() else None
+        if actual != expected:
+            raise ValueError(f"Transaction input changed after preview: {relative}; nothing written")
     transaction = _safe_path(root, journal_path(root).relative_to(root).as_posix())
     transaction.parent.mkdir(parents=True, exist_ok=True)
     if not write_json(transaction, plan):
@@ -355,6 +411,8 @@ def apply_plan(root: Path, plan: dict) -> None:
         for old, new in plan["moves"].items():
             target = root / new
             target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                raise ValueError(f"Task destination conflict before rename: {new}; preserved")
             (root / old).rename(target)
         plan["state"] = "committed"
         if not write_json(journal_path(root), plan):

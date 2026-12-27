@@ -1382,6 +1382,10 @@ path = ".trellis/scripts/task.py"
 
 `common/git.py:run_git`保留既有环境及UTF-8输出，在子进程固定`LC_ALL=C`供既有诊断分类读取；宿主locale不改变“忽略路径”“锁冲突”等机器判定。
 
+Task移动／改名的预览和执行使用同一个布局事务；计划及首写前复核所有实际参与写入的Task所有权、原正文及目标缺失，不只核移动源。自动路径调整只处理活动`relatedFiles`、`implement.jsonl`／`check.jsonl`行顶层`file`、session当前指针及owner当前`task_path`。自由正文、未知键、嵌套元数据、已绑定证据及其他终态Task原件保留；continuity快照保持原捕获事实，不伪造新摘要。缺`task.json`的无关外壳明确报告并保留，不阻止合法独立移动；显式全布局迁移仍核全部输入。损坏或被交接冻结的实际参与者不能被跳过后继续写入。
+
+原生终态reopen保留既有例外：仅对准确的终态→同名planning移动退役旧runtime，不消费旧owner或沿用旧授权；不因此放行其他参与者，也不授予delegated context主控写权。完成当前回合时只将其`turn.observed_task`更新到终态准确位置，其他turn证据仍保留原文。
+
 ### Scope / Trigger
 
 Task lifecycle events (`after_create`, `after_start`, `after_finish`, `after_complete`) execute user-defined shell commands configured in `config.yaml`.

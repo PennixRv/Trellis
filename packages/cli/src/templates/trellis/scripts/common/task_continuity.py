@@ -862,24 +862,25 @@ def task_mutation_guard(repo_root: Path, task_dir: Path, data: dict):
 
     with layout_lock(repo_root):
         require_settled_layout(repo_root)
-        task_path = task_dir.relative_to(repo_root).as_posix()
-        path = _ownership_path(repo_root, task_path)
-        with layout_lock(repo_root):
-            try:
-                record = _load_owner(path)
-            except ContinuityError:
-                yield False
-                return
-            if record is None:
-                yield True
-                return
-            task_id = (data.get("id") or data.get("name")) if isinstance(data, dict) else None
-            if task_id != record["task_id"] or record["task_path"] != task_path:
-                yield False
-                return
-            active = resolve_active_task(repo_root)
-            allowed = record["status"] == "consumed" and active.context_key == record["target_session_id"] and active.task_path == task_path
-            yield allowed
+        yield task_mutation_allowed(repo_root, task_dir, data)
+
+
+def task_mutation_allowed(repo_root: Path, task_dir: Path, data: dict) -> bool:
+    """Shared read-only admission; the writer holds the project layout lock."""
+    if os.environ.get("TRELLIS_DELEGATION_CONTEXT"):
+        return False
+    task_path = task_dir.relative_to(repo_root).as_posix()
+    try:
+        record = _load_owner(_ownership_path(repo_root, task_path))
+    except ContinuityError:
+        return False
+    if record is None:
+        return True
+    task_id = (data.get("id") or data.get("name")) if isinstance(data, dict) else None
+    if task_id != record["task_id"] or record["task_path"] != task_path:
+        return False
+    active = resolve_active_task(repo_root)
+    return record["status"] == "consumed" and active.context_key == record["target_session_id"] and active.task_path == task_path
 
 
 def historical_teamwork_owner(root: Path, task_path: str, task_id: str, original_generation: int) -> int:
