@@ -274,5 +274,65 @@ describe.skipIf(!hasPython())(
         ).parent,
       ).toBe(PARENT);
     });
+
+    it("does not clear another parent's relationship", () => {
+      const actualParent = "08-19-actual-parent";
+      const child = "08-19-linked-child";
+      const actual = makeTask(tmp, actualParent, { children: [child] });
+      const childDir = makeTask(tmp, child, { parent: actualParent });
+      const paths = [fixtureDirectory(tmp, PARENT), actual, childDir].map(
+        (dir) => path.join(dir, "task.json"),
+      );
+      const before = paths.map((file) => fs.readFileSync(file));
+      const result = runTask(
+        tmp,
+        "remove-subtask",
+        fixtureDirectory(tmp, PARENT),
+        childDir,
+      );
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("actual parent");
+      paths.forEach((file, index) =>
+        expect(fs.readFileSync(file)).toEqual(before[index]),
+      );
+    });
+
+    it.each(["completed", "cancelled"])(
+      "rejects both link entrances for a %s parent before creating anything",
+      (status) => {
+        const parent = makeTask(tmp, PARENT, { status, children: [] });
+        const child = makeTask(tmp, "08-19-unlinked");
+        const parentBefore = fs.readFileSync(path.join(parent, "task.json"));
+        const childBefore = fs.readFileSync(path.join(child, "task.json"));
+        const linked = runTask(tmp, "add-subtask", parent, child);
+        expect(linked.status).toBe(1);
+        expect(linked.stderr).toContain("terminal parent");
+        const created = runTask(
+          tmp,
+          "create",
+          "Rejected child",
+          "--description",
+          "fixture",
+          "--slug",
+          "rejected-child",
+          "--parent",
+          parent,
+          "--no-start",
+        );
+        expect(created.status).toBe(1);
+        expect(created.stderr).toContain("terminal parent");
+        expect(fs.readFileSync(path.join(parent, "task.json"))).toEqual(
+          parentBefore,
+        );
+        expect(fs.readFileSync(path.join(child, "task.json"))).toEqual(
+          childBefore,
+        );
+        expect(
+          fs
+            .readdirSync(path.join(tmp, ".trellis/tasks/planning"))
+            .some((name) => name.endsWith("-rejected-child")),
+        ).toBe(false);
+      },
+    );
   },
 );

@@ -172,7 +172,7 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
     def change(path: Path, text: str | None):
         relative = path.relative_to(root).as_posix()
         _safe_path(root, relative)
-        original = path.read_text(encoding="utf-8") if path.exists() else None
+        original = path.read_bytes().decode("utf-8") if path.exists() else None
         if original != text:
             before[relative], after[relative] = original, text
 
@@ -259,7 +259,7 @@ def _write(path: Path, text: str | None) -> None:
         path.unlink(missing_ok=True)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not write_text_atomic(path, text):
+        if not write_text_atomic(path, text, newline=""):
             raise OSError(f"Cannot write {path}")
 
 
@@ -319,7 +319,7 @@ def recover_layout(root: Path) -> None:
             if not isinstance(current_relative, str):
                 raise ValueError("Invalid recovery file path")
             current_path = root / current_relative
-            current = current_path.read_text(encoding="utf-8") if current_path.exists() else None
+            current = current_path.read_bytes().decode("utf-8") if current_path.exists() else None
             if current not in (original, journal["after"][relative]):
                 raise ValueError(f"Recovery input changed: {relative}; no overwrite")
         for old, new in reversed(list(moved.items())):
@@ -327,7 +327,10 @@ def recover_layout(root: Path) -> None:
             source.parent.mkdir(parents=True, exist_ok=True)
             (root / new).rename(source)
         for relative, original in journal["before"].items():
-            _write(root / relative, original)
+            target = root / relative
+            current = target.read_bytes().decode("utf-8") if target.exists() else None
+            if current != original:
+                _write(target, original)
     path.unlink()
 
 

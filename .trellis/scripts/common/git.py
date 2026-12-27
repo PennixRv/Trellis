@@ -6,6 +6,7 @@ Single source of truth for running git commands across all Trellis scripts.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -47,6 +48,7 @@ def run_git(
             text=True,
             encoding="utf-8",
             errors="replace",
+            env={**os.environ, "LC_ALL": "C"},
             timeout=timeout,
         )
         return result.returncode, result.stdout, result.stderr

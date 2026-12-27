@@ -57,19 +57,55 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { clearManifestCache, getAllMigrations, getAllMigrationVersions, getMigrationsForVersion, hasPendingMigrations } from "../src/migrations/index.js";
+import {
+  clearManifestCache,
+  getAllMigrations,
+  getAllMigrationVersions,
+  getMigrationsForVersion,
+  hasPendingMigrations,
+} from "../src/migrations/index.js";
 import { isManagedPath } from "../src/configurators/index.js";
 import { AI_TOOLS } from "../src/types/ai-tools.js";
 import { PATHS } from "../src/constants/paths.js";
-import { settingsTemplate as claudeSettingsTemplate, getStatuslineHook } from "../src/templates/claude/index.js";
+import {
+  settingsTemplate as claudeSettingsTemplate,
+  getStatuslineHook,
+} from "../src/templates/claude/index.js";
 import { getAllHooks as getCodexHooks } from "../src/templates/codex/index.js";
 import { getAllHooks as getCopilotHooks } from "../src/templates/copilot/index.js";
-import { getSharedHookScripts, SHARED_HOOKS_BY_PLATFORM } from "../src/templates/shared-hooks/index.js";
-import { getCommandTemplates, getSkillTemplates } from "../src/templates/common/index.js";
-import { commonInit, taskScript, addSessionScript, commonCliAdapter, commonTaskUtils, commonDeveloper, commonConfig, commonTrellisConfig, commonGitContext, commonSessionContext, getAllScripts, workflowMdTemplate } from "../src/templates/trellis/index.js";
-import { collectPlatformTemplates, configurePlatform, resolveCliFlag, PLATFORM_IDS } from "../src/configurators/index.js";
+import {
+  getSharedHookScripts,
+  SHARED_HOOKS_BY_PLATFORM,
+} from "../src/templates/shared-hooks/index.js";
+import {
+  getCommandTemplates,
+  getSkillTemplates,
+} from "../src/templates/common/index.js";
+import {
+  commonInit,
+  taskScript,
+  addSessionScript,
+  commonCliAdapter,
+  commonTaskUtils,
+  commonDeveloper,
+  commonConfig,
+  commonTrellisConfig,
+  commonGitContext,
+  commonSessionContext,
+  getAllScripts,
+  workflowMdTemplate,
+} from "../src/templates/trellis/index.js";
+import {
+  collectPlatformTemplates,
+  configurePlatform,
+  resolveCliFlag,
+  PLATFORM_IDS,
+} from "../src/configurators/index.js";
 import { setWriteMode } from "../src/utils/file-writer.js";
-import { guidesIndexContent, workspaceIndexContent } from "../src/templates/markdown/index.js";
+import {
+  guidesIndexContent,
+  workspaceIndexContent,
+} from "../src/templates/markdown/index.js";
 import * as markdownExports from "../src/templates/markdown/index.js";
 import { TrellisContext } from "../src/templates/opencode/lib/trellis-context.js";
 
@@ -1006,7 +1042,7 @@ describe("regression: task lifecycle overwrite and collision safety", () => {
     process.platform !== "win32" && process.getuid?.() !== 0;
 
   it.skipIf(!canProvokeWriteFailure)(
-    "[audit] add-subtask reports which side was written when the second write fails",
+    "[audit] add-subtask restores both sides when the second write fails",
     () => {
       expect(
         runTask(
@@ -1037,10 +1073,14 @@ describe("regression: task lifecycle overwrite and collision safety", () => {
       try {
         const r = runTask("add-subtask", parentName, childName);
         expect(r.status).not.toBe(0);
-        expect(r.stderr).toContain("Failed to write child task.json");
-        expect(r.stderr).toContain("half-written");
-        // The message must match reality: the parent side did land.
-        expect(readTaskJson(parentName).children).toEqual([childName]);
+        expect(r.stderr).toContain("Task relationship transaction failed");
+        expect(readTaskJson(parentName).children).toEqual([]);
+        expect(readTaskJson(childName).parent).toBeNull();
+        expect(
+          fs.existsSync(
+            path.join(tmpDir, ".trellis/.runtime/task-layout-transaction.json"),
+          ),
+        ).toBe(false);
       } finally {
         fs.chmodSync(taskDir(childName), 0o755);
       }
@@ -1048,7 +1088,7 @@ describe("regression: task lifecycle overwrite and collision safety", () => {
   );
 
   it.skipIf(!canProvokeWriteFailure)(
-    "[audit] remove-subtask reports which side was written when the second write fails",
+    "[audit] remove-subtask restores both sides when the second write fails",
     () => {
       expect(
         runTask(
@@ -1081,10 +1121,14 @@ describe("regression: task lifecycle overwrite and collision safety", () => {
       try {
         const r = runTask("remove-subtask", parentName, childName);
         expect(r.status).not.toBe(0);
-        expect(r.stderr).toContain("Failed to write child task.json");
-        expect(r.stderr).toContain("restored");
+        expect(r.stderr).toContain("Task relationship transaction failed");
         expect(readTaskJson(parentName).children).toEqual([childName]);
         expect(readTaskJson(childName).parent).toBe(parentName);
+        expect(
+          fs.existsSync(
+            path.join(tmpDir, ".trellis/.runtime/task-layout-transaction.json"),
+          ),
+        ).toBe(false);
       } finally {
         fs.chmodSync(taskDir(childName), 0o755);
       }
@@ -2003,9 +2047,9 @@ describe("regression: update only configured platforms (beta.16)", () => {
     if (!result) throw new Error("unreachable");
     // Sanity: must include the plugin files — the bug that prompted this
     // fix was a plugin-shape change that couldn't be delivered via `trellis update`.
-    expect(result.has(".opencode/plugins/inject-shell-session-context.js")).toBe(
-      true,
-    );
+    expect(
+      result.has(".opencode/plugins/inject-shell-session-context.js"),
+    ).toBe(true);
     expect(result.has(".opencode/plugins/session-start.js")).toBe(true);
     expect(result.has(".opencode/plugins/inject-workflow-state.js")).toBe(true);
     expect(result.has(".opencode/plugins/inject-spec-context.js")).toBe(true);
@@ -2317,12 +2361,7 @@ describe("regression: agent-session Trellis update hint", () => {
     expect(second).not.toContain("Trellis update available");
     expect(
       fs.existsSync(
-        path.join(
-          tmpDir,
-          ".trellis",
-          ".runtime",
-          "update-check.json",
-        ),
+        path.join(tmpDir, ".trellis", ".runtime", "update-check.json"),
       ),
     ).toBe(true);
   });
@@ -4609,12 +4648,7 @@ print(json.dumps({
   ].join("\n");
 
   function updateMarkerPath(): string {
-    return path.join(
-      tmpDir,
-      ".trellis",
-      ".runtime",
-      "update-check.json",
-    );
+    return path.join(tmpDir, ".trellis", ".runtime", "update-check.json");
   }
 
   it.skipIf(isWindows)(
@@ -5733,15 +5767,11 @@ print(json.dumps({
     const taskScriptPath = path.join(tmpDir, ".trellis", "scripts", "task.py");
     const sessionsDir = path.join(tmpDir, ".trellis", ".runtime", "sessions");
 
-    const result = spawnSync(
-      pythonCmd,
-      [taskScriptPath, "finish"],
-      {
-        cwd: tmpDir,
-        encoding: "utf-8",
-        env: sessionEnv({ CODEX_THREAD_ID: "malformed" }),
-      },
-    );
+    const result = spawnSync(pythonCmd, [taskScriptPath, "finish"], {
+      cwd: tmpDir,
+      encoding: "utf-8",
+      env: sessionEnv({ CODEX_THREAD_ID: "malformed" }),
+    });
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("Invalid session pointer");
@@ -5775,9 +5805,9 @@ print(json.dumps({
     expect(proc.status).toBe(1);
     expect(proc.stderr).toContain("undecodable");
     expect(proc.stderr).toContain("codex_binary.json");
-    expect(fs.readFileSync(path.join(sessionsDir, "codex_binary.json"))).toEqual(
-      Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x7d]),
-    );
+    expect(
+      fs.readFileSync(path.join(sessionsDir, "codex_binary.json")),
+    ).toEqual(Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x7d]));
   });
 
   // ------------------------------------------------------------

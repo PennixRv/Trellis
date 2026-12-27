@@ -17,7 +17,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[3] / "src/templates/trellis/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from common import active_task, session_context, task_continuity, task_runtime, task_workflow, worktree_delegation
+from common import active_task, git, session_context, task_continuity, task_move, task_runtime, task_store, task_workflow, worktree_delegation
 from common.task_move import layout_lock
 
 
@@ -228,6 +228,157 @@ print(json.dumps(compare_and_set_active_task(root,'test-session',sys.argv[3],sys
         self.assertEqual(path.read_bytes(), original)
         with mock.patch.object(worktree_delegation, "get_repo_root", return_value=self.root), self.assertRaises(task_workflow.TaskWorkflowError):
             worktree_delegation.task_inputs(path.parent)
+
+    def test_link_second_write_failure_restores_both_original_files_and_crlf(self):
+        parent = self.root / self.a / "task.json"
+        child = self.root / self.b / "task.json"
+        parent.write_bytes((json.dumps(json.loads(parent.read_text()), indent=2) + "\n").replace("\n", "\r\n").encode())
+        before = {path: path.read_bytes() for path in (parent, child)}
+        write = task_move.write_text_atomic
+        failed = False
+
+        def fail_once(path, text, **kwargs):
+            nonlocal failed
+            if path == child and not failed:
+                failed = True
+                return False
+            return write(path, text, **kwargs)
+
+        with mock.patch.object(task_store, "get_repo_root", return_value=self.root), \
+                mock.patch.object(task_move, "write_text_atomic", side_effect=fail_once), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = task_store.cmd_add_subtask(argparse.Namespace(parent_dir=str(parent.parent), child_dir=str(child.parent)))
+        self.assertEqual(result, 1)
+        self.assertTrue(failed)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertFalse(task_move.journal_path(self.root).exists())
+
+    def test_link_crash_reuses_native_layout_recovery_without_half_relationship(self):
+        parent = self.root / self.a / "task.json"
+        child = self.root / self.b / "task.json"
+        parent.write_bytes((json.dumps(json.loads(parent.read_text()), indent=2) + "\n").replace("\n", "\r\n").encode())
+        before = {path: path.read_bytes() for path in (parent, child)}
+        code = """
+import argparse,os,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from common import task_store,task_move
+root,parent,child=map(Path,sys.argv[2:])
+task_store.get_repo_root=lambda:root
+write=task_move._write
+def crash(path,text):
+    if path==child: os._exit(91)
+    return write(path,text)
+task_move._write=crash
+with task_move.layout_lock(root):
+    raise SystemExit(task_store.cmd_add_subtask(argparse.Namespace(parent_dir=str(parent.parent),child_dir=str(child.parent))))
+"""
+        result = subprocess.run([sys.executable, "-c", code, str(SCRIPTS), str(self.root), str(parent), str(child)],
+                                cwd=self.root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 91, result.stderr)
+        self.assertTrue(task_move.journal_path(self.root).is_file())
+        command = [sys.executable, str(SCRIPTS / "task.py")]
+        blocked = subprocess.run(command + ["add-subtask", str(parent.parent), str(child.parent)],
+                                 cwd=self.root, capture_output=True, text=True)
+        self.assertNotEqual(blocked.returncode, 0)
+        recovered = subprocess.run(command + ["migrate-layout", "--recover"],
+                                   cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertFalse(task_move.journal_path(self.root).exists())
+
+    def test_unlink_failure_restores_both_original_relationships(self):
+        parent = self.root / self.a / "task.json"
+        child = self.root / self.b / "task.json"
+        for path, patch in ((parent, {"children": [child.parent.name]}),
+                            (child, {"parent": parent.parent.name})):
+            record = json.loads(path.read_text())
+            record.update(patch)
+            path.write_bytes((json.dumps(record, indent=2) + "\n").replace("\n", "\r\n").encode())
+        before = {path: path.read_bytes() for path in (parent, child)}
+        write = task_move.write_text_atomic
+        failed = False
+
+        def fail_once(path, text, **kwargs):
+            nonlocal failed
+            if path == child and not failed:
+                failed = True
+                return False
+            return write(path, text, **kwargs)
+
+        with mock.patch.object(task_store, "get_repo_root", return_value=self.root), \
+                mock.patch.object(task_move, "write_text_atomic", side_effect=fail_once), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = task_store.cmd_remove_subtask(argparse.Namespace(parent_dir=str(parent.parent), child_dir=str(child.parent)))
+        self.assertEqual(result, 1)
+        self.assertTrue(failed)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_failed_relationship_recovery_retains_the_native_journal_and_blocks_writers(self):
+        parent = self.root / self.a / "task.json"
+        child = self.root / self.b / "task.json"
+        before = {path: path.read_bytes() for path in (parent, child)}
+        write = task_move.write_text_atomic
+        written = False
+
+        def fail_after_first(path, text, **kwargs):
+            nonlocal written
+            if not written and path == parent:
+                written = True
+                return write(path, text, **kwargs)
+            return False
+
+        with mock.patch.object(task_store, "get_repo_root", return_value=self.root), \
+                mock.patch.object(task_move, "write_text_atomic", side_effect=fail_after_first), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            result = task_store.cmd_add_subtask(argparse.Namespace(parent_dir=str(parent.parent), child_dir=str(child.parent)))
+        self.assertEqual(result, 1)
+        self.assertIn("migrate-layout --recover", output.getvalue())
+        self.assertTrue(task_move.journal_path(self.root).is_file())
+        with self.assertRaisesRegex(ValueError, "requires recovery"):
+            task_move.require_settled_layout(self.root)
+        with task_move.layout_lock(self.root):
+            task_move.recover_layout(self.root)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_native_git_diagnostics_keep_machine_parsing_locale_and_the_existing_environment(self):
+        result = subprocess.CompletedProcess([], 1, "", "ignored by fixture")
+        with mock.patch.dict("os.environ", {"LC_ALL": "zh_CN.UTF-8", "TRELLIS_GIT_FIXTURE": "keep"}), \
+                mock.patch.object(git.subprocess, "run", return_value=result) as run:
+            self.assertEqual(git.run_git(["status"], cwd=self.root), (1, "", "ignored by fixture"))
+        self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
+        self.assertEqual(run.call_args.kwargs["env"]["TRELLIS_GIT_FIXTURE"], "keep")
+
+    def test_create_parent_link_uses_the_same_recoverable_relationship_transaction(self):
+        (self.root / ".trellis/.developer").write_text("name=tester\n")
+        parent = self.root / self.a / "task.json"
+        before = parent.read_bytes()
+        write = task_move.write_text_atomic
+        failed = False
+
+        def fail_once(path, text, **kwargs):
+            nonlocal failed
+            if path.name == "task.json" and path.parent.name.endswith("-new-child") and not failed:
+                failed = True
+                return False
+            return write(path, text, **kwargs)
+
+        args = argparse.Namespace(title="New child", description="relationship fixture",
+                                  slug="new-child", assignee="tester", package=None, workflow=None,
+                                  meta=None, parent=str(parent.parent), force=False, priority="P2",
+                                  base_branch="main", no_start=True)
+        with mock.patch.object(task_store, "get_repo_root", return_value=self.root), \
+                mock.patch.object(task_move, "write_text_atomic", side_effect=fail_once), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            result = task_store.cmd_create(args)
+        self.assertEqual(result, 1)
+        self.assertTrue(failed)
+        self.assertEqual(parent.read_bytes(), before)
+        children = list((self.tasks / "planning").glob("*-new-child"))
+        self.assertEqual(len(children), 1)
+        self.assertIsNone(json.loads((children[0] / "task.json").read_text())["parent"])
+        self.assertTrue((children[0] / "prd.md").is_file())
+        self.assertFalse(task_move.journal_path(self.root).exists())
 
 
 if __name__ == "__main__":

@@ -1378,6 +1378,10 @@ path = ".trellis/scripts/task.py"
 
 ## Task Lifecycle Hooks
 
+父子关系的两份`task.json`共用现有布局事务和恢复入口，不逐份写成半链。新增关系先拒绝终态父任务；解除关系先核真实父名，保留已接受的cancelled／independent特例。异常补偿及`migrate-layout --recover`保留原UTF-8正文的CRLF字节；未变化的对象不重复写入，恢复失败保留原事务并阻止新写入。新任务链接失败保留已生成的任务并报告实际恢复结果，不假报成功。
+
+`common/git.py:run_git`保留既有环境及UTF-8输出，在子进程固定`LC_ALL=C`供既有诊断分类读取；宿主locale不改变“忽略路径”“锁冲突”等机器判定。
+
 ### Scope / Trigger
 
 Task lifecycle events (`after_create`, `after_start`, `after_finish`, `after_complete`) execute user-defined shell commands configured in `config.yaml`.

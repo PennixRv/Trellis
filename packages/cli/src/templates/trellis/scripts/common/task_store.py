@@ -170,6 +170,36 @@ def _report_write_failure(path: Path) -> None:
     )
 
 
+def _parent_accepts_child(data: dict) -> bool:
+    if data.get("status") in {"completed", "cancelled"}:
+        print("Error: A terminal parent cannot add a child; reopen it and review its scope first.", file=sys.stderr)
+        return False
+    return True
+
+
+def _write_relationship(root: Path, updates: dict[Path, dict]) -> bool:
+    """Use the existing task transaction for the exact two-file relationship."""
+    from .task_move import apply_plan, layout_lock, journal_path
+
+    try:
+        with layout_lock(root):
+            for directory, data in updates.items():
+                if not _task_mutation_allowed(root, directory, data):
+                    return False
+            before = {(directory / FILE_TASK_JSON).relative_to(root).as_posix():
+                      (directory / FILE_TASK_JSON).read_bytes().decode("utf-8") for directory in updates}
+            after = {(directory / FILE_TASK_JSON).relative_to(root).as_posix():
+                     json.dumps(data, indent=2, ensure_ascii=False) + "\n" for directory, data in updates.items()}
+            apply_plan(root, {"schema_version": 1, "state": "pending", "moves": {},
+                              "before": before, "after": after})
+        return True
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Error: Task relationship transaction failed: {error}", file=sys.stderr)
+        if journal_path(root).exists():
+            print("Recovery required: run task.py migrate-layout --recover before another task mutation.", file=sys.stderr)
+        return False
+
+
 def _task_mutation_allowed(repo_root: Path, task_dir: Path, data: dict) -> bool:
     from .task_continuity import assert_task_mutation_allowed
     from .task_workflow import TaskWorkflowError
@@ -407,6 +437,9 @@ def cmd_create(args: argparse.Namespace) -> int:
             return 1
         if not _task_mutation_allowed(repo_root, parent_dir, parent_data):
             return 1
+        if not _parent_accepts_child(parent_data):
+            print("No task was created.", file=sys.stderr)
+            return 1
 
     dir_name = f"{date_prefix}-{slug}"
     from .task_layout import task_location
@@ -536,30 +569,18 @@ def cmd_create(args: argparse.Namespace) -> int:
     # Establish the bidirectional link. Both sides were validated above, so a
     # failure here is a write failure, not a bad argument.
     if parent_dir is not None and parent_data is not None:
-        parent_json_path = parent_dir / FILE_TASK_JSON
-
         # Add child to parent's children list
         parent_children = _ensure_children_list(parent_data)
         if dir_name not in parent_children:
             parent_children.append(dir_name)
             parent_data["children"] = parent_children
-            if not write_json(parent_json_path, parent_data):
-                _report_write_failure(parent_json_path)
-                print(
-                    f"The task exists at {_repo_relative_path(task_dir, repo_root)} but is NOT "
-                    f"linked to {parent_dir.name}. Re-link with: task.py add-subtask "
-                    f"{parent_dir.name} {dir_name}",
-                    file=sys.stderr,
-                )
-                return 1
 
         # Set parent in child's task.json
         task_data["parent"] = parent_dir.name
-        if not write_json(task_json_path, task_data):
-            _report_write_failure(task_json_path)
+        if not _write_relationship(repo_root, {parent_dir: parent_data, task_dir: task_data}):
             print(
-                f"Link is half-written: {parent_dir.name} now lists '{dir_name}' as a child, "
-                f"but the new task does not record its parent.",
+                f"The new task remains at {_repo_relative_path(task_dir, repo_root)}; "
+                "inspect the relationship recovery result before retrying its link.",
                 file=sys.stderr,
             )
             return 1
@@ -1094,6 +1115,11 @@ def cmd_add_subtask(args: argparse.Namespace) -> int:
         return 1
     if not _task_mutation_allowed(repo_root, parent_dir, parent_data) or not _task_mutation_allowed(repo_root, child_dir, child_data):
         return 1
+    if parent_dir == child_dir:
+        print("Error: A task cannot be its own child.", file=sys.stderr)
+        return 1
+    if not _parent_accepts_child(parent_data):
+        return 1
 
     # Check if child already has a parent
     existing_parent = child_data.get("parent")
@@ -1111,20 +1137,7 @@ def cmd_add_subtask(args: argparse.Namespace) -> int:
     # Set parent in child's task.json
     child_data["parent"] = parent_dir.name
 
-    # Write both. A link is two files; if the second write fails silently the
-    # two sides disagree with no error, so check each and name the side that
-    # did land so the user knows what to undo.
-    if not write_json(parent_json_path, parent_data):
-        print(colored(f"Error: Failed to write parent task.json: {parent_json_path}", Colors.RED), file=sys.stderr)
-        print("No link was written.", file=sys.stderr)
-        return 1
-    if not write_json(child_json_path, child_data):
-        print(colored(f"Error: Failed to write child task.json: {child_json_path}", Colors.RED), file=sys.stderr)
-        print(
-            f"Link is half-written: {parent_json_path} now lists "
-            f"'{child_dir.name}' as a child, but the child does not record the parent.",
-            file=sys.stderr,
-        )
+    if not _write_relationship(repo_root, {parent_dir: parent_data, child_dir: child_data}):
         return 1
 
     print(colored(f"Linked: {child_dir.name} -> {parent_dir.name}", Colors.GREEN), file=sys.stderr)
@@ -1173,6 +1186,9 @@ def cmd_remove_subtask(args: argparse.Namespace) -> int:
         return 1
     if not _task_mutation_allowed(repo_root, parent_dir, parent_data) or not _task_mutation_allowed(repo_root, child_dir, child_data):
         return 1
+    if child_data.get("parent") != parent_dir.name:
+        print(f"Error: The supplied task is not the child's actual parent: {child_data.get('parent')!r}.", file=sys.stderr)
+        return 1
     if parent_data.get("status") == "completed":
         print("Error: A completed parent cannot unlink a child after closeout acceptance.", file=sys.stderr)
         return 1
@@ -1190,7 +1206,6 @@ def cmd_remove_subtask(args: argparse.Namespace) -> int:
         from .task_workflow import _assert_delegated_record_closed
         from .worktree_delegation import resolve_record
         _assert_delegated_record_closed(child_dir.name, resolve_record(repo_root, child_dir, child_data))
-    original_parent = json.loads(json.dumps(parent_data))
     # Remove child from parent's children list
     parent_children = _ensure_children_list(parent_data)
     child_dir_name = child_dir.name
@@ -1201,19 +1216,7 @@ def cmd_remove_subtask(args: argparse.Namespace) -> int:
     # Clear parent in child's task.json
     child_data["parent"] = None
 
-    # Write both — see cmd_add_subtask: an unchecked second write leaves the
-    # two sides disagreeing with no error.
-    if not write_json(parent_json_path, parent_data):
-        print(colored(f"Error: Failed to write parent task.json: {parent_json_path}", Colors.RED), file=sys.stderr)
-        print("Nothing was unlinked.", file=sys.stderr)
-        return 1
-    if not write_json(child_json_path, child_data):
-        print(colored(f"Error: Failed to write child task.json: {child_json_path}", Colors.RED), file=sys.stderr)
-        print(
-            "Parent link restored." if write_json(parent_json_path, original_parent) else
-            f"Recovery required: could not restore the parent link in {parent_json_path}.",
-            file=sys.stderr,
-        )
+    if not _write_relationship(repo_root, {parent_dir: parent_data, child_dir: child_data}):
         return 1
 
     print(colored(f"Unlinked: {child_dir.name} from {parent_dir.name}", Colors.GREEN), file=sys.stderr)
