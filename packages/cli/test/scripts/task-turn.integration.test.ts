@@ -74,9 +74,9 @@ describe("native Codex turn evidence", () => {
       tool_input: { command }, ...extra });
   }
 
-  function record(args = boundedArgs) {
+  function record(args = boundedArgs, event: Record<string, unknown> = {}) {
     fs.writeFileSync(path.join(root, "user-instruction.txt"), prompt);
-    const result = rewrite("python3 .trellis/scripts/task.py turn record " + args);
+    const result = rewrite("python3 .trellis/scripts/task.py turn record " + args, event);
     const output = result.hookSpecificOutput;
     expect(output.permissionDecision, JSON.stringify(output)).toBe("allow");
     expect(output.hookEventName).toBe("PreToolUse");
@@ -90,9 +90,9 @@ describe("native Codex turn evidence", () => {
     start();
     expect(record("--kind user_stop --user-instruction 'Stop now.' --evidence-ref fixture:user-stop").status).not.toBe(0);
     expect(hook("Stop").decision).toBe("block");
-    start({ prompt: "Stop now." });
-    expect(record("--kind user_stop --user-instruction 'Stop now.' --evidence-ref fixture:user-stop").status).toBe(0);
-    expect(hook("Stop").decision).toBeUndefined();
+    start({ prompt: "Stop now.", turn_id: "turn-2" });
+    expect(record("--kind user_stop --user-instruction 'Stop now.' --evidence-ref fixture:user-stop", { turn_id: "turn-2" }).status).toBe(0);
+    expect(hook("Stop", { turn_id: "turn-2" }).decision).toBeUndefined();
   });
 
   it("observes an attachment-only native prompt without manufacturing user instruction", () => {
@@ -781,6 +781,23 @@ with patch("common.task_workflow.write_json", return_value=False):
     expect(hook("Stop").decision).toBe("block");
   });
 
+  it("does not replace an unknown pending question with a new bounded exit", () => {
+    start();
+    bindTask();
+    const question = { tool_name: "request_user_input", tool_use_id: "pending-question",
+      tool_input: { questions: [{ id: "choice", question: "Choose?" }] } };
+    hook("PreToolUse", question);
+    expect(record().status).toBe(1);
+    const turn = JSON.parse(fs.readFileSync(session(), "utf8")).turn;
+    expect(turn.answers["pending-question"].status).toBe("pending");
+    expect(turn.evidence).toBeNull();
+    expect(hook("Stop").decision).toBe("block");
+    hook("PostToolUse", { ...question, tool_response: "{}" });
+    expect(JSON.parse(fs.readFileSync(session(), "utf8")).turn.answers["pending-question"].status).toBe("incomplete");
+    expect(record().status).toBe(0);
+    expect(hook("Stop")).toEqual({});
+  });
+
   it.each([
     { response: { answers: {} }, position: null },
     { response: { answers: { first: { answers: ["First"] } } }, position: 1 },
@@ -827,6 +844,32 @@ with patch("common.task_workflow.write_json", return_value=False):
     start({ turn_id: "turn-new", prompt: "New real user input." });
     expect(JSON.parse(fs.readFileSync(session(), "utf-8")).turn.corrections).toBe(0);
     expect(JSON.parse(fs.readFileSync(session(), "utf-8")).turn.evidence).toBeNull();
+  });
+
+  it("refuses different prompt content under the same native identity without erasing interruption or answers", () => {
+    start();
+    bindTask();
+    hook("PreToolUse", { tool_name: "request_user_input", tool_use_id: "pending-question",
+      tool_input: { questions: [{ id: "choice", question: "Choose?" }] } });
+    hook("Stop");
+    hook("Interrupt");
+    const before = fs.readFileSync(session(), "utf8");
+    const result = hook("UserPromptSubmit", { prompt: "Different text under the same native turn." });
+    expect(result.systemMessage).toContain("TASK_TURN_WITHHELD");
+    expect(fs.readFileSync(session(), "utf8")).toBe(before);
+    start();
+    expect(fs.readFileSync(session(), "utf8")).toBe(before);
+  });
+
+  it("refuses a new turn that would replace another stored native session", () => {
+    start();
+    const context = JSON.parse(fs.readFileSync(session(), "utf8"));
+    context.turn.session_id = "another-native-session";
+    const before = JSON.stringify(context);
+    fs.writeFileSync(session(), before);
+    const result = hook("UserPromptSubmit", { prompt: "New native turn.", turn_id: "turn-2" });
+    expect(result.systemMessage).toContain("TASK_TURN_WITHHELD");
+    expect(fs.readFileSync(session(), "utf8")).toBe(before);
   });
 
   it("caps correction in the native turn without trusting stop_hook_active as a success signal", () => {

@@ -120,6 +120,10 @@ def _valid_evidence_ref(ref: object) -> bool:
             and not any(char.isspace() or unicodedata.category(char).startswith("C") for char in ref))
 
 
+def _pending_question(turn: dict) -> bool:
+    return any(answer["status"] == "pending" for answer in turn["answers"].values())
+
+
 def _taskless_eligible(context: dict, turn: dict, snapshot: dict | None) -> bool:
     return (context.get("taskless_turn") == {
                 "session_id": turn["session_id"], "turn_id": turn["turn_id"],
@@ -128,7 +132,7 @@ def _taskless_eligible(context: dict, turn: dict, snapshot: dict | None) -> bool
             and turn["observed_task"] is None and context.get("current_run") is None
             and not any(context.get(key) is not None
                         for key in ("approval_wait", "approval_answer", "design_acceptance"))
-            and not any(answer["status"] == "pending" for answer in turn["answers"].values()))
+            and not _pending_question(turn))
 
 
 def _runtime_path(root: Path, path: Path) -> Path:
@@ -255,7 +259,11 @@ def begin(root: Path, event: dict) -> dict:
         require_settled_layout(root)
         path, context = _session(root, key)
         previous = _turn(context) if "turn" in context else None
-        if previous and previous["turn_id"] == turn_id and previous["prompt_digest"] == prompt_digest:
+        if previous and previous["session_id"] != session:
+            raise TurnError("TASK_TURN_WITHHELD: stored native session identity conflicts; original state retained")
+        if previous and previous["turn_id"] == turn_id:
+            if previous["prompt_digest"] != prompt_digest:
+                raise TurnError("TASK_TURN_WITHHELD: the same native turn has different prompt content; original state retained")
             _turn(context, session, turn_id)
             return previous
         turn = {"schema_version": 1, "session_id": session, "turn_id": turn_id,
@@ -491,6 +499,8 @@ def _valid_exit(evidence: object, snapshot: dict | None, turn: dict) -> bool:
     if not isinstance(refs, list) or not refs or not all(_valid_evidence_ref(ref) for ref in refs):
         return False
     kind = evidence["kind"]
+    if kind != "user_stop" and _pending_question(turn):
+        return False
     if kind == "bounded_reply":
         if evidence.get("scope") == CANDIDATE_REVIEW_SCOPE:
             return (snapshot is not None and snapshot["approval_purpose"] is not None

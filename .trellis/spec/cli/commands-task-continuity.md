@@ -223,6 +223,10 @@ PreToolUse marks native questions pending and invalidates old exit evidence
 before dispatch, including cancellation paths without a successful
 PostToolUse. PostToolUse checks the same invocation and question IDs, records
 only digests/status, rejects conflicting repeats and never fabricates answers.
+Unknown pending questions also prevent a newly recorded exit; a second
+`bounded_reply` cannot turn a missing PostToolUse into an observed answer.
+A known cancelled/incomplete response remains non-authorizing but no longer
+counts as unknown pending. Explicit user-stop keeps its prompt-bound path.
 Pointer changes preserve the turn object; task moves or artifact changes
 invalidate old exit evidence. Runtime cleanup retains this control-bearing
 session instead of classifying it as an empty pointer.
@@ -234,6 +238,9 @@ budget produces a visible finite failure, not an infinite loop or successful
 completion. New user input invalidates old evidence; repeated identical prompt
 delivery and compaction do not reset the current counter. Disabled, untrusted,
 unloaded or incompatible hooks are not functioning protection.
+The same native session/turn with different prompt content is a conflict,
+not new input: retain the complete prior state and refuse replacement.
+A stored native session mismatch is likewise refused even for a new turn.
 
 `test/scripts/task-turn.integration.test.ts` exercises real Python CLI and
 Hook processes in temporary projects. Native model/transport behavior and
