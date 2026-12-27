@@ -21,7 +21,7 @@ Usage:
     python3 task.py set-meta <dir> <key> <value>  # Set a task metadata key
     python3 task.py rename <dir> <new-slug> [--dry-run]  # Rename task + references
     python3 task.py complete <task-dir>       # Complete after Delivery Review and On-Site Closeout Phase acceptance
-    python3 task.py list                        # List open tasks
+    python3 task.py list                        # List tasks with separate open/history counts
     python3 task.py add-subtask <parent-dir> <child-dir>     # Link child to parent
     python3 task.py remove-subtask <parent-dir> <child-dir>  # Unlink child from parent
 """
@@ -509,7 +509,7 @@ def _display_status(t, all_statuses: dict) -> str:
 
 
 def cmd_list(args: argparse.Namespace) -> int:
-    """List active tasks."""
+    """List matching tasks with separate open/history counts."""
     repo_root = get_repo_root()
     tasks_dir = get_tasks_dir(repo_root)
     current_task = get_current_task(repo_root)
@@ -559,22 +559,22 @@ def cmd_list(args: argparse.Namespace) -> int:
             return 1
         print(colored(f"My tasks (assignee: {developer}):", Colors.BLUE))
     else:
-        print(colored("Open tasks:", Colors.BLUE))
+        print(colored("Tasks:", Colors.BLUE))
     print()
 
     # Display tasks hierarchically
     count = 0
+    open_count = 0
 
     def _print_task(dir_name: str, indent: int = 0) -> None:
-        nonlocal count
+        nonlocal count, open_count
         t = all_tasks[dir_name]
 
-        # Apply --mine filter
-        if filter_mine and (t.assignee or "-") != developer:
-            return
-
-        # Apply --status filter
-        if filter_status and t.status != filter_status:
+        if ((filter_mine and (t.assignee or "-") != developer)
+                or (filter_status and t.status != filter_status)):
+            for child_name in t.children:
+                if child_name in all_tasks:
+                    _print_task(child_name, indent)
             return
 
         relative_path = t.directory.relative_to(repo_root).as_posix()
@@ -596,6 +596,8 @@ def cmd_list(args: argparse.Namespace) -> int:
         else:
             print(f"{prefix}{dir_name}/ ({status_label}){pkg_tag}{progress} [{colored(t.assignee or '-', Colors.CYAN)}]{marker}")
         count += 1
+        if t.status in {"planning", "in_progress"}:
+            open_count += 1
 
         # Print children indented
         for child_name in t.children:
@@ -614,10 +616,10 @@ def cmd_list(args: argparse.Namespace) -> int:
         if filter_mine:
             print("  (no tasks assigned to you)")
         else:
-            print("  (no open tasks)")
+            print("  (no matching tasks)")
 
     print()
-    print(f"Total: {count} task(s)")
+    print(f"Total: {count} task(s) (open: {open_count}, history: {count - open_count})")
     return 0
 
 
@@ -679,7 +681,7 @@ Examples:
   python3 task.py complete add-login
   python3 task.py add-subtask parent-task child-task  # Link existing tasks
   python3 task.py remove-subtask parent-task child-task
-  python3 task.py list                               # List open tasks
+  python3 task.py list                               # List tasks and open/history counts
   python3 task.py list --mine                        # List my tasks only
   python3 task.py list --mine --status in_progress   # List my in-progress tasks
 """)

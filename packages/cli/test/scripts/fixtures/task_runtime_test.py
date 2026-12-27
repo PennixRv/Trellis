@@ -215,6 +215,21 @@ print(json.dumps(compare_and_set_active_task(root,'test-session',sys.argv[3],sys
         self.assertEqual(stale.returncode, 1, stale.stderr)
         self.assertTrue(marker.exists())
 
+    def test_runtime_retains_locks_in_families_without_a_historical_lock_writer(self):
+        scripts = self.root / ".trellis/scripts"
+        (scripts / "common").mkdir(parents=True)
+        for name in ["task.py", "common/active_task.py", "common/task_workflow.py", "common/task_continuity.py"]:
+            shutil.copyfile(SCRIPTS / name, scripts / name)
+        unknown = self.root / ".trellis/.runtime/task-ownership-fences" / ("a" * 64 + ".lock")
+        unknown.parent.mkdir(parents=True)
+        unknown.touch()
+        with mock.patch.object(task_runtime, "_open_anchors", return_value=(set(), None)):
+            result = task_runtime.preview(self.root)
+        item = next(item for item in result["items"] if item["path"] == unknown.relative_to(self.root).as_posix())
+        self.assertFalse(item["eligible"])
+        self.assertIn("historical", item["reason"])
+        self.assertTrue(unknown.exists())
+
     def test_terminal_delegation_inspect_is_read_only_and_does_not_call_provider(self):
         path = self.root / self.a / "task.json"
         record = json.loads(path.read_text())

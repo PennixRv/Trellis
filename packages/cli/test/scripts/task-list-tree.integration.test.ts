@@ -137,6 +137,34 @@ describe.skipIf(!hasPython())("task.py list tree view (#402)", () => {
     expect(r.stdout).toContain("07-06-orphan/");
   });
 
+  it.each(["status", "mine"])("keeps a matching child visible when its parent fails the %s filter", (filter) => {
+    fs.writeFileSync(path.join(tmp, ".trellis/.developer"), "name=tester\n");
+    makeTask(tmp, "07-01-parent-task", {
+      status: "in_progress", assignee: "other", children: ["07-02-child"],
+    });
+    makeTask(tmp, "07-02-child", {
+      status: "planning", assignee: "tester", parent: "07-01-parent-task",
+    });
+    const args = filter === "status" ? ["--status", "planning"] : ["--mine"];
+    const result = runTask(tmp, "list", ...args);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("07-02-child/");
+    expect(result.stdout).not.toContain("07-01-parent-task/");
+    const json = runTask(tmp, "list", "--json", ...args);
+    expect(JSON.parse(json.stdout).tasks).toHaveLength(1);
+  });
+
+  it("reports open and historical counts separately", () => {
+    makeTask(tmp, "07-01-planning");
+    makeTask(tmp, "07-02-active", { status: "in_progress" });
+    makeTask(tmp, "07-03-done", { status: "completed" });
+    makeTask(tmp, "07-04-cancelled", { status: "cancelled" });
+    const result = runTask(tmp, "list");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("open: 2, history: 2");
+    expect(result.stdout).not.toContain("Open tasks:");
+  });
+
   it("--json includes parent and children fields", () => {
     makeTask(tmp, "07-01-parent-task", {
       status: "in_progress",

@@ -674,6 +674,36 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(fs.readFileSync(file("task.json"), "utf8")).toBe(decisionBefore);
   });
 
+  it("excludes fenced examples from requirement IDs, headings, coverage and progression tables", () => {
+    const requirements = [
+      "```markdown", "## Acceptance Criteria", "- [ ] X9: example", "```",
+      "## Acceptance Criteria", "- [ ] A1: actual criterion",
+      "~~~markdown", "- [ ] A2: example inside the real section", "~~~",
+      "```", "## Another heading", "```",
+    ].join("\n");
+    fs.writeFileSync(path.join(taskDirectory(root), "prd.md"), requirements);
+    const result = spawnSync("python3", ["-c", `
+import sys
+from pathlib import Path
+sys.path.insert(0, ".trellis/scripts")
+from common.task_workflow import _requirements_ids, _table, _progression_steps, TaskWorkflowError
+task = Path(sys.argv[1])
+assert _requirements_ids(task, "prd.md") == {"A1"}
+table = "## 验收覆盖\\n| 接受条件 | 结论 | 证据 |\\n| --- | --- | --- |\\n| A1 | actual | result.md |\\n"
+example = "\\n~~~markdown\\n" + table.replace("A1", "X9") + "~~~\\n"
+assert _table(example + table + example, "验收覆盖", ["接受条件", "结论", "证据"]) == [["A1", "actual", "result.md"]]
+try:
+    _table(example, "验收覆盖", ["接受条件", "结论", "证据"])
+except TaskWorkflowError as error:
+    assert error.code == "TASK_PHASE_COVERAGE_REQUIRED"
+else:
+    raise AssertionError("example-only coverage was accepted")
+(task / "contract.md").write_text("~~~\\n## 推进边界\\n~~~\\n", encoding="utf8")
+assert _progression_steps(task, "contract.md") == {}
+` , taskDirectory(root)], { cwd: root, encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it("withholds the first requirements confirmation until omitted phases have valid evidence", () => {
     const prd = path.join(taskDirectory(root), "prd.md");
     const file = path.join(taskDirectory(root), "task.json");

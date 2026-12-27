@@ -1954,6 +1954,12 @@ proves convergence, a repeated committed record producing a *new* session, the
 idempotency-key no-op, concurrent-branch numbering, a malformed marker, and
 the staging scope staying inside Trellis-owned paths.
 
+The current Task keeps its exact lifecycle path when selecting commit scope;
+do not resolve it again by basename against historical tasks. Add, cached diff
+and commit use the same `:(literal)` path set. A cached-diff error is not a
+changed index: retain the recording checkpoint and do not attempt the commit.
+Without direct session identity, only journal/index paths are eligible.
+
 #### 7. Wrong vs Correct
 
 ##### Wrong

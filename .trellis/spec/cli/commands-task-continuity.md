@@ -82,7 +82,16 @@ Ownership errors are `TASK_TRANSFER_ABSENT`, `TASK_TRANSFER_ACTIVE`, `TASK_TRANS
 相同入口加 `--confirm <digest>` 在布局锁内复查精确指纹并退出候选。旧锁还须确认没有
 持有者和等待者，并证明 writer 已迁移；`/proc` 扫描不完整时保留。未知字段、
 非空任务或 run、符号链接、活动所有权及恢复事实均不退出。不按年龄判断失效。
+旧锁仅限有实际历史writer的sessions、task-phase、continuity和task-ownership；
+task-ownership-fences没有逐记录锁writer，不能仅凭空文件或相似名称退役。
 终态委派的 inspect 和历史上下文验证保持只读，不查询 provider 或恢复任务权限。
+
+`task.py list`文本与JSON过滤同一批任务；父任务不匹配过滤条件时，仍检查并显示
+匹配的子任务。文本总数保留展示行数，open只计planning／in_progress，
+completed／cancelled另计history，不将终态历史称为未关闭任务。
+
+验收编号、覆盖表及推进边界解析共用原Markdown围栏识别，忽略示例中的标题、
+编号和表格；只有真实正文建立覆盖或保留步骤，格式检查使用同一围栏规则。
 
 Implementation authorization stores `contract_ref`, the SHA-256
 `contract_revision` produced by the phase artifact digest algorithm,

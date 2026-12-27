@@ -42,11 +42,28 @@ def _mask(text: str) -> str:
     return re.sub(r"[^\r\n]", " ", text)
 
 
+def mask_fenced_blocks(text: str) -> str:
+    output: list[str] = []
+    fence = ""
+    for line in text.splitlines(keepends=True):
+        raw = line.rstrip("\r\n")
+        match = _FENCE.match(raw)
+        if fence:
+            output.append(_mask(line))
+            if match and raw.lstrip(" \t").startswith(fence) and not match[2].strip():
+                fence = ""
+        elif match and (match[1][0] == "~" or "`" not in match[2]):
+            fence = match[1]
+            output.append(_mask(line))
+        else:
+            output.append(line)
+    return "".join(output)
+
+
 def _prose(text: str) -> str:
     # Keep offsets stable, and do not pair inline delimiters across block boundaries.
     output: list[str] = []
     paragraph: list[str] = []
-    fence = ""
 
     def flush() -> None:
         if paragraph:
@@ -57,18 +74,9 @@ def _prose(text: str) -> str:
             ))
             paragraph.clear()
 
-    for line in text.splitlines(keepends=True):
+    for line in mask_fenced_blocks(text).splitlines(keepends=True):
         raw = line.rstrip("\r\n")
-        match = _FENCE.match(raw)
-        if fence:
-            output.append(_mask(line))
-            if match and raw.lstrip(" \t").startswith(fence) and not match[2].strip():
-                fence = ""
-        elif match and (match[1][0] == "~" or "`" not in match[2]):
-            flush()
-            fence = match[1]
-            output.append(_mask(line))
-        elif not raw.strip() or raw.startswith(("    ", "\t")) or raw.lstrip().startswith(">"):
+        if not raw.strip() or raw.startswith(("    ", "\t")) or raw.lstrip().startswith(">"):
             flush()
             output.append(_mask(line))
         else:

@@ -301,6 +301,57 @@ describe.skipIf(!hasPython())("add_session.py auto-commit", () => {
     expect(status).toMatch(/^A\s+README\.md/m);
   });
 
+  it("uses the same literal Task scope for add, cached diff and commit", () => {
+    const owned = "task-[ab]";
+    for (const name of [owned, "task-a", "task-b"]) makeTask(tmp, name, "Original\n");
+    const historical = path.join(tmp, ".trellis/tasks/completed/2026-06", owned);
+    fs.mkdirSync(path.dirname(historical), { recursive: true });
+    fs.cpSync(path.join(tmp, ".trellis/tasks/in_progress", owned), historical, { recursive: true });
+    const archivedRecord = JSON.parse(fs.readFileSync(path.join(historical, "task.json"), "utf8"));
+    archivedRecord.status = "completed";
+    fs.writeFileSync(path.join(historical, "task.json"), JSON.stringify(archivedRecord));
+    setCurrentTask(tmp, owned);
+    git(tmp, "add", "-A");
+    git(tmp, "commit", "-q", "-m", "initial");
+    for (const name of [owned, "task-a", "task-b"]) {
+      fs.appendFileSync(path.join(tmp, ".trellis/tasks/in_progress", name, "prd.md"), "Changed\n");
+    }
+    git(tmp, "add", ".trellis/tasks/in_progress/task-b/prd.md");
+    const result = spawnSync("python3", [".trellis/scripts/add_session.py", "--title", "literal scope"], {
+      cwd: tmp, encoding: "utf8",
+      env: { ...process.env, TRELLIS_CONTEXT_ID: "session", GIT_GLOB_PATHSPECS: "1" },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const files = git(tmp, "show", "HEAD", "--name-only", "--pretty=format:");
+    expect(files).toContain(`.trellis/tasks/in_progress/${owned}/prd.md`);
+    expect(files).not.toContain("/task-a/");
+    expect(files).not.toContain("/task-b/");
+    expect(git(tmp, "diff", "--cached", "--name-only")).toBe(".trellis/tasks/in_progress/task-b/prd.md");
+  });
+
+  it("does not attempt a commit when the scoped cached diff fails", () => {
+    const result = spawnSync("python3", ["-c", `
+import sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, ".trellis/scripts")
+import add_session
+original = add_session.run_git
+commits = []
+def git(args, **kwargs):
+    if args[0] == "diff":
+        return 2, "", "injected index read failure"
+    if args[0] == "commit":
+        commits.append(args)
+    return original(args, **kwargs)
+with patch.object(add_session, "run_git", side_effect=git):
+    assert add_session._auto_commit_workspace(Path.cwd()) == add_session.COMMIT_FAILED
+assert not commits
+`], { cwd: tmp, encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain("injected index read failure");
+  });
+
   it("omits Main Changes/Testing/Next Steps sections for a legacy call (#394)", () => {
     makeTask(tmp, "task-a", "task A prd\n");
     setCurrentTask(tmp, "task-a");

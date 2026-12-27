@@ -78,7 +78,7 @@ def safe_trellis_paths_to_add(
         .trellis/.template-hashes.json, .trellis/.runtime/, .trellis/.cache/
 
     Scope contract (see #303 / break-loop analysis): when ``task_name`` is
-    passed, the task segment stages ONLY that task directory — it never walks
+    passed (a name or exact Task path), the task segment stages ONLY that task directory — it never walks
     ``tasks_dir.iterdir()`` over all active tasks. This mirrors
     and prevents dirty changes in OTHER parallel-window task dirs from being
     bundled into the session auto-commit.
@@ -112,8 +112,8 @@ def safe_trellis_paths_to_add(
         # Narrow scope — ONLY the current task directory.
         # Never iterdir() all tasks: parallel-window dirty task dirs must not
         # leak into the session auto-commit.
-        from .task_utils import find_task_by_name
-        active_task = find_task_by_name(task_name, tasks_dir)
+        from .task_utils import resolve_task_dir
+        active_task = resolve_task_dir(task_name, repo_root)
         if active_task is not None and active_task.is_dir():
             paths.append(active_task.relative_to(repo_root).as_posix())
         return paths
@@ -145,7 +145,7 @@ def safe_git_add(
 
     Behavior:
       - No paths passed → success, no force, empty stderr.
-      - Plain ``git add -- <paths>`` succeeds → return success.
+      - ``git add -- :(literal)<path> ...`` succeeds → return success.
       - Plain fails (any reason — ignored or otherwise) → return failure with
         the stderr. Callers should inspect the stderr (see
         :func:`print_gitignore_warning`) and skip the auto-commit.
@@ -158,7 +158,7 @@ def safe_git_add(
         return True, False, ""
 
     runner = run_git_retry_index_lock if retry_on_index_lock else run_git
-    rc, _, err = runner(["add", "--", *paths], cwd=repo_root)
+    rc, _, err = runner(["add", "--", *(f":(literal){path}" for path in paths)], cwd=repo_root)
     if rc == 0:
         return True, False, ""
     return False, False, err

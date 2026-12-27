@@ -137,15 +137,18 @@ def preview(root: Path, task: str | None = None) -> dict:
                 item["fingerprint"] = fingerprint
                 if path.suffix == ".lock":
                     item["role"] = "retired-anchor"
+                    known_family = family in {"sessions", "task-phase", "continuity", "task-ownership"}
                     if family in {"continuity", "task-ownership"}:
                         pattern = r"[0-9a-f]{64}"
                     elif family == "task-phase":
                         pattern = r"\d{2}-\d{2}-[A-Za-z0-9_.-]+"
                     else:
                         pattern = r"[A-Za-z0-9_.-]{1,128}"
-                    known_name = bool(re.fullmatch(pattern, path.stem))
+                    known_name = known_family and bool(re.fullmatch(pattern, path.stem))
                     item["eligible"] = known_name and protocol["ready"] and path.read_bytes() in {b"", b"\0"}
                     item["reason"] = "native writers use the fixed layout anchor" if item["eligible"] else "writer protocol or anchor content is not verified"
+                    if not known_family:
+                        item["reason"] = "no historical per-record lock writer for this family"
                 elif family == "":
                     item["role"] = "obsolete-update-hint"
                     item["eligible"] = protocol["ready"] and path.read_bytes() == b"checked\n"

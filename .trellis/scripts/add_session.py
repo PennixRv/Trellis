@@ -1105,12 +1105,10 @@ def _auto_commit_workspace(repo_root: Path) -> str:
         return COMMIT_BLOCKED
 
     commit_msg = get_session_commit_message(repo_root)
-    # Resolve the current task so staging is scoped to its dir only. The ref
-    # is ``.trellis/tasks/<task-dir>`` — pass the bare task name.
+    # Keep the exact lifecycle path; a basename may also occur in history.
     current = get_current_task(repo_root)
     if current:
-        task_name = Path(current).name
-        paths = safe_trellis_paths_to_add(repo_root, task_name=task_name)
+        paths = safe_trellis_paths_to_add(repo_root, task_name=current)
     else:
         # Current task unknown (0 or >=2 parallel sessions — exactly the
         # parallel-window case #303 is about). Do NOT fall back to the wide
@@ -1138,18 +1136,22 @@ def _auto_commit_workspace(repo_root: Path) -> str:
         return COMMIT_FAILED
 
     # Check if there are staged changes for the paths we just staged.
-    rc, _, _ = run_git(
-        ["diff", "--cached", "--quiet", "--", *paths], cwd=repo_root
+    literal_paths = [f":(literal){path}" for path in paths]
+    rc, _, diff_err = run_git(
+        ["diff", "--cached", "--quiet", "--", *literal_paths], cwd=repo_root
     )
     if rc == 0:
         print("[OK] No workspace changes to commit.", file=sys.stderr)
         return COMMIT_SKIPPED
+    if rc != 1:
+        print(f"[WARN] Cannot inspect staged workspace changes: {diff_err.strip()}", file=sys.stderr)
+        return COMMIT_FAILED
 
     # Commit with an explicit pathspec: a bare `git commit` would sweep any
     # unrelated entries the developer had staged before this script ran into
     # the chore commit (#579). The pathspec keeps their staged work untouched.
     rc, _, commit_err = run_git(
-        ["commit", "-m", commit_msg, "--", *paths], cwd=repo_root
+        ["commit", "-m", commit_msg, "--", *literal_paths], cwd=repo_root
     )
     if rc == 0:
         print(f"[OK] Auto-committed: {commit_msg}", file=sys.stderr)

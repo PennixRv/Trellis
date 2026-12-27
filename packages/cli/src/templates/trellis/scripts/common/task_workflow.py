@@ -16,7 +16,7 @@ from pathlib import Path, PureWindowsPath
 from .config import markdown_format_gate_enabled
 from .git import run_git
 from .io import read_json_checked, write_json
-from .markdown_format import inspect_markdown
+from .markdown_format import inspect_markdown, mask_fenced_blocks
 from .paths import FILE_TASK_JSON, get_repo_root
 from .task_utils import is_within_tasks_dir, resolve_task_dir, run_task_hooks
 
@@ -581,6 +581,7 @@ def _read_phase_text(task_dir: Path, ref: str) -> str:
 
 
 def _table(text: str, heading: str, headers: list[str]) -> list[list[str]]:
+    text = mask_fenced_blocks(text)
     headings = re.split(r"(?m)^#{1,2}[ \t]+", text)
     sections = [section.splitlines()[1:] for section in headings[1:] if section.splitlines()[0].strip() == heading]
     rows = [[cell.strip() for cell in line.strip()[1:-1].split("|")]
@@ -598,7 +599,7 @@ _STEP_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
 def _progression_steps(task_dir: Path, contract_ref: str) -> dict[str, dict]:
-    text = _read_phase_text(task_dir, contract_ref)
+    text = mask_fenced_blocks(_read_phase_text(task_dir, contract_ref))
     if not re.search(r"(?m)^##[ \t]+推进边界[ \t]*$", text):
         return {}
     steps = {}
@@ -695,7 +696,7 @@ def _coverage_enabled(state: dict) -> bool:
 
 
 def _requirements_ids(task_dir: Path, ref: str) -> set[str]:
-    text = _read_phase_text(task_dir, ref)
+    text = mask_fenced_blocks(_read_phase_text(task_dir, ref))
     match = re.search(r"(?m)^##\s+(?:Acceptance Criteria|验收条件|验收标准)\s*$", text)
     lines = re.split(r"(?m)^##\s+", text[match.end():], maxsplit=1)[0].splitlines() if match else []
     items = [item[1] for ln in lines if (item := _CHECKLIST_ITEM.match(ln))]
