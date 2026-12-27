@@ -49,6 +49,15 @@ export function createCoordinationIdentityGuard(): (
       (attemptId
         ? identities.get(key("attempt", attemptId))?.providerSessionId
         : undefined);
+    if (event.kind === "coordination" &&
+      (event.action === "provider_turn_intent" ||
+        event.action === "provider_turn_started" ||
+        event.action === "provider_turn_completed") &&
+      typeof event.payload?.threadId === "string") {
+      if (providerSessionId !== undefined && providerSessionId !== event.payload.threadId)
+        throw new Error("provider turn conflicts with its attempt's native session identity");
+      providerSessionId = event.payload.threadId;
+    }
 
     const pending = new Map<string, Identity>();
     const bind = (kind: string, id: string, fields: Identity): void => {
@@ -77,6 +86,17 @@ export function createCoordinationIdentityGuard(): (
       });
     if (teammateId)
       bind("teammate", teammateId, { attemptId, providerSessionId });
+    if (event.kind === "coordination" && attemptId &&
+      (event.action === "provider_turn_intent" ||
+        event.action === "provider_turn_started" ||
+        event.action === "provider_turn_completed")) {
+      const fields: Identity = {};
+      for (const field of ["connectionId", "threadId", "turnId", "requestId", "inputSha256"] as const) {
+        const value = event.payload?.[field];
+        if (typeof value === "string" || typeof value === "number") fields[field] = value;
+      }
+      bind("provider-turn", attemptId, fields);
+    }
     if (
       event.kind === "coordination" &&
       event.entity === "assignment" &&
@@ -112,6 +132,9 @@ export function createCoordinationIdentityGuard(): (
               ? event.receiptId
               : event.action === "process_started" ||
                   event.action === "process_exited" ||
+                  event.action === "provider_turn_intent" ||
+                  event.action === "provider_turn_started" ||
+                  event.action === "provider_turn_completed" ||
                   (event.action === "reconciliation_resolved" &&
                     event.entity === "attempt" &&
                     event.payload?.confirmedUnknownProcessExit === true)

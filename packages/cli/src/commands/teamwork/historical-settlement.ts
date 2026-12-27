@@ -244,7 +244,7 @@ export async function settleHistoricalTeamwork(input: {
           ) {
             throw new Error("Historical report has an invalid delivery digest");
           }
-          if (plan.schemaVersion === 3)
+          if (plan.schemaVersion >= 3)
             assertTeamworkReportDelivery({
               plan,
               taskRoot,

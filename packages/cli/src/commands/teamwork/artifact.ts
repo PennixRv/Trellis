@@ -20,7 +20,8 @@ export type { CoordinationMode } from "./coordination.js";
 
 export interface TeammateAssignment {
   assignmentId: string;
-  evaluationGroup?: { id: string; kind: "committee" };
+  evaluationGroup?: { id: string; kind: "committee" | "review_line" };
+  reuseGroup?: string;
   briefPath: string;
   roleId: "teammate";
   provider: "claude" | "codex" | "dsh" | "copilot";
@@ -65,7 +66,7 @@ export function assertAdmissionBudget(plan: TeamworkPlan): void {
 }
 
 export interface TeamworkPlan {
-  schemaVersion: 2 | 3;
+  schemaVersion: 2 | 3 | 4;
   taskId: string;
   batchId: string;
   sessionId: string;
@@ -401,9 +402,9 @@ export function validateTeamworkPlan(
     throw new Error("Teamwork plan must be an object");
   const value = input as Record<string, unknown>;
   const schemaVersion = value.schema_version;
-  if (schemaVersion !== 2 && schemaVersion !== 3)
+  if (schemaVersion !== 2 && schemaVersion !== 3 && schemaVersion !== 4)
     throw new Error(
-      "Teamwork plan schema_version must be 2 or 3; construct a new frozen plan",
+      "Teamwork plan schema_version must be 2, 3 or 4; construct a new frozen plan",
     );
   const taskId = id(value.task_id, "task_id");
   const taskLocation = value.task_location;
@@ -486,7 +487,7 @@ export function validateTeamworkPlan(
       const item = raw as Record<string, unknown>;
       const seconds = item.execution_budget_seconds;
       if (
-        schemaVersion === 3
+        schemaVersion >= 3
           ? typeof seconds !== "number" ||
             !Number.isSafeInteger(seconds) ||
             seconds < 1 ||
@@ -517,13 +518,20 @@ export function validateTeamworkPlan(
           );
         }
         const group = evaluationGroupValue as Record<string, unknown>;
-        if (coordinationMode !== "committee" || group.kind !== "committee")
+        if (
+          (group.kind !== "committee" && group.kind !== "review_line") ||
+          (group.kind === "review_line" &&
+            (schemaVersion !== 4 || coordinationMode === "committee")) ||
+          (group.kind === "committee" &&
+            coordinationMode !== "committee" &&
+            !(schemaVersion === 4 && (value.retry_of || value.resume_of)))
+        )
           throw new Error(
             `assignments[${index}].evaluation_group is unsupported`,
           );
         evaluationGroup = {
           id: id(group.id, `assignments[${index}].evaluation_group.id`),
-          kind: "committee",
+          kind: group.kind,
         };
       } else if (coordinationMode === "committee") {
         throw new Error(
@@ -537,6 +545,10 @@ export function validateTeamworkPlan(
       const execution = parseFrozenTeammate(item.execution, {
         historical: options.historical,
       });
+      if (schemaVersion === 4 && execution.launch.reportVersion !== 2)
+        throw new Error(
+          "Schema-4 execution requires the frozen report version 2 contract",
+        );
       const selectionReason = boundedText(
         item.selection_reason,
         `assignments[${index}].selection_reason`,
@@ -591,6 +603,20 @@ export function validateTeamworkPlan(
         item.profile === undefined
           ? undefined
           : id(item.profile, `assignments[${index}].profile`);
+      const reuseGroup =
+        item.reuse_group === undefined
+          ? undefined
+          : id(item.reuse_group, `assignments[${index}].reuse_group`);
+      if (schemaVersion !== 4 && reuseGroup !== undefined)
+        throw new Error("reuse_group requires plan schema_version 4");
+      if (
+        reuseGroup !== undefined &&
+        (evaluationGroup?.kind === "committee" ||
+          (profile === "review" && evaluationGroup?.kind !== "review_line"))
+      )
+        throw new Error(
+          "Sharing review work requires an explicit review_line and cannot cross committee independence",
+        );
       const model =
         item.model === undefined
           ? undefined
@@ -654,13 +680,30 @@ export function validateTeamworkPlan(
         lens,
         deadline,
         execution_budget_seconds: seconds,
-        ...(schemaVersion === 3 ? { max_retries: maxRetries } : {}),
+        ...(schemaVersion >= 3 ? { max_retries: maxRetries } : {}),
+        ...(schemaVersion === 4 ? { reuse_group: reuseGroup } : {}),
       })) {
         if (brief[field] !== expected)
           throw new Error(`brief.${field} does not match the Teamwork plan`);
       }
       if (brief.role_id !== undefined)
         throw new Error("brief.role_id is retired");
+      if (
+        schemaVersion === 4 &&
+        canonicalJson(brief.evaluation_group) !==
+          canonicalJson(item.evaluation_group)
+      )
+        throw new Error(
+          "brief.evaluation_group does not match the frozen independence contract",
+        );
+      if (
+        schemaVersion !== 4 &&
+        (Object.hasOwn(brief, "reuse_group") ||
+          Object.hasOwn(brief, "evaluation_group"))
+      )
+        throw new Error(
+          "Brief sharing and independence fields require schema_version 4",
+        );
       if (canonicalJson(brief.execution) !== canonicalJson(item.execution))
         throw new Error("brief.execution does not match the frozen plan");
       if (brief.selection_reason !== selectionReason)
@@ -713,6 +756,7 @@ export function validateTeamworkPlan(
       const assignment: TeammateAssignment = {
         assignmentId,
         ...(evaluationGroup ? { evaluationGroup } : {}),
+        ...(reuseGroup ? { reuseGroup } : {}),
         briefPath,
         roleId: "teammate",
         provider,
@@ -745,6 +789,20 @@ export function validateTeamworkPlan(
   );
 
   assertCoordinationMembers(coordinationMode, assignments);
+  const sharingLines = new Map<string, string | undefined>();
+  for (const assignment of assignments) {
+    if (!assignment.reuseGroup) continue;
+    const line =
+      assignment.evaluationGroup?.kind === "review_line"
+        ? assignment.evaluationGroup.id
+        : undefined;
+    if (
+      sharingLines.has(assignment.reuseGroup) &&
+      sharingLines.get(assignment.reuseGroup) !== line
+    )
+      throw new Error("A reuse_group cannot cross an independent review_line");
+    sharingLines.set(assignment.reuseGroup, line);
+  }
 
   if (coordinationMode === "committee") {
     const groups = new Map<string, TeammateAssignment[]>();
@@ -868,7 +926,7 @@ export function validateTeamworkPlan(
       !original ||
       typeof original !== "object" ||
       Array.isArray(original) ||
-      schemaVersion !== 3 ||
+      schemaVersion < 3 ||
       retryOf ||
       assignments.length !== 1 ||
       requestedCapacityValue !== 1 ||

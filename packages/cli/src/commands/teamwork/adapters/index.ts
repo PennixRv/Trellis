@@ -74,10 +74,26 @@ export interface SupervisorView {
   sandbox?: CodexSandboxMode;
 }
 
+export interface ProviderTurnIdentity {
+  threadId: string;
+  turnId: string;
+  requestId: number;
+  status?: string;
+}
+
+export interface ProviderTurnHooks {
+  beforeSend(request: {
+    threadId: string;
+    requestId: number;
+    wire: string;
+  }): Promise<void>;
+}
+
 export interface WorkerAdapter<Ctx = AdapterCtx> {
   /** Display + binary name. */
   readonly provider: Provider;
   readonly transport: "claude-cli" | "codex-app-server" | "acp";
+  turnIdentity?(ctx: Ctx): ProviderTurnIdentity | undefined;
   /** Build the CLI args used to start the teammate process. */
   buildArgs(view: SupervisorView): string[];
   /** Fresh per-teammate context (e.g. JSON-RPC pending map). */
@@ -90,6 +106,7 @@ export interface WorkerAdapter<Ctx = AdapterCtx> {
     text: string,
     ctx: Ctx,
     interrupt: boolean,
+    hooks?: ProviderTurnHooks,
   ): void | Promise<void>;
   /**
    * Optional one-time setup AFTER the worker is spawned and stdout is piped,
@@ -168,6 +185,7 @@ interface CodexRpcContext extends CodexCtx {
   retiredTurns: Set<string>;
   startRequestId?: number;
   earlyDone?: boolean;
+  confirmedRequestId?: number;
 }
 
 async function codexRequest(
@@ -365,6 +383,18 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
   sessionIdentity(ctx) {
     return ctx.threadId;
   },
+  turnIdentity(ctx) {
+    return ctx.threadId && ctx.turnId && ctx.confirmedRequestId !== undefined
+      ? {
+          threadId: ctx.threadId,
+          turnId: ctx.turnId,
+          requestId: ctx.confirmedRequestId,
+          ...(ctx.terminalStatus === undefined
+            ? {}
+            : { status: ctx.terminalStatus }),
+        }
+      : undefined;
+  },
   parseLine(line, ctx) {
     const suppress = ctx.interrupting;
     let frame:
@@ -423,6 +453,7 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
         }
         if (!response.error && turn.success) {
           ctx.turnId = turn.data.turn.id;
+          ctx.confirmedRequestId = response.id;
           if (ctx.earlyDone) result.events.push({ kind: "done", payload: {} });
         }
         ctx.earlyDone = false;
@@ -455,24 +486,32 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
       : result;
   },
   interrupt: interruptCodexTurn,
-  async deliverMessage(text, ctx, interrupt) {
+  async deliverMessage(text, ctx, interrupt, hooks) {
     const child = ctx.child;
     if (!child) throw new Error("Codex transport is not ready");
+    const threadId = ctx.threadId;
+    if (!threadId) throw new Error("Codex thread is not ready");
     if (interrupt) {
       await interruptCodexTurn(ctx);
     } else if (ctx.finishTurn)
       throw new Error("Codex prompt turn is already active");
     ctx.terminalStatus = undefined;
     ctx.turnId = undefined;
+    ctx.confirmedRequestId = undefined;
     ctx.turnEnd = new Promise((resolve) => {
       ctx.finishTurn = resolve;
     });
     const request = encodeCodexUserMessage(ctx, text);
     ctx.startRequestId = request.id;
     ctx.earlyDone = false;
-    ctx.startPending = waitCodexFrame(child, ctx, request, "turn/start").then(
-      () => undefined,
-    );
+    ctx.startPending = (async () => {
+      await hooks?.beforeSend({
+        threadId,
+        requestId: request.id,
+        wire: request.line,
+      });
+      await waitCodexFrame(child, ctx, request, "turn/start");
+    })();
     await ctx.startPending;
   },
   encodeUserMessage(text, ctx) {

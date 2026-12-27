@@ -1323,7 +1323,7 @@ export async function buildBatchResult(
                 ? submitted.payload.reportSha256
                 : undefined;
         const deliverySha256 =
-          plan.schemaVersion === 3 && reviewable
+          plan.schemaVersion >= 3 && reviewable
             ? assertTeamworkReportDelivery({
                 plan,
                 taskRoot,

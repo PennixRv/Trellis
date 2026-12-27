@@ -140,7 +140,8 @@ function assertInheritance(child: TeamworkPlan, parent: TeamworkPlan): void {
   if (
     !isDeepStrictEqual(shared(child), shared(parent)) ||
     child.coordinationMode !== "general" ||
-    child.schemaVersion !== (resumed ? 3 : parent.schemaVersion) ||
+    child.schemaVersion !==
+      (resumed ? Math.max(3, parent.schemaVersion) : parent.schemaVersion) ||
     (!resumed && parent.resumeOf) ||
     child.requestedCapacity !==
       (resumed
@@ -174,7 +175,10 @@ function assertInheritance(child: TeamworkPlan, parent: TeamworkPlan): void {
       briefPath: assignment.briefPath,
       briefDigest: assignment.briefDigest,
       maxRetries: resumed ? 0 : original.maxRetries,
-      ...(child.schemaVersion === 3
+      ...(parent.schemaVersion === 4 && original.evaluationGroup
+        ? { evaluationGroup: original.evaluationGroup }
+        : {}),
+      ...(child.schemaVersion >= 3
         ? {
             executionBudgetSeconds: Math.max(
               original.executionBudgetSeconds ?? 0,

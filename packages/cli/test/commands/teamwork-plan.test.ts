@@ -98,6 +98,125 @@ describe("configurable professional roles and immutable plans", () => {
     };
   }
 
+  it("freezes schema-4 sharing independently of work identities and per-member budgets", () => {
+    const source = draft();
+    const plan = constructTeamworkPlan({
+      draft: {
+        ...source,
+        schema_version: 4,
+        requested_capacity: 8,
+        assignments: Array.from({ length: 24 }, (_, index) => ({
+          ...source.assignments[0],
+          assignment_id: `work-${index + 1}`,
+          profile: "research",
+          reuse_group: "same-research-line",
+          input: `Inspect the independent source area ${index + 1}`,
+        })),
+      },
+      cwd,
+      taskRoot,
+      output: path.join(taskRoot, "plan.json"),
+      host: CLI_TEAMMATE_HOST,
+    });
+    const parsed = validateTeamworkPlan(plan, taskRoot);
+    expect(parsed.schemaVersion).toBe(4);
+    expect(parsed.deadline).toBeUndefined();
+    expect(parsed.requestedCapacity).toBe(8);
+    expect(parsed.assignments).toHaveLength(24);
+    for (const assignment of parsed.assignments) {
+      expect(assignment).toMatchObject({
+        reuseGroup: "same-research-line",
+        executionBudgetSeconds: 2400,
+      });
+      expect(assignment.execution.launch.reportVersion).toBe(2);
+      const brief = JSON.parse(
+        fs.readFileSync(path.join(taskRoot, assignment.briefPath), "utf8"),
+      );
+      expect(brief).toMatchObject({
+        schema_version: 4,
+        reuse_group: "same-research-line",
+        max_retries: 0,
+      });
+    }
+  });
+
+  it.each([
+    "missing-line",
+    "different-line",
+    "committee",
+    "legacy-schema",
+  ] as const)(
+    "refuses sharing that loses its explicit independence contract: %s",
+    (conflict) => {
+      const source = draft();
+      const members = [1, 2].map((index) => ({
+        ...source.assignments[0],
+        assignment_id: `review-${index}`,
+        profile: "review",
+        reuse_group: "shared",
+        lens: `lens-${index}`,
+        ...(conflict === "missing-line"
+          ? {}
+          : {
+              evaluation_group: {
+                id: conflict === "different-line" ? `line-${index}` : "line-1",
+                kind: "review_line",
+              },
+            }),
+      }));
+      expect(() =>
+        constructTeamworkPlan({
+          draft: {
+            ...source,
+            schema_version: conflict === "legacy-schema" ? 3 : 4,
+            coordination_mode:
+              conflict === "committee" ? "committee" : "general",
+            assignments: members,
+          },
+          cwd,
+          taskRoot,
+          output: path.join(taskRoot, "plan.json"),
+          host: CLI_TEAMMATE_HOST,
+        }),
+      ).toThrow(/reuse|review.line|sharing|schema/i);
+      expect(fs.existsSync(path.join(taskRoot, "teammates"))).toBe(false);
+    },
+  );
+
+  it("allows a review line to share sequential work while binding the line in each brief", () => {
+    const source = draft();
+    const plan = constructTeamworkPlan({
+      draft: {
+        ...source,
+        schema_version: 4,
+        assignments: [1, 2].map((index) => ({
+          ...source.assignments[0],
+          assignment_id: `review-${index}`,
+          profile: "review",
+          reuse_group: "shared",
+          evaluation_group: { id: "same-line", kind: "review_line" },
+        })),
+      },
+      cwd,
+      taskRoot,
+      output: path.join(taskRoot, "plan.json"),
+      host: CLI_TEAMMATE_HOST,
+    });
+    const parsed = validateTeamworkPlan(plan, taskRoot);
+    expect(parsed.assignments.map((entry) => entry.evaluationGroup)).toEqual([
+      { id: "same-line", kind: "review_line" },
+      { id: "same-line", kind: "review_line" },
+    ]);
+    const first = (plan.assignments as Record<string, unknown>[])[0];
+    const file = path.join(taskRoot, String(first.brief_path));
+    const brief = JSON.parse(fs.readFileSync(file, "utf8"));
+    brief.reuse_group = "other";
+    fs.writeFileSync(file, JSON.stringify(brief));
+    first.brief_digest = computeTeamworkPlanHash(brief);
+    plan.plan_hash = computeTeamworkPlanHash(plan);
+    expect(() => validateTeamworkPlan(plan, taskRoot)).toThrow(/reuse_group/);
+  });
+
   it("rejects a self-consistent schema-3 brief with a different retry contract", () => {
     const raw = constructTeamworkPlan({
       draft: draft(),

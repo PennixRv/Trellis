@@ -53,6 +53,14 @@ const executionBudget = z
 const assignmentSchema = z
   .object({
     assignment_id: identifier,
+    reuse_group: identifier.optional(),
+    evaluation_group: z
+      .object({
+        id: identifier,
+        kind: z.enum(["committee", "review_line"]),
+      })
+      .strict()
+      .optional(),
     profile: identifier.optional(),
     configuration: identifier.optional(),
     provider: z.enum(["claude", "codex", "copilot", "dsh"]).optional(),
@@ -76,7 +84,7 @@ const assignmentSchema = z
   .strict();
 const draftSchema = z
   .object({
-    schema_version: z.literal(3),
+    schema_version: z.union([z.literal(3), z.literal(4)]),
     task_id: identifier,
     batch_id: identifier,
     session_id: identifier,
@@ -105,6 +113,16 @@ export function constructTeamworkPlan(input: {
   onBudget?: (assignment: string, seconds: number, source: string) => void;
 }): Record<string, unknown> {
   const draft = draftSchema.parse(input.draft);
+  if (
+    draft.schema_version === 3 &&
+    draft.assignments.some(
+      (entry) =>
+        entry.reuse_group !== undefined || entry.evaluation_group !== undefined,
+    )
+  )
+    throw new Error(
+      "Sharing and explicit evaluation groups require plan schema_version 4",
+    );
   const batchOverride = Object.hasOwn(
     input.draft as object,
     "default_execution_budget_seconds",
@@ -169,11 +187,23 @@ export function constructTeamworkPlan(input: {
       protectedTargets: draft.protected_targets,
     });
     const execution = { profile, launch };
+    const evaluationGroup =
+      coordination.mode === "committee"
+        ? { id: draft.batch_id, kind: "committee" as const }
+        : assignment.evaluation_group;
+    if (
+      coordination.mode === "committee" &&
+      assignment.evaluation_group !== undefined
+    )
+      throw new Error(
+        "Committee independence cannot be replaced by a sharing review line",
+      );
     const {
       input: taskInput,
       configuration: _configuration,
       reasoning_effort: _effort,
       options: _options,
+      evaluation_group: _evaluationGroup,
       ...fields
     } = assignment;
     const executionBudgetSeconds =
@@ -181,7 +211,7 @@ export function constructTeamworkPlan(input: {
       draft.default_execution_budget_seconds;
     const brief = {
       ...fields,
-      schema_version: 3,
+      schema_version: draft.schema_version,
       task_id: draft.task_id,
       batch_id: draft.batch_id,
       provider: profile.provider,
@@ -190,6 +220,9 @@ export function constructTeamworkPlan(input: {
       execution,
       input: taskInput,
       execution_budget_seconds: executionBudgetSeconds,
+      ...(draft.schema_version === 4 && evaluationGroup
+        ? { evaluation_group: evaluationGroup }
+        : {}),
     };
     const briefPath = path.join(
       "teammates",
@@ -210,9 +243,7 @@ export function constructTeamworkPlan(input: {
       execution,
       brief_path: briefPath,
       brief_digest: computeTeamworkPlanHash(brief),
-      ...(coordination.mode === "committee"
-        ? { evaluation_group: { id: draft.batch_id, kind: "committee" } }
-        : {}),
+      ...(evaluationGroup ? { evaluation_group: evaluationGroup } : {}),
     };
   });
   const ownerGeneration = teamworkOwnerGeneration(
@@ -470,7 +501,7 @@ export async function constructTeamworkRetry(input: {
       brief.batch_id = input.batch;
       if (input.deadline !== undefined) brief.deadline = input.deadline;
       const seconds =
-        plan.schemaVersion === 3
+        plan.schemaVersion >= 3
           ? recoveryExecutionBudget(
               assignment.assignmentId,
               assignment.executionBudgetSeconds,
@@ -487,9 +518,12 @@ export async function constructTeamworkRetry(input: {
         file: path.join(input.taskRoot, briefPath),
         data: `${JSON.stringify(brief, null, 2)}\n`,
       });
-      const { evaluation_group: _group, ...fields } = entry;
+      const { evaluation_group: group, ...fields } = entry;
       return {
         ...fields,
+        ...(plan.schemaVersion === 4 && group
+          ? { evaluation_group: group }
+          : {}),
         ...(seconds === undefined ? {} : { execution_budget_seconds: seconds }),
         brief_path: briefPath,
         brief_digest: computeTeamworkPlanHash(brief),
@@ -622,7 +656,7 @@ export async function prepareTeamworkResume(input: {
       );
       const resumed = {
         ...briefFields,
-        schema_version: 3,
+        schema_version: plan.schemaVersion === 4 ? 4 : 3,
         batch_id: batchId,
         execution_budget_seconds: seconds,
         max_retries: 0,
@@ -638,10 +672,10 @@ export async function prepareTeamworkResume(input: {
         retry_of: _retryOf,
         ...planFields
       } = original;
-      const { evaluation_group: _group, ...assignmentFields } = raw;
+      const { evaluation_group: group, ...assignmentFields } = raw;
       const next: Record<string, unknown> = {
         ...planFields,
-        schema_version: 3,
+        schema_version: plan.schemaVersion === 4 ? 4 : 3,
         batch_id: batchId,
         coordination_mode: "general",
         resume_of: resumeOf,
@@ -649,6 +683,9 @@ export async function prepareTeamworkResume(input: {
         assignments: [
           {
             ...assignmentFields,
+            ...(plan.schemaVersion === 4 && group
+              ? { evaluation_group: group }
+              : {}),
             execution_budget_seconds: seconds,
             max_retries: 0,
             brief_path: briefPath,

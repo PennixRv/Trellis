@@ -374,6 +374,9 @@ const COORDINATION_ACTIONS = [
   "process_started",
   "execution_started",
   "process_exited",
+  "provider_turn_intent",
+  "provider_turn_started",
+  "provider_turn_completed",
 ] as const;
 export type CoordinationAction = (typeof COORDINATION_ACTIONS)[number];
 
@@ -862,6 +865,26 @@ function validateEvent(value: unknown): asserts value is TeamworkEvent {
         Array.isArray(event.payload))
     ) {
       throw new Error("invalid coordination payload");
+    }
+    if (
+      event.action === "provider_turn_intent" ||
+      event.action === "provider_turn_started" ||
+      event.action === "provider_turn_completed"
+    ) {
+      const payload = event.payload;
+      if (event.entity !== "attempt" || !event.attemptId || !event.teammateId ||
+        !event.assignmentId || !event.planHash || !payload ||
+        typeof payload.connectionId !== "string" || !payload.connectionId.trim() ||
+        typeof payload.threadId !== "string" || !payload.threadId.trim() ||
+        typeof payload.requestId !== "number" ||
+        !Number.isSafeInteger(payload.requestId) || payload.requestId < 1 ||
+        typeof payload.inputSha256 !== "string" || !/^[a-f0-9]{64}$/.test(payload.inputSha256))
+        throw new Error("provider turn fact is missing its original request identity");
+      if (event.action !== "provider_turn_intent" &&
+        (typeof payload.turnId !== "string" || !payload.turnId.trim()))
+        throw new Error("provider turn fact is missing its native turn identity");
+      if (event.action === "provider_turn_completed" && payload.status !== "completed")
+        throw new Error("provider completion fact does not confirm success");
     }
   }
 }

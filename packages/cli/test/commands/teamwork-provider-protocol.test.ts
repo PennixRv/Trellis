@@ -351,6 +351,64 @@ describe("real provider transport contracts", () => {
     },
   );
 
+  it.each(["durable", "failed"] as const)(
+    "Codex sends a turn only after its original request intent is %s",
+    async (publication) => {
+      let recorded = false;
+      let requestId: number | undefined;
+      const fixture = wire((frame, reply) => {
+        if (frame.method === "initialize") reply({});
+        if (frame.method === "thread/start")
+          reply({ thread: { id: "thread-1" } });
+        if (frame.method === "turn/start") {
+          expect(recorded).toBe(true);
+          expect(frame.id).toBe(requestId);
+          reply({ turn: { id: "turn-1" } });
+        }
+      });
+      const adapter = getAdapter("codex");
+      const ctx = adapter.createCtx();
+      const lines = createInterface({ input: fixture.child.stdout });
+      lines.on("line", (line) => adapter.parseLine(line, ctx));
+      disposers.push(() => lines.close());
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: { cwd: "/project" },
+      });
+      const sending = adapter.deliverMessage?.("exact task", ctx, false, {
+        async beforeSend(request) {
+          expect(JSON.parse(request.wire)).toMatchObject({
+            id: request.requestId,
+            method: "turn/start",
+            params: {
+              threadId: request.threadId,
+              input: [{ type: "text", text: "exact task" }],
+            },
+          });
+          expect(adapter.turnIdentity?.(ctx)).toBeUndefined();
+          requestId = request.requestId;
+          if (publication === "failed")
+            throw new Error("original intent not durable");
+          recorded = true;
+        },
+      });
+      if (publication === "failed") {
+        await expect(sending).rejects.toThrow("intent not durable");
+        expect(
+          fixture.frames.some((frame) => frame.method === "turn/start"),
+        ).toBe(false);
+      } else {
+        await sending;
+        expect(adapter.turnIdentity?.(ctx)).toEqual({
+          threadId: "thread-1",
+          turnId: "turn-1",
+          requestId,
+        });
+      }
+    },
+  );
+
   it.each(["copilot", "dsh"] as const)(
     "%s keeps interim text in progress and only emits the terminal answer",
     async (provider) => {

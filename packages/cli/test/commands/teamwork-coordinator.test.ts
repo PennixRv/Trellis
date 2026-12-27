@@ -337,6 +337,7 @@ function writeReport(
 async function recordReportExit(
   taskRoot: string,
   context: TeammateDispatchContext,
+  includeNative = true,
 ): Promise<void> {
   if (!context.claim) throw new Error("missing native claim");
   const scope = {
@@ -384,6 +385,46 @@ async function recordReportExit(
     action: "process_started",
     payload,
   });
+  if (
+    includeNative &&
+    context.plan.schemaVersion === 4 &&
+    context.assignment.provider === "codex"
+  ) {
+    const threadId = `fixture-thread-${context.attemptId}`;
+    await appendEvent(context.plan.sessionId, {
+      kind: "session_bound",
+      by: context.teammateId,
+      worker: context.teammateId,
+      batchId: context.plan.batchId,
+      attemptId: context.attemptId,
+      sessionId: threadId,
+    });
+    const native = {
+      connectionId: `fixture-${context.attemptId}`,
+      threadId,
+      requestId: 1,
+      inputSha256: "d".repeat(64),
+    };
+    await recordCoordinationEvent({
+      ...base,
+      action: "provider_turn_intent",
+      payload: native,
+    });
+    await recordCoordinationEvent({
+      ...base,
+      action: "provider_turn_started",
+      payload: { ...native, turnId: `fixture-turn-${context.attemptId}` },
+    });
+    await recordCoordinationEvent({
+      ...base,
+      action: "provider_turn_completed",
+      payload: {
+        ...native,
+        turnId: `fixture-turn-${context.attemptId}`,
+        status: "completed",
+      },
+    });
+  }
   const raw = fs.readFileSync(
     path.join(
       taskRoot,
@@ -3792,15 +3833,20 @@ describe("TeamworkSession teammate coordinator", () => {
     });
   });
 
-  it.each([
-    "missing exit",
-    "late report",
-    "changed intent",
-    "changed claim",
-    "unchanged",
-  ] as const)(
-    "binds a schema-3 collected report to its original launch and exit (%s)",
-    async (condition) => {
+  it.each(
+    ([3, 4] as const).flatMap((version) =>
+      [
+        "missing exit",
+        "late report",
+        "changed intent",
+        "changed claim",
+        "unchanged",
+        ...(version === 4 ? ["missing native"] : []),
+      ].map((condition) => [version, condition] as const),
+    ),
+  )(
+    "binds a schema-%s collected report to its original launch and exit (%s)",
+    async (version, condition) => {
       installTeammateAssets(env.projectDir);
       const raw = constructTeamworkPlan({
         cwd: env.projectDir,
@@ -3808,7 +3854,7 @@ describe("TeamworkSession teammate coordinator", () => {
         output: path.join(env.taskRoot, "delivery.json"),
         host,
         draft: {
-          schema_version: 3,
+          schema_version: version,
           task_id: "task-1",
           batch_id: "delivery",
           session_id: "parallel",
@@ -3845,7 +3891,11 @@ describe("TeamworkSession teammate coordinator", () => {
           },
           async wait(value) {
             if (condition !== "missing exit")
-              await recordReportExit(env.taskRoot, value);
+              await recordReportExit(
+                env.taskRoot,
+                value,
+                condition !== "missing native",
+              );
             const directory = path.join(
               env.taskRoot,
               path.dirname(value.assignment.briefPath),
@@ -3946,190 +3996,196 @@ describe("TeamworkSession teammate coordinator", () => {
     },
   );
 
-  it("recovers a fast schema-3 report without inventing a RUNNING prefix or another dispatch", async () => {
-    installTeammateAssets(env.projectDir);
-    const raw = constructTeamworkPlan({
-      cwd: env.projectDir,
-      taskRoot: env.taskRoot,
-      output: path.join(env.taskRoot, "fast-report.json"),
-      host,
-      draft: {
-        schema_version: 3,
-        task_id: "task-1",
-        batch_id: "fast-report",
-        session_id: "parallel",
-        phase_id: "decision_space_construction_and_merging",
-        task_route_revision: "1",
-        input_revision: "1",
-        plan_summary: "Recover the original exited report",
-        assignments: [
-          {
-            assignment_id: "work",
-            summary: "Review",
-            scope: "fixture",
-            input: "Return a cited finding.",
-            selection_reason: "Fixed fixture",
-            source_digest: sourceDigest,
-            acceptance: ["Cite a source"],
-            max_retries: 0,
+  it.each([3, 4] as const)(
+    "recovers a fast schema-%s report without inventing a RUNNING prefix or another dispatch",
+    async (version) => {
+      installTeammateAssets(env.projectDir);
+      const raw = constructTeamworkPlan({
+        cwd: env.projectDir,
+        taskRoot: env.taskRoot,
+        output: path.join(env.taskRoot, "fast-report.json"),
+        host,
+        draft: {
+          schema_version: version,
+          task_id: "task-1",
+          batch_id: "fast-report",
+          session_id: "parallel",
+          phase_id: "decision_space_construction_and_merging",
+          task_route_revision: "1",
+          input_revision: "1",
+          plan_summary: "Recover the original exited report",
+          assignments: [
+            {
+              assignment_id: "work",
+              summary: "Review",
+              scope: "fixture",
+              input: "Return a cited finding.",
+              selection_reason: "Fixed fixture",
+              source_digest: sourceDigest,
+              acceptance: ["Cite a source"],
+              max_retries: 0,
+            },
+          ],
+        },
+      });
+      const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
+        writeReport(env.taskRoot, context);
+        await recordReportExit(env.taskRoot, context);
+        throw new Error("dispatch confirmation lost after provider exit");
+      });
+      const initial = await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          dispatch,
+          async wait() {
+            throw new Error("no wait before confirmed dispatch");
           },
-        ],
-      },
-    });
-    const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
-      writeReport(env.taskRoot, context);
-      await recordReportExit(env.taskRoot, context);
-      throw new Error("dispatch confirmation lost after provider exit");
-    });
-    const initial = await runTeamworkCoordinator({
-      plan: raw,
-      taskRoot: env.taskRoot,
-      cwd: env.projectDir,
-      host,
-      guard,
-      config,
-      runtime: {
-        dispatch,
-        async wait() {
-          throw new Error("no wait before confirmed dispatch");
+          async continue() {
+            throw new Error("must not redispatch");
+          },
         },
-        async continue() {
-          throw new Error("must not redispatch");
-        },
-      },
-    });
-    expect(initial.status).toBe("RECONCILIATION_REQUIRED");
-    const plan = validateTeamworkPlan(raw, env.taskRoot);
-    const recovered = await reconcileTeamworkBatch({
-      plan,
-      taskRoot: env.taskRoot,
-      cwd: env.projectDir,
-      execute: true,
-      reason: "Verified the original launch, report and scope exit",
-    });
-    expect(recovered.status).toBe("AWAITING_REVIEW");
-    const events = await readTeamworkEvents({ sessionId: plan.sessionId });
-    expect(
-      events.some(
-        (event) =>
-          event.kind === "coordination" &&
-          event.entity !== "batch" &&
-          event.state === "RUNNING",
-      ),
-    ).toBe(false);
-    expect(dispatch).toHaveBeenCalledTimes(1);
-    const state = await readCoordinationState({ sessionId: plan.sessionId });
-    expect(state.issues).toEqual([]);
-    expect(state.leases).toEqual([]);
-    if (!("schemaVersion" in recovered))
-      throw new Error("Missing recovered receipt");
-    const result = await buildBatchResult(
-      plan,
-      recovered,
-      env.taskRoot,
-      env.projectDir,
-    );
-    expect(result.reports[0]).toMatchObject({
-      disposition: "pending",
-      validation: "passed",
-    });
-  });
+      });
+      expect(initial.status).toBe("RECONCILIATION_REQUIRED");
+      const plan = validateTeamworkPlan(raw, env.taskRoot);
+      const recovered = await reconcileTeamworkBatch({
+        plan,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        execute: true,
+        reason: "Verified the original launch, report and scope exit",
+      });
+      expect(recovered.status).toBe("AWAITING_REVIEW");
+      const events = await readTeamworkEvents({ sessionId: plan.sessionId });
+      expect(
+        events.some(
+          (event) =>
+            event.kind === "coordination" &&
+            event.entity !== "batch" &&
+            event.state === "RUNNING",
+        ),
+      ).toBe(false);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      const state = await readCoordinationState({ sessionId: plan.sessionId });
+      expect(state.issues).toEqual([]);
+      expect(state.leases).toEqual([]);
+      if (!("schemaVersion" in recovered))
+        throw new Error("Missing recovered receipt");
+      const result = await buildBatchResult(
+        plan,
+        recovered,
+        env.taskRoot,
+        env.projectDir,
+      );
+      expect(result.reports[0]).toMatchObject({
+        disposition: "pending",
+        validation: "passed",
+      });
+    },
+  );
 
-  it("settles a member deadline separately and runs the entire 13-package queue at capacity eight", async () => {
-    installTeammateAssets(env.projectDir);
-    const jobs = Array.from({ length: 13 }, (_, index) => ({
-      assignment_id: `work-${index}`,
-      summary: "Review",
-      scope: "synthetic fixture",
-      input: "Report a cited observation.",
-      selection_reason: "Fixed fixture role",
-      source_digest: sourceDigest,
-      acceptance: ["Cite a source"],
-      max_retries: 0,
-    }));
-    const raw = constructTeamworkPlan({
-      cwd: env.projectDir,
-      taskRoot: env.taskRoot,
-      output: path.join(env.taskRoot, "v3.json"),
-      host: { ...host, verifiedHostCap: 8 },
-      draft: {
-        schema_version: 3,
-        task_id: "task-1",
-        batch_id: "v3",
-        session_id: "parallel",
-        phase_id: "decision_space_construction_and_merging",
-        task_route_revision: "1",
-        input_revision: "1",
-        plan_summary: "Rolling allocation",
-        requested_capacity: 8,
-        assignments: jobs,
-      },
-    });
-    let peak = 0;
-    const active = new Set<string>();
-    const dispatched: string[] = [];
-    const receipt = await runTeamworkCoordinator({
-      plan: raw,
-      taskRoot: env.taskRoot,
-      cwd: env.projectDir,
-      host: { ...host, verifiedHostCap: 8 },
-      guard,
-      config: {
-        teammate: { maxConcurrency: 8 },
-        guard: { maxLiveTeammates: 8, nonBatchReserved: 0 },
-      },
-      runtime: {
-        async dispatch(context) {
-          const id = context.assignment.assignmentId;
-          active.add(id);
-          peak = Math.max(peak, active.size);
-          dispatched.push(id);
-          if (id !== "work-0") writeReport(env.taskRoot, context);
+  it.each([3, 4] as const)(
+    "schema-%s settles a member deadline separately and runs the entire 13-package queue at capacity eight",
+    async (version) => {
+      installTeammateAssets(env.projectDir);
+      const jobs = Array.from({ length: 13 }, (_, index) => ({
+        assignment_id: `work-${index}`,
+        summary: "Review",
+        scope: "synthetic fixture",
+        input: "Report a cited observation.",
+        selection_reason: "Fixed fixture role",
+        source_digest: sourceDigest,
+        acceptance: ["Cite a source"],
+        max_retries: 0,
+      }));
+      const raw = constructTeamworkPlan({
+        cwd: env.projectDir,
+        taskRoot: env.taskRoot,
+        output: path.join(env.taskRoot, `v${version}.json`),
+        host: { ...host, verifiedHostCap: 8 },
+        draft: {
+          schema_version: version,
+          task_id: "task-1",
+          batch_id: `v${version}`,
+          session_id: "parallel",
+          phase_id: "decision_space_construction_and_merging",
+          task_route_revision: "1",
+          input_revision: "1",
+          plan_summary: "Rolling allocation",
+          requested_capacity: 8,
+          assignments: jobs,
         },
-        async wait(context) {
-          await new Promise((resolve) => setTimeout(resolve, 30));
-          const id = context.assignment.assignmentId;
-          active.delete(id);
-          if (id !== "work-0") await recordReportExit(env.taskRoot, context);
-          return id === "work-0"
-            ? {
-                kind: "failed",
-                terminal: true,
-                reason: "member execution budget elapsed",
-                termination: "execution_budget_elapsed",
-              }
-            : { kind: "report", terminal: true };
+      });
+      let peak = 0;
+      const active = new Set<string>();
+      const dispatched: string[] = [];
+      const receipt = await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host: { ...host, verifiedHostCap: 8 },
+        guard,
+        config: {
+          teammate: { maxConcurrency: 8 },
+          guard: { maxLiveTeammates: 8, nonBatchReserved: 0 },
         },
-        async continue() {
-          throw new Error("member expiry must not yield the whole batch");
+        runtime: {
+          async dispatch(context) {
+            const id = context.assignment.assignmentId;
+            active.add(id);
+            peak = Math.max(peak, active.size);
+            dispatched.push(id);
+            if (id !== "work-0") writeReport(env.taskRoot, context);
+          },
+          async wait(context) {
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            const id = context.assignment.assignmentId;
+            active.delete(id);
+            if (id !== "work-0") await recordReportExit(env.taskRoot, context);
+            return id === "work-0"
+              ? {
+                  kind: "failed",
+                  terminal: true,
+                  reason: "member execution budget elapsed",
+                  termination: "execution_budget_elapsed",
+                }
+              : { kind: "report", terminal: true };
+          },
+          async continue() {
+            throw new Error("member expiry must not yield the whole batch");
+          },
         },
-      },
-    });
-    expect(peak).toBe(8);
-    expect(dispatched).toEqual(jobs.map((job) => job.assignment_id));
-    expect(
-      receipt.assignments.filter((item) => item.status === "FINAL_FAILED"),
-    ).toEqual([{ assignmentId: "work-0", status: "FINAL_FAILED" }]);
-    expect(
-      receipt.assignments.filter((item) => item.status === "AWAITING_REVIEW"),
-    ).toHaveLength(12);
-    const events = await readTeamworkEvents({
-      sessionId: "parallel",
-      projectKey: projectKey(env.projectDir),
-    });
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        kind: "coordination",
-        entity: "assignment",
-        assignmentId: "work-0",
-        state: "FINAL_FAILED",
-        payload: expect.objectContaining({
-          termination: "execution_budget_elapsed",
-          reportState: "missing",
+      });
+      expect(peak).toBe(8);
+      expect(dispatched).toEqual(jobs.map((job) => job.assignment_id));
+      expect(
+        receipt.assignments.filter((item) => item.status === "FINAL_FAILED"),
+      ).toEqual([{ assignmentId: "work-0", status: "FINAL_FAILED" }]);
+      expect(
+        receipt.assignments.filter((item) => item.status === "AWAITING_REVIEW"),
+      ).toHaveLength(12);
+      const events = await readTeamworkEvents({
+        sessionId: "parallel",
+        projectKey: projectKey(env.projectDir),
+      });
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          kind: "coordination",
+          entity: "assignment",
+          assignmentId: "work-0",
+          state: "FINAL_FAILED",
+          payload: expect.objectContaining({
+            termination: "execution_budget_elapsed",
+            reportState: "missing",
+          }),
         }),
-      }),
-    );
-  });
+      );
+    },
+  );
 
   it.each([
     "unchanged",

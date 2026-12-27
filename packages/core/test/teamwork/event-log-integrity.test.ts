@@ -111,11 +111,58 @@ describe("unfiltered Teamwork event integrity", () => {
     teammateId: "teammate",
     providerSessionId: "native-thread",
   };
+  const providerIntent = {
+    kind: "coordination",
+    entity: "attempt",
+    batchId: "batch",
+    assignmentId: "work",
+    attemptId: "attempt",
+    teammateId: "teammate",
+    planHash: "a".repeat(64),
+    action: "provider_turn_intent",
+    payload: {
+      connectionId: "connection-1", threadId: "thread-1",
+      requestId: 7, inputSha256: "b".repeat(64),
+    },
+  };
+  it("retains an exact provider request, native turn and successful completion as distinct facts", () => {
+    const started = { ...providerIntent, action: "provider_turn_started",
+      payload: { ...providerIntent.payload, turnId: "turn-1" } };
+    const completed = { ...started, action: "provider_turn_completed",
+      payload: { ...started.payload, status: "completed" } };
+    const body = [providerIntent, started, completed].map((extra, index) =>
+      JSON.stringify(row(index + 1, extra))).join("\n") + "\n";
+    expect(parseTeamworkEvents(body, "fixture")).toHaveLength(3);
+  });
+  it.each(["connectionId", "threadId", "requestId", "inputSha256"] as const)(
+    "refuses a native turn that changes the original %s",
+    (field) => {
+      const started = { ...providerIntent, action: "provider_turn_started",
+        payload: { ...providerIntent.payload, turnId: "turn-1",
+          [field]: field === "requestId" ? 8 : field === "inputSha256" ? "c".repeat(64) : "changed" } };
+      const body = [providerIntent, started].map((extra, index) =>
+        JSON.stringify(row(index + 1, extra))).join("\n") + "\n";
+      expect(() => parseTeamworkEvents(body, "fixture")).toThrow(/provider-turn|identity/);
+    },
+  );
+  it.each([0, -1, "7", Number.MAX_SAFE_INTEGER + 1])(
+    "refuses an invalid original provider request id: %s",
+    (requestId) => {
+      const body = JSON.stringify(row(1, { ...providerIntent,
+        payload: { ...providerIntent.payload, requestId } })) + "\n";
+      expect(() => parseTeamworkEvents(body, "fixture")).toThrow(/request identity/);
+    },
+  );
   const identityConflicts: [
     string,
     Record<string, unknown>,
     Record<string, unknown>,
   ][] = [
+    ["provider intent versus bound session", assigned, providerIntent],
+    ["bound session versus provider intent", providerIntent, {
+      kind: "session_bound", batchId: "batch", worker: "teammate",
+      attemptId: "attempt", sessionId: "different-thread",
+    }],
     [
       "attempt assignment",
       assigned,

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import fs from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 
 import { getAdapter, type WorkerChild } from "./adapters/index.js";
 import {
@@ -131,6 +132,45 @@ export function createCliCoordinatorRuntime(
       let adapter: ReturnType<typeof getAdapter>;
       let ctx: ReturnType<typeof adapter.createCtx>;
       let child: WorkerChild;
+      const connectionId =
+        context.plan.schemaVersion === 4 && context.profile.provider === "codex"
+          ? randomUUID()
+          : undefined;
+      let inputSha256: string | undefined;
+      let nativeTurnRecorded = false;
+      const recordTurn = async (
+        action:
+          | "provider_turn_intent"
+          | "provider_turn_started"
+          | "provider_turn_completed",
+        native: {
+          threadId: string;
+          requestId: number;
+          turnId?: string;
+          status?: string;
+        },
+      ): Promise<void> => {
+        if (!connectionId || !inputSha256)
+          throw new Error(
+            "Provider turn has no original durable sending intent",
+          );
+        await recordCoordinationEvent({
+          sessionId: context.plan.sessionId,
+          cwd,
+          projectKey,
+          by: "main",
+          batchId: context.plan.batchId,
+          entity: "attempt",
+          action,
+          assignmentId: context.assignment.assignmentId,
+          attemptId: context.attemptId,
+          teammateId: context.teammateId,
+          planHash: context.plan.planHash,
+          providerSessionId: native.threadId,
+          payload: { ...native, connectionId, inputSha256 },
+          idempotencyKey: `${context.plan.batchId}:${action}:${context.attemptId}`,
+        });
+      };
       let invocation: ReturnType<typeof scopedProviderCommand>;
       let scope: ReturnType<NonNullable<typeof scopeForHost>> | undefined;
       const view = {
@@ -501,6 +541,14 @@ export function createCliCoordinatorRuntime(
         adapter.output?.(child, ctx) ?? child.stdout,
         async (line) => {
           const parsed = adapter.parseLine(line, ctx);
+          if (connectionId) {
+            const native = adapter.turnIdentity?.(ctx);
+            if (native && !nativeTurnRecorded) {
+              const { status: _status, ...identity } = native;
+              await recordTurn("provider_turn_started", identity);
+              nativeTurnRecorded = true;
+            }
+          }
           if (parsed.side?.persistSessionId)
             await bindSession(parsed.side.persistSessionId);
           for (const reply of parsed.side?.reply ?? [])
@@ -529,6 +577,14 @@ export function createCliCoordinatorRuntime(
                 projectKey,
               );
             if (event.kind === "done") {
+              if (connectionId) {
+                const native = adapter.turnIdentity?.(ctx);
+                if (!nativeTurnRecorded || native?.status !== "completed")
+                  throw new Error(
+                    "Provider completion has no matching confirmed native turn",
+                  );
+                await recordTurn("provider_turn_completed", native);
+              }
               // Very short turns may finish before the turn/start reply is consumed.
               if (inputSent) confirmExecution();
               void finish({ kind: "report", terminal: true });
@@ -699,7 +755,24 @@ export function createCliCoordinatorRuntime(
         }
         inputSent = true;
         if (adapter.deliverMessage) {
-          await adapter.deliverMessage(input, ctx, false);
+          await adapter.deliverMessage(
+            input,
+            ctx,
+            false,
+            connectionId
+              ? {
+                  async beforeSend(request): Promise<void> {
+                    inputSha256 = createHash("sha256")
+                      .update(request.wire)
+                      .digest("hex");
+                    await recordTurn("provider_turn_intent", {
+                      threadId: request.threadId,
+                      requestId: request.requestId,
+                    });
+                  },
+                }
+              : undefined,
+          );
           if (adapter.provider === "codex") confirmExecution();
         } else child.stdin.write(adapter.encodeUserMessage(input, ctx));
       } catch (error) {
@@ -718,7 +791,7 @@ export function createCliCoordinatorRuntime(
           kind: "reconciliation",
           reason: "attempt process handle is missing",
         };
-      if (context.plan.schemaVersion === 3) return process.result;
+      if (context.plan.schemaVersion >= 3) return process.result;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([

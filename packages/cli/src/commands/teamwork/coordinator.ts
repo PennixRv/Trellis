@@ -740,6 +740,45 @@ export function assertTeamworkReportDelivery(input: {
     exit.payload.processScopeBoot !== intent.scope.boot
   )
     throw new Error("Report exit does not match the independent launch scope");
+  if (plan.schemaVersion === 4 && assignment.provider === "codex") {
+    const sending = one("provider_turn_intent");
+    const running = one("provider_turn_started");
+    const completed = one("provider_turn_completed");
+    const identity = running.payload;
+    if (
+      !identity ||
+      !(
+        start.seq < sending.seq &&
+        sending.seq < running.seq &&
+        running.seq < completed.seq &&
+        completed.seq < exit.seq
+      ) ||
+      !input.events.some(
+        (event) =>
+          event.kind === "session_bound" &&
+          event.batchId === plan.batchId &&
+          event.attemptId === input.attemptId &&
+          event.worker === input.teammateId &&
+          event.sessionId === identity.threadId &&
+          start.seq < event.seq &&
+          event.seq < sending.seq,
+      ) ||
+      [sending, running, completed].some(
+        (event) =>
+          event.planHash !== plan.planHash ||
+          event.assignmentId !== assignment.assignmentId ||
+          event.payload?.connectionId !== identity.connectionId ||
+          event.payload?.threadId !== identity.threadId ||
+          event.payload?.requestId !== identity.requestId ||
+          event.payload?.inputSha256 !== identity.inputSha256,
+      ) ||
+      completed.payload?.turnId !== identity.turnId ||
+      completed.payload?.status !== "completed"
+    )
+      throw new Error(
+        "Report lacks its original provider request, native turn and completion chain",
+      );
+  }
   const submitted = facts.filter(
     (event) =>
       event.action === "state_transition" && event.state === "REPORT_SUBMITTED",
@@ -1930,7 +1969,7 @@ export async function runTeamworkCoordinator(
     try {
       assertTeamworkPlanCurrent(plan, input.taskRoot);
     } catch (error) {
-      if (plan.schemaVersion === 3) throw error;
+      if (plan.schemaVersion >= 3) throw error;
       await fail(
         activeWork,
         `task phase changed before report acceptance: ${error instanceof Error ? error.message : String(error)}`,
@@ -1978,7 +2017,7 @@ export async function runTeamworkCoordinator(
       idempotencyKey: `${plan.batchId}:terminal:${context.attemptId}`,
     });
     const reportSha256 =
-      plan.schemaVersion === 3
+      plan.schemaVersion >= 3
         ? assertTeamworkReportDelivery({
             plan,
             taskRoot: input.taskRoot,
@@ -2012,7 +2051,7 @@ export async function runTeamworkCoordinator(
         reportSha256,
       });
     } catch (error) {
-      if (plan.schemaVersion === 3) throw error;
+      if (plan.schemaVersion >= 3) throw error;
       await fail(
         activeWork,
         error instanceof Error ? error.message : String(error),
@@ -2979,7 +3018,7 @@ export async function reconcileTeamworkBatch(input: {
       let report: ReturnType<typeof readTeammateReport> | undefined;
       try {
         assertTeamworkPlanCurrent(plan, taskRoot);
-        if (plan.schemaVersion === 3)
+        if (plan.schemaVersion >= 3)
           assertTeamworkReportDelivery({
             plan,
             taskRoot,
@@ -3442,7 +3481,7 @@ export async function reviewTeamworkReport(input: {
         reportSha256: input.reportSha256,
       });
       const reportSha256 = report.artifact.sha256;
-      if (plan.schemaVersion === 3)
+      if (plan.schemaVersion >= 3)
         assertTeamworkReportDelivery({
           plan,
           taskRoot,

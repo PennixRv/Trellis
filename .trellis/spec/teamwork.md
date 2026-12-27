@@ -96,6 +96,19 @@ Codex保留取消期间的最终答案，成功完成须等最终正文及原tur
 确认；早到done只暂存，不先释放当前turn。明确旧turn、错误thread及已结轮次的
 迟到帧不进入下一轮，start响应冲突报错而不发送第二次输入。
 
+计划schema4继承schema3逐包执行额度、无批次deadline及report2，新增显式
+`reuse_group`共享许可和`evaluation_group.kind=review_line`。未分组仍隔离，
+同组不能跨评估线；review共享必须声明同线，committee互盲成员不得共享。
+每个brief同时冻结共享／评估声明，派生计划保留原条件，不因切成general扩权。
+schema2／3不能声明这些新字段，旧执行器继续明确拒绝schema4。
+
+schema4的Codex受管执行沿原协调流记录`provider_turn_intent`、
+`provider_turn_started`和`provider_turn_completed`，绑定同一connection、原RPC
+request、thread、turn及实际发送wire摘要。发送前等待intent持久化；完成与报告
+还须核原session_bound、启动／scope退出及报告摘要的有序链。此处原生请求身份与
+交互式TurnTracker的宿主turn分开，不以日志标签替代native turn。其他provider
+仍沿已有独立进程合同，不将未证明的跨包接续写成能力。
+
 ## Capacity policy
 
 Owner billing bindings come from the actual adapter session handshake, before
