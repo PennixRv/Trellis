@@ -8,6 +8,7 @@ import {
   attemptArtifactPath,
   writeTeammateClaim,
   writeTeammateLaunchIntent,
+  readTeammateLaunchIntent,
 } from "../../src/commands/teamwork/artifact.js";
 
 const roots: string[] = [];
@@ -62,6 +63,9 @@ describe("independent provider launch intent", () => {
       boot: "22222222-2222-2222-2222-222222222222",
     };
     const binding = writeTeammateLaunchIntent(input);
+    expect(
+      readTeammateLaunchIntent({ ...input, sha256: binding.sha256 }),
+    ).toEqual({ scope: input.scope });
     const raw = fs.readFileSync(artifact(input, "launch-intent.json"));
     expect(binding).toEqual({
       bytes: raw.length,
@@ -81,9 +85,21 @@ describe("independent provider launch intent", () => {
     expect(
       fs.readFileSync(artifact(input, "launch-intent.json")).equals(raw),
     ).toBe(true);
+    fs.appendFileSync(artifact(input, "claim.json"), "\n");
+    expect(() =>
+      readTeammateLaunchIntent({ ...input, sha256: binding.sha256 }),
+    ).toThrow("claim changed");
   });
 
-  it.each(["bytes", "content", "identity", "plan", "source", "brief", "link"] as const)(
+  it.each([
+    "bytes",
+    "content",
+    "identity",
+    "plan",
+    "source",
+    "brief",
+    "link",
+  ] as const)(
     "preserves the original claim and does not publish an intent on %s drift",
     (drift) => {
       const input = fixture();
@@ -91,7 +107,10 @@ describe("independent provider launch intent", () => {
       const original = fs.readFileSync(claimFile);
       if (drift === "bytes") fs.appendFileSync(claimFile, "\n");
       if (drift === "content")
-        fs.writeFileSync(claimFile, original.toString().replace('"slot":0', '"slot":1'));
+        fs.writeFileSync(
+          claimFile,
+          original.toString().replace('"slot":0', '"slot":1'),
+        );
       if (drift === "identity") input.identity.teammateId = "other";
       if (drift === "plan") input.planHash = "d".repeat(64);
       if (drift === "source") input.sourceDigest = "d".repeat(64);

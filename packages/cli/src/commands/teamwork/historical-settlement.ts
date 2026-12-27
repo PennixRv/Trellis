@@ -20,6 +20,7 @@ import {
 } from "./artifact.js";
 import {
   assertTeamworkReceiptDurable,
+  assertTeamworkReportDelivery,
   readPlanFile,
   terminalReceiptFromProjection,
   type TeamworkReceipt,
@@ -243,6 +244,16 @@ export async function settleHistoricalTeamwork(input: {
           ) {
             throw new Error("Historical report has an invalid delivery digest");
           }
+          if (plan.schemaVersion === 3)
+            assertTeamworkReportDelivery({
+              plan,
+              taskRoot,
+              assignment,
+              attemptId: attempt.attemptId,
+              teammateId: attempt.teammateId,
+              events: originalEvents,
+              reportSha256: submittedDigest as string,
+            });
           const report = readTeammateReport({
             taskRoot,
             briefPath: assignment.briefPath,

@@ -27,6 +27,7 @@ import type { TeamworkResult } from "./result.js";
 
 import {
   assertTeamworkReceiptDurable,
+  assertTeamworkReportDelivery,
   assertTeamworkPlanCurrent,
   runTeamworkCoordinator,
   readPlanFile,
@@ -1294,6 +1295,25 @@ export async function buildBatchResult(
           !review
         )
           throw new Error("Accepted report has no matching review digest");
+        const reportSha256 =
+          typeof historical?.reportSha256 === "string"
+            ? historical.reportSha256
+            : review?.kind === "coordination" &&
+                typeof review.payload?.reportSha256 === "string"
+              ? review.payload.reportSha256
+              : undefined;
+        const deliverySha256 =
+          plan.schemaVersion === 3 && reviewable
+            ? assertTeamworkReportDelivery({
+                plan,
+                taskRoot,
+                assignment,
+                attemptId: attempt.attemptId,
+                teammateId: attempt.teammateId,
+                events,
+                reportSha256,
+              })
+            : reportSha256;
         const report = readTeammateReport({
           taskRoot,
           briefPath: assignment.briefPath,
@@ -1309,13 +1329,7 @@ export async function buildBatchResult(
             inputRevision: plan.inputRevision,
           },
           sourceDigest: assignment.sourceDigest,
-          reportSha256:
-            typeof historical?.reportSha256 === "string"
-              ? historical.reportSha256
-              : review?.kind === "coordination" &&
-                  typeof review.payload?.reportSha256 === "string"
-                ? review.payload.reportSha256
-                : undefined,
+          reportSha256: deliverySha256,
         });
         if (
           assignment.execution.launch.reportVersion === 2 &&

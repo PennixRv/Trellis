@@ -210,6 +210,13 @@ assignment／attempt／teammate、claim原字节摘要与长度、实际invocati
 intent或未知材料须保留并恢复原历史。坏原流或该矛盾不能用未知进程退出确认绕过。
 queue已发布而PREPARED未写入时只允许同一正文幂等重入。
 
+schema-3报告收集、结果读取、核销恢复、历史结清及review共用原发送链校验：
+command原claim绑定→process_started原intent绑定→同PID／scope／boot的process_exited
+及报告字节摘要。临收集与review再次核原claim／intent字节；缺摘要、迟到或替换报告、
+变更意图不能生成新的REPORT_SUBMITTED或review摘要。已提交报告还须与原terminal和
+提交序号及摘要一致；拒绝报告同样核原对象，不能以替代报告生成final_failed裁决。
+证据不完整的收集进入RECONCILIATION_REQUIRED，保留原lease及材料。
+
 `coordinator.ts` owns plan-currentness checks, capacity and leases, FIFO dispatch, provider-process waits, cancellation, report review, retries, reconciliation, and the terminal receipt. One foreground `teamwork batch` call owns the full batch. Schema-3 plans freeze an execution budget per assignment, starting on the provider's positive input-start evidence. Its expiry stops and drains only that attempt; other members continue. Legacy frozen schema-2 plans keep their batch deadline. The coordinator does not change task or phase state.
 
 The component default is the minimum for new schema-3 plans and first admission; a low override fails rather than being silently rewritten. Existing admitted batches and their receipts remain readable without a budget rewrite. A new linked retry or resume of historical work gets at least the current default and reports any increase before dispatch. Independent `run --timeout` remains separate.

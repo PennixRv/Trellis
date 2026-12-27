@@ -26,6 +26,7 @@ import {
   type TeamworkPlan,
   TeammateReportReadError,
   readTeammateReport,
+  readTeammateLaunchIntent,
   writeTeammateQueueFact,
   writeTeammateClaim,
   writeTeammateDisposition,
@@ -619,6 +620,114 @@ function assertObservedBatchPrefix(
     for (const attempt of unsubmitted) beforeClaim.add(attempt.attemptId);
   }
   return beforeClaim;
+}
+
+export function assertTeamworkReportDelivery(input: {
+  plan: TeamworkPlan;
+  taskRoot: string;
+  assignment: TeamworkPlan["assignments"][number];
+  attemptId: string;
+  teammateId: string;
+  events: TeamworkEvent[];
+  reportSha256?: string;
+}): string {
+  const { plan, assignment } = input;
+  const facts = input.events.filter(
+    (event): event is CoordinationTeamworkEvent =>
+      event.kind === "coordination" &&
+      event.entity === "attempt" &&
+      event.batchId === plan.batchId &&
+      event.attemptId === input.attemptId &&
+      event.teammateId === input.teammateId,
+  );
+  const one = (
+    action: CoordinationTeamworkEvent["action"],
+  ): CoordinationTeamworkEvent => {
+    const matches = facts.filter((event) => event.action === action);
+    if (matches.length !== 1)
+      throw new Error(`Report delivery requires one original ${action} fact`);
+    return matches[0] as CoordinationTeamworkEvent;
+  };
+  const command = one("command_issued");
+  const start = one("process_started");
+  const exit = one("process_exited");
+  const claimSha256 = command.payload?.claimSha256;
+  const claimBytes = command.payload?.claimBytes;
+  const intentSha256 = start.payload?.launchIntentSha256;
+  const reportSha256 = exit.payload?.reportSha256;
+  if (
+    !(command.seq < start.seq && start.seq < exit.seq) ||
+    start.planHash !== plan.planHash ||
+    exit.planHash !== plan.planHash ||
+    typeof start.payload?.pid !== "number" ||
+    !Number.isSafeInteger(start.payload.pid) ||
+    start.payload.pid <= 0 ||
+    start.payload.pid !== exit.payload?.pid ||
+    typeof claimSha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(claimSha256) ||
+    typeof claimBytes !== "number" ||
+    !Number.isSafeInteger(claimBytes) ||
+    claimBytes <= 0 ||
+    start.payload.claimSha256 !== claimSha256 ||
+    exit.payload.claimSha256 !== claimSha256 ||
+    typeof intentSha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(intentSha256) ||
+    exit.payload.launchIntentSha256 !== intentSha256 ||
+    typeof reportSha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(reportSha256) ||
+    (input.reportSha256 !== undefined && input.reportSha256 !== reportSha256) ||
+    typeof exit.payload.observedAt !== "number" ||
+    !Number.isSafeInteger(exit.payload.observedAt) ||
+    exit.payload.observedAt < 0 ||
+    exit.payload.observedAt > batchDeadline(plan)
+  )
+    throw new Error(
+      "Report lacks its matching launch and process-exit digest chain",
+    );
+  const intent = readTeammateLaunchIntent({
+    taskRoot: input.taskRoot,
+    briefPath: assignment.briefPath,
+    identity: {
+      taskId: plan.taskId,
+      batchId: plan.batchId,
+      assignmentId: assignment.assignmentId,
+      attemptId: input.attemptId,
+      teammateId: input.teammateId,
+    },
+    planHash: plan.planHash,
+    sourceDigest: assignment.sourceDigest,
+    briefDigest: assignment.briefDigest,
+    claim: { sha256: claimSha256, bytes: claimBytes },
+    sha256: intentSha256,
+  });
+  if (
+    !intent.scope ||
+    start.payload.processScope !== intent.scope.unit ||
+    exit.payload.processScope !== intent.scope.unit ||
+    start.payload.processScopeBoot !== intent.scope.boot ||
+    exit.payload.processScopeBoot !== intent.scope.boot
+  )
+    throw new Error("Report exit does not match the independent launch scope");
+  const submitted = facts.filter(
+    (event) =>
+      event.action === "state_transition" && event.state === "REPORT_SUBMITTED",
+  );
+  const submission = submitted[0];
+  if (
+    submitted.length &&
+    (submitted.length !== 1 ||
+      submission?.terminal !== true ||
+      submission.payload?.reportSha256 !== reportSha256 ||
+      !facts.some(
+        (event) =>
+          event.action === "terminal_observed" &&
+          event.terminal === true &&
+          exit.seq < event.seq &&
+          event.seq < submission.seq,
+      ))
+  )
+    throw new Error("Submitted report does not match its original exit digest");
+  return reportSha256;
 }
 
 async function recoverExistingBatch(input: {
@@ -1786,6 +1895,7 @@ export async function runTeamworkCoordinator(
     try {
       assertTeamworkPlanCurrent(plan, input.taskRoot);
     } catch (error) {
+      if (plan.schemaVersion === 3) throw error;
       await fail(
         activeWork,
         `task phase changed before report acceptance: ${error instanceof Error ? error.message : String(error)}`,
@@ -1832,6 +1942,21 @@ export async function runTeamworkCoordinator(
       ...(observedAt === undefined ? {} : { payload: { observedAt } }),
       idempotencyKey: `${plan.batchId}:terminal:${context.attemptId}`,
     });
+    const reportSha256 =
+      plan.schemaVersion === 3
+        ? assertTeamworkReportDelivery({
+            plan,
+            taskRoot: input.taskRoot,
+            assignment,
+            attemptId: context.attemptId,
+            teammateId: context.teammateId,
+            events: await readTeamworkEvents({
+              sessionId: plan.sessionId,
+              projectKey,
+              cwd,
+            }),
+          })
+        : undefined;
     let report: ReturnType<typeof readTeammateReport>;
     try {
       report = readTeammateReport({
@@ -1849,8 +1974,10 @@ export async function runTeamworkCoordinator(
           inputRevision: plan.inputRevision,
         },
         sourceDigest: assignment.sourceDigest,
+        reportSha256,
       });
     } catch (error) {
+      if (plan.schemaVersion === 3) throw error;
       await fail(
         activeWork,
         error instanceof Error ? error.message : String(error),
@@ -2764,6 +2891,16 @@ export async function reconcileTeamworkBatch(input: {
       let report: ReturnType<typeof readTeammateReport> | undefined;
       try {
         assertTeamworkPlanCurrent(plan, taskRoot);
+        if (plan.schemaVersion === 3)
+          assertTeamworkReportDelivery({
+            plan,
+            taskRoot,
+            assignment: planned,
+            attemptId: attempt.attemptId,
+            teammateId: teammate.teammateId,
+            events,
+            reportSha256: delivery.payload?.reportSha256 as string,
+          });
         report = readTeammateReport({
           taskRoot,
           briefPath: planned.briefPath,
@@ -3212,6 +3349,20 @@ export async function reviewTeamworkReport(input: {
         reportSha256: input.reportSha256,
       });
       const reportSha256 = report.artifact.sha256;
+      if (plan.schemaVersion === 3)
+        assertTeamworkReportDelivery({
+          plan,
+          taskRoot,
+          assignment,
+          attemptId: work.attemptId,
+          teammateId: work.teammateId,
+          reportSha256,
+          events: await readTeamworkEvents({
+            sessionId: plan.sessionId,
+            projectKey,
+            cwd,
+          }),
+        });
       if (
         assignment.execution.launch.reportVersion === 2 &&
         report.schemaVersion !== 2
@@ -3228,10 +3379,11 @@ export async function reviewTeamworkReport(input: {
         "disposition.json",
       );
       if (
-        input.decision === "accepted" &&
+        (input.decision === "accepted" || plan.schemaVersion === 3) &&
         !fs.lstatSync(dispositionPath, { throwIfNoEntry: false })
       ) {
-        assertTeamworkPlanCurrent(plan, taskRoot);
+        if (input.decision === "accepted")
+          assertTeamworkPlanCurrent(plan, taskRoot);
         const events = await readTeamworkEvents({
           sessionId: plan.sessionId,
           projectKey,
@@ -3262,8 +3414,10 @@ export async function reviewTeamworkReport(input: {
           !observed ||
           submitted?.kind !== "coordination" ||
           observed.seq >= submitted.seq ||
-          (submitted.payload?.reportSha256 !== undefined &&
-            submitted.payload.reportSha256 !== reportSha256)
+          (plan.schemaVersion === 3
+            ? submitted.payload?.reportSha256 !== reportSha256
+            : submitted.payload?.reportSha256 !== undefined &&
+              submitted.payload.reportSha256 !== reportSha256)
         )
           throw new Error(
             "Review lacks matching durable report delivery evidence",

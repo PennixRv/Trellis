@@ -353,6 +353,7 @@ export function createCliCoordinatorRuntime(
               entity: "attempt",
               action: "process_exited",
               attemptId: context.attemptId,
+              assignmentId: context.assignment.assignmentId,
               teammateId: context.teammateId,
               planHash: context.plan.planHash,
               payload: {
@@ -576,6 +577,7 @@ export function createCliCoordinatorRuntime(
             entity: "attempt",
             action: "process_started",
             attemptId: context.attemptId,
+            assignmentId: context.assignment.assignmentId,
             teammateId: context.teammateId,
             planHash: context.plan.planHash,
             payload: {

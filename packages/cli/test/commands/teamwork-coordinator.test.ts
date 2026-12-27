@@ -333,6 +333,76 @@ function writeReport(
   );
 }
 
+async function recordReportExit(
+  taskRoot: string,
+  context: TeammateDispatchContext,
+): Promise<void> {
+  if (!context.claim) throw new Error("missing native claim");
+  const scope = {
+    unit: "trellis-provider-11111111-1111-1111-1111-111111111111.scope",
+    boot: "22222222-2222-2222-2222-222222222222",
+  };
+  const identity = {
+    taskId: context.plan.taskId,
+    batchId: context.plan.batchId,
+    assignmentId: context.assignment.assignmentId,
+    attemptId: context.attemptId,
+    teammateId: context.teammateId,
+  };
+  const intent = writeTeammateLaunchIntent({
+    taskRoot,
+    briefPath: context.assignment.briefPath,
+    identity,
+    planHash: context.plan.planHash,
+    sourceDigest: context.assignment.sourceDigest,
+    briefDigest: context.assignment.briefDigest,
+    claim: context.claim,
+    invocation: { command: "fixture-provider", args: [] },
+    scope,
+  });
+  const payload = {
+    pid: 1234,
+    processScope: scope.unit,
+    processScopeBoot: scope.boot,
+    claimSha256: context.claim.sha256,
+    launchIntentSha256: intent.sha256,
+  };
+  const base = {
+    sessionId: context.plan.sessionId,
+    cwd: teamworkTaskProject(taskRoot),
+    by: "main",
+    batchId: identity.batchId,
+    entity: "attempt" as const,
+    attemptId: identity.attemptId,
+    teammateId: identity.teammateId,
+    assignmentId: identity.assignmentId,
+    planHash: context.plan.planHash,
+  };
+  await recordCoordinationEvent({
+    ...base,
+    action: "process_started",
+    payload,
+  });
+  const raw = fs.readFileSync(
+    path.join(
+      taskRoot,
+      path.dirname(context.assignment.briefPath),
+      "attempts",
+      context.attemptId,
+      "report.json",
+    ),
+  );
+  await recordCoordinationEvent({
+    ...base,
+    action: "process_exited",
+    payload: {
+      ...payload,
+      observedAt: Date.now(),
+      reportSha256: crypto.createHash("sha256").update(raw).digest("hex"),
+    },
+  });
+}
+
 function createRelatedPlan(
   taskRoot: string,
   relation: "committee",
@@ -3162,6 +3232,160 @@ describe("TeamworkSession teammate coordinator", () => {
     });
   });
 
+  it.each([
+    "missing exit",
+    "late report",
+    "changed intent",
+    "changed claim",
+    "unchanged",
+  ] as const)(
+    "binds a schema-3 collected report to its original launch and exit (%s)",
+    async (condition) => {
+      installTeammateAssets(env.projectDir);
+      const raw = constructTeamworkPlan({
+        cwd: env.projectDir,
+        taskRoot: env.taskRoot,
+        output: path.join(env.taskRoot, "delivery.json"),
+        host,
+        draft: {
+          schema_version: 3,
+          task_id: "task-1",
+          batch_id: "delivery",
+          session_id: "parallel",
+          phase_id: "decision_space_construction_and_merging",
+          task_route_revision: "1",
+          input_revision: "1",
+          plan_summary: "Verify report delivery",
+          assignments: [
+            {
+              assignment_id: "work",
+              summary: "Review",
+              scope: "fixture",
+              input: "Return a cited finding.",
+              selection_reason: "Fixed fixture",
+              source_digest: sourceDigest,
+              acceptance: ["Cite a source"],
+              max_retries: 0,
+            },
+          ],
+        },
+      });
+      let context!: TeammateDispatchContext;
+      const receipt = await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(value) {
+            context = value;
+            writeReport(env.taskRoot, value);
+          },
+          async wait(value) {
+            if (condition !== "missing exit")
+              await recordReportExit(env.taskRoot, value);
+            const directory = path.join(
+              env.taskRoot,
+              path.dirname(value.assignment.briefPath),
+              "attempts",
+              value.attemptId,
+            );
+            if (condition === "late report")
+              fs.appendFileSync(path.join(directory, "report.json"), "\n");
+            if (condition === "changed intent")
+              fs.appendFileSync(
+                path.join(directory, "launch-intent.json"),
+                "\n",
+              );
+            if (condition === "changed claim")
+              fs.appendFileSync(path.join(directory, "claim.json"), "\n");
+            return { kind: "report", terminal: true };
+          },
+          async continue() {
+            throw new Error("unexpected continuation");
+          },
+        },
+      });
+      expect(receipt.status).toBe(
+        condition === "unchanged"
+          ? "AWAITING_REVIEW"
+          : "RECONCILIATION_REQUIRED",
+      );
+      const events = await readTeamworkEvents({
+        sessionId: "parallel",
+        cwd: env.projectDir,
+      });
+      const submitted = events.filter(
+        (event) =>
+          event.kind === "coordination" &&
+          event.entity === "attempt" &&
+          event.state === "REPORT_SUBMITTED",
+      );
+      expect(submitted).toHaveLength(condition === "unchanged" ? 1 : 0);
+      if (condition !== "unchanged") {
+        expect(
+          (
+            await readCoordinationState({
+              sessionId: "parallel",
+              cwd: env.projectDir,
+            })
+          ).leases,
+        ).toHaveLength(1);
+        return;
+      }
+      const reportPath = path.join(
+        env.taskRoot,
+        path.dirname(context.assignment.briefPath),
+        "attempts",
+        context.attemptId,
+        "report.json",
+      );
+      const originalReport = fs.readFileSync(reportPath);
+      fs.appendFileSync(reportPath, "\n");
+      const replacementDigest = crypto
+        .createHash("sha256")
+        .update(fs.readFileSync(reportPath))
+        .digest("hex");
+      const plan = validateTeamworkPlan(raw, env.taskRoot);
+      await expect(
+        reviewTeamworkReport({
+          plan,
+          taskRoot: env.taskRoot,
+          cwd: env.projectDir,
+          assignmentId: "work",
+          decision: "final_failed",
+          reason: "Reject the original report",
+          reportSha256: replacementDigest,
+        }),
+      ).rejects.toThrow(/digest chain/);
+      expect(
+        await readTeamworkEvents({
+          sessionId: "parallel",
+          cwd: env.projectDir,
+        }),
+      ).toEqual(events);
+      fs.writeFileSync(reportPath, originalReport);
+      expect(
+        (
+          await reviewTeamworkReport({
+            plan,
+            taskRoot: env.taskRoot,
+            cwd: env.projectDir,
+            assignmentId: "work",
+            decision: "final_failed",
+            reason: "Reject the original report",
+            reportSha256: crypto
+              .createHash("sha256")
+              .update(originalReport)
+              .digest("hex"),
+          })
+        ).status,
+      ).toBe("SETTLED_WITH_FAILURE");
+    },
+  );
+
   it("settles a member deadline separately and runs the entire 13-package queue at capacity eight", async () => {
     installTeammateAssets(env.projectDir);
     const jobs = Array.from({ length: 13 }, (_, index) => ({
@@ -3217,6 +3441,7 @@ describe("TeamworkSession teammate coordinator", () => {
           await new Promise((resolve) => setTimeout(resolve, 30));
           const id = context.assignment.assignmentId;
           active.delete(id);
+          if (id !== "work-0") await recordReportExit(env.taskRoot, context);
           return id === "work-0"
             ? {
                 kind: "failed",

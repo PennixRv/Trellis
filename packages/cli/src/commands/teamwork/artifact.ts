@@ -1437,6 +1437,45 @@ export function writeTeammateLaunchIntent(input: {
   invocation: { command: string; args: string[] };
   scope?: ProviderScope;
 }): TeammateArtifactBinding {
+  assertLaunchClaim(input);
+  const document = {
+    schema_version: 1,
+    task_id: input.identity.taskId,
+    batch_id: input.identity.batchId,
+    assignment_id: input.identity.assignmentId,
+    attempt_id: input.identity.attemptId,
+    teammate_id: input.identity.teammateId,
+    plan_hash: input.planHash,
+    claim_sha256: input.claim.sha256,
+    claim_bytes: input.claim.bytes,
+    invocation_sha256: crypto
+      .createHash("sha256")
+      .update(canonicalJson(input.invocation))
+      .digest("hex"),
+    process_scope: input.scope ?? null,
+    status: "dispatch_intent",
+  };
+  writeImmutableJson(
+    attemptArtifactPath(
+      input.taskRoot,
+      input.briefPath,
+      input.identity.attemptId,
+      "launch-intent.json",
+    ),
+    document,
+  );
+  return jsonBinding(document);
+}
+
+function assertLaunchClaim(input: {
+  taskRoot: string;
+  briefPath: string;
+  identity: TeammateArtifactIdentity;
+  planHash: string;
+  sourceDigest: string;
+  briefDigest: string;
+  claim: TeammateArtifactBinding;
+}): void {
   const claimFile = attemptArtifactPath(
     input.taskRoot,
     input.briefPath,
@@ -1468,33 +1507,76 @@ export function writeTeammateLaunchIntent(input: {
   } finally {
     fs.closeSync(fd);
   }
-  const document = {
-    schema_version: 1,
-    task_id: input.identity.taskId,
-    batch_id: input.identity.batchId,
-    assignment_id: input.identity.assignmentId,
-    attempt_id: input.identity.attemptId,
-    teammate_id: input.identity.teammateId,
-    plan_hash: input.planHash,
-    claim_sha256: input.claim.sha256,
-    claim_bytes: input.claim.bytes,
-    invocation_sha256: crypto
-      .createHash("sha256")
-      .update(canonicalJson(input.invocation))
-      .digest("hex"),
-    process_scope: input.scope ?? null,
-    status: "dispatch_intent",
-  };
-  writeImmutableJson(
-    attemptArtifactPath(
-      input.taskRoot,
-      input.briefPath,
-      input.identity.attemptId,
-      "launch-intent.json",
-    ),
-    document,
+}
+
+export function readTeammateLaunchIntent(input: {
+  taskRoot: string;
+  briefPath: string;
+  identity: TeammateArtifactIdentity;
+  planHash: string;
+  sourceDigest: string;
+  briefDigest: string;
+  claim: TeammateArtifactBinding;
+  sha256: string;
+}): { scope: ProviderScope | null } {
+  const file = attemptArtifactPath(
+    input.taskRoot,
+    input.briefPath,
+    input.identity.attemptId,
+    "launch-intent.json",
   );
-  return jsonBinding(document);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  let raw: Buffer;
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 4096)
+      throw new Error("Launch intent must be a regular file under 4096 bytes");
+    raw = fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (crypto.createHash("sha256").update(raw).digest("hex") !== input.sha256)
+    throw new Error("Launch intent changed after dispatch");
+  const value = JSON.parse(
+    new TextDecoder("utf-8", { fatal: true }).decode(raw),
+  ) as Record<string, unknown>;
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    value.schema_version !== 1 ||
+    value.status !== "dispatch_intent" ||
+    value.plan_hash !== input.planHash ||
+    value.task_id !== input.identity.taskId ||
+    value.batch_id !== input.identity.batchId ||
+    value.assignment_id !== input.identity.assignmentId ||
+    value.attempt_id !== input.identity.attemptId ||
+    value.teammate_id !== input.identity.teammateId ||
+    value.claim_sha256 !== input.claim.sha256 ||
+    value.claim_bytes !== input.claim.bytes ||
+    typeof value.invocation_sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(value.invocation_sha256)
+  )
+    throw new Error(
+      "Launch intent does not match its original dispatch binding",
+    );
+  const scope = value.process_scope;
+  if (scope === null) {
+    assertLaunchClaim(input);
+    return { scope: null };
+  }
+  if (
+    !scope ||
+    typeof scope !== "object" ||
+    Array.isArray(scope) ||
+    !("unit" in scope) ||
+    typeof scope.unit !== "string" ||
+    !("boot" in scope) ||
+    typeof scope.boot !== "string"
+  )
+    throw new Error("Launch intent has an invalid process scope");
+  assertLaunchClaim(input);
+  return { scope: { unit: scope.unit, boot: scope.boot } };
 }
 
 export function writeTeammateQueueFact(input: {
