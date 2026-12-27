@@ -5,11 +5,9 @@
  *
  *   - the `shutdownReason` flag (idempotent — first call wins)
  *   - the SIGTERM → grace → SIGKILL ladder
- *   - the trailing `killed` event append
- *   - a `terminalEmitted` flag tracking adapter-emitted done/error
- *   - `finalizeOnExit` — synthesises a fallback `done`/`error` when the
- *     worker exited without the adapter sending one (otherwise
- *     `wait --kind done` would hang forever)
+ *   - a `killed` intent before stopping, separate from confirmed child exit
+ *   - current-turn terminal tracking for timeout warnings
+ *   - `finalizeOnExit` — records child exit independently of prior turns
  *   - `awaitFinalize` — lets `child.on("exit")` block process.exit until
  *     any in-progress killed-append from a concurrent shutdown completes
  *
@@ -34,8 +32,8 @@ export type ShutdownReason =
   | "idle-timeout";
 
 export interface ShutdownController {
-  /** Idempotent: only the first call wins. Returns the killed-append
-   *  promise so callers can await ordering if they need to. */
+  /** Idempotent stop request. Failed intent publication is diagnosed without
+   *  cancelling the kill ladder; actual exit still needs its own durable fact. */
   request(signal: NodeJS.Signals, reason: ShutdownReason): Promise<void>;
   /** Synchronously mark shutdown intent without starting the kill
    *  ladder or appending `killed`. Use when other code must see
@@ -47,21 +45,17 @@ export interface ShutdownController {
   isShuttingDown(): boolean;
   reason(): ShutdownReason | null;
 
-  /** Mark that the adapter has produced a `done` or `error` event, so
-   *  `finalizeOnExit` won't synthesise a fallback. */
-  markTerminalEmitted(): void;
+  /** Track the current turn for timeout warnings, independently of process exit. */
+  markTerminalEmitted(emitted?: boolean): void;
   hasTerminalEvent(): boolean;
 
-  /** Call from `child.on("exit")` — synthesises a fallback terminal
-   *  event if the adapter never produced one, then awaits any pending
-   *  `request()` so `killed` lands before the supervisor exits. */
+  /** Record the actual child exit once, after any pending shutdown intent. */
   finalizeOnExit(
     code: number | null,
     signal: NodeJS.Signals | null,
   ): Promise<void>;
 
-  /** Promise that resolves when the current (or last) `request()` has
-   *  finished writing its `killed` event. No-op when never requested. */
+  /** Wait for the current shutdown intent publication attempt; no-op if absent. */
   awaitFinalize(): Promise<void>;
 }
 
@@ -72,6 +66,7 @@ export interface CreateShutdownArgs {
   /** Lazy child getter — the controller is created before `spawn()`
    *  returns, so we read the child handle at shutdown time. */
   getChild: () => Child;
+  getSpawnSeq?: () => number | undefined;
   graceMs: number;
   /** Recorded on the `killed` event for the timeout reason. */
   timeoutMs?: number;
@@ -94,6 +89,7 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
   let requestSignal: NodeJS.Signals | null = null;
   let terminalEmitted = false;
   let killedPromise: Promise<void> | null = null;
+  let exitPromise: Promise<void> | null = null;
 
   const writeDiagnostic = (message: string): void => {
     try {
@@ -138,9 +134,13 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     reason: ShutdownReason,
     signal: NodeJS.Signals,
   ): Promise<void> => {
+    const spawnSeq = args.getSpawnSeq?.();
     await appendEvent(sessionId, {
       kind: "killed",
       by: `supervisor:${workerName}`,
+      worker: workerName,
+      processExit: false,
+      ...(spawnSeq === undefined ? {} : { spawnSeq }),
       reason,
       signal,
       ...(reason === "timeout" && timeoutMs ? { timeout_ms: timeoutMs } : {}),
@@ -160,6 +160,10 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     signal: NodeJS.Signals,
     reason: ShutdownReason,
   ): Promise<void> => {
+    if (exitPromise) {
+      await exitPromise.catch(() => undefined);
+      return;
+    }
     // The kill ladder + killed-append are one-shot; whether we got here
     // via `claim()` + `request()` (post-spawn error) or a single
     // `request()` (signal / timeout), only run them once.
@@ -174,7 +178,13 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     );
     startKillLadder(getChild());
     killedPromise = writeKilled(shutdownReason, requestSignal);
-    await killedPromise;
+    try {
+      await killedPromise;
+    } catch (error) {
+      writeDiagnostic(
+        `[supervisor] shutdown intent publication failed; preserve recovery evidence: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
   };
 
   const finalizeOnExit = async (
@@ -184,41 +194,27 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     writeDiagnostic(
       `[supervisor] worker exit code=${code ?? "null"} signal=${signal ?? "null"}\n`,
     );
-    // #1 fix: synthesise a terminal event so consumers blocked on
-    // `wait --kind done` don't hang when the adapter never produced
-    // one. Only applies to COLD exits (no explicit shutdown requested);
-    // when shutdown was requested the `killed` event already serves as
-    // the terminal signal and a synthesised error would just duplicate.
-    //
-    // The flag is claimed SYNCHRONOUSLY before the await so two
-    // concurrent `finalizeOnExit` calls (or `applyParseResult` racing
-    // with `child.on("exit")`) can't both pass the guard and emit
-    // duplicate synthetic events. `by` is the teammate name (not
-    // `supervisor:<name>`) so `wait --from <teammate> --kind done` wakes
-    // for the synthesised event same as for an adapter-emitted one.
-    if (!terminalEmitted && shutdownReason === null) {
-      terminalEmitted = true;
-      if (code === 0) {
-        await appendEvent(sessionId, {
-          kind: "done",
-          by: workerName,
-          synthesized: true,
-          exit_code: code,
-        });
-      } else {
-        await appendEvent(sessionId, {
-          kind: "error",
-          by: workerName,
-          message: `teammate exited without terminal event (code=${code ?? "null"}, signal=${signal ?? "null"})`,
-          synthesized: true,
-          exit_code: code,
-          exit_signal: signal,
-        });
-      }
-    }
-    // #2 fix: wait for any in-progress `killed` append from a concurrent
-    // shutdown request so it lands before the supervisor exits.
     if (killedPromise) await killedPromise.catch(() => undefined);
+    const spawnSeq = args.getSpawnSeq?.();
+    exitPromise ??= appendEvent(sessionId, {
+      kind: shutdownReason ? "killed" : code === 0 ? "done" : "error",
+      by: shutdownReason ? `supervisor:${workerName}` : workerName,
+      worker: workerName,
+      processExit: true,
+      synthesized: true,
+      ...(spawnSeq === undefined ? {} : { spawnSeq }),
+      exit_code: code,
+      exit_signal: signal,
+      ...(shutdownReason
+        ? { reason: shutdownReason, signal: signal ?? requestSignal }
+        : {}),
+      ...(!shutdownReason && code !== 0
+        ? {
+            message: `teammate process exited (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+          }
+        : {}),
+    }).then(() => undefined);
+    await exitPromise;
   };
 
   return {
@@ -226,11 +222,12 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
     claim,
     isShuttingDown: () => shutdownReason !== null,
     reason: () => shutdownReason,
-    markTerminalEmitted: () => {
-      terminalEmitted = true;
+    markTerminalEmitted: (emitted = true) => {
+      terminalEmitted = emitted;
     },
     hasTerminalEvent: () => terminalEmitted,
     finalizeOnExit,
-    awaitFinalize: () => killedPromise ?? Promise.resolve(),
+    awaitFinalize: () =>
+      killedPromise?.catch(() => undefined) ?? Promise.resolve(),
   };
 }

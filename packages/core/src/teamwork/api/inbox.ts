@@ -89,6 +89,15 @@ export async function findUnacknowledgedWorkerTurn(
 ): Promise<TurnStartedTeamworkEvent | undefined> {
   const ref = resolve(input);
   const events = await readEventsInternal(input.sessionId, ref.project);
+  const lastSeq = events.at(-1)?.seq ?? 0;
+  for (const cursor of [
+    input.afterSeq,
+    input.controlAfterSeq ?? input.afterSeq,
+  ])
+    if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > lastSeq)
+      throw new Error(
+        "Saved delivery cursor is outside the original event history; reconcile before replay",
+      );
   const floor = Math.min(input.afterSeq, input.controlAfterSeq ?? input.afterSeq);
   const pending = new Map<number, TurnStartedTeamworkEvent>();
   for (const event of events.reverse()) {

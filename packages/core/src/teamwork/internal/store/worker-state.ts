@@ -38,7 +38,7 @@ export interface WorkerState {
   activeTurnStartedAt?: string;
   /**
    * Count of deliverable `message` events (matching the worker inbox
-   * policy) with seq greater than the latest consumed `turn_started.inputSeq`.
+   * policy) whose exact seq has not appeared in `turn_started.inputSeq`.
    * Derived only from durable events — never from host-local cursors.
    * Always 0 for terminal workers.
    */
@@ -68,8 +68,7 @@ export interface WorkerRegistry {
 }
 
 interface WorkerAcc extends WorkerState {
-  /** Max `turn_started.inputSeq` consumed by this worker. */
-  consumedInputSeq: number;
+  consumedInputs: Set<number>;
 }
 
 function strField(ev: TeamworkEvent, key: string): string | undefined {
@@ -137,7 +136,7 @@ function blankWorker(id: string, ev: TeamworkEvent): WorkerAcc {
     inboxPolicy: DEFAULT_INBOX_POLICY,
     updatedAt: ev.ts,
     lastSeq: ev.seq,
-    consumedInputSeq: 0,
+    consumedInputs: new Set(),
   };
 }
 
@@ -157,9 +156,27 @@ export function reduceWorkerRegistry(
     let w = acc.get(ident.id);
     if (!w) {
       if (!ident.canCreate) continue;
+      if (ev.kind !== "spawned" && numField(ev, "spawnSeq") !== undefined)
+        continue;
       w = blankWorker(ident.id, ev);
       acc.set(ident.id, w);
     }
+    const spawnSeq = numField(ev, "spawnSeq");
+    if (
+      ev.kind !== "spawned" &&
+      spawnSeq !== undefined &&
+      spawnSeq !== w.spawnSeq
+    )
+      continue;
+    const turnId = strField(ev, "turnId");
+    if (
+      ["turn_finished", "done", "error", "interrupted"].includes(ev.kind) &&
+      ev.processExit !== true &&
+      turnId !== undefined &&
+      w.activeTurnId !== undefined &&
+      turnId !== w.activeTurnId
+    )
+      continue;
     w.updatedAt = ev.ts;
     w.lastSeq = ev.seq;
 
@@ -191,9 +208,7 @@ export function reduceWorkerRegistry(
         w.activeTurnStartedAt = ev.ts;
         delete w.idleSince;
         const inputSeq = numField(ev, "inputSeq");
-        if (inputSeq !== undefined && inputSeq > w.consumedInputSeq) {
-          w.consumedInputSeq = inputSeq;
-        }
+        if (inputSeq !== undefined) w.consumedInputs.add(inputSeq);
         break;
       }
       case "turn_finished": {
@@ -219,7 +234,10 @@ export function reduceWorkerRegistry(
         w.activity = "idle";
         delete w.activeTurnId;
         delete w.activeTurnStartedAt;
-        if ((ev as { synthesized?: unknown }).synthesized === true) {
+        if (
+          ev.processExit === true ||
+          (ev as { synthesized?: unknown }).synthesized === true
+        ) {
           w.lifecycle = "done";
           w.terminal = true;
           w.exitCode = numField(ev, "exit_code") ?? w.exitCode;
@@ -230,13 +248,22 @@ export function reduceWorkerRegistry(
         break;
       }
       case "error": {
+        w.error = strField(ev, "message") ?? w.error;
+        if (
+          ev.processExit === false &&
+          ev.notStarted !== true &&
+          ev.by.startsWith("supervisor:")
+        )
+          break;
         w.activity = "idle";
         delete w.activeTurnId;
         delete w.activeTurnStartedAt;
-        w.error = strField(ev, "message") ?? w.error;
         if (
-          (ev as { synthesized?: unknown }).synthesized === true ||
-          ev.by.startsWith("supervisor:")
+          ev.processExit === true ||
+          ev.notStarted === true ||
+          (ev.processExit !== false &&
+            ((ev as { synthesized?: unknown }).synthesized === true ||
+              ev.by.startsWith("supervisor:")))
         ) {
           w.lifecycle = "error";
           w.terminal = true;
@@ -250,14 +277,15 @@ export function reduceWorkerRegistry(
       }
       case "killed": {
         const reason = strField(ev, "reason");
+        w.reason = reason ?? w.reason;
+        w.signal = strField(ev, "signal") ?? w.signal;
+        if (ev.processExit === false) break;
         w.lifecycle = reason === "crash" ? "crashed" : "killed";
         w.terminal = true;
         w.activity = "idle";
         delete w.activeTurnId;
         delete w.activeTurnStartedAt;
         delete w.idleSince;
-        w.reason = reason ?? w.reason;
-        w.signal = strField(ev, "signal") ?? w.signal;
         break;
       }
       default:
@@ -274,7 +302,7 @@ export function reduceWorkerRegistry(
     let pending = 0;
     const rejected = rejectedInboxSequences(events, w.workerId);
     for (const ev of events) {
-      if (ev.seq <= w.consumedInputSeq) continue;
+      if (w.consumedInputs.has(ev.seq)) continue;
       if (matchesInboxPolicy(ev, w.workerId, w.inboxPolicy, w.spawnSeq, rejected)) pending++;
     }
     w.pendingMessageCount = pending;
@@ -282,7 +310,7 @@ export function reduceWorkerRegistry(
 
   const workers: WorkerState[] = [];
   for (const w of acc.values()) {
-    const { consumedInputSeq: _drop, ...state } = w;
+    const { consumedInputs: _drop, ...state } = w;
     void _drop;
     if (sessionId) state.sessionId = sessionId;
     workers.push(state);

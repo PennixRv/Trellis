@@ -205,13 +205,30 @@ guard remains for explicit inspection; callers time out without stealing it.
 - Inbox delivery policy is stored with worker state. Targeted delivery modes can reject unknown or terminal workers and record `undeliverable` facts; broadcast behavior follows the selected inbox policy.
 - `run` is a one-shot convenience wrapper around session creation, spawn, prompt delivery, wait, result display, and cleanup. It does not replace a managed task plan.
 
-Do not make terminal status depend only on a provider process exiting: adapters may emit terminal events, while the supervisor reconciles missing terminal facts and records exit details. Preserve this ordering when changing adapters or shutdown handling.
+轮次结束、停止意图及实际child退出分别记录。已生成worker的当前事实以原spawned事件的
+`spawnSeq`绑定代次；`processExit: false`的supervisor诊断／killed意图不宣告进程退出。
+actual child退出仍写独立事实，即使此前已有一轮done／error；同次退出只发布一次。
+`notStarted: true`单独标识子进程创建前已确认失败。缺字段历史保留原终态展示语义，
+新精确选择仍须有原输入或代次证明。
+child退出不等于整个provider scope排空，scope未确认仍保留容量与恢复文件。
+
+`turn_started.inputSeq`只确认准确输入，控制通道的新序号不能清掉更早的普通排队。
+过时turn结束不能清当前active turn；跨代次的终态／控制请求不能作用于当前worker。
+stdout在落盘await前捕获原turn，不能在await后重新取新turn替它结束。
+
+精确`wait --json --input-seq`核原输入及worker代次，忽略旧代退出和当前停止意图；
+同代实际退出可唤醒没有匹配turn结果的等待，但不能返回另一轮正文。
+run消费实际send回执的inputSeq，只取该输入之后、对应完成之前的正文；
+发题前的done／报告不算回答，启动前已发生的同worker错误仍须报告。
 
 收件监听器的读取、发送及cursor持久化失败由supervisor接管停机，不以监听器
 返回或error事件证明provider退出。发送结果未知时保留原turn及输入，不能补造
 turn_finished或自动重放；原进程scope未确证退出时保留恢复文件和容量。
 诊断日志失败不能阻断关闭stdin、SIGTERM／SIGKILL升级或退出收尾。
 spawnlock只由持有准确handle的CLI释放，supervisor不能按路径代删。
+cursor只有确实缺失才从0开始，非法／不可读或超出原流的标记必须保留并核销，
+不能重置后重发。停止意图写失败需诊断并继续停止；实际退出事实无法持久化时
+不清理恢复文件，不把监听器返回或诊断成功当作已确认退出。
 
 ### 清理与诊断边界
 

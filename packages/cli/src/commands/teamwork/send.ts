@@ -2,6 +2,7 @@ import {
   parseDeliveryMode,
   sendMessage as coreSendMessage,
   type TeamworkSessionScope,
+  type MessageTeamworkEvent,
 } from "@pennixrv/trellis-core/teamwork";
 
 import { parseTeamworkSessionScope, parseCsv } from "./store/schema.js";
@@ -21,7 +22,7 @@ export interface SendOptions {
 export async function teamworkSessionSend(
   sessionId: string,
   opts: SendOptions,
-): Promise<void> {
+): Promise<MessageTeamworkEvent> {
   const text = await resolveTeamworkSessionTextBody(opts, {
     required: true,
     missingMessage:
@@ -44,4 +45,5 @@ export async function teamworkSessionSend(
     origin: "cli",
   });
   if (!opts.quiet) console.log(JSON.stringify(event));
+  return event;
 }

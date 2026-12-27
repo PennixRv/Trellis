@@ -24,6 +24,117 @@ function reset(): void {
 }
 
 describe("reduceWorkerRegistry", () => {
+  it("keeps ordinary pending input when a later control input starts", () => {
+    reset();
+    const spawned = ev("spawned", { as: "w" });
+    const ordinary = ev("message", { to: "w", text: "ordinary" });
+    const control = ev("interrupt_requested", {
+      worker: "w",
+      message: "control",
+      turnId: "old",
+    });
+    const started = ev("turn_started", {
+      worker: "w",
+      inputSeq: control.seq,
+      turnId: "control",
+    });
+    expect(
+      reduceWorkerRegistry([spawned, ordinary, control, started]).workers[0],
+    ).toMatchObject({
+      pendingMessageCount: 1,
+      activeTurnId: "control",
+      activity: "mid-turn",
+    });
+  });
+
+  it.each(["turn_finished", "done", "error"])(
+    "does not let an old %s clear the new active turn",
+    (kind) => {
+      reset();
+      const events = [
+        ev("spawned", { as: "w" }),
+        ev("turn_started", { worker: "w", inputSeq: 1, turnId: "old" }),
+        ev("turn_started", { worker: "w", inputSeq: 2, turnId: "new" }),
+        ev(kind, {
+          by: "w",
+          worker: "w",
+          inputSeq: 1,
+          turnId: "old",
+          outcome: "done",
+          message: "old failure",
+        }),
+      ];
+      expect(reduceWorkerRegistry(events).workers[0]).toMatchObject({
+        activity: "mid-turn",
+        activeTurnId: "new",
+        lastSeq: 3,
+      });
+    },
+  );
+
+  it.each(["turn_started", "turn_finished", "done", "error", "killed"])(
+    "ignores %s from an earlier worker generation",
+    (kind) => {
+      reset();
+      const first = ev("spawned", { as: "w" });
+      const current = ev("spawned", { as: "w" });
+      const started = ev("turn_started", {
+        worker: "w",
+        inputSeq: 2,
+        turnId: "new",
+        spawnSeq: current.seq,
+      });
+      const old = ev(kind, {
+        by: "supervisor:w",
+        worker: "w",
+        spawnSeq: first.seq,
+        processExit: true,
+        inputSeq: 1,
+        turnId: "old",
+        outcome: "done",
+        synthesized: true,
+      });
+      expect(
+        reduceWorkerRegistry([first, current, started, old]).workers[0],
+      ).toMatchObject({
+        lifecycle: "running",
+        terminal: false,
+        activity: "mid-turn",
+        activeTurnId: "new",
+        lastSeq: started.seq,
+      });
+    },
+  );
+
+  it.each(["error", "killed"])(
+    "does not declare process exit from a current %s diagnostic or intent",
+    (kind) => {
+      reset();
+      const spawned = ev("spawned", { as: "w" });
+      const started = ev("turn_started", {
+        worker: "w",
+        inputSeq: 1,
+        turnId: "active",
+      });
+      const diagnostic = ev(kind, {
+        by: "supervisor:w",
+        worker: "w",
+        spawnSeq: spawned.seq,
+        processExit: false,
+        reason: "crash",
+        message: "delivery failed",
+      });
+      expect(
+        reduceWorkerRegistry([spawned, started, diagnostic]).workers[0],
+      ).toMatchObject({
+        lifecycle: "running",
+        terminal: false,
+        activity: "mid-turn",
+        activeTurnId: "active",
+      });
+    },
+  );
+
   it("projects a spawned worker as running, non-terminal, idle", () => {
     reset();
     const reg = reduceWorkerRegistry([

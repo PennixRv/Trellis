@@ -442,6 +442,180 @@ describe("Teamwork Session storage and forums", () => {
     ]);
   });
 
+  it("does not finish a replacement turn while persisting an old terminal event", async () => {
+    await createTeamworkSession("turn-race", { by: "main" });
+    const tracker = new TurnTracker();
+    const old = tracker.begin(2);
+    const file = eventsPath("turn-race");
+    const open = fsp.open.bind(fsp);
+    let switched = false;
+    vi.spyOn(fsp, "open").mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      if (args[0] === file) {
+        const write = handle.writeFile.bind(handle);
+        vi.spyOn(handle, "writeFile").mockImplementation(
+          async (data, ...options) => {
+            const result = await write(data, ...options);
+            if (
+              !switched &&
+              typeof data === "string" &&
+              data.includes('"kind":"done"')
+            ) {
+              switched = true;
+              tracker.abortCurrent();
+              tracker.begin(5);
+            }
+            return result;
+          },
+        );
+      }
+      return handle;
+    });
+    await applyParseResult(
+      "turn-race",
+      "worker",
+      { events: [{ kind: "done" }] },
+      { stdin: { write: vi.fn() } } as never,
+      { markTerminalEmitted: vi.fn() } as never,
+      tracker,
+    );
+    expect(tracker.current()).toMatchObject({ inputSeq: 5, turnId: "msg:5" });
+    const events = await readTeamworkEvents("turn-race");
+    expect(events.find((event) => event.kind === "done")).toMatchObject({
+      inputSeq: old.inputSeq,
+      turnId: old.turnId,
+    });
+    expect(
+      events.some(
+        (event) => event.kind === "turn_finished" && event.inputSeq === 5,
+      ),
+    ).toBe(false);
+  });
+
+  it("records actual process exit once even after an earlier completed turn", async () => {
+    await createTeamworkSession("process-after-turn", { by: "main" });
+    const spawned = await appendEvent("process-after-turn", {
+      kind: "spawned",
+      by: "main",
+      as: "worker",
+      provider: "codex",
+    });
+    const shutdown = createShutdown({
+      sessionId: "process-after-turn",
+      workerName: "worker",
+      log: { write: noop },
+      getChild: () => ({ exitCode: 1, signalCode: null }) as never,
+      graceMs: 5,
+      getSpawnSeq: () => spawned.seq,
+    });
+    shutdown.markTerminalEmitted();
+    await shutdown.finalizeOnExit(1, null);
+    await shutdown.finalizeOnExit(1, null);
+    await shutdown.request("SIGTERM", "explicit-kill");
+    const events = await readTeamworkEvents("process-after-turn");
+    expect(events).toHaveLength(3);
+    expect(events.filter((event) => event.processExit === true)).toEqual([
+      expect.objectContaining({
+        kind: "error",
+        by: "worker",
+        worker: "worker",
+        spawnSeq: 2,
+        exit_code: 1,
+      }),
+    ]);
+  });
+
+  it("retains recovery sidecars when the actual exit event cannot be persisted", async () => {
+    const cleanup = vi.fn();
+    const exit = vi.fn();
+    await finalizeSupervisorExit({
+      stdoutDrained: Promise.resolve(),
+      drainTimeoutMs: 10,
+      abortStdoutDrain: noop,
+      finalizeOnExit: async () => {
+        throw new Error("exit event publication failed");
+      },
+      cleanup,
+      exit,
+    });
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(exit).toHaveBeenCalledOnce();
+  });
+
+  it("continues shutdown after intent publication fails and retains the damaged log", async () => {
+    await createTeamworkSession("shutdown-event-failure", { by: "main" });
+    const file = eventsPath("shutdown-event-failure");
+    fs.appendFileSync(file, "{broken}\n");
+    const original = fs.readFileSync(file);
+    const child = {
+      exitCode: null,
+      signalCode: null,
+      stdin: { end: vi.fn() },
+      kill: vi.fn(),
+    };
+    const messages: string[] = [];
+    vi.useFakeTimers();
+    try {
+      const shutdown = createShutdown({
+        sessionId: "shutdown-event-failure",
+        workerName: "worker",
+        getChild: () => child as never,
+        graceMs: 5,
+        log: {
+          write: (message) => {
+            messages.push(message);
+          },
+        },
+      });
+      await shutdown.request("SIGTERM", "crash");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(child.kill.mock.calls).toEqual([["SIGTERM"], ["SIGKILL"]]);
+      expect(messages.join("")).toContain("shutdown intent publication failed");
+      await expect(shutdown.finalizeOnExit(null, "SIGKILL")).rejects.toThrow(
+        "Teamwork event log",
+      );
+      expect(fs.readFileSync(file)).toEqual(original);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps shutdown intent distinct from the later actual child exit", async () => {
+    await createTeamworkSession("intent-before-exit", { by: "main" });
+    const spawned = await appendEvent("intent-before-exit", {
+      kind: "spawned",
+      by: "main",
+      as: "worker",
+    });
+    const shutdown = createShutdown({
+      sessionId: "intent-before-exit",
+      workerName: "worker",
+      log: { write: noop },
+      graceMs: 5,
+      getChild: () =>
+        ({ exitCode: 0, signalCode: null, stdin: { end: noop } }) as never,
+      getSpawnSeq: () => spawned.seq,
+    });
+    await shutdown.request("SIGTERM", "explicit-kill");
+    expect(
+      (await readTeamworkEvents("intent-before-exit")).at(-1),
+    ).toMatchObject({
+      kind: "killed",
+      worker: "worker",
+      spawnSeq: spawned.seq,
+      processExit: false,
+    });
+    await shutdown.finalizeOnExit(0, null);
+    expect(
+      (await readTeamworkEvents("intent-before-exit")).at(-1),
+    ).toMatchObject({
+      kind: "killed",
+      worker: "worker",
+      spawnSeq: spawned.seq,
+      processExit: true,
+    });
+  });
+
   it("keeps an unconfirmed stdin interrupt queued instead of inventing an abort", async () => {
     await createTeamworkSession("interrupt-turns", { by: "main" });
     await teamworkSessionSend("interrupt-turns", {
@@ -531,6 +705,70 @@ describe("Teamwork Session storage and forums", () => {
     );
   });
 
+  it("never delivers an old-generation control request to the current worker", async () => {
+    const sessionId = "control-generation";
+    await createTeamworkSession(sessionId, { by: "main" });
+    const old = await appendEvent(sessionId, {
+      kind: "spawned",
+      by: "main",
+      as: "worker",
+    });
+    const current = await appendEvent(sessionId, {
+      kind: "spawned",
+      by: "main",
+      as: "worker",
+    });
+    const input = await appendEvent(sessionId, {
+      kind: "message",
+      by: "main",
+      to: "worker",
+      text: "current",
+    });
+    const tracker = new TurnTracker();
+    const turn = tracker.begin(input.seq);
+    fs.writeFileSync(
+      workerFile(sessionId, "worker", "inbox-cursor"),
+      String(input.seq),
+    );
+    await appendEvent(sessionId, {
+      kind: "turn_started",
+      by: "worker",
+      worker: "worker",
+      inputSeq: input.seq,
+      turnId: turn.turnId,
+      spawnSeq: current.seq,
+    });
+    const request = await appendEvent(sessionId, {
+      kind: "interrupt_requested",
+      by: "main",
+      worker: "worker",
+      turnId: turn.turnId,
+      message: "old control",
+      spawnSeq: old.seq,
+    });
+    const interrupt = vi.fn(async () => "interrupted");
+    const deliverMessage = vi.fn();
+    await runInboxWatcher({
+      sessionId,
+      workerName: "worker",
+      workerSpawnSeq: current.seq,
+      turnTracker: tracker,
+      ctx: undefined,
+      child: { stdin: { write: vi.fn() } } as never,
+      signal: AbortSignal.timeout(100),
+      adapter: { isReady: () => true, interrupt, deliverMessage } as never,
+    });
+    expect(interrupt).not.toHaveBeenCalled();
+    expect(deliverMessage).not.toHaveBeenCalled();
+    expect(tracker.current()).toBe(turn);
+    expect(
+      fs.readFileSync(
+        workerFile(sessionId, "worker", "interrupt-cursor"),
+        "utf8",
+      ),
+    ).toBe(String(request.seq));
+  });
+
   it.each(["interrupted", "no-active-turn"] as const)(
     "records provider %s without fabricating a completed turn",
     async (outcome) => {
@@ -604,7 +842,16 @@ describe("Teamwork Session storage and forums", () => {
 
   it("does not fabricate a turn abort when cursor persistence fails after delivery", async () => {
     await createTeamworkSession("cursor-failure", { by: "main" });
-    fs.mkdirSync(workerFile("cursor-failure", "worker", "inbox-cursor"));
+    const cursor = workerFile("cursor-failure", "worker", "inbox-cursor");
+    const rename = fs.renameSync.bind(fs);
+    let failed = false;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (to === cursor && !failed) {
+        failed = true;
+        throw new Error("cursor publication failed");
+      }
+      rename(from, to);
+    });
     await teamworkSessionSend("cursor-failure", {
       as: "main",
       text: "work",
@@ -648,6 +895,83 @@ describe("Teamwork Session storage and forums", () => {
       kind: "error",
       message: expect.stringContaining("delivery outcome is unknown"),
     });
+  });
+
+  it.each([
+    ["inbox-cursor", ""],
+    ["inbox-cursor", "not-a-sequence"],
+    ["inbox-cursor", "-1"],
+    ["inbox-cursor", "1.2"],
+    ["inbox-cursor", "9007199254740993"],
+    ["inbox-cursor", "999"],
+    ["interrupt-cursor", "999"],
+  ])(
+    "retains an invalid %s=%s without resetting it or delivering input",
+    async (suffix, value) => {
+      const sessionId = "invalid-delivery-cursor";
+      await createTeamworkSession(sessionId, { by: "main" });
+      await appendEvent(sessionId, {
+        kind: "message",
+        by: "main",
+        to: "worker",
+        text: "queued",
+      });
+      const cursor = workerFile(sessionId, "worker", suffix);
+      fs.writeFileSync(cursor, value);
+      const deliver = vi.fn();
+      await expect(
+        runInboxWatcher({
+          sessionId,
+          workerName: "worker",
+          ctx: undefined,
+          child: { stdin: { write: vi.fn() } } as never,
+          signal: AbortSignal.timeout(100),
+          adapter: { isReady: () => true, deliverMessage: deliver } as never,
+        }),
+      ).rejects.toThrow(/cursor/i);
+      expect(deliver).not.toHaveBeenCalled();
+      expect(fs.readFileSync(cursor, "utf8")).toBe(value);
+    },
+  );
+
+  it("does not reset an unreadable delivery cursor to zero", async () => {
+    const sessionId = "unreadable-delivery-cursor";
+    await createTeamworkSession(sessionId, { by: "main" });
+    await appendEvent(sessionId, {
+      kind: "message",
+      by: "main",
+      to: "worker",
+      text: "queued",
+    });
+    const cursor = workerFile(sessionId, "worker", "inbox-cursor");
+    fs.writeFileSync(cursor, "0");
+    const read = fs.readFileSync.bind(fs);
+    const spy = vi
+      .spyOn(fs, "readFileSync")
+      .mockImplementation((file, options) => {
+        if (file === cursor)
+          throw Object.assign(new Error("cursor access denied"), {
+            code: "EACCES",
+          });
+        return read(file, options);
+      });
+    const deliver = vi.fn();
+    try {
+      await expect(
+        runInboxWatcher({
+          sessionId,
+          workerName: "worker",
+          ctx: undefined,
+          child: { stdin: { write: vi.fn() } } as never,
+          signal: AbortSignal.timeout(100),
+          adapter: { isReady: () => true, deliverMessage: deliver } as never,
+        }),
+      ).rejects.toThrow("cursor access denied");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(deliver).not.toHaveBeenCalled();
+    expect(fs.readFileSync(cursor, "utf8")).toBe("0");
   });
 
   it("rejects a failed delivery instead of silently ending the supervised watcher", async () => {

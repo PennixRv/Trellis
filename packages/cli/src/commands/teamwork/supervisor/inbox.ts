@@ -47,6 +47,8 @@ export interface InboxWatcherArgs {
 
 export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
   const { sessionId, workerName } = args;
+  const generation =
+    args.workerSpawnSeq === undefined ? {} : { spawnSeq: args.workerSpawnSeq };
   const ordinary = readInboxCursor(sessionId, workerName, "inbox-cursor");
   const control = readInboxCursor(sessionId, workerName, "interrupt-cursor");
   const unresolved = await findUnacknowledgedWorkerTurn({
@@ -61,6 +63,8 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
       kind: "error",
       by: `supervisor:${workerName}`,
       worker: workerName,
+      processExit: false,
+      ...generation,
       inputSeq: unresolved.inputSeq,
       message: `inbox delivery outcome is unknown for input ${unresolved.inputSeq}; reconcile before replay`,
     });
@@ -91,6 +95,8 @@ async function runInboxLane(
   shared: { interrupting?: Promise<void> },
 ): Promise<void> {
   const { sessionId, workerName, adapter, ctx, child, signal } = args;
+  const generation =
+    args.workerSpawnSeq === undefined ? {} : { spawnSeq: args.workerSpawnSeq };
   const inboxPolicy = args.inboxPolicy ?? DEFAULT_INBOX_POLICY;
   // Resume from persisted cursor: first-time spawn → 0 (read full backlog);
   // respawn after kill → last forwarded seq (no replay).
@@ -134,6 +140,15 @@ async function runInboxLane(
     const interruptText = ((ev as { message?: string }).message ?? "").trim();
     const isInterrupt = ev.kind === "interrupt_requested";
     if (!text && (!isInterrupt || !interruptText)) continue;
+    if (
+      isInterrupt &&
+      args.workerSpawnSeq !== undefined &&
+      ev.spawnSeq !== undefined &&
+      ev.spawnSeq !== args.workerSpawnSeq
+    ) {
+      writeInboxCursor(sessionId, workerName, cursorName, ev.seq);
+      continue;
+    }
     const targetTurn = isInterrupt ? ev.turnId : undefined;
     if (
       isInterrupt &&
@@ -141,6 +156,7 @@ async function runInboxLane(
     ) {
       await appendEvent(sessionId, {
         kind: "interrupted",
+        ...generation,
         by: workerName,
         worker: workerName,
         ...(targetTurn ? { turnId: targetTurn } : {}),
@@ -168,6 +184,8 @@ async function runInboxLane(
         if (signal.aborted) return;
         await appendEvent(sessionId, {
           kind: "error",
+          processExit: false,
+          ...generation,
           by: `supervisor:${workerName}`,
           worker: workerName,
           inputSeq: ev.seq,
@@ -213,6 +231,7 @@ async function runInboxLane(
         if (finished) {
           await appendEvent(sessionId, {
             kind: "turn_finished",
+            ...generation,
             by: workerName,
             worker: workerName,
             inputSeq: finished.inputSeq,
@@ -222,6 +241,7 @@ async function runInboxLane(
         }
         await appendEvent(sessionId, {
           kind: "interrupted",
+          ...generation,
           by: workerName,
           worker: workerName,
           ...(targetTurn ? { turnId: targetTurn } : {}),
@@ -238,6 +258,7 @@ async function runInboxLane(
       if (turn) {
         await appendEvent(sessionId, {
           kind: "turn_started",
+          ...generation,
           by: workerName,
           worker: workerName,
           inputSeq: ev.seq,
@@ -267,6 +288,8 @@ async function runInboxLane(
     } catch (error) {
       await appendEvent(sessionId, {
         kind: "error",
+        processExit: false,
+        ...generation,
         by: `supervisor:${workerName}`,
         worker: workerName,
         inputSeq: ev.seq,
@@ -284,6 +307,8 @@ async function runInboxLane(
     } catch (error) {
       await appendEvent(sessionId, {
         kind: "error",
+        processExit: false,
+        ...generation,
         by: `supervisor:${workerName}`,
         worker: workerName,
         inputSeq: ev.seq,
@@ -314,10 +339,16 @@ function readInboxCursor(
       workerFile(sessionId, workerName, cursorName),
       "utf-8",
     );
-    const n = Number(raw.trim());
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  } catch {
-    return 0;
+    const value = raw.trim();
+    const n = Number(value);
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(n) || n < 0)
+      throw new Error(
+        `Invalid ${cursorName}; preserve the original cursor and reconcile before replay`,
+      );
+    return n;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw error;
   }
 }
 

@@ -207,8 +207,8 @@ export function pumpStdout(
 /**
  * Translate an adapter `ParseResult` into Teamwork Session events + adapter-level
  * side-effects (session-id persistence, stdin writes). Also tells the
- * shutdown controller when the adapter emits a `done`/`error` so the
- * fallback synthesiser in `finalizeOnExit` doesn't duplicate.
+ * shutdown controller when the adapter emits a `done`/`error` for timeout
+ * warnings. Child process exit is recorded separately.
  */
 export async function applyParseResult(
   sessionId: string,
@@ -217,28 +217,29 @@ export async function applyParseResult(
   child: Child,
   shutdown: ShutdownController,
   turnTracker?: TurnTracker,
+  spawnSeq?: number,
 ): Promise<void> {
   for (const ev of result.events) {
-    // Claim the terminal slot SYNCHRONOUSLY before the await so a
-    // racing `child.on("exit") → finalizeOnExit` can't see
-    // `terminalEmitted=false` and synthesise a duplicate fallback while
-    // we're in the middle of writing the real terminal event.
+    const turn = turnTracker?.first();
     if (ev.kind === "done" || ev.kind === "error") {
       shutdown.markTerminalEmitted();
     }
     const reply =
-      ev.kind === "message" || ev.kind === "error"
-        ? turnTracker?.first()
+      ev.kind === "message" || ev.kind === "error" || ev.kind === "done"
+        ? turn
         : undefined;
     await appendEvent(sessionId, {
       kind: ev.kind,
       by: workerName,
       ...(ev.payload ?? {}),
+      ...(spawnSeq === undefined ? {} : { spawnSeq }),
+      ...(ev.kind === "done" || ev.kind === "error"
+        ? { processExit: false }
+        : {}),
       ...(reply ? { turnId: reply.turnId, inputSeq: reply.inputSeq } : {}),
     });
     if (ev.kind === "done" || ev.kind === "error") {
-      const turn = turnTracker?.first();
-      if (turn) {
+      if (turn && turnTracker?.first() === turn) {
         const outcome: TurnOutcome = ev.kind === "done" ? "done" : "error";
         await appendEvent(sessionId, {
           kind: "turn_finished",
@@ -247,8 +248,10 @@ export async function applyParseResult(
           inputSeq: turn.inputSeq,
           turnId: turn.turnId,
           outcome,
+          ...(spawnSeq === undefined ? {} : { spawnSeq }),
         });
         turnTracker?.finish(turn);
+        if (turnTracker?.current()) shutdown.markTerminalEmitted(false);
       }
     }
   }
@@ -299,6 +302,7 @@ export function startStdoutPump(args: {
   log: { write: (data: string) => void };
   shutdown: ShutdownController;
   turnTracker?: TurnTracker;
+  getSpawnSeq?: () => number | undefined;
   processLines?: Promise<boolean>;
   signal?: AbortSignal;
 }): Promise<void> {
@@ -326,6 +330,7 @@ export function startStdoutPump(args: {
         child,
         shutdown,
         turnTracker,
+        args.getSpawnSeq?.(),
       );
     },
     async (err) => {
@@ -335,6 +340,11 @@ export function startStdoutPump(args: {
       await appendEvent(sessionId, {
         kind: "error",
         by: `supervisor:${workerName}`,
+        worker: workerName,
+        processExit: false,
+        ...(args.getSpawnSeq?.() === undefined
+          ? {}
+          : { spawnSeq: args.getSpawnSeq?.() }),
         message: `stdout pipeline error: ${err.message}`,
       }).catch(() => undefined);
     },

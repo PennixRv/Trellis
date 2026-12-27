@@ -122,6 +122,12 @@ export interface BaseTeamworkEvent<
   to?: string | string[];
   origin?: EventOrigin;
   meta?: Record<string, unknown>;
+  /** Exact spawned event for this worker process generation. */
+  spawnSeq?: number;
+  /** False for diagnostics/shutdown intent; true only after child exit. */
+  processExit?: boolean;
+  /** Positive evidence that process creation failed before a child existed. */
+  notStarted?: boolean;
   [extra: string]: unknown;
 }
 
@@ -764,6 +770,16 @@ function validateEvent(value: unknown): asserts value is TeamworkEvent {
       "Teamwork session already exists; create must be its first event",
     );
   }
+  if (
+    event.spawnSeq !== undefined &&
+    (!Number.isSafeInteger(event.spawnSeq) ||
+      event.spawnSeq < 1 ||
+      event.spawnSeq >= event.seq)
+  )
+    throw new Error("invalid worker spawn generation");
+  for (const key of ["processExit", "notStarted"] as const)
+    if (event[key] !== undefined && typeof event[key] !== "boolean")
+      throw new Error(`invalid worker ${key}`);
   if (
     [
       "session_bound",

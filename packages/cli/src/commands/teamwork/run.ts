@@ -22,7 +22,11 @@ import { teamworkSessionKill } from "./kill.js";
 import { resolveTeamworkSessionTextBody } from "./text-body.js";
 import { parseTeammateContent, type TeamworkResult } from "./result.js";
 import { sessionDir, eventsPath, workerFile } from "./store/paths.js";
-import { readLastSeq, readTeamworkEvents } from "./store/events.js";
+import {
+  readLastSeq,
+  readTeamworkEvents,
+  type TeamworkEvent,
+} from "./store/events.js";
 import { watchEvents } from "./store/watch.js";
 
 export interface RunOptions {
@@ -120,22 +124,31 @@ export async function teamworkSessionRun(opts: RunOptions): Promise<void> {
     result.execution.provider = spawned.provider ?? opts.provider;
     result.execution.requestedModel = spawned.model ?? opts.model;
 
-    await teamworkSessionSend(name, {
+    const input = await teamworkSessionSend(name, {
       as: "main",
       to: workerName,
       text,
       quiet: true,
     });
 
-    await waitForDone(name, workerName, timeoutMs, sinceSeq);
+    const terminal = await waitForDone(
+      name,
+      workerName,
+      timeoutMs,
+      sinceSeq,
+      input,
+    );
+    result.association.inputSeq = input.seq;
+    if (typeof terminal.turnId === "string")
+      result.association.turnId = terminal.turnId;
     result.execution.status = "completed";
     result.reports.push({
-      association: { worker: workerName },
+      association: { worker: workerName, inputSeq: input.seq },
       report: null,
       validation: "failed",
     });
     const report = parseTeammateContent(
-      await readFinalMessage(name, workerName),
+      await readFinalMessage(name, workerName, input.seq, terminal),
     );
     result.reports[0].report = report;
     result.reports[0].validation = "passed";
@@ -228,7 +241,14 @@ async function waitForDone(
   workerName: string,
   timeoutMs: number,
   sinceSeq: number,
-): Promise<void> {
+  input: TeamworkEvent,
+): Promise<TeamworkEvent> {
+  const spawnSeq =
+    input.kind === "message"
+      ? input.workerGenerations?.find(
+          (target) => target.workerId === workerName,
+        )?.spawnSeq
+      : undefined;
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), timeoutMs);
   try {
@@ -236,7 +256,7 @@ async function waitForDone(
       sessionId,
       {
         self: "main",
-        kind: ["done", "error", "killed"],
+        kind: ["turn_finished", "done", "error", "killed"],
       },
       { signal: abort.signal, sinceSeq },
     )) {
@@ -246,12 +266,40 @@ async function waitForDone(
         ev.worker !== workerName
       )
         continue;
-      if (ev.kind === "done") return;
+      if (
+        spawnSeq !== undefined &&
+        ev.spawnSeq !== undefined &&
+        ev.spawnSeq !== spawnSeq
+      )
+        continue;
+      if (ev.kind === "turn_finished") {
+        if (ev.inputSeq !== input.seq) continue;
+        if (ev.outcome !== "done")
+          throw new Error(
+            `teammate ${workerName} turn ended without completion: ${ev.outcome}`,
+          );
+        return ev;
+      }
+      if (ev.kind === "done") {
+        if (ev.processExit === true)
+          throw new Error(
+            `teammate ${workerName} process exited before request completion`,
+          );
+        if (ev.seq > input.seq && ev.inputSeq === undefined) return ev;
+        continue;
+      }
       if (ev.kind === "error") {
+        if (
+          ev.processExit !== true &&
+          ev.inputSeq !== undefined &&
+          ev.inputSeq !== input.seq
+        )
+          continue;
         const msg = (ev as { message?: string }).message ?? "(no message)";
         throw new Error(`teammate ${workerName} reported error: ${msg}`);
       }
       if (ev.kind === "killed") {
+        if (ev.processExit === false) continue;
         const reason = (ev as { reason?: string }).reason ?? "(unknown)";
         throw new Error(`teammate ${workerName} killed before done: ${reason}`);
       }
@@ -269,13 +317,28 @@ async function waitForDone(
 async function readFinalMessage(
   sessionId: string,
   workerName: string,
+  inputSeq: number,
+  terminal: TeamworkEvent,
 ): Promise<string> {
   const file = eventsPath(sessionId);
   if (!fs.existsSync(file))
     throw new Error("Teammate produced no final message");
   const events = await readTeamworkEvents(sessionId);
   const candidate = events
-    .filter((e) => e.kind === "message" && e.by === workerName)
+    .filter(
+      (e) =>
+        e.kind === "message" &&
+        e.by === workerName &&
+        e.seq > inputSeq &&
+        e.seq < terminal.seq &&
+        (e.inputSeq === undefined || e.inputSeq === inputSeq) &&
+        (e.turnId === undefined ||
+          terminal.turnId === undefined ||
+          e.turnId === terminal.turnId) &&
+        (e.spawnSeq === undefined ||
+          terminal.spawnSeq === undefined ||
+          e.spawnSeq === terminal.spawnSeq),
+    )
     .pop();
   if (!candidate) throw new Error("Teammate produced no final message");
   const text = (candidate as { text?: string }).text ?? "";

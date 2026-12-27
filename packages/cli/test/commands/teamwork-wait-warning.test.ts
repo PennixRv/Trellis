@@ -194,6 +194,66 @@ describe("teamworkSessionWait kind union (CLI)", () => {
     });
   });
 
+  it("ignores old-generation exits and current shutdown intent while waiting for an exact input", async () => {
+    const session = "wait-current-exit";
+    await createTeamworkSession(session, { by: "main" });
+    const old = await appendEvent(session, {
+      kind: "spawned",
+      by: "main",
+      as: "worker",
+    });
+    const current = await appendEvent(session, {
+      kind: "spawned",
+      by: "main",
+      as: "worker",
+    });
+    const input = await appendEvent(session, {
+      kind: "message",
+      by: "main",
+      to: "worker",
+      text: "current request",
+      workerGenerations: [{ workerId: "worker", spawnSeq: current.seq }],
+    });
+    await appendEvent(session, {
+      kind: "killed",
+      by: "supervisor:worker",
+      worker: "worker",
+      spawnSeq: old.seq,
+      processExit: true,
+      reason: "old generation",
+    });
+    await appendEvent(session, {
+      kind: "killed",
+      by: "supervisor:worker",
+      worker: "worker",
+      spawnSeq: current.seq,
+      processExit: false,
+      reason: "intent only",
+    });
+    await appendEvent(session, {
+      kind: "error",
+      by: "worker",
+      worker: "worker",
+      spawnSeq: current.seq,
+      processExit: true,
+      message: "current process exited",
+    });
+    await teamworkSessionWait(session, {
+      as: "main",
+      from: "worker",
+      json: true,
+      inputSeq: input.seq,
+      timeoutMs: 1000,
+    });
+    const result = JSON.parse(
+      String(vi.mocked(console.log).mock.calls.at(-1)?.[0]),
+    );
+    expect(result).toMatchObject({
+      execution: { status: "error", reason: "current process exited" },
+      reports: [],
+    });
+  });
+
   it("invalid CSV member surfaces the existing invalid-kind error", async () => {
     await createTeamworkSession("wait-bad", { by: "main" });
     await expect(

@@ -136,7 +136,12 @@ export async function finalizeSupervisorExit(args: {
   }, args.drainTimeoutMs);
   await args.stdoutDrained.catch(() => undefined);
   clearTimeout(timer);
-  await args.finalizeOnExit().catch(() => undefined);
+  try {
+    await args.finalizeOnExit();
+  } catch {
+    args.exit();
+    return;
+  }
   await args.cleanup().catch(() => undefined);
   args.exit();
 }
@@ -178,6 +183,10 @@ export async function runSupervisorInbox(
         kind: "error",
         by: `supervisor:${args.workerName}`,
         worker: args.workerName,
+        processExit: false,
+        ...(args.workerSpawnSeq === undefined
+          ? {}
+          : { spawnSeq: args.workerSpawnSeq }),
         message,
         detail: { source: "inbox" },
       });
@@ -304,6 +313,13 @@ export async function runSupervisor(
 
   const logPath = workerFile(sessionId, workerName, "log", project);
   const log = fs.createWriteStream(logPath, { mode: 0o600 });
+  log.on("error", () => {
+    try {
+      process.stderr.write("[supervisor] diagnostic log unavailable\n");
+    } catch {
+      /* Do not orphan the child when diagnostics close. */
+    }
+  });
   const resolvedProvider = resolveProviderPath(adapter.provider, config.cwd);
   const scope = providerScopeForHost()?.();
   if (scope)
@@ -335,11 +351,13 @@ export async function runSupervisor(
   // Node fires `error` on next tick when spawn fails (ENOENT / EACCES);
   // create the controller and attach listeners synchronously, with no
   // await between spawn() and child.on("error").
+  let workerSpawnSeq: number | undefined;
   const shutdown = createShutdown({
     sessionId,
     workerName,
     log,
     getChild: () => child,
+    getSpawnSeq: () => workerSpawnSeq,
     graceMs: SHUTDOWN_GRACE_MS,
     timeoutMs: config.timeoutMs,
     ...(config.idleTimeoutMs !== undefined
@@ -352,7 +370,10 @@ export async function runSupervisor(
     current?: ReturnType<typeof scheduleSupervisorIdleTimer>;
   } = {};
   const turnTracker = new TurnTracker({
-    onIdleExit: () => idleTimerRef.current?.pause(),
+    onIdleExit: () => {
+      shutdown.markTerminalEmitted(false);
+      idleTimerRef.current?.pause();
+    },
     onIdleEnter: () => idleTimerRef.current?.reset(),
   });
 
@@ -369,6 +390,7 @@ export async function runSupervisor(
     log,
     shutdown,
     turnTracker,
+    getSpawnSeq: () => workerSpawnSeq,
     processLines: stdoutDrain.processLines,
     signal: stdoutDrain.signal,
   });
@@ -421,6 +443,9 @@ export async function runSupervisor(
             {
               kind: "error",
               by: `supervisor:${workerName}`,
+              worker: workerName,
+              notStarted: true,
+              processExit: false,
               message: `teammate process start failed: ${err.message}`,
               provider: config.provider,
             },
@@ -452,6 +477,11 @@ export async function runSupervisor(
           {
             kind: "error",
             by: `supervisor:${workerName}`,
+            worker: workerName,
+            processExit: false,
+            ...(workerSpawnSeq === undefined
+              ? {}
+              : { spawnSeq: workerSpawnSeq }),
             message: `teammate process error: ${err.message}`,
             provider: config.provider,
           },
@@ -464,10 +494,8 @@ export async function runSupervisor(
     })();
   });
   child.on("exit", (code, sig) => {
-    // Codex #1 + #2 fix: synthesise a fallback terminal event when the
-    // adapter never produced one (otherwise `wait --kind done` hangs),
-    // and await any in-flight `killed` append from a concurrent shutdown
-    // before exiting so the event doesn't race the process death.
+    // Drain provider output, persist this generation's actual child exit,
+    // then retire runtime files only after the scope exit is verified.
     void finalizeSupervisorExit({
       stdoutDrained,
       drainTimeoutMs: SHUTDOWN_GRACE_MS,
@@ -532,7 +560,6 @@ export async function runSupervisor(
     return;
   }
 
-  let workerSpawnSeq: number;
   try {
     fs.writeFileSync(
       workerFile(sessionId, workerName, "worker-pid", project),
@@ -592,8 +619,7 @@ export async function runSupervisor(
       log.write(
         `[supervisor] timeout ${config.timeoutMs}ms reached, stopping teammate\n`,
       );
-      // shutdown.request emits a single `killed{reason:"timeout"}` event;
-      // no need to emit a separate one here.
+      // Shutdown publishes intent; the exit handler records actual child exit.
       void shutdown.request("SIGTERM", "timeout");
     }, config.timeoutMs).unref();
 
@@ -654,6 +680,9 @@ export async function runSupervisor(
             {
               kind: "error",
               by: `supervisor:${workerName}`,
+              worker: workerName,
+              processExit: false,
+              spawnSeq: workerSpawnSeq,
               message: `handshake failed: ${msg}`,
               provider: config.provider,
               detail: { source: "handshake" },

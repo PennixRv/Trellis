@@ -113,7 +113,9 @@ export function buildInteractiveResult(
         : terminal.kind === "killed"
           ? terminal.reason
           : "Turn did not finish successfully";
-    if (terminal.kind === "killed") result.execution.status = "cancelled";
+    if (terminal.kind === "killed")
+      result.execution.status =
+        terminal.processExit === false ? "uncertain" : "cancelled";
     return result;
   }
   result.execution.status = "completed";

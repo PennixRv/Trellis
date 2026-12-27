@@ -115,4 +115,28 @@ describe("normalized teammate results", () => {
       expect(result.reports).toEqual([]);
     }
   });
+  it("distinguishes current shutdown intent from a legacy or confirmed cancellation", () => {
+    const intent = event({
+      kind: "killed",
+      by: "supervisor:w",
+      seq: 4,
+      reason: "timeout",
+      processExit: false,
+    });
+    expect(buildInteractiveResult("s", "w", intent, []).execution.status).toBe(
+      "uncertain",
+    );
+    expect(
+      buildInteractiveResult("s", "w", { ...intent, processExit: true }, [])
+        .execution.status,
+    ).toBe("cancelled");
+    expect(
+      buildInteractiveResult(
+        "s",
+        "w",
+        event({ kind: "killed", by: "supervisor:w", seq: 4 }),
+        [],
+      ).execution.status,
+    ).toBe("cancelled");
+  });
 });

@@ -60,6 +60,31 @@ export async function teamworkSessionWait(
   if (opts.all && (!fromList || fromList.length === 0)) {
     throw new Error("--all requires --from <a,b,...>");
   }
+  let expectedSpawnSeq: number | undefined;
+  if (opts.inputSeq !== undefined) {
+    const initial = await readTeamworkEvents(sessionId, ref.project);
+    const input = initial.find((event) => event.seq === opts.inputSeq);
+    if (input?.kind !== "message" && input?.kind !== "interrupt_requested")
+      throw new Error(
+        "--input-seq must identify an original message or interrupt request",
+      );
+    expectedSpawnSeq =
+      input.kind === "message"
+        ? input.workerGenerations?.find(
+            (target) => target.workerId === resultWorker,
+          )?.spawnSeq
+        : input.worker === resultWorker
+          ? input.spawnSeq
+          : undefined;
+    expectedSpawnSeq ??= initial
+      .filter(
+        (event) =>
+          event.kind === "spawned" &&
+          event.as === resultWorker &&
+          event.seq < input.seq,
+      )
+      .at(-1)?.seq;
+  }
 
   const filter: WatchFilter = {
     self: opts.as,
@@ -99,8 +124,16 @@ export async function teamworkSessionWait(
           continue;
         if (
           opts.inputSeq !== undefined &&
-          ev.kind !== "killed" &&
-          ev.inputSeq !== opts.inputSeq
+          ((ev.spawnSeq !== undefined &&
+            expectedSpawnSeq !== undefined &&
+            ev.spawnSeq !== expectedSpawnSeq) ||
+            (ev.kind === "killed" && ev.processExit === false) ||
+            (ev.inputSeq !== opts.inputSeq &&
+              !(
+                ev.processExit === true &&
+                expectedSpawnSeq !== undefined &&
+                ev.spawnSeq === expectedSpawnSeq
+              )))
         )
           continue;
         const result = buildInteractiveResult(

@@ -23,10 +23,35 @@ vi.mock("../../src/commands/teamwork/kill.js", () => ({
 }));
 import { teamworkSessionRun } from "../../src/commands/teamwork/run.js";
 import { appendEvent } from "../../src/commands/teamwork/store/events.js";
+import type { TeamworkEvent } from "../../src/commands/teamwork/store/events.js";
 import {
   sessionDir,
   workerFile,
 } from "../../src/commands/teamwork/store/paths.js";
+
+async function sendInput(
+  name: string,
+  opts: { as: string; text: string; to: string },
+): Promise<TeamworkEvent> {
+  return appendEvent(name, {
+    kind: "message",
+    by: opts.as,
+    to: opts.to,
+    text: opts.text,
+  });
+}
+
+function completeAfterSend(text?: string): void {
+  mocks.send.mockImplementation(
+    async (name: string, opts: { as: string; text: string; to: string }) => {
+      const input = await sendInput(name, opts);
+      if (text !== undefined)
+        await appendEvent(name, { kind: "message", by: "teammate", text });
+      await appendEvent(name, { kind: "done", by: "teammate" });
+      return input;
+    },
+  );
+}
 
 describe("one-shot Teamwork startup barrier", () => {
   let root: string;
@@ -44,8 +69,14 @@ describe("one-shot Teamwork startup barrier", () => {
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     vi.spyOn(process.stderr, "write").mockReturnValue(true);
     vi.spyOn(process.stdout, "write").mockReturnValue(true);
-    mocks.spawn.mockReset();
-    mocks.send.mockReset().mockResolvedValue(undefined);
+    mocks.spawn
+      .mockReset()
+      .mockResolvedValue({
+        worker: "teammate",
+        pid: 1234,
+        log: "teammate.log",
+      });
+    mocks.send.mockReset().mockImplementation(sendInput);
     mocks.rm.mockReset().mockResolvedValue({
       eligible: true,
       digest: "verified-preview",
@@ -63,7 +94,7 @@ describe("one-shot Teamwork startup barrier", () => {
     process.exitCode = previousExitCode;
     fs.rmSync(root, { recursive: true, force: true });
   });
-  it("observes a done event written before spawn returns", async () => {
+  it("does not adopt a report completed before its prompt was sent", async () => {
     mocks.spawn.mockImplementation(async (name: string) => {
       await appendEvent(name, {
         kind: "message",
@@ -83,17 +114,15 @@ describe("one-shot Teamwork startup barrier", () => {
       await appendEvent(name, { kind: "done", by: "teammate" });
       return { worker: "teammate", pid: 1234, log: "teammate.log" };
     });
-    await teamworkSessionRun({
-      name: "early-done",
-      provider: "claude",
-      message: "run",
-      timeoutMs: 100,
-    });
-    expect(mocks.rm).toHaveBeenCalledWith("early-done", { force: true });
-    expect(mocks.rm).toHaveBeenCalledWith("early-done", {
-      force: true,
-      confirm: "verified-preview",
-    });
+    await expect(
+      teamworkSessionRun({
+        name: "early-done",
+        provider: "claude",
+        message: "run",
+        timeoutMs: 100,
+      }),
+    ).rejects.toThrow(/timeout/);
+    expect(mocks.rm).not.toHaveBeenCalled();
   });
   it("reports an early provider failure and retains the session evidence", async () => {
     mocks.spawn.mockImplementation(async (name: string) => {
@@ -166,10 +195,7 @@ describe("one-shot Teamwork startup barrier", () => {
     expect(mocks.rm).not.toHaveBeenCalled();
   });
   it("does not treat a done event without a final message as success", async () => {
-    mocks.spawn.mockImplementation(async (name: string) => {
-      await appendEvent(name, { kind: "done", by: "teammate" });
-      return { worker: "teammate", pid: 1234, log: "teammate.log" };
-    });
+    completeAfterSend();
     await expect(
       teamworkSessionRun({
         name: "empty-result",
@@ -178,6 +204,47 @@ describe("one-shot Teamwork startup barrier", () => {
       }),
     ).rejects.toThrow("no final message");
     expect(mocks.rm).not.toHaveBeenCalled();
+  });
+  it("returns only the reply before its completion, not a later unconfirmed report", async () => {
+    mocks.send.mockImplementation(
+      async (name: string, opts: { as: string; text: string; to: string }) => {
+        const input = await sendInput(name, opts);
+        const report = (answer: string): string =>
+          JSON.stringify({
+            schema_version: 2,
+            status: "complete",
+            answer,
+            evidence: [
+              { id: "input", locator: "task-input", summary: "given input" },
+            ],
+            limitations: [],
+            unresolved: [],
+            deviations: [],
+          });
+        await appendEvent(name, {
+          kind: "message",
+          by: "teammate",
+          text: report("current reply"),
+        });
+        await appendEvent(name, { kind: "done", by: "teammate" });
+        await appendEvent(name, {
+          kind: "message",
+          by: "teammate",
+          text: report("late unconfirmed reply"),
+        });
+        return input;
+      },
+    );
+    await teamworkSessionRun({
+      name: "bounded-reply",
+      message: "run",
+      json: true,
+      timeoutMs: 100,
+    });
+    const result = JSON.parse(
+      String(vi.mocked(console.log).mock.calls.at(-1)?.[0]),
+    );
+    expect(result.reports[0].report.answer).toBe("current reply");
   });
   it.each(["complete", "blocked", "incomplete", "error"] as const)(
     "returns a normalized machine result for report status %s",
@@ -193,15 +260,7 @@ describe("one-shot Teamwork startup barrier", () => {
         unresolved: [],
         deviations: [],
       };
-      mocks.spawn.mockImplementation(async (name: string) => {
-        await appendEvent(name, {
-          kind: "message",
-          by: "teammate",
-          text: JSON.stringify(report),
-        });
-        await appendEvent(name, { kind: "done", by: "teammate" });
-        return { worker: "teammate", pid: 1234, log: "teammate.log" };
-      });
+      completeAfterSend(JSON.stringify(report));
       await teamworkSessionRun({
         name: "machine",
         message: "run",
@@ -227,11 +286,7 @@ describe("one-shot Teamwork startup barrier", () => {
   it.each(["not-json", "{}"])(
     "rejects invalid content without fabricating completion: %s",
     async (text) => {
-      mocks.spawn.mockImplementation(async (name: string) => {
-        await appendEvent(name, { kind: "message", by: "teammate", text });
-        await appendEvent(name, { kind: "done", by: "teammate" });
-        return { worker: "teammate", pid: 1234, log: "teammate.log" };
-      });
+      completeAfterSend(text);
       await teamworkSessionRun({
         name: "invalid-report",
         message: "run",
@@ -266,22 +321,19 @@ describe("one-shot Teamwork startup barrier", () => {
   it("keeps a valid report separate from unconfirmed process exit", async () => {
     mocks.spawn.mockImplementation(async (name: string) => {
       fs.writeFileSync(workerFile(name, "teammate", "pid"), "1234");
-      await appendEvent(name, {
-        kind: "message",
-        by: "teammate",
-        text: JSON.stringify({
-          schema_version: 2,
-          status: "complete",
-          answer: "ready",
-          evidence: [{ id: "test", locator: "input", summary: "test" }],
-          limitations: [],
-          unresolved: [],
-          deviations: [],
-        }),
-      });
-      await appendEvent(name, { kind: "done", by: "teammate" });
       return { worker: "teammate", pid: 1234, log: "teammate.log" };
     });
+    completeAfterSend(
+      JSON.stringify({
+        schema_version: 2,
+        status: "complete",
+        answer: "ready",
+        evidence: [{ id: "test", locator: "input", summary: "test" }],
+        limitations: [],
+        unresolved: [],
+        deviations: [],
+      }),
+    );
     mocks.rm.mockResolvedValue({
       eligible: false,
       blockers: ["worker still active"],

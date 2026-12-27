@@ -341,6 +341,13 @@ describe("unfiltered Teamwork event integrity", () => {
       `${JSON.stringify(row(1, { kind: "create" }))}\n${JSON.stringify(row(2, { kind: "create" }))}\n`,
     ],
     ["invalid recipient", `${JSON.stringify(row(1, { to: [42] }))}\n`],
+    ...[0, -1, 1.5, "1", 2].map(spawnSeq => [
+      `invalid spawn generation ${spawnSeq}`,
+      `${JSON.stringify(row(1))}\n${JSON.stringify(row(2, { spawnSeq }))}\n`,
+    ] as const),
+    ...["processExit", "notStarted"].map(field => [
+      `invalid ${field}`, `${JSON.stringify(row(1, { [field]: "true" }))}\n`,
+    ] as const),
     [
       "missing worker",
       `${JSON.stringify(row(1, { kind: "turn_started", inputSeq: 1 }))}\n`,
