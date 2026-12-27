@@ -27,6 +27,7 @@ describe("downloadWithStrategy overwrite: temp-first swap", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     fs.rmSync(cwd, { recursive: true, force: true });
   });
 
@@ -75,4 +76,69 @@ describe("downloadWithStrategy overwrite: temp-first swap", () => {
     // (shared dir), but destDir must contain only the original file.
     expect(fs.readdirSync(destDir)).toEqual(["user.md"]);
   });
+
+  it("restores the original when candidate publication fails", async () => {
+    downloadTemplateMock.mockImplementation(async (_src, opts) => {
+      expect(path.dirname(path.dirname(opts.dir))).toBe(path.dirname(destDir));
+      fs.mkdirSync(opts.dir, { recursive: true });
+      fs.writeFileSync(path.join(opts.dir, "template.md"), "FROM TEMPLATE");
+    });
+    const rename = fs.renameSync;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (path.basename(String(from)) === "candidate")
+        throw new Error("publish failed");
+      return rename(from, to);
+    });
+    await expect(
+      downloadWithStrategy("some/path", destDir, "overwrite", null),
+    ).rejects.toThrow("publish failed");
+    expect(fs.readFileSync(path.join(destDir, "user.md"), "utf-8")).toBe(
+      "MY OWN SPEC",
+    );
+    expect(fs.readdirSync(path.dirname(destDir))).toEqual(["spec"]);
+  });
+
+  it("retains the exact original and its location when rollback also fails", async () => {
+    downloadTemplateMock.mockImplementation(async (_src, opts) => {
+      fs.mkdirSync(opts.dir, { recursive: true });
+      fs.writeFileSync(path.join(opts.dir, "template.md"), "FROM TEMPLATE");
+    });
+    const rename = fs.renameSync;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (["candidate", "previous"].includes(path.basename(String(from)))) {
+        throw new Error("rename failed");
+      }
+      return rename(from, to);
+    });
+    await expect(
+      downloadWithStrategy("some/path", destDir, "overwrite", null),
+    ).rejects.toThrow(/original retained at/);
+    const [staging] = fs.readdirSync(path.dirname(destDir));
+    expect(
+      fs.readFileSync(
+        path.join(path.dirname(destDir), staging, "previous/user.md"),
+        "utf-8",
+      ),
+    ).toBe("MY OWN SPEC");
+  });
+
+  it.each(["empty", "symlink"])(
+    "rejects an incomplete %s candidate before moving the original",
+    async (kind) => {
+      downloadTemplateMock.mockImplementation(async (_src, opts) => {
+        fs.mkdirSync(opts.dir, { recursive: true });
+        if (kind === "symlink")
+          fs.symlinkSync(
+            path.join(destDir, "user.md"),
+            path.join(opts.dir, "linked.md"),
+          );
+      });
+      await expect(
+        downloadWithStrategy("some/path", destDir, "overwrite", null),
+      ).rejects.toThrow(/no files|Unsupported template object/);
+      expect(fs.readFileSync(path.join(destDir, "user.md"), "utf-8")).toBe(
+        "MY OWN SPEC",
+      );
+    },
+  );
 });

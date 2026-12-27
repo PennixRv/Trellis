@@ -101,12 +101,35 @@ describe("loadHashes / saveHashes", () => {
     expect(loaded).toEqual(data);
   });
 
-  it("loadHashes returns empty object for invalid JSON", () => {
+  it("does not treat invalid JSON as a missing ownership baseline", () => {
     const hashesPath = path.join(tmpDir, ".trellis", ".template-hashes.json");
     fs.writeFileSync(hashesPath, "not valid json");
 
-    const hashes = loadHashes(tmpDir);
-    expect(hashes).toEqual({});
+    expect(() => loadHashes(tmpDir)).toThrow(/ownership manifest JSON/);
+    expect(() => updateHashes(tmpDir, new Map([["new.txt", "new"]]))).toThrow();
+    expect(fs.readFileSync(hashesPath, "utf-8")).toBe("not valid json");
+  });
+
+  it.each([
+    null,
+    [],
+    { __version: 2, hashes: [] },
+    { __version: 2, hashes: { path: null } },
+  ])("rejects a malformed ownership shape: %j", (value) => {
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", ".template-hashes.json"),
+      JSON.stringify(value),
+    );
+    expect(() => loadHashes(tmpDir)).toThrow(/ownership manifest/);
+  });
+
+  it("does not hide an unreadable manifest or a dangling manifest link", () => {
+    const target = path.join(tmpDir, ".trellis", ".template-hashes.json");
+    fs.mkdirSync(target);
+    expect(() => loadHashes(tmpDir)).toThrow(/Cannot read/);
+    fs.rmdirSync(target);
+    fs.symlinkSync(path.join(tmpDir, "missing"), target);
+    expect(() => loadHashes(tmpDir)).toThrow(/Cannot read/);
   });
 
   it("saveHashes overwrites existing data", () => {
@@ -327,7 +350,9 @@ describe("matchesOriginalTemplate", () => {
   });
 
   it("returns false when file does not exist", () => {
-    expect(matchesOriginalTemplate(tmpDir, "missing.txt", "content")).toBe(false);
+    expect(matchesOriginalTemplate(tmpDir, "missing.txt", "content")).toBe(
+      false,
+    );
   });
 
   it("returns true when file matches original content exactly", () => {
@@ -403,8 +428,7 @@ describe("initializeHashes", () => {
   });
 
   it("hashes files in .trellis/ and tracked platform paths", () => {
-    // .trellis/ is always walked recursively. Platform paths (.claude/, etc.)
-    // are hashed only when explicitly listed in `trackedPaths` — the source-
+    // All paths are hashed only when explicitly listed in `trackedPaths` — the source-
     // of-truth set captured by `startRecordingWrites` during init.
     fs.mkdirSync(path.join(tmpDir, ".trellis", "scripts"), { recursive: true });
     fs.writeFileSync(
@@ -419,7 +443,10 @@ describe("initializeHashes", () => {
     );
 
     const count = initializeHashes(tmpDir, {
-      trackedPaths: new Set([".claude/commands/start.md"]),
+      trackedPaths: new Set([
+        ".trellis/scripts/task.py",
+        ".claude/commands/start.md",
+      ]),
     });
     expect(count).toBeGreaterThanOrEqual(2);
 
@@ -457,6 +484,48 @@ describe("initializeHashes", () => {
     expect(hashes).not.toHaveProperty("AGENTS.md");
   });
 
+  it("does not claim existing .trellis files or refresh untouched baselines", () => {
+    fs.mkdirSync(path.join(tmpDir, ".trellis"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis/workflow.md"),
+      "custom workflow",
+    );
+    fs.writeFileSync(path.join(tmpDir, ".trellis/local.md"), "user content");
+    fs.writeFileSync(path.join(tmpDir, ".trellis/new.md"), "written template");
+    saveHashes(tmpDir, {
+      ".trellis/workflow.md": computeHash("original workflow"),
+      ".claude/commands/start.md": "previous platform",
+    });
+    initializeHashes(tmpDir, { trackedPaths: new Set([".trellis/new.md"]) });
+    expect(loadHashes(tmpDir)).toEqual({
+      ".trellis/workflow.md": computeHash("original workflow"),
+      ".claude/commands/start.md": "previous platform",
+      ".trellis/new.md": computeHash("written template"),
+    });
+  });
+
+  it("does not infer ownership by scanning when no write recorder is supplied", () => {
+    fs.mkdirSync(path.join(tmpDir, ".trellis"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, ".trellis/local.md"), "user notes");
+    fs.writeFileSync(path.join(tmpDir, "AGENTS.md"), "user guidance");
+    saveHashes(tmpDir, { ".claude/commands/start.md": "previous baseline" });
+    expect(initializeHashes(tmpDir)).toBe(1);
+    expect(loadHashes(tmpDir)).toEqual({
+      ".claude/commands/start.md": "previous baseline",
+    });
+  });
+
+  it("fails ownership publication when a recorded write is missing", () => {
+    fs.mkdirSync(path.join(tmpDir, ".trellis"), { recursive: true });
+    saveHashes(tmpDir, { ".trellis/old.md": "old baseline" });
+    expect(() =>
+      initializeHashes(tmpDir, {
+        trackedPaths: new Set([".trellis/missing.md"]),
+      }),
+    ).toThrow();
+    expect(loadHashes(tmpDir)).toEqual({ ".trellis/old.md": "old baseline" });
+  });
+
   it("preserves existing .trellis hashes when merging a platform", () => {
     fs.mkdirSync(path.join(tmpDir, ".trellis", "scripts"), {
       recursive: true,
@@ -487,7 +556,6 @@ describe("initializeHashes", () => {
 
     initializeHashes(tmpDir, {
       trackedPaths: new Set([".agents/skills/example/SKILL.md"]),
-      merge: true,
     });
 
     const hashes = loadHashes(tmpDir);
@@ -508,8 +576,13 @@ describe("initializeHashes", () => {
   });
 
   it("excludes workspace and tasks directories", () => {
-    fs.mkdirSync(path.join(tmpDir, ".trellis", "workspace"), { recursive: true });
-    fs.writeFileSync(path.join(tmpDir, ".trellis", "workspace", "data.md"), "user data");
+    fs.mkdirSync(path.join(tmpDir, ".trellis", "workspace"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "workspace", "data.md"),
+      "user data",
+    );
     fs.mkdirSync(path.join(tmpDir, ".trellis", "tasks"), { recursive: true });
     fs.writeFileSync(path.join(tmpDir, ".trellis", "tasks", "task.json"), "{}");
 
@@ -523,12 +596,27 @@ describe("initializeHashes", () => {
   });
 
   it("excludes spec/ directory files from hashing", () => {
-    fs.mkdirSync(path.join(tmpDir, ".trellis", "spec", "guides"), { recursive: true });
-    fs.mkdirSync(path.join(tmpDir, ".trellis", "spec", "frontend"), { recursive: true });
-    fs.mkdirSync(path.join(tmpDir, ".trellis", "spec", "backend"), { recursive: true });
-    fs.writeFileSync(path.join(tmpDir, ".trellis", "spec", "guides", "index.md"), "# Guides");
-    fs.writeFileSync(path.join(tmpDir, ".trellis", "spec", "frontend", "index.md"), "# Frontend");
-    fs.writeFileSync(path.join(tmpDir, ".trellis", "spec", "backend", "index.md"), "# Backend");
+    fs.mkdirSync(path.join(tmpDir, ".trellis", "spec", "guides"), {
+      recursive: true,
+    });
+    fs.mkdirSync(path.join(tmpDir, ".trellis", "spec", "frontend"), {
+      recursive: true,
+    });
+    fs.mkdirSync(path.join(tmpDir, ".trellis", "spec", "backend"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "guides", "index.md"),
+      "# Guides",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "frontend", "index.md"),
+      "# Frontend",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis", "spec", "backend", "index.md"),
+      "# Backend",
+    );
 
     const count = initializeHashes(tmpDir);
     const hashes = loadHashes(tmpDir);
@@ -556,12 +644,13 @@ describe("initializeHashes", () => {
     expect(initializeHashes(tmpDir)).toBe(0);
     expect(loadHashes(tmpDir)).toEqual({});
     for (const relativePath of paths) {
-      expect(fs.readFileSync(path.join(tmpDir, relativePath), "utf-8"))
-        .toBe("user runtime data");
+      expect(fs.readFileSync(path.join(tmpDir, relativePath), "utf-8")).toBe(
+        "user runtime data",
+      );
     }
   });
 
-  it("collectFiles returns POSIX-normalized paths (no backslashes)", () => {
+  it("records explicitly written .trellis paths as POSIX keys", () => {
     // Even on Windows where path.join uses `\`, our collected paths must
     // be POSIX so they can be used as cross-platform hash keys.
     fs.mkdirSync(path.join(tmpDir, ".trellis", "scripts", "common"), {
@@ -572,7 +661,9 @@ describe("initializeHashes", () => {
       "print('x')",
     );
 
-    initializeHashes(tmpDir);
+    initializeHashes(tmpDir, {
+      trackedPaths: new Set([".trellis/scripts/common/task.py"]),
+    });
     const hashes = loadHashes(tmpDir);
 
     for (const key of Object.keys(hashes)) {
@@ -604,9 +695,7 @@ describe("initializeHashes", () => {
     });
     const hashes = loadHashes(tmpDir);
 
-    expect(hashes).toHaveProperty(
-      ".pi/skills/trellis-update-spec/SKILL.md",
-    );
+    expect(hashes).toHaveProperty(".pi/skills/trellis-update-spec/SKILL.md");
     expect(count).toBe(1);
   });
 });
@@ -683,14 +772,13 @@ describe("cross-platform hash storage (POSIX keys + v2 schema)", () => {
     expect(loaded).toEqual({});
   });
 
-  it("loadHashes returns {} for unknown __version", () => {
+  it("rejects an unknown __version without overwriting its ownership data", () => {
     fs.writeFileSync(
       path.join(tmpDir, HASHES_REL),
       JSON.stringify({ __version: 999, hashes: { foo: "bar" } }),
     );
 
-    const loaded = loadHashes(tmpDir);
-    expect(loaded).toEqual({});
+    expect(() => loadHashes(tmpDir)).toThrow(/ownership manifest/);
   });
 
   it("isTemplateModified returns false when only line endings differ", () => {
@@ -709,7 +797,7 @@ describe("cross-platform hash storage (POSIX keys + v2 schema)", () => {
     expect(isTemplateModified(tmpDir, "doc.md", hashes)).toBe(false);
   });
 
-  it("legacy file is discarded then initializeHashes regenerates v2", () => {
+  it("initializes a legacy baseline from proven writes instead of scanning", () => {
     // Plant a legacy flat-format hashes file.
     fs.writeFileSync(
       path.join(tmpDir, HASHES_REL),
@@ -723,7 +811,9 @@ describe("cross-platform hash storage (POSIX keys + v2 schema)", () => {
       "print('hello')",
     );
 
-    initializeHashes(tmpDir);
+    initializeHashes(tmpDir, {
+      trackedPaths: new Set([".trellis/scripts/task.py"]),
+    });
 
     const raw = fs.readFileSync(path.join(tmpDir, HASHES_REL), "utf-8");
     const parsed = JSON.parse(raw);

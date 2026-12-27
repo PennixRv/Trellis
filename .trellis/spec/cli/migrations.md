@@ -227,9 +227,11 @@ And **does NOT record** when:
 
 Every configurator that wants its writes tracked must funnel through `writeFile()` — direct `fs.writeFileSync` bypasses the recorder.
 
-#### `.trellis/` walk exemption
+#### `.trellis/`及远端spec的归属
 
-`.trellis/` files are still hashed via recursive walk (existing `collectFiles` behavior + `EXCLUDE_FROM_HASH` filters). Rationale: `trellis uninstall` step 3 does `fs.rmSync('.trellis/', { recursive: true, force: true })` regardless of manifest content, so the walk's blast radius is contained. Over-hashing inside `.trellis/` only affects `trellis update` 3-way-merge accuracy, not uninstall safety.
+`.trellis/`同样只登记本轮实际写入的普通文件；不扫描已有文件认领归属，不刷新未触路径的旧基线。无写入记录时不新增归属。录入前必须能回读文件；文件缺失、变为链接或不可读均阻止发布新清单。已知旧平面格式说明缺少可用基线，损坏、不可读及未知版本则报错，不能降为首次初始化。
+
+远端模板在同文件系统准备完整候选，再发布到目标；HTTP与Git使用同一替换与恢复边界。替换失败恢复旧目录；恢复也失败时保留原目录并报告准确位置。远端append只登记真正新建的文件，不把目标中已有用户spec收入基线。新旧目录均不得因下载、复制或发布失败而降级为空模板成功。
 
 #### Self-heal contract: `pruneOrphanManifestKeys`
 

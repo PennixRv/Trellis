@@ -91,7 +91,6 @@ import {
   type RegistryBackend,
 } from "../utils/template-fetcher.js";
 import { setupProxy, maskProxyUrl } from "../utils/proxy.js";
-import { toPosix } from "../utils/posix.js";
 import { updateHashes } from "../utils/template-hash.js";
 import { getTaskProgress } from "./task-progress.js";
 
@@ -121,25 +120,6 @@ function initializeDeveloper(
 const MIN_PYTHON_MAJOR = 3;
 const MIN_PYTHON_MINOR = 9;
 const PYTHON_VERSION_RE = /Python (\d+)\.(\d+)/;
-
-function collectSpecPaths(cwd: string): Set<string> {
-  const specRoot = path.join(cwd, PATHS.SPEC);
-  const paths = new Set<string>();
-  if (!fs.existsSync(specRoot)) return paths;
-
-  const walk = (dir: string): void => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(fullPath);
-      } else if (entry.isFile()) {
-        paths.add(toPosix(path.relative(cwd, fullPath)));
-      }
-    }
-  };
-  walk(specRoot);
-  return paths;
-}
 
 export function isSupportedPythonVersion(versionOutput: string): boolean {
   const match = versionOutput.match(PYTHON_VERSION_RE);
@@ -851,7 +831,7 @@ async function handleReinit(
   } finally {
     stopRecordingWrites();
   }
-  initializeHashes(cwd, { trackedPaths: rootWritten, merge: true });
+  initializeHashes(cwd, { trackedPaths: rootWritten });
 
   // --- Add platforms ---
   if (doAddPlatforms) {
@@ -928,7 +908,6 @@ async function handleReinit(
     // platforms' hashes, layer in the newly-added platform's writes.
     const hashedCount = initializeHashes(cwd, {
       trackedPaths: reinitWritten,
-      merge: true,
     });
     if (hashedCount > 0) {
       console.log(
@@ -1155,6 +1134,7 @@ export async function init(options: InitOptions): Promise<void> {
     }
 
     const cwd = process.cwd();
+    const previousHashes = loadHashes(cwd);
     const isFirstInit = !fs.existsSync(path.join(cwd, DIR_NAMES.WORKFLOW));
     // Captured here (before createWorkflowStructure + init_developer run) so
     // the three-branch dispatch at the bottom can tell "fresh clone joiner"
@@ -1226,7 +1206,11 @@ export async function init(options: InitOptions): Promise<void> {
     // to the full flow so the main-dispatch tasksEmpty fallback fires —
     // handleReinit's joiner branch would otherwise mis-route the recovery.
     const tasksEmptyEarly = tasksAreEmpty(cwd);
-    const hasTemplateRequest = !!options.template || !!options.registry;
+    const hasTemplateRequest =
+      !!options.template ||
+      !!options.registry ||
+      !!options.workflow ||
+      !!options.workflowSource;
 
     if (
       !isFirstInit &&
@@ -1286,6 +1270,7 @@ export async function init(options: InitOptions): Promise<void> {
             error instanceof Error ? error.message : "Invalid registry source",
           ),
         );
+        process.exitCode = 1;
         return;
       }
     }
@@ -1304,6 +1289,13 @@ export async function init(options: InitOptions): Promise<void> {
 
     let monorepoPackages: DetectedPackage[] | undefined;
     let remoteSpecPackages: Set<string> | undefined;
+    const packageTemplates: {
+      packageName: string;
+      destDir: string;
+      templateId: string;
+      template?: SpecTemplate;
+      backend?: RegistryBackend;
+    }[] = [];
 
     if (options.monorepo !== false) {
       // options.monorepo: true = --monorepo, false = --no-monorepo, undefined = auto
@@ -1336,6 +1328,7 @@ export async function init(options: InitOptions): Promise<void> {
         console.log(chalk.cyan("    docs:"));
         console.log(chalk.cyan("      path: ./docs"));
         console.log(chalk.cyan("      git: true"));
+        process.exitCode = 1;
         return;
       }
 
@@ -1437,22 +1430,13 @@ export async function init(options: InitOptions): Promise<void> {
                     },
                   ]);
 
-                  const result = await downloadTemplateById(
-                    cwd,
-                    templateId,
-                    templateStrategy,
-                    templates.find((t) => t.id === templateId),
-                    registry,
+                  packageTemplates.push({
+                    packageName: pkg.name,
                     destDir,
-                  );
-
-                  if (result.success) {
-                    console.log(chalk.green(`   ${result.message}`));
-                    remoteSpecPackages.add(sanitizePkgName(pkg.name));
-                  } else {
-                    console.log(chalk.yellow(`   ${result.message}`));
-                    console.log(chalk.gray("   Falling back to blank spec..."));
-                  }
+                    templateId,
+                    template: templates.find((t) => t.id === templateId),
+                    backend: probe.backend,
+                  });
                 } else {
                   console.log(
                     chalk.gray("   No templates available. Using blank spec."),
@@ -1468,17 +1452,11 @@ export async function init(options: InitOptions): Promise<void> {
                 PATHS.SPEC,
                 sanitizePkgName(pkg.name),
               );
-              const result = await downloadTemplateById(
-                cwd,
-                options.template,
-                templateStrategy,
-                undefined,
-                registry,
+              packageTemplates.push({
+                packageName: pkg.name,
                 destDir,
-              );
-              if (result.success && !result.skipped) {
-                remoteSpecPackages.add(sanitizePkgName(pkg.name));
-              }
+                templateId: options.template,
+              });
             }
           }
         }
@@ -1526,6 +1504,7 @@ export async function init(options: InitOptions): Promise<void> {
       console.log(
         chalk.yellow("No tools selected. At least one tool is required."),
       );
+      process.exitCode = 1;
       return;
     }
 
@@ -1555,6 +1534,7 @@ export async function init(options: InitOptions): Promise<void> {
         registryBackend = probeResult.backend;
         if (probeResult.error) {
           console.log(chalk.red(`Error: ${probeResult.error.message}`));
+          process.exitCode = 1;
           return;
         }
         if (probeResult.isNotFound) {
@@ -1563,6 +1543,7 @@ export async function init(options: InitOptions): Promise<void> {
               "Error: Registry has no index.json. Remove --template to use direct download mode.",
             ),
           );
+          process.exitCode = 1;
           return;
         }
         fetchedTemplates = probeResult.templates;
@@ -1606,6 +1587,7 @@ export async function init(options: InitOptions): Promise<void> {
             `   ${registryProbeError?.message ?? "Could not reach registry. Check your connection and try again."}`,
           ),
         );
+        process.exitCode = 1;
         return;
       } else if (templates.length === 0) {
         console.log(
@@ -1807,6 +1789,7 @@ export async function init(options: InitOptions): Promise<void> {
               "Use --template <id> to specify which one, or remove -y for interactive selection.",
           ),
         );
+        process.exitCode = 1;
         return;
       }
       if (!probeResult.isNotFound) {
@@ -1816,6 +1799,7 @@ export async function init(options: InitOptions): Promise<void> {
             `Error: ${probeResult.error?.message ?? "Could not reach registry. Check your connection and try again."}`,
           ),
         );
+        process.exitCode = 1;
         return;
       }
       // isNotFound=true → no index.json, proceed with direct download (fetchedTemplates stays empty)
@@ -1827,113 +1811,7 @@ export async function init(options: InitOptions): Promise<void> {
 
     let useRemoteTemplate = false;
     let registrySpecConfigToPersist: SpecRegistryConfig | null = null;
-
-    if (selectedTemplate) {
-      // Marketplace mode: download specific template by ID
-      console.log(
-        chalk.blue(`📦 Downloading template "${selectedTemplate}"...`),
-      );
-      console.log(chalk.gray("   This may take a moment on slow connections."));
-
-      // Find pre-fetched SpecTemplate to avoid double-fetch
-      const prefetched = fetchedTemplates.find(
-        (t) => t.id === selectedTemplate,
-      );
-
-      const result = await downloadTemplateById(
-        cwd,
-        selectedTemplate,
-        templateStrategy,
-        prefetched,
-        registry,
-        undefined,
-        registryBackend,
-      );
-
-      if (result.success) {
-        if (result.skipped) {
-          console.log(chalk.gray(`   ${result.message}`));
-        } else {
-          console.log(chalk.green(`   ${result.message}`));
-          useRemoteTemplate = true;
-          if (registry) {
-            registrySpecConfigToPersist = {
-              source: registrySourceForConfig ?? registry.gigetSource,
-              template: selectedTemplate,
-            };
-          }
-        }
-      } else {
-        console.log(chalk.yellow(`   ${result.message}`));
-        console.log(chalk.gray("   Falling back to blank templates..."));
-        const retryCmd = registry
-          ? `trellis init --registry ${registry.gigetSource} --template ${selectedTemplate}`
-          : `trellis init --template ${selectedTemplate}`;
-        console.log(chalk.gray(`   You can retry later: ${retryCmd}`));
-      }
-    } else if (registry && fetchedTemplates.length === 0) {
-      // Direct download mode: registry has no index.json, download directory directly
-      console.log(
-        chalk.blue(`📦 Downloading spec from ${registry.gigetSource}...`),
-      );
-      console.log(chalk.gray("   This may take a moment on slow connections."));
-
-      // Ask about existing spec dir in interactive mode
-      if (!options.yes && !options.overwrite && !options.append) {
-        const specDir = path.join(cwd, PATHS.SPEC);
-        if (fs.existsSync(specDir)) {
-          const actionAnswer = await inquirer.prompt<{
-            action: TemplateStrategy;
-          }>([
-            {
-              type: "list",
-              name: "action",
-              message: `Directory ${PATHS.SPEC} already exists. What do you want to do?`,
-              choices: [
-                { name: "Skip (keep existing)", value: "skip" },
-                { name: "Overwrite (replace all)", value: "overwrite" },
-                { name: "Append (add missing files only)", value: "append" },
-              ],
-              default: "skip",
-            },
-          ]);
-          templateStrategy = actionAnswer.action;
-        }
-      }
-
-      const result = await downloadRegistryDirect(
-        cwd,
-        registry,
-        templateStrategy,
-        undefined,
-        registryBackend,
-      );
-
-      if (result.success) {
-        if (result.skipped) {
-          console.log(chalk.gray(`   ${result.message}`));
-        } else {
-          console.log(chalk.green(`   ${result.message}`));
-          useRemoteTemplate = true;
-          registrySpecConfigToPersist = {
-            source: registrySourceForConfig ?? registry.gigetSource,
-          };
-        }
-      } else {
-        console.log(chalk.yellow(`   ${result.message}`));
-        console.log(chalk.gray("   Falling back to blank templates..."));
-        console.log(
-          chalk.gray(
-            `   You can retry later: trellis init --registry ${registry.gigetSource}`,
-          ),
-        );
-      }
-    }
-
-    // ==========================================================================
-    // Resolve workflow template (default: native bundled)
-    // ==========================================================================
-
+    let remoteSpecWrites = new Set<string>();
     const workflowIdInput = options.workflow?.trim();
     const workflowId =
       workflowIdInput && workflowIdInput.length > 0
@@ -1952,18 +1830,140 @@ export async function init(options: InitOptions): Promise<void> {
       }
     }
 
-    // ==========================================================================
-    // Create Workflow Structure
-    // ==========================================================================
-
-    // Record every successful write from here through createRootFiles. The
-    // captured set is the source of truth for `.template-hashes.json`'s
-    // platform/root entries — replacing the previous "walk every managed dir"
-    // approach that swept user-owned runtime files into the manifest
-    // (.codex/sessions/, .claude/projects/, pre-existing AGENTS.md).
-    const previousHashes = loadHashes(cwd);
     const writtenPaths = startRecordingWrites(cwd);
     try {
+      for (const request of packageTemplates) {
+        const result = await downloadTemplateById(
+          cwd,
+          request.templateId,
+          templateStrategy,
+          request.template,
+          registry,
+          request.destDir,
+          request.backend,
+        );
+        if (!result.success) {
+          throw new Error(
+            `Remote spec initialization failed for ${request.packageName}: ${result.message}`,
+          );
+        }
+        remoteSpecPackages?.add(sanitizePkgName(request.packageName));
+        console.log(chalk.green(`   ${result.message}`));
+      }
+      if (selectedTemplate) {
+        // Marketplace mode: download specific template by ID
+        console.log(
+          chalk.blue(`📦 Downloading template "${selectedTemplate}"...`),
+        );
+        console.log(
+          chalk.gray("   This may take a moment on slow connections."),
+        );
+
+        // Find pre-fetched SpecTemplate to avoid double-fetch
+        const prefetched = fetchedTemplates.find(
+          (t) => t.id === selectedTemplate,
+        );
+
+        const result = await downloadTemplateById(
+          cwd,
+          selectedTemplate,
+          templateStrategy,
+          prefetched,
+          registry,
+          undefined,
+          registryBackend,
+        );
+
+        if (result.success) {
+          if (result.skipped) {
+            console.log(chalk.gray(`   ${result.message}`));
+          } else {
+            console.log(chalk.green(`   ${result.message}`));
+            useRemoteTemplate = true;
+            if (registry) {
+              registrySpecConfigToPersist = {
+                source: registrySourceForConfig ?? registry.gigetSource,
+                template: selectedTemplate,
+              };
+            }
+          }
+        } else {
+          const retryCmd = registry
+            ? `trellis init --registry ${registry.gigetSource} --template ${selectedTemplate}`
+            : `trellis init --template ${selectedTemplate}`;
+          throw new Error(
+            `Remote template initialization failed: ${result.message}. Retry: ${retryCmd}`,
+          );
+        }
+      } else if (
+        registry &&
+        fetchedTemplates.length === 0 &&
+        !monorepoPackages
+      ) {
+        // Direct download mode: registry has no index.json, download directory directly
+        console.log(
+          chalk.blue(`📦 Downloading spec from ${registry.gigetSource}...`),
+        );
+        console.log(
+          chalk.gray("   This may take a moment on slow connections."),
+        );
+
+        // Ask about existing spec dir in interactive mode
+        if (!options.yes && !options.overwrite && !options.append) {
+          const specDir = path.join(cwd, PATHS.SPEC);
+          if (fs.existsSync(specDir)) {
+            const actionAnswer = await inquirer.prompt<{
+              action: TemplateStrategy;
+            }>([
+              {
+                type: "list",
+                name: "action",
+                message: `Directory ${PATHS.SPEC} already exists. What do you want to do?`,
+                choices: [
+                  { name: "Skip (keep existing)", value: "skip" },
+                  { name: "Overwrite (replace all)", value: "overwrite" },
+                  { name: "Append (add missing files only)", value: "append" },
+                ],
+                default: "skip",
+              },
+            ]);
+            templateStrategy = actionAnswer.action;
+          }
+        }
+
+        const result = await downloadRegistryDirect(
+          cwd,
+          registry,
+          templateStrategy,
+          undefined,
+          registryBackend,
+        );
+
+        if (result.success) {
+          if (result.skipped) {
+            console.log(chalk.gray(`   ${result.message}`));
+          } else {
+            console.log(chalk.green(`   ${result.message}`));
+            useRemoteTemplate = true;
+            registrySpecConfigToPersist = {
+              source: registrySourceForConfig ?? registry.gigetSource,
+            };
+          }
+        } else {
+          throw new Error(
+            `Remote spec initialization failed: ${result.message}. Retry: trellis init --registry ${registry.gigetSource}`,
+          );
+        }
+      }
+
+      remoteSpecWrites = new Set(
+        [...writtenPaths].filter((entry) => entry.startsWith(`${PATHS.SPEC}/`)),
+      );
+
+      // ==========================================================================
+      // Create Workflow Structure
+      // ==========================================================================
+
       // Create workflow structure with project type
       console.log(chalk.blue("📁 Creating workflow structure..."));
       await createWorkflowStructure(cwd, {
@@ -1980,10 +1980,6 @@ export async function init(options: InitOptions): Promise<void> {
         writeMonorepoConfig(cwd, monorepoPackages);
         console.log(chalk.blue("📦 Monorepo packages written to config.yaml"));
       }
-
-      // Write version file for update tracking
-      const versionPath = path.join(cwd, DIR_NAMES.WORKFLOW, ".version");
-      fs.writeFileSync(versionPath, VERSION);
 
       // Configure selected tools by copying entire directories (dogfooding)
       for (const tool of tools) {
@@ -2038,9 +2034,9 @@ export async function init(options: InitOptions): Promise<void> {
     else if (previousHashes[CODEX_CONFIG_PATH])
       nextHashes[CODEX_CONFIG_PATH] = previousHashes[CODEX_CONFIG_PATH];
     saveHashes(cwd, nextHashes);
-    if (useRemoteTemplate) {
+    if (remoteSpecWrites.size > 0) {
       const specFilesToHash = new Map<string, string>();
-      for (const relativePath of collectSpecPaths(cwd)) {
+      for (const relativePath of remoteSpecWrites) {
         const content = fs.readFileSync(path.join(cwd, relativePath), "utf-8");
         specFilesToHash.set(relativePath, content);
       }
@@ -2112,6 +2108,11 @@ export async function init(options: InitOptions): Promise<void> {
       }
     }
     await completeProjectInit(projectRoot, projectPlan);
+    const versionPath = path.join(cwd, DIR_NAMES.WORKFLOW, ".version");
+    writeFileAtomic(versionPath, VERSION);
+    if (fs.readFileSync(versionPath, "utf-8") !== VERSION) {
+      throw new Error("Initialization version stamp failed verification");
+    }
   });
 }
 

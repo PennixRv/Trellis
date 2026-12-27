@@ -9,6 +9,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import inquirer from "inquirer";
+import { downloadTemplate } from "giget";
 
 // === External dependency mocks (hoisted by vitest) ===
 
@@ -51,7 +53,7 @@ import { init } from "../../src/commands/init.js";
 import { VERSION } from "../../src/constants/version.js";
 import { DIR_NAMES, FILE_NAMES, PATHS } from "../../src/constants/paths.js";
 import { collectPlatformTemplates } from "../../src/configurators/index.js";
-import { computeHash } from "../../src/utils/template-hash.js";
+import { computeHash, loadHashes } from "../../src/utils/template-hash.js";
 import {
   COPILOT_INSTRUCTIONS_PATH,
   getCopilotInstructions,
@@ -64,8 +66,11 @@ const noop = () => {};
 
 describe("init() integration", () => {
   let tmpDir: string;
+  let originalExitCode: typeof process.exitCode;
 
   beforeEach(() => {
+    originalExitCode = process.exitCode;
+    process.exitCode = undefined;
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-init-int-"));
     vi.spyOn(process, "cwd").mockReturnValue(tmpDir);
     vi.spyOn(console, "log").mockImplementation(noop);
@@ -83,6 +88,7 @@ describe("init() integration", () => {
   });
 
   afterEach(() => {
+    process.exitCode = originalExitCode;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -359,7 +365,9 @@ describe("init() integration", () => {
       path.join(tmpDir, ".agents", "skills", "trellis-start", "SKILL.md"),
       "utf8",
     );
-    expect(startSkill.match(/get_context\.py --mode packages/g)).toHaveLength(1);
+    expect(startSkill.match(/get_context\.py --mode packages/g)).toHaveLength(
+      1,
+    );
     expect(startSkill).toContain("Reload only the part that is missing");
     expect(
       fs.existsSync(
@@ -377,7 +385,9 @@ describe("init() integration", () => {
       "utf8",
     );
     expect(continueSkill).toContain("Reuse the project and active task");
-    expect(continueSkill).toContain("or the task, phase, or workflow source changed");
+    expect(continueSkill).toContain(
+      "or the task, phase, or workflow source changed",
+    );
     expect(
       fs.existsSync(
         path.join(tmpDir, ".agents", "skills", "trellis-meta", "SKILL.md"),
@@ -1186,6 +1196,38 @@ describe("init() integration", () => {
     expect(content).toBe(VERSION);
   });
 
+  it("does not stamp successful initialization before root-file publication", async () => {
+    const rename = fs.renameSync;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(to) === path.join(tmpDir, "AGENTS.md"))
+        throw new Error("root publish failed");
+      return rename(from, to);
+    });
+    await expect(init({ yes: true, claude: true })).rejects.toThrow(
+      "root publish failed",
+    );
+    expect(fs.existsSync(path.join(tmpDir, ".trellis/.version"))).toBe(false);
+  });
+
+  it("preserves untouched baselines and user files during a full skip-existing reinit", async () => {
+    await init({ yes: true, claude: true, codex: true });
+    const previous = loadHashes(tmpDir);
+    fs.appendFileSync(
+      path.join(tmpDir, ".trellis/workflow.md"),
+      "\ncustom instructions\n",
+    );
+    fs.writeFileSync(path.join(tmpDir, ".trellis/local.md"), "local notes");
+    await init({ yes: true, claude: true, skipExisting: true });
+    const hashes = loadHashes(tmpDir);
+    expect(hashes[".trellis/workflow.md"]).toBe(
+      previous[".trellis/workflow.md"],
+    );
+    expect(hashes).not.toHaveProperty(".trellis/local.md");
+    for (const [file, hash] of Object.entries(previous)) {
+      if (file.startsWith(".codex/")) expect(hashes[file]).toBe(hash);
+    }
+  });
+
   it("#9 initializes template hash tracking file", async () => {
     await init({ yes: true });
 
@@ -1289,14 +1331,19 @@ describe("init() integration", () => {
   it.each([
     ["@org/guides", "@org/cli"],
     ["@first/cli", "@second/cli"],
-  ])("rejects colliding spec paths for %s and %s before creating specs", async (first, second) => {
-    setupPnpmWorkspace(tmpDir, [
-      { rel: "packages/first", name: first },
-      { rel: "packages/second", name: second },
-    ]);
-    await expect(init({ yes: true })).rejects.toThrow("Spec location conflict");
-    expect(fs.existsSync(path.join(tmpDir, PATHS.SPEC))).toBe(false);
-  });
+  ])(
+    "rejects colliding spec paths for %s and %s before creating specs",
+    async (first, second) => {
+      setupPnpmWorkspace(tmpDir, [
+        { rel: "packages/first", name: first },
+        { rel: "packages/second", name: second },
+      ]);
+      await expect(init({ yes: true })).rejects.toThrow(
+        "Spec location conflict",
+      );
+      expect(fs.existsSync(path.join(tmpDir, PATHS.SPEC))).toBe(false);
+    },
+  );
 
   it("#14 monorepo: writes packages section to config.yaml", async () => {
     setupPnpmWorkspace(tmpDir, [
@@ -1391,6 +1438,7 @@ describe("init() integration", () => {
     const logSpy = vi.mocked(console.log);
 
     await init({ yes: true, monorepo: true });
+    expect(process.exitCode).toBe(1);
 
     // Should log error about missing multi-package layout
     const errorCall = logSpy.mock.calls.find(
@@ -1425,7 +1473,70 @@ describe("init() integration", () => {
       .join("\n");
 
     expect(logOutput).toContain("Error: Could not reach registry index");
+    expect(process.exitCode).toBe(1);
     expect(fs.existsSync(path.join(tmpDir, DIR_NAMES.WORKFLOW))).toBe(false);
+  });
+
+  it("does not write monorepo specs before the user selects tools", async () => {
+    setupPnpmWorkspace(tmpDir, [
+      { rel: "packages/web", name: "@app/web" },
+      { rel: "packages/api", name: "@app/api" },
+    ]);
+    vi.mocked(inquirer.prompt).mockResolvedValueOnce({ tools: [] });
+    const downloadCount = vi.mocked(downloadTemplate).mock.calls.length;
+    await init({
+      user: "tester",
+      monorepo: true,
+      registry: "gh:example/specs",
+      template: "backend",
+    });
+    expect(process.exitCode).toBe(1);
+    expect(vi.mocked(downloadTemplate).mock.calls).toHaveLength(downloadCount);
+    expect(fs.existsSync(path.join(tmpDir, ".trellis"))).toBe(false);
+  });
+
+  it("does not claim existing user specs when appending remote files", async () => {
+    const spec = path.join(tmpDir, ".trellis/spec");
+    fs.mkdirSync(spec, { recursive: true });
+    fs.writeFileSync(path.join(spec, "user.md"), "local rules");
+    registryDownload.files.set("user.md", "remote rules");
+    registryDownload.files.set("new.md", "new remote rules");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ status: 404, ok: false }),
+    );
+    await init({
+      yes: true,
+      claude: true,
+      registry: "gh:example/specs/spec",
+      append: true,
+    });
+    expect(fs.readFileSync(path.join(spec, "user.md"), "utf-8")).toBe(
+      "local rules",
+    );
+    const hashes = loadHashes(tmpDir);
+    expect(hashes).not.toHaveProperty(".trellis/spec/user.md");
+    expect(hashes[".trellis/spec/new.md"]).toBe(
+      computeHash("new remote rules"),
+    );
+  });
+
+  it("rejects an explicit remote download failure without creating blank defaults", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ status: 404, ok: false }),
+    );
+    vi.mocked(downloadTemplate).mockRejectedValueOnce(
+      new Error("download denied"),
+    );
+    await expect(
+      init({ yes: true, claude: true, registry: "gh:example/specs/spec" }),
+    ).rejects.toThrow(/Remote spec initialization failed.*download denied/);
+    expect(fs.existsSync(path.join(tmpDir, ".trellis/.version"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, ".trellis/spec/index.md"))).toBe(
+      false,
+    );
+    expect(fs.existsSync(path.join(tmpDir, ".claude"))).toBe(false);
   });
 
   it("#21 -y --registry records direct spec registry source and tracks downloaded spec files", async () => {

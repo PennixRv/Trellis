@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { downloadTemplate } from "giget";
 import { toPosix } from "./posix.js";
+import { recordWrite } from "./file-writer.js";
 
 // =============================================================================
 // Constants
@@ -583,6 +584,8 @@ async function runGit(args: string[]): Promise<GitCommandOutput> {
       args,
       {
         encoding: "utf-8",
+        // Error classification consumes Git's diagnostic text.
+        env: { ...process.env, LC_ALL: "C" },
         maxBuffer: 10 * 1024 * 1024,
         timeout: TIMEOUTS.DOWNLOAD_MS,
       },
@@ -862,40 +865,17 @@ export async function downloadWithStrategy(
     return false;
   }
 
-  // overwrite: Download to a temp dir first, then swap it in. Deleting
-  // destDir up-front and downloading in place would destroy the user's
-  // existing spec if the download fails (network timeout, etc.) — the
-  // operation they asked for never completed, yet their data is gone.
-  if (strategy === "overwrite" && exists) {
-    // randomUUID, not Date.now(): both branches below use this same name
-    // and millisecond resolution is not enough to keep two of them apart.
-    // Two runs landing in the same millisecond share a directory, and the
-    // first to finish cleaning up deletes the other's download mid-read.
-    const tempDir = path.join(os.tmpdir(), `trellis-template-${randomUUID()}`);
-    try {
+  // Prepare new and replacement trees completely before publication.
+  if (strategy === "overwrite" || !exists) {
+    return replaceTemplateDirectory(destDir, async (candidate) => {
       await withTimeout(
         downloadTemplate(gigetSource, {
-          dir: tempDir,
+          dir: candidate,
         }),
         TIMEOUTS.DOWNLOAD_MS,
         "Template download",
       );
-      // Download succeeded — only now is it safe to replace the old dir.
-      // copyMissing into a freshly removed dir copies everything, and works
-      // across filesystems (tempDir lives in os.tmpdir()).
-      await fs.promises.rm(destDir, { recursive: true, force: true });
-      await copyMissing(tempDir, destDir);
-    } finally {
-      // Best-effort cleanup; also settles giget's orphaned download promise
-      // on timeout (giget has no AbortSignal, so removing the dir ENOENTs it).
-      // A rejected rm (EBUSY/EPERM) must not replace the download outcome.
-      try {
-        await fs.promises.rm(tempDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup
-      }
-    }
-    return true;
+    });
   }
 
   // append: Download to temp dir, then merge missing files
@@ -939,30 +919,7 @@ export async function downloadWithStrategy(
     return true;
   }
 
-  // Default: Direct download (for new directory or after overwrite)
-  try {
-    await withTimeout(
-      downloadTemplate(gigetSource, {
-        dir: destDir,
-      }),
-      TIMEOUTS.DOWNLOAD_MS,
-      "Template download",
-    );
-  } catch (error) {
-    // Clean up partially written files on timeout.
-    // Note: giget does not support AbortSignal, so the background download may
-    // still be running. Removing the directory causes it to fail with ENOENT,
-    // which settles the orphaned promise harmlessly.
-    if (error instanceof Error && error.message.includes("timed out")) {
-      try {
-        fs.rmSync(destDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup
-      }
-    }
-    throw error;
-  }
-  return true;
+  return false;
 }
 
 /**
@@ -972,6 +929,11 @@ async function copyMissing(src: string, dest: string): Promise<void> {
   // Ensure destination exists
   if (!fs.existsSync(dest)) {
     await fs.promises.mkdir(dest, { recursive: true });
+  }
+  if (!fs.lstatSync(src).isDirectory() || !fs.lstatSync(dest).isDirectory()) {
+    throw new Error(
+      `Template copy requires regular directories: ${src} -> ${dest}`,
+    );
   }
 
   const entries = await fs.promises.readdir(src, { withFileTypes: true });
@@ -983,9 +945,12 @@ async function copyMissing(src: string, dest: string): Promise<void> {
     if (entry.isDirectory()) {
       // Recursively copy missing files in subdirectory
       await copyMissing(srcPath, destPath);
-    } else if (!fs.existsSync(destPath)) {
+    } else if (!entry.isFile()) {
+      throw new Error(`Unsupported template object: ${srcPath}`);
+    } else if (!fs.lstatSync(destPath, { throwIfNoEntry: false })) {
       // Only copy if file doesn't exist
-      await fs.promises.copyFile(srcPath, destPath);
+      await fs.promises.copyFile(srcPath, destPath, fs.constants.COPYFILE_EXCL);
+      recordWrite(destPath);
     }
   }
 }
@@ -995,6 +960,11 @@ async function copyMissing(src: string, dest: string): Promise<void> {
  */
 async function copyAll(src: string, dest: string): Promise<void> {
   await fs.promises.mkdir(dest, { recursive: true });
+  if (!fs.lstatSync(src).isDirectory() || !fs.lstatSync(dest).isDirectory()) {
+    throw new Error(
+      `Template copy requires regular directories: ${src} -> ${dest}`,
+    );
+  }
 
   const entries = await fs.promises.readdir(src, { withFileTypes: true });
   for (const entry of entries) {
@@ -1002,10 +972,89 @@ async function copyAll(src: string, dest: string): Promise<void> {
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
       await copyAll(srcPath, destPath);
+    } else if (entry.isFile()) {
+      await fs.promises.copyFile(srcPath, destPath, fs.constants.COPYFILE_EXCL);
     } else {
-      await fs.promises.copyFile(srcPath, destPath);
+      throw new Error(`Unsupported template object: ${srcPath}`);
     }
   }
+}
+
+async function replaceTemplateDirectory(
+  destDir: string,
+  prepare: (candidate: string) => Promise<void>,
+): Promise<boolean> {
+  const existing = fs.lstatSync(destDir, { throwIfNoEntry: false });
+  if (existing && !existing.isDirectory()) {
+    throw new Error(
+      `Template destination is not a regular directory: ${destDir}`,
+    );
+  }
+  // Keep both renames on the destination filesystem and retain the original
+  // until a complete candidate is installed.
+  fs.mkdirSync(path.dirname(destDir), { recursive: true });
+  const staging = fs.mkdtempSync(
+    path.join(path.dirname(destDir), ".trellis-template-"),
+  );
+  const candidate = path.join(staging, "candidate");
+  const previous = path.join(staging, "previous");
+  try {
+    await prepare(candidate);
+    const pending = [candidate];
+    const files: string[] = [];
+    while (pending.length > 0) {
+      const current = pending.pop();
+      if (!current) continue;
+      if (!fs.lstatSync(current).isDirectory()) {
+        throw new Error(`Invalid template directory: ${current}`);
+      }
+      for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+        const target = path.join(current, entry.name);
+        if (entry.isDirectory()) pending.push(target);
+        else if (entry.isFile()) {
+          fs.readFileSync(target);
+          files.push(path.relative(candidate, target));
+        } else throw new Error(`Unsupported template object: ${target}`);
+      }
+    }
+    if (files.length === 0)
+      throw new Error("Downloaded template contains no files");
+    if (existing) fs.renameSync(destDir, previous);
+    else if (fs.lstatSync(destDir, { throwIfNoEntry: false })) {
+      throw new Error(
+        `Template destination appeared during preparation: ${destDir}`,
+      );
+    }
+    try {
+      fs.renameSync(candidate, destDir);
+    } catch (error) {
+      if (existing) {
+        try {
+          fs.renameSync(previous, destDir);
+        } catch (recoveryError) {
+          throw new Error(
+            `Template replacement failed; original retained at ${previous}`,
+            {
+              cause: new AggregateError([error, recoveryError]),
+            },
+          );
+        }
+      }
+      throw error;
+    }
+    for (const relative of files) recordWrite(path.join(destDir, relative));
+    if (existing) fs.rmSync(previous, { recursive: true });
+  } finally {
+    // A failed rollback owns the retained original; never clean that tree.
+    if (!fs.existsSync(previous)) {
+      try {
+        await fs.promises.rm(staging, { recursive: true, force: true });
+      } catch {
+        // Cleanup must not replace the preparation/publication failure.
+      }
+    }
+  }
+  return true;
 }
 
 async function copyDirectoryWithStrategy(
@@ -1019,8 +1068,10 @@ async function copyDirectoryWithStrategy(
     return false;
   }
 
-  if (strategy === "overwrite" && exists) {
-    await fs.promises.rm(destDir, { recursive: true, force: true });
+  if (strategy === "overwrite" || !exists) {
+    return replaceTemplateDirectory(destDir, (candidate) =>
+      copyAll(srcDir, candidate),
+    );
   }
 
   if (strategy === "append" && exists) {
@@ -1028,8 +1079,7 @@ async function copyDirectoryWithStrategy(
     return true;
   }
 
-  await copyAll(srcDir, destDir);
-  return true;
+  return false;
 }
 
 async function downloadGitRegistryPath(

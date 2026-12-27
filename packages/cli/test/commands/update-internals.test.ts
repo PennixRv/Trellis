@@ -12,11 +12,13 @@ import path from "node:path";
 
 import {
   cleanupEmptyDirs,
+  executeMigrations,
   loadUpdateSkipPaths,
   renameTracesToJournal,
   shouldExcludeFromBackup,
   sortMigrationsForExecution,
 } from "../../src/commands/update.js";
+import { computeHash, saveHashes } from "../../src/utils/template-hash.js";
 
 // =============================================================================
 // cleanupEmptyDirs
@@ -444,4 +446,85 @@ describe("classifyMigrations rename-dir ownership gate", () => {
     expect(result.auto).toHaveLength(1);
     expect(result.auto[0].to).toBe(".devin/workflows");
   });
+
+  it.each(["node_modules", "tasks", "workspace"])(
+    "does not treat a target containing excluded %s data as empty",
+    (name) => {
+      const target = path.join(tmpDir, ".devin/workflows", name);
+      fs.mkdirSync(target, { recursive: true });
+      fs.writeFileSync(path.join(target, "user.txt"), "keep");
+      const result = classifyMigrations(migration, tmpDir, {}, new Map());
+      expect(result.auto).toHaveLength(0);
+      expect(result.conflict).toHaveLength(1);
+    },
+  );
+
+  it.each(["file", "directory", "dangling"])(
+    "preserves an existing target containing a %s symlink",
+    (kind) => {
+      const target = path.join(tmpDir, ".devin/workflows");
+      fs.mkdirSync(target, { recursive: true });
+      const linked = path.join(tmpDir, kind);
+      if (kind === "file") fs.writeFileSync(linked, "keep");
+      if (kind === "directory") fs.mkdirSync(linked);
+      fs.symlinkSync(linked, path.join(target, "alias"));
+      const result = classifyMigrations(migration, tmpDir, {}, new Map());
+      expect(result.auto).toHaveLength(0);
+      expect(result.conflict).toHaveLength(1);
+    },
+  );
+
+  it("does not delete an unknown source just because the target is canonical", () => {
+    const target = ".devin/workflows/canonical.md";
+    fs.mkdirSync(path.dirname(path.join(tmpDir, target)), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, target), "canonical");
+    const result = classifyMigrations(
+      migration,
+      tmpDir,
+      {},
+      new Map([[target, "canonical"]]),
+    );
+    expect(result.auto).toHaveLength(0);
+    expect(result.conflict).toHaveLength(1);
+  });
+
+  it.each(["source", "target"])(
+    "rechecks the %s deletion side immediately before applying",
+    async (side) => {
+      const source = ".windsurf/workflows/user.md";
+      const target = ".devin/workflows/canonical.md";
+      const hashes = { [source]: computeHash("user workflow") };
+      fs.mkdirSync(path.dirname(path.join(tmpDir, target)), {
+        recursive: true,
+      });
+      fs.writeFileSync(path.join(tmpDir, target), "canonical");
+      fs.mkdirSync(path.join(tmpDir, ".trellis"));
+      saveHashes(tmpDir, hashes);
+      const templates = new Map([[target, "canonical"]]);
+      const classified = classifyMigrations(
+        migration,
+        tmpDir,
+        hashes,
+        templates,
+      );
+      expect(classified.auto).toHaveLength(1);
+      const changed =
+        side === "source"
+          ? ".windsurf/workflows/notes.md"
+          : ".devin/workflows/notes.md";
+      fs.writeFileSync(path.join(tmpDir, changed), "new user data");
+      await expect(
+        executeMigrations(classified, tmpDir, { force: true }, templates),
+      ).rejects.toThrow(/migration.*changed|unsafe.*migration/i);
+      expect(fs.readFileSync(path.join(tmpDir, source), "utf-8")).toBe(
+        "user workflow",
+      );
+      expect(fs.readFileSync(path.join(tmpDir, target), "utf-8")).toBe(
+        "canonical",
+      );
+      expect(fs.readFileSync(path.join(tmpDir, changed), "utf-8")).toBe(
+        "new user data",
+      );
+    },
+  );
 });

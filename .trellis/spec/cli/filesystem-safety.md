@@ -107,7 +107,8 @@ one of these must hold. Pick by operation:
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Delete a mixed-ownership file (e.g. `AGENTS.md`) | Strip only the managed block (`scrubManagedMarkdownBlock`); delete only if nothing user-authored remains. Never `unlinkSync` the whole file. |
 | Move a dir that may be user-owned (rename-dir) | Ownership check (`dirHasManifestEntries`); unowned + target-absent → **skip** (safe even under `--force`, since skip never executes). |
-| Overwrite a dir from a remote source | Download to a temp dir; `rm` + copy the old dir **only after** the download succeeds (`downloadWithStrategy` `overwrite`). Never delete-then-download. |
+| 删除迁移源目录或替换已有目标目录 | 验证实际删除侧的完整树；排除备份的子树、链接和特殊对象不算空目录。目标已是当前模板时，另核将被删除的源目录；执行前再次验证，漂移则保留两侧并报错。 |
+| 替换远端模板目录 | HTTP与Git均在目标文件系统准备并验证完整候选；rename保留原目录，再发布候选。发布失败恢复原目录；恢复失败保留原件并报告位置，不能先删旧目录再复制。 |
 | Rename onto a possibly-existing target | `fs.existsSync(newPath)` first; skip/renumber instead of clobbering (`renameTracesToJournal`). Especially when the dir is excluded from backup. |
 | `rm -rf` a tree with user data (`uninstall`) | `collectUncommittedTrellisData(cwd)` (git status over `spec/tasks/workspace`); scripted `--yes` fails closed unless `TRELLIS_ALLOW_DIRTY_UNINSTALL=1`. Disclosure must name what user data is deleted. |
 

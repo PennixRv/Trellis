@@ -1494,17 +1494,16 @@ async function getLatestNpmVersion(): Promise<string | null> {
 }
 
 /**
- * Recursively collect all files in a directory
+ * Collect files and opaque non-file/excluded objects without following links.
  */
 function collectAllFiles(dirPath: string, cwd = process.cwd()): string[] {
-  if (!fs.existsSync(dirPath)) return [];
-
-  const rootStat = fs.statSync(dirPath);
-  if (rootStat.isFile()) {
+  const rootStat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+  if (!rootStat) return [];
+  if (
+    !rootStat.isDirectory() ||
+    shouldExcludeFromBackup(`${toPosix(path.relative(cwd, dirPath))}/`)
+  ) {
     return [dirPath];
-  }
-  if (!rootStat.isDirectory()) {
-    return [];
   }
 
   const files: string[] = [];
@@ -1522,13 +1521,10 @@ function collectAllFiles(dirPath: string, cwd = process.cwd()): string[] {
       // Never follow symlinks / Windows directory junctions — a junction
       // pointing at an ancestor would loop the scan forever. Node's
       // `isSymbolicLink()` returns true for NTFS junctions since v12.
-      if (entry.isSymbolicLink()) continue;
-
-      if (entry.isDirectory()) {
-        if (!shouldExcludeFromBackup(relativePath)) {
-          stack.push(fullPath);
-        }
-      } else if (entry.isFile()) {
+      if (entry.isDirectory() && !shouldExcludeFromBackup(`${relativePath}/`)) {
+        stack.push(fullPath);
+      } else {
+        // An omitted subtree is not an empty directory or proof of ownership.
         files.push(fullPath);
       }
     }
@@ -1562,6 +1558,12 @@ function dirMatchesCurrentTemplates(
 
   for (const fullPath of files) {
     const relativePath = toPosix(path.relative(cwd, fullPath));
+    if (
+      !fs.lstatSync(fullPath).isFile() ||
+      isProtectedPath(relativePath) ||
+      shouldExcludeFromBackup(relativePath)
+    )
+      return false;
     const templateContent = templates.get(relativePath);
     if (templateContent === undefined) return false;
     if (fs.readFileSync(fullPath, "utf-8") !== templateContent) return false;
@@ -1592,11 +1594,17 @@ function isDirectorySafeToReplace(
     // POSIX-normalize: hashes/templates keys are persisted as POSIX, but
     // `path.relative` returns OS-native separators (backslash on Windows).
     const relativePath = toPosix(path.relative(cwd, fullPath));
+    if (
+      !fs.lstatSync(fullPath).isFile() ||
+      isProtectedPath(relativePath) ||
+      shouldExcludeFromBackup(relativePath)
+    )
+      return false;
     const storedHash = hashes[relativePath];
     const templateContent = templates.get(relativePath);
 
     // Check if file matches template content (handles untracked files)
-    if (templateContent) {
+    if (templateContent !== undefined) {
       const currentContent = fs.readFileSync(fullPath, "utf-8");
       if (currentContent === templateContent) {
         // File matches template - safe
@@ -1734,7 +1742,11 @@ export function classifyMigrations(
 
       if (newExists) {
         // Target exists - check if it only contains unmodified template files
-        if (isDirectorySafeToReplace(cwd, item.to, hashes, templates)) {
+        if (
+          isDirectorySafeToReplace(cwd, item.to, hashes, templates) &&
+          (!dirMatchesCurrentTemplates(cwd, item.to, templates) ||
+            isDirectorySafeToReplace(cwd, item.from, hashes, templates))
+        ) {
           // Safe to delete target and rename source
           result.auto.push(item);
         } else {
@@ -1990,6 +2002,17 @@ export async function executeMigrations(
       const newPath = path.join(cwd, item.to);
       const oldPrefix = item.from.endsWith("/") ? item.from : item.from + "/";
       const newPrefix = item.to.endsWith("/") ? item.to : item.to + "/";
+      const hashes = loadHashes(cwd);
+
+      // Classification may predate a prompt; prove the actual deletion side again.
+      if (
+        fs.existsSync(newPath) &&
+        !isDirectorySafeToReplace(cwd, item.to, hashes, templates)
+      ) {
+        throw new Error(
+          `Migration target changed: ${item.to}; preserving both directories`,
+        );
+      }
 
       // Target already exists and already holds canonical, current-version
       // content (e.g. Codex/Gemini already wrote the shared `.agents/skills/`
@@ -2000,9 +2023,13 @@ export async function executeMigrations(
         fs.existsSync(newPath) &&
         dirMatchesCurrentTemplates(cwd, item.to, templates)
       ) {
+        if (!isDirectorySafeToReplace(cwd, item.from, hashes, templates)) {
+          throw new Error(
+            `Migration source changed: ${item.from}; preserving both directories`,
+          );
+        }
         removeDirectoryRecursive(oldPath);
 
-        const hashes = loadHashes(cwd);
         const updatedHashes: TemplateHashes = {};
         for (const [hashPath, hashValue] of Object.entries(hashes)) {
           if (hashPath.startsWith(oldPrefix)) continue; // source retired
@@ -2014,7 +2041,7 @@ export async function executeMigrations(
         continue;
       }
 
-      // If target exists (safe to replace, already checked in classification)
+      // The target was rechecked above, not merely during classification.
       // delete it first before renaming
       if (fs.existsSync(newPath)) {
         removeDirectoryRecursive(newPath);
@@ -2027,8 +2054,6 @@ export async function executeMigrations(
       fs.renameSync(oldPath, newPath);
 
       // Batch update hash tracking for all files in the directory
-      const hashes = loadHashes(cwd);
-
       const updatedHashes: TemplateHashes = {};
       for (const [hashPath, hashValue] of Object.entries(hashes)) {
         if (hashPath.startsWith(oldPrefix)) {

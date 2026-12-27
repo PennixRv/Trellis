@@ -14,6 +14,7 @@ import {
 } from "../../src/utils/template-fetcher.js";
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -767,6 +768,29 @@ gitDescribe("git-backed registry backend", () => {
     );
   });
 
+  it("preserves an existing Git-backed spec when candidate copying fails", async () => {
+    await withGitRegistry(
+      { "spec/new.md": "remote new\n" },
+      "spec",
+      async ({ registry, tmpDir }) => {
+        const cwd = path.join(tmpDir, "project");
+        const spec = path.join(cwd, ".trellis/spec");
+        fs.mkdirSync(spec, { recursive: true });
+        fs.writeFileSync(path.join(spec, "user.md"), "original");
+        vi.spyOn(fs.promises, "copyFile").mockRejectedValue(
+          new Error("copy failed"),
+        );
+        const result = await downloadRegistryDirect(cwd, registry, "overwrite");
+        expect(result.success).toBe(false);
+        expect(result.message).toContain("copy failed");
+        expect(fs.readFileSync(path.join(spec, "user.md"), "utf-8")).toBe(
+          "original",
+        );
+        expect(fs.readdirSync(spec)).toEqual(["user.md"]);
+      },
+    );
+  });
+
   it("classifies missing refs without falling back to direct mode", async () => {
     await withGitRegistry(
       {
@@ -780,7 +804,7 @@ gitDescribe("git-backed registry backend", () => {
         );
 
         expect(result.isNotFound).toBe(false);
-        expect(result.error?.kind).toBe("ref-not-found");
+        expect(result.error?.kind, result.error?.message).toBe("ref-not-found");
       },
     );
   });
