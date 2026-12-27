@@ -3,6 +3,8 @@ name: configurator-shared
 description: "configurators/shared.ts public surface: placeholder substitution, write helpers, pull-based prelude, cross-configurator invariants"
 paths:
   - packages/cli/src/configurators/shared.ts
+  - packages/cli/src/utils/python-command.ts
+  - packages/cli/src/utils/project-config.ts
 ---
 
 # Configurator Shared Helpers
@@ -31,13 +33,21 @@ A helper does **not** belong in `shared.ts` when it encodes platform-specific fo
 
 ### Python command resolution
 
-`configurators/shared.ts:setResolvedPythonCommand` — called once by `commands/init.ts` after probing the host (`python` / `python3` / `py -3`). All subsequent renders pick up the resolved value.
+`utils/python-command.ts:resolveSupportedPython` owns selection for init, update and workflow. Priority is `TRELLIS_PYTHON_CMD` for the current invocation, then the persisted `.trellis/config.yaml` `python_command` string, then the original first-install probe (`python` / `python3` / `py -3`). A missing or unsupported selected project interpreter fails with its actual cause and does not silently select another executable.
+
+`configurators/shared.ts:setResolvedPythonCommand` is only the current render cache. Each command resolves the current project before rendering; a previous project's cache is not a new project's default. The initial non-environment choice is persisted by init, including its existing reinit fast path. An environment override never replaces the saved value.
 
 `configurators/shared.ts:resetResolvedPythonCommand` — test helper. Unit tests that exercise rendering without going through init must call this in `beforeEach`/`afterEach` to avoid leaking module state between cases.
 
-`configurators/shared.ts:getPythonCommandForPlatform` — returns the resolved command if init has run; otherwise the static default (`python` on Windows, `python3` elsewhere). The optional `platform` arg exists solely for unit tests; production callers must not pass it (passing it bypasses the resolved cache).
+`configurators/shared.ts:getPythonCommandForPlatform` — returns the resolved render command, otherwise the static default (`python` on Windows, `python3` elsewhere). Passing `platform` bypasses the cache; the project-selection owner does this only to obtain the true platform default when no project choice exists.
 
-`configurators/shared.ts:replacePythonCommandLiterals` — line-wise replace of literal `python3` with the resolved command, **excluding shebang lines** (`#!`). Idempotent; no-op when the resolved command is `python3`. Applied to whole template maps so even raw `.py`, `.toml`, `.md` content (templates that don't go through `resolvePlaceholders`) gets the right command on Windows. Configurators do not call it per file: `renderTemplateMap` applies it to every entry of a map, and both paths funnel through that one call — `writeTemplateMap` on init, `collectPlatformTemplates` on update. A configurator only calls it directly when it has to rewrite _before_ another encoding step, e.g. `snow.ts:85` rewrites a command body before wrapping it in JSON (rewriting the JSON afterwards would still work, but the escaped body is harder to reason about).
+`configurators/shared.ts:replacePythonCommandLiterals` — replaces standalone native-template `python3` tokens, **excluding shebang lines** (`#!`), longer identifiers and paths. It is idempotent, including selections such as `python3.12`; placeholders are resolved after native literals so a selected command is not rewritten inside itself. `renderTemplateMap` applies it to native template maps. A configurator may call it before an encoding step, such as wrapping a script body in JSON.
+
+Do not run this renderer over mixed user content. Update renders native Markdown before merging owner blocks, renders platform templates before preserving a user status line, and never re-renders the existing YAML, ignore rules or remote spec content. Custom workflow content is not a native template and remains unchanged.
+
+`utils/project-config.ts` uses the CLI's declared `yaml` dependency to parse and verify configuration. Root scalar writes use parsed source ranges rather than serializing the whole document; comments, unknown keys, surrounding text and LF/CRLF remain. Reinit preserves an existing configuration even under `--force`. Update preserves the existing document and adds explicit versioned sections from the bundled source separately. Receipt repair must not attribute the user's document as an emitted pristine template.
+
+Project interpreter values are argv data: one executable name/path without spaces or shell syntax, or the existing Windows `py -3` form. Windows paths use forward slashes only for rendering JSON-safe commands; native argv retains the saved path. Invalid types, ambiguous YAML and unsupported invocation forms are diagnosed before spawning. The explicit trusted environment override retains its existing command contract. Native delegation, task-owner checks and historical settlement use `projectPythonArgv`; they do not interpolate YAML into a shell. `task progress` itself reads files and needs no interpreter.
 
 ### Placeholder substitution
 

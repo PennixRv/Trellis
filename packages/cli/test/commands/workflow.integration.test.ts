@@ -30,6 +30,9 @@ vi.mock("inquirer", () => ({
 }));
 
 vi.mock("node:child_process", () => ({
+  execFileSync: vi.fn((_command: string, args: readonly string[]) =>
+    args.includes("--version") ? "Python 3.11.12" : "",
+  ),
   execSync: vi.fn().mockImplementation((cmd: string) => {
     const py = process.platform === "win32" ? "python" : "python3";
     return cmd === `${py} --version` ? "Python 3.11.12" : "";
@@ -46,7 +49,10 @@ import {
 import { PATHS } from "../../src/constants/paths.js";
 import { loadHashes } from "../../src/utils/template-hash.js";
 import { workflowMdTemplate } from "../../src/templates/trellis/index.js";
-import { replacePythonCommandLiterals } from "../../src/configurators/shared.js";
+import {
+  replacePythonCommandLiterals,
+  resetResolvedPythonCommand,
+} from "../../src/configurators/shared.js";
 
 // eslint-disable-next-line @typescript-eslint/no-empty-function
 const noop = () => {};
@@ -65,7 +71,7 @@ const TDD_CONTENT = [
 ].join("\n");
 const CUSTOM_WORKFLOW_SOURCE = "gh:example/repo/workflows";
 
-function stubCustomWorkflowSourceFetch(): void {
+function stubCustomWorkflowSourceFetch(content = TDD_CONTENT): void {
   const index = {
     version: 1,
     templates: [
@@ -86,7 +92,7 @@ function stubCustomWorkflowSourceFetch(): void {
         return new Response(JSON.stringify(index), { status: 200 });
       }
       if (url.endsWith("workflows/tdd/workflow.md")) {
-        return new Response(TDD_CONTENT, { status: 200 });
+        return new Response(content, { status: 200 });
       }
       return new Response("", { status: 404 });
     }),
@@ -107,6 +113,33 @@ describe("trellis workflow integration", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("resolves project Python in a fresh workflow invocation and preserves custom-source bytes", async () => {
+    await init({ yes: true });
+    const configPath = path.join(tmpDir, ".trellis/config.yaml");
+    const config = fs
+      .readFileSync(configPath, "utf8")
+      .replace(/^python_command:.*$/m, "python_command: python3.12");
+    fs.writeFileSync(configPath, config);
+    resetResolvedPythonCommand();
+    await runWorkflowCommand({ template: "native", force: true });
+    expect(
+      fs.readFileSync(path.join(tmpDir, PATHS.WORKFLOW_GUIDE_FILE), "utf8"),
+    ).toContain("python3.12 ");
+    const custom =
+      TDD_CONTENT + "\nUser instructions: python3 should remain literal.\n";
+    stubCustomWorkflowSourceFetch(custom);
+    resetResolvedPythonCommand();
+    await runWorkflowCommand({
+      template: "tdd",
+      workflowSource: CUSTOM_WORKFLOW_SOURCE,
+      force: true,
+    });
+    expect(
+      fs.readFileSync(path.join(tmpDir, PATHS.WORKFLOW_GUIDE_FILE), "utf8"),
+    ).toBe(custom);
+    expect(fs.readFileSync(configPath, "utf8")).toBe(config);
   });
 
   it("init --workflow native keeps workflow.md hash-tracked", async () => {
@@ -206,7 +239,7 @@ describe("trellis workflow integration", () => {
       ],
     };
     const customContent =
-      "# Custom Workflow\n\n## Phase Index\nCustom phase.\n";
+      "# Custom Workflow\n\n## Phase Index\nCustom phase. Keep user python3 literal.\n";
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: string | URL) => {
@@ -221,6 +254,11 @@ describe("trellis workflow integration", () => {
       }),
     );
 
+    fs.mkdirSync(path.join(tmpDir, ".trellis"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, ".trellis/config.yaml"),
+      "python_command: python3.12\n",
+    );
     await init({
       yes: true,
       workflow: "custom",
@@ -228,9 +266,7 @@ describe("trellis workflow integration", () => {
     } as Record<string, unknown>);
 
     const wfPath = path.join(tmpDir, PATHS.WORKFLOW_GUIDE_FILE);
-    expect(fs.readFileSync(wfPath, "utf-8")).toBe(
-      replacePythonCommandLiterals(customContent),
-    );
+    expect(fs.readFileSync(wfPath, "utf-8")).toBe(customContent);
     expect(loadHashes(tmpDir)[PATHS.WORKFLOW_GUIDE_FILE]).toBeUndefined();
   });
 

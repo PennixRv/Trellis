@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { Command } from "commander";
+import { projectPythonArgv } from "../utils/python-command.js";
 
 export interface TaskProgress {
   planning: number;
@@ -180,9 +181,11 @@ export function registerTaskProgressCommand(program: Command): void {
           new URL("../templates/trellis/scripts/task.py", import.meta.url),
         );
         try {
+          const [executable, ...prefix] = projectPythonArgv(process.cwd());
           const out = execFileSync(
-            process.platform === "win32" ? "python" : "python3",
+            executable,
             [
+              ...prefix,
               entry,
               "delegate-capsule",
               "--thread",
@@ -201,9 +204,9 @@ export function registerTaskProgressCommand(program: Command): void {
             },
           );
           process.stdout.write(out);
-        } catch {
+        } catch (error) {
           process.stderr.write(
-            "Trellis delegation view or archive unavailable; refresh before retrying.\n",
+            `Trellis delegation view or archive unavailable; refresh before retrying: ${error instanceof Error ? error.message : String(error)}\n`,
           );
           process.exitCode = 1;
         }

@@ -22,11 +22,11 @@ export interface PlatformConfigureOptions {
 }
 
 /**
- * Module-level resolved Python command, set by the init flow after probing.
+ * Current render command, set by the shared project-selection owner.
  *
  * Windows commonly has Python under one of: `python`, `python3`, `py -3` —
  * which one works varies by installer (python.org / Microsoft Store / py
- * launcher). `init.ts` detects which is available, then calls
+ * launcher). `python-command.ts` selects the interpreter, then calls
  * `setResolvedPythonCommand` so all subsequent template / configurator writes
  * use the resolved value instead of the platform default.
  *
@@ -49,10 +49,10 @@ export function resetResolvedPythonCommand(): void {
 /**
  * Get the Python command for the host platform.
  *
- * Returns the resolved command if `setResolvedPythonCommand` has been called;
+ * Returns the resolved render command if `setResolvedPythonCommand` was called;
  * otherwise the static platform default — Windows: `python`, others:
- * `python3`. Pass an explicit `platform` arg only for unit tests (it bypasses
- * the resolved cache).
+ * `python3`. An explicit `platform` bypasses the cache, for tests and for the
+ * selection owner's true platform default when no project value exists.
  */
 export function getPythonCommandForPlatform(
   platform?: NodeJS.Platform,
@@ -65,8 +65,8 @@ export function getPythonCommandForPlatform(
 }
 
 /**
- * Replace literal `python3` with the resolved Python command, excluding
- * shebang lines.
+ * Replace standalone native-template `python3` tokens, excluding shebangs,
+ * longer identifiers, paths and an already rendered selected command.
  *
  * Applied at init/update write time so that all file types (including .py,
  * .md, .toml, .json) get the correct command for the host platform without
@@ -81,7 +81,15 @@ export function replacePythonCommandLiterals(content: string): string {
   return content
     .split("\n")
     .map((line) =>
-      line.startsWith("#!") ? line : line.replaceAll("python3", target),
+      line.startsWith("#!")
+        ? line
+        : line.replace(
+            /(?<![\w./\\-])python3(?![\w./\\-])/g,
+            (match, offset: number) =>
+              target.startsWith("python3") && line.startsWith(target, offset)
+                ? match
+                : target,
+          ),
     )
     .join("\n");
 }
@@ -129,8 +137,9 @@ export function resolvePlaceholders(
   content: string,
   context?: TemplateContext,
 ): string {
-  let result = replacePythonCommandLiterals(
-    content.replace(RE_PYTHON_CMD, getPythonCommandForPlatform()),
+  let result = replacePythonCommandLiterals(content).replace(
+    RE_PYTHON_CMD,
+    () => getPythonCommandForPlatform(),
   );
 
   if (!context) return result;
@@ -191,8 +200,9 @@ export function resolvePlaceholdersNeutral(
   content: string,
   context?: TemplateContext,
 ): string {
-  let result = replacePythonCommandLiterals(
-    content.replace(RE_PYTHON_CMD, getPythonCommandForPlatform()),
+  let result = replacePythonCommandLiterals(content).replace(
+    RE_PYTHON_CMD,
+    () => getPythonCommandForPlatform(),
   );
 
   if (!context) return result;

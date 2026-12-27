@@ -2,11 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Command } from "commander";
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getTaskProgress,
   registerTaskProgressCommand,
 } from "../../src/commands/task-progress.js";
+
+vi.mock("node:child_process", { spy: true });
 
 const temporaryDirectories: string[] = [];
 
@@ -36,6 +39,43 @@ function writeTask(directory: string, status: string): void {
 }
 
 describe("task progress", () => {
+  it("uses the saved project launcher for the native delegation call", async () => {
+    const project = makeProject();
+    fs.writeFileSync(
+      path.join(project, ".trellis/config.yaml"),
+      "python_command: py -3\n",
+    );
+    vi.spyOn(process, "cwd").mockReturnValue(project);
+    const output = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    vi.mocked(execFileSync).mockReturnValue('{"version":1,"rows":[]}');
+    const program = new Command();
+    registerTaskProgressCommand(program);
+    await program.parseAsync([
+      "node",
+      "trellis",
+      "task",
+      "delegation",
+      "--thread",
+      "controller",
+      "--server-id",
+      "daemon",
+    ]);
+    expect(execFileSync).toHaveBeenCalledWith(
+      "py",
+      [
+        "-3",
+        expect.stringMatching(/task\.py$/),
+        "delegate-capsule",
+        "--thread",
+        "controller",
+        "--server-id",
+        "daemon",
+      ],
+      { encoding: "utf8", timeout: 3000, maxBuffer: 256 * 1024 },
+    );
+    expect(output).toHaveBeenCalledWith('{"version":1,"rows":[]}');
+  });
+
   it("counts all four lifecycle statuses across their prescribed directories", () => {
     const project = makeProject();
     writeTask(

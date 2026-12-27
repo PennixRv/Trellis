@@ -2,6 +2,8 @@ import { describe, expect, it, afterEach } from "vitest";
 import {
   getPythonCommandForPlatform,
   replacePythonCommandLiterals,
+  resetResolvedPythonCommand,
+  setResolvedPythonCommand,
   resolveAllAsSkillsNeutral,
   resolvePlaceholders,
   resolvePlaceholdersNeutral,
@@ -56,6 +58,7 @@ describe("replacePythonCommandLiterals", () => {
   afterEach(() => {
     // Restore original platform descriptor
     Object.defineProperty(process, "platform", { value: originalPlatform });
+    resetResolvedPythonCommand();
   });
 
   function mockPlatform(platform: string) {
@@ -111,10 +114,21 @@ describe("replacePythonCommandLiterals", () => {
 
   it("does not replace python3 that is part of a longer word", () => {
     mockPlatform("win32");
-    // "python3" as a standalone token is replaced; "python3x" contains "python3"
-    // so it WILL be replaced to "pythonx" — this is expected behavior
-    expect(replacePythonCommandLiterals("python3x")).toBe("pythonx");
+    expect(replacePythonCommandLiterals("python3x")).toBe("python3x");
+    expect(replacePythonCommandLiterals("/opt/python3.12/bin/python3")).toBe(
+      "/opt/python3.12/bin/python3",
+    );
   });
+
+  it.each(["python3.12", "python3 -X utf8", "/opt/python3.12"])(
+    "does not rewrite the already selected command %j on repeated rendering",
+    (command) => {
+      setResolvedPythonCommand(command);
+      const rendered = resolvePlaceholders("{{PYTHON_CMD}} script.py");
+      expect(rendered).toBe(`${command} script.py`);
+      expect(replacePythonCommandLiterals(rendered)).toBe(rendered);
+    },
+  );
 
   it("handles multiline content with mixed shebangs and commands", () => {
     mockPlatform("win32");
@@ -222,7 +236,6 @@ describe("resolvePlaceholders", () => {
   // -----------------------------------------------------------------------
 
   describe("simple substitutions", () => {
-
     it("resolves {{USER_ACTION_LABEL}}", () => {
       expect(
         resolvePlaceholders("| `[USER]` | {{USER_ACTION_LABEL}} |", claudeCtx),
@@ -249,7 +262,6 @@ describe("resolvePlaceholders", () => {
   // -----------------------------------------------------------------------
 
   describe("conditional blocks", () => {
-
     describe("{{#HAS_HOOKS}} / {{^HAS_HOOKS}}", () => {
       const template = [
         "{{#HAS_HOOKS}}",

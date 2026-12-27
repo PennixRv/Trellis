@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { writeFileAtomic } from "../../utils/atomic-write.js";
 import type { TeamworkPlan } from "./artifact.js";
 import { assertSafeName } from "./store/paths.js";
+import { projectPythonArgv } from "../../utils/python-command.js";
 
 export function teamworkTaskProject(taskRoot: string): string | undefined {
   const task = fs.realpathSync(taskRoot);
@@ -40,9 +41,11 @@ export function teamworkOwnerGeneration(
   const script = fileURLToPath(
     new URL("../../templates/trellis/scripts/task.py", import.meta.url),
   );
+  const [executable, ...prefix] = projectPythonArgv(root);
   const result = spawnSync(
-    process.platform === "win32" ? "python" : "python3",
+    executable,
     [
+      ...prefix,
       script,
       "transfer",
       "status",
@@ -56,7 +59,7 @@ export function teamworkOwnerGeneration(
   );
   if (result.error || result.status !== 0)
     throw new Error(
-      "Teamwork requires the current native task owner; check Task CLI transfer status",
+      `Teamwork requires the current native task owner; check Task CLI transfer status: ${result.error?.message ?? (result.stderr?.trim() || "native owner check failed")}`,
     );
   const { generation } = JSON.parse(result.stdout);
   if (!Number.isSafeInteger(generation) || generation < 0)
@@ -80,9 +83,11 @@ export async function withHistoricalTeamworkOwner<T>(
     0o600,
   );
   try {
+    const [executable, ...prefix] = projectPythonArgv(root);
     const result = spawnSync(
-      "python3",
+      executable,
       [
+        ...prefix,
         fileURLToPath(
           new URL(
             "../../templates/trellis/scripts/teamwork_historical_owner.py",
@@ -103,8 +108,9 @@ export async function withHistoricalTeamworkOwner<T>(
     );
     if (result.error || result.status !== 0)
       throw new Error(
-        result.stderr?.trim() ||
-          "Cannot lock and verify the current native task owner",
+        result.error?.message ??
+          (result.stderr?.trim() ||
+            "Cannot lock and verify the current native task owner"),
       );
     const { generation } = JSON.parse(result.stdout);
     if (

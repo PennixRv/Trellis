@@ -23,7 +23,9 @@ vi.mock("inquirer", () => ({
 }));
 
 vi.mock("node:child_process", () => ({
-  execFileSync: vi.fn().mockReturnValue(""),
+  execFileSync: vi.fn((_command: string, args: readonly string[]) =>
+    args.includes("--version") ? "Python 3.11.12" : "",
+  ),
   execSync: vi.fn().mockReturnValue(""),
 }));
 
@@ -60,6 +62,7 @@ import {
 } from "../../src/templates/copilot/index.js";
 import { execFileSync, execSync } from "node:child_process";
 import { emptyTaskJson } from "../../src/utils/task-json.js";
+import { resetResolvedPythonCommand } from "../../src/configurators/shared.js";
 
 // eslint-disable-next-line @typescript-eslint/no-empty-function
 const noop = () => {};
@@ -92,6 +95,37 @@ describe("init() integration", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("reuses a persisted interpreter when adding a platform with --skip-existing", async () => {
+    await init({ yes: true, codex: true });
+    const configPath = path.join(tmpDir, ".trellis/config.yaml");
+    const config =
+      fs
+        .readFileSync(configPath, "utf8")
+        .replace(
+          /^python_command:.*$/m,
+          "python_command: python3.12 # project choice",
+        ) + "\n# python3 is user text\nunknown_setting: keep\n";
+    fs.writeFileSync(configPath, config);
+    const codexHooks = fs.readFileSync(
+      path.join(tmpDir, ".codex/hooks.json"),
+      "utf8",
+    );
+    const previousHash = loadHashes(tmpDir)[".codex/hooks.json"];
+    resetResolvedPythonCommand();
+    await init({ yes: true, skipExisting: true, claude: true });
+    const settings = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, ".claude/settings.json"), "utf8"),
+    );
+    expect(settings.hooks.SessionStart[0].hooks[0].command).toBe(
+      "python3.12 .claude/hooks/session-start.py",
+    );
+    expect(fs.readFileSync(configPath, "utf8")).toBe(config);
+    expect(
+      fs.readFileSync(path.join(tmpDir, ".codex/hooks.json"), "utf8"),
+    ).toBe(codexHooks);
+    expect(loadHashes(tmpDir)[".codex/hooks.json"]).toBe(previousHash);
   });
 
   it("#1 creates expected directory structure with defaults", async () => {

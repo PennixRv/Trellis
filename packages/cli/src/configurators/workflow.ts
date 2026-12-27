@@ -30,8 +30,10 @@ import {
   guidesCodeReuseThinkingGuideContent,
 } from "../templates/markdown/index.js";
 
-import { writeFile, ensureDir } from "../utils/file-writer.js";
+import { writeFile, ensureDir, recordWrite } from "../utils/file-writer.js";
 import { replacePythonCommandLiterals } from "./shared.js";
+import { readProjectConfig } from "../utils/project-config.js";
+import { writeFileAtomic } from "../utils/atomic-write.js";
 import {
   sanitizePkgName,
   type ProjectType,
@@ -147,6 +149,7 @@ export async function createWorkflowStructure(
   if (!skipSpecTemplates && packages) assertUniqueSpecPackagePaths(packages);
   const remoteSpecPackages = options?.remoteSpecPackages;
   const workflowMd = options?.workflowMdOverride ?? workflowMdTemplate;
+  const existingConfig = readProjectConfig(cwd);
   const config = withMarkdownFormatGate(
     cwd,
     configYamlTemplate,
@@ -164,7 +167,9 @@ export async function createWorkflowStructure(
   // Copy workflow.md (bundled native template or explicitly sourced custom workflow)
   await writeFile(
     path.join(cwd, PATHS.WORKFLOW_GUIDE_FILE),
-    replacePythonCommandLiterals(workflowMd),
+    options?.workflowMdOverride === undefined
+      ? replacePythonCommandLiterals(workflowMd)
+      : workflowMd,
   );
 
   // Copy .gitignore from templates
@@ -173,8 +178,15 @@ export async function createWorkflowStructure(
     gitignoreTemplate,
   );
 
-  // Copy config.yaml from templates
-  await writeFile(path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml"), config);
+  // Existing configuration is mixed user data, even under init --force.
+  if (readProjectConfig(cwd).content !== existingConfig.content) {
+    throw new Error(".trellis/config.yaml changed during initialization");
+  }
+  if (existingConfig.content === null) {
+    assertSafeManagedPath(cwd, ".trellis/config.yaml");
+    writeFileAtomic(existingConfig.file, config, undefined, true);
+    recordWrite(existingConfig.file);
+  }
   await writeFile(
     path.join(cwd, DIR_NAMES.WORKFLOW, "teamwork.json"),
     teamworkConfigTemplate,

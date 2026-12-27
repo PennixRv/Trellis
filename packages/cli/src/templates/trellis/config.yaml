@@ -4,6 +4,18 @@
 # All values have sensible defaults. Only override what you need.
 
 #-------------------------------------------------------------------------------
+# Python Interpreter
+#-------------------------------------------------------------------------------
+
+# init records its first selected interpreter in python_command.
+# Later init/update/workflow invocations use this value unless the current
+# invocation explicitly sets TRELLIS_PYTHON_CMD; that override is not saved.
+# Use one executable name/path without spaces or shell syntax, or py -3.
+# A selected interpreter that fails validation is reported, not replaced.
+#
+# python_command: python3
+
+#-------------------------------------------------------------------------------
 # Session Recording
 #-------------------------------------------------------------------------------
 

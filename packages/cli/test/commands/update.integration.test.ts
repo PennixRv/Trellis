@@ -22,6 +22,9 @@ vi.mock("inquirer", () => ({
 }));
 
 vi.mock("node:child_process", () => ({
+  execFileSync: vi.fn((_command: string, args: readonly string[]) =>
+    args.includes("--version") ? "Python 3.11.12" : "",
+  ),
   execSync: vi.fn().mockImplementation((cmd: string) => {
     const py = process.platform === "win32" ? "python" : "python3";
     return cmd === `${py} --version` ? "Python 3.11.12" : "";
@@ -74,6 +77,7 @@ import {
 } from "../../src/templates/copilot/index.js";
 import {
   replacePythonCommandLiterals,
+  resetResolvedPythonCommand,
   resolveSkills,
   resolveSkillsNeutral,
   resolveAllAsSkillsNeutral,
@@ -257,6 +261,63 @@ describe("update() integration", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("uses the persisted interpreter on independent update without rewriting mixed user text", async () => {
+    await init({ yes: true, codex: true, claude: true, copilot: true });
+    const config =
+      readProjectFile(".trellis/config.yaml")
+        .replace(
+          /^python_command:.*$/m,
+          "python_command: python3.12 # selected",
+        )
+        .replaceAll("\n", "\r\n") + "# user python3\r\nunknown: keep\r\n";
+    writeProjectFile(".trellis/config.yaml", config);
+    fs.appendFileSync(projectFile("AGENTS.md"), "\r\nUser python3 notes.\r\n");
+    fs.appendFileSync(
+      projectFile(COPILOT_INSTRUCTIONS_PATH),
+      "\r\nUser python3 Copilot notes.\r\n",
+    );
+    const settings = JSON.parse(readProjectFile(".claude/settings.json"));
+    settings.statusLine = {
+      type: "command",
+      command: "python3 /user/statusline.py",
+    };
+    writeProjectFile(".claude/settings.json", JSON.stringify(settings));
+    resetResolvedPythonCommand();
+    await update({ yes: true, force: true });
+    const hooks = JSON.parse(readProjectFile(".codex/hooks.json"));
+    expect(hooks.hooks.UserPromptSubmit[0].hooks[0].command).toMatch(
+      /^python3\.12 /,
+    );
+    expect(readProjectFile(".trellis/config.yaml")).toBe(config);
+    expect(readProjectFile("AGENTS.md")).toContain(
+      "\r\nUser python3 notes.\r\n",
+    );
+    expect(readProjectFile(COPILOT_INSTRUCTIONS_PATH)).toContain(
+      "\r\nUser python3 Copilot notes.\r\n",
+    );
+    expect(
+      JSON.parse(readProjectFile(".claude/settings.json")).statusLine,
+    ).toEqual(settings.statusLine);
+  });
+
+  it("keeps an update environment override out of persisted project settings", async () => {
+    await init({ yes: true, codex: true });
+    const config = readProjectFile(".trellis/config.yaml");
+    try {
+      vi.stubEnv("TRELLIS_PYTHON_CMD", "python");
+      resetResolvedPythonCommand();
+      await update({ yes: true, force: true });
+      expect(readProjectFile(".trellis/config.yaml")).toBe(config);
+      const hooks = JSON.parse(readProjectFile(".codex/hooks.json"));
+      expect(hooks.hooks.UserPromptSubmit[0].hooks[0].command).toMatch(
+        /^python /,
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      resetResolvedPythonCommand();
+    }
   });
 
   it("retires owned native assets through update and remains idempotent", async () => {

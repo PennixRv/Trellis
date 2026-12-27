@@ -53,6 +53,8 @@ import {
   lstatIfPresent,
 } from "../utils/managed-removal.js";
 import { readManagedMarkdown } from "../utils/managed-markdown.js";
+import { resolveSupportedPython } from "../utils/python-command.js";
+import { writeProjectConfigScalar } from "../utils/project-config.js";
 
 export interface WorkflowCommandOptions {
   template?: string;
@@ -226,7 +228,10 @@ async function writeWorkflow(
   if (!fs.existsSync(dest)) {
     fs.mkdirSync(dest, { recursive: true });
   }
-  const finalContent = replacePythonCommandLiterals(template.content);
+  const finalContent =
+    template.source === "bundled"
+      ? replacePythonCommandLiterals(template.content)
+      : template.content;
   assertCurrentExecutionAsset(".trellis/workflow.md", finalContent);
 
   // `--create-new` always writes the `.new` sibling, regardless of disk state.
@@ -384,7 +389,10 @@ async function saveWorkflowToLibrary(
       `${destRel} already exists. Re-run with --force to overwrite.`,
     );
   }
-  const finalContent = replacePythonCommandLiterals(template.content);
+  const finalContent =
+    template.source === "bundled"
+      ? replacePythonCommandLiterals(template.content)
+      : template.content;
   assertCurrentExecutionAsset(".trellis/workflow.md", finalContent);
   if (!fs.existsSync(libDir)) {
     fs.mkdirSync(libDir, { recursive: true });
@@ -413,19 +421,7 @@ function setProjectDefaultWorkflow(cwd: string, id: string): void {
     );
   }
 
-  const content = readManagedMarkdown(configPath);
-  if (content === null)
-    throw new WorkflowCommandError("Project configuration disappeared");
-  const line = `default_workflow: ${id}`;
-  let next: string;
-  if (/^default_workflow\s*:/m.test(content)) {
-    next = content.replace(/^default_workflow\s*:.*$/m, line);
-  } else if (/^#\s*default_workflow\s*:/m.test(content)) {
-    next = content.replace(/^#\s*default_workflow\s*:.*$/m, line);
-  } else {
-    next = `${content.trimEnd()}\n\n${line}\n`;
-  }
-  writeFileAtomic(configPath, next);
+  writeProjectConfigScalar(cwd, "default_workflow", id);
 }
 
 function setPersonalDefaultWorkflow(cwd: string, id: string): void {
@@ -497,6 +493,7 @@ export async function runCreateWorkflowCommand(
         "No .trellis/ directory found. Run `trellis init` first.",
       );
     }
+    resolveSupportedPython(cwd);
     if (!WORKFLOW_ID_RE.test(id)) {
       throw new WorkflowCommandError(
         `Invalid workflow id "${id}". Workflow ids must match [A-Za-z0-9_-]+.`,
@@ -591,6 +588,7 @@ export async function runWorkflowCommand(
         }
         return;
       }
+      resolveSupportedPython(cwd);
 
       // `--save <id>` populates the per-task variant library; it never composes
       // with the active-workflow write modes.

@@ -10,6 +10,11 @@ import {
 } from "../utils/managed-markdown.js";
 import { writeFileAtomic } from "../utils/atomic-write.js";
 import {
+  patchProjectConfigScalar,
+  readProjectConfig,
+} from "../utils/project-config.js";
+import { resolveSupportedPython } from "../utils/python-command.js";
+import {
   CODEX_CONFIG_PATH,
   ownedCodexConfig,
   readCodexConfig,
@@ -292,7 +297,7 @@ function buildAgentsMdTemplate(cwd: string): string {
   return buildManagedBlockTemplate(
     cwd,
     FILE_NAMES.AGENTS,
-    agentsMdContent,
+    replacePythonCommandLiterals(agentsMdContent),
     TRELLIS_BLOCK_START,
     TRELLIS_BLOCK_END,
   );
@@ -302,7 +307,7 @@ function buildCopilotInstructionsTemplate(cwd: string): string {
   return buildManagedBlockTemplate(
     cwd,
     COPILOT_INSTRUCTIONS_PATH,
-    getCopilotInstructions(),
+    replacePythonCommandLiterals(getCopilotInstructions()),
     COPILOT_INSTRUCTIONS_BLOCK_START,
     COPILOT_INSTRUCTIONS_BLOCK_END,
   );
@@ -835,23 +840,12 @@ function preserveExistingClaudeStatusLine(
   }
 }
 
-function preserveExistingRegistryConfig(cwd: string, template: string): string {
-  const registry = loadSpecRegistryConfig(cwd);
-  if (!registry) return template;
-  return (
-    template.trimEnd() +
-    "\n\n" +
-    "#-------------------------------------------------------------------------------\n" +
-    "# Registry\n" +
-    "#-------------------------------------------------------------------------------\n\n" +
-    "# Source used to install .trellis/spec. trellis update refreshes this\n" +
-    "# hash-tracked spec template while preserving local edits through the\n" +
-    "# normal update conflict flow.\n" +
-    "registry:\n" +
-    "  spec:\n" +
-    `    source: ${registry.source}\n` +
-    (registry.template ? `    template: ${registry.template}\n` : "")
-  );
+function nativeProjectConfigTemplate(cwd: string): string {
+  const template = withMarkdownFormatGate(cwd, configYamlTemplate);
+  const selected = readProjectConfig(cwd).document.get("python_command");
+  return typeof selected === "string"
+    ? patchProjectConfigScalar(template, "python_command", selected)
+    : template;
 }
 
 const RUNTIME_IGNORE_RULES = [
@@ -1007,10 +1001,8 @@ async function collectTemplateFiles(
   files.set(`${DIR_NAMES.WORKFLOW}/teamwork.json`, teamworkConfigTemplate);
   files.set(
     `${DIR_NAMES.WORKFLOW}/config.yaml`,
-    withMarkdownFormatGate(
-      cwd,
-      preserveExistingRegistryConfig(cwd, configYamlTemplate),
-    ),
+    readProjectConfig(cwd).content ??
+      withMarkdownFormatGate(cwd, configYamlTemplate),
   );
   const ignorePath = `${DIR_NAMES.WORKFLOW}/.gitignore`;
   const existingIgnore = path.join(cwd, ignorePath);
@@ -1048,6 +1040,19 @@ async function collectTemplateFiles(
     }
   }
 
+  // Render native templates before adding any user-owned mixed-file content.
+  for (const [filePath, content] of files) {
+    if (
+      [
+        FILE_NAMES.AGENTS,
+        COPILOT_INSTRUCTIONS_PATH,
+        ".trellis/config.yaml",
+        ".trellis/.gitignore",
+      ].includes(filePath)
+    )
+      continue;
+    files.set(filePath, replacePythonCommandLiterals(content));
+  }
   preserveExistingClaudeStatusLine(cwd, files);
 
   for (const [filePath, content] of await collectRegistrySpecTemplates(cwd)) {
@@ -1070,11 +1075,6 @@ async function collectTemplateFiles(
         }
       }
     }
-  }
-
-  // Apply python3→python replacement for Windows consistency with init-time writes
-  for (const [filePath, content] of files) {
-    files.set(filePath, replacePythonCommandLiterals(content));
   }
 
   return files;
@@ -1235,6 +1235,8 @@ function collectUnchangedFileHashRepairs(
 
   for (const file of changes.unchangedFiles) {
     const key = toPosix(file.relativePath);
+    // Existing YAML remains mixed user data, not a freshly emitted template.
+    if (key === ".trellis/config.yaml") continue;
     const recorded = hashes[key];
     const markdownTemplate =
       key === FILE_NAMES.AGENTS
@@ -2248,6 +2250,7 @@ export async function update(options: UpdateOptions): Promise<void> {
         process.exitCode = 1;
         return;
       }
+      resolveSupportedPython(cwd);
 
       console.log(chalk.cyan("\nTrellis Update"));
       console.log(chalk.cyan("══════════════\n"));
@@ -2421,15 +2424,19 @@ export async function update(options: UpdateOptions): Promise<void> {
         const absolute = path.join(cwd, relative);
         if (template === undefined || !fs.existsSync(absolute)) continue;
         const current = fs.readFileSync(absolute, "utf8");
+        const baseline =
+          relative === ".trellis/config.yaml"
+            ? nativeProjectConfigTemplate(cwd)
+            : template;
         if (nativeRetirement.edits.has(relative)) {
-          mixedBaselines.set(relative, template);
+          mixedBaselines.set(relative, baseline);
         } else if (
-          current !== template &&
+          current !== baseline &&
           hashes[relative] === computeHash(current)
         ) {
           // A mixed-content receipt cannot authorize replacing user fields.
-          hashes[relative] = computeHash(template);
-          mixedBaselines.set(relative, template);
+          hashes[relative] = computeHash(baseline);
+          mixedBaselines.set(relative, baseline);
         }
       }
       for (const [relative, content] of nativeRetirement.edits) {
@@ -2607,6 +2614,13 @@ export async function update(options: UpdateOptions): Promise<void> {
         changes,
         hashes,
       );
+      for (const [relative, baseline] of mixedBaselines) {
+        if (
+          changes.unchangedFiles.some((file) => file.relativePath === relative)
+        ) {
+          unchangedFileHashRepairs.set(relative, baseline);
+        }
+      }
 
       // Print summary
       printChangeSummary(changes);
@@ -2977,7 +2991,10 @@ export async function update(options: UpdateOptions): Promise<void> {
           const { appended } = applyConfigSectionsAdded(
             sectionEntries,
             cwd,
-            templates,
+            new Map([
+              ...templates,
+              [".trellis/config.yaml", configYamlTemplate],
+            ]),
           );
           configSectionsAppended = appended;
         }

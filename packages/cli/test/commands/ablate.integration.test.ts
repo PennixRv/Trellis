@@ -13,6 +13,9 @@ vi.mock("inquirer", () => ({
 }));
 
 vi.mock("node:child_process", () => ({
+  execFileSync: vi.fn((_command: string, args: readonly string[]) =>
+    args.includes("--version") ? "Python 3.11.12" : "",
+  ),
   execSync: vi.fn().mockImplementation((cmd: string) => {
     const python = process.platform === "win32" ? "python" : "python3";
     return cmd === `${python} --version` ? "Python 3.11.12" : "";
