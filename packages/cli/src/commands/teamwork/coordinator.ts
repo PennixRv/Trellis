@@ -2600,6 +2600,7 @@ export async function reconcileTeamworkBatch(input: {
     (event) =>
       event.kind === "coordination" &&
       event.batchId === plan.batchId &&
+      event.entity === "batch" &&
       event.action === "reconciliation_resolved",
   );
   if (
@@ -2653,6 +2654,14 @@ export async function reconcileTeamworkBatch(input: {
   const blockers = [...projection.invalidHistory];
   const unverifiedAttempts = new Set<string>();
   const independentlyExited = new Map<string, Record<string, unknown>>();
+  const confirmations = new Map<
+    string,
+    {
+      assignmentId?: string;
+      teammateId?: string;
+      processStartSeq: number | null;
+    }
+  >();
   const unsubmittedWithoutTeammate = new Set<string>();
   for (const attempt of attempts) {
     const facts = events.filter(
@@ -2752,14 +2761,35 @@ export async function reconcileTeamworkBatch(input: {
     } else if (launcherAlive) {
       identityUnknown = false;
     }
+    const processStartSeq = started?.seq ?? null;
+    const confirmed = facts.some(
+      (event) =>
+        event.kind === "coordination" &&
+        event.entity === "attempt" &&
+        event.action === "reconciliation_resolved" &&
+        event.assignmentId === attempt.assignmentId &&
+        event.teammateId === attempt.teammateId &&
+        event.payload?.confirmedUnknownProcessExit === true &&
+        event.payload.processStartSeq === processStartSeq &&
+        typeof event.reason === "string" &&
+        event.reason.trim().length > 0,
+    );
     if (
       !exited &&
       identityUnknown &&
-      input.execute &&
-      input.confirmUnknownProcessExit &&
-      input.reason?.trim()
-    )
+      (confirmed ||
+        (input.execute &&
+          input.confirmUnknownProcessExit &&
+          input.reason?.trim()))
+    ) {
       exited = true;
+      if (!confirmed)
+        confirmations.set(attempt.attemptId, {
+          assignmentId: attempt.assignmentId,
+          teammateId: attempt.teammateId,
+          processStartSeq,
+        });
+    }
     if (!exited) {
       unverifiedAttempts.add(attempt.attemptId);
       blockers.push(
@@ -2780,6 +2810,26 @@ export async function reconcileTeamworkBatch(input: {
       input.retainCapacity?.(unverifiedAttempts.size);
     throw new Error(blockers.join("; "));
   }
+  for (const [attemptId, confirmation] of confirmations)
+    await recordCoordinationEvent({
+      sessionId: plan.sessionId,
+      projectKey,
+      cwd,
+      by: "main",
+      batchId: plan.batchId,
+      planHash: plan.planHash,
+      entity: "attempt",
+      action: "reconciliation_resolved",
+      attemptId,
+      assignmentId: confirmation.assignmentId,
+      teammateId: confirmation.teammateId,
+      reason: input.reason,
+      payload: {
+        confirmedUnknownProcessExit: true,
+        processStartSeq: confirmation.processStartSeq,
+      },
+      idempotencyKey: `${plan.batchId}:confirmed-exit:${attemptId}`,
+    });
   if (needsRecovery) {
     if (
       typeof batch.effectiveCapacity !== "number" ||
@@ -2884,9 +2934,11 @@ export async function reconcileTeamworkBatch(input: {
       planned &&
       work &&
       teammate &&
-      ["EXECUTING", "REPORT_PENDING", "VALIDATING"].includes(work.state) &&
-      ["RUNNING", "REPORT_SUBMITTED"].includes(attempt.state) &&
-      ["RUNNING", "REPORT_SUBMITTED"].includes(teammate.state)
+      ["ASSIGNED", "EXECUTING", "REPORT_PENDING", "VALIDATING"].includes(
+        work.state,
+      ) &&
+      ["ASSIGNED", "RUNNING", "REPORT_SUBMITTED"].includes(attempt.state) &&
+      ["ASSIGNED", "RUNNING", "REPORT_SUBMITTED"].includes(teammate.state)
     ) {
       let report: ReturnType<typeof readTeammateReport> | undefined;
       try {
@@ -3042,11 +3094,12 @@ export async function reconcileTeamworkBatch(input: {
           )
         ? []
         : submitted &&
-            ["EXECUTING", "REPORT_PENDING", "VALIDATING"].includes(
+            ["ASSIGNED", "EXECUTING", "REPORT_PENDING", "VALIDATING"].includes(
               assignment.state,
             )
           ? [
-              ...(assignment.state === "EXECUTING"
+              ...(assignment.state === "ASSIGNED" ||
+              assignment.state === "EXECUTING"
                 ? ["REPORT_PENDING" as const]
                 : []),
               ...(assignment.state !== "VALIDATING"

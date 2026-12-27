@@ -111,7 +111,10 @@ export function createCoordinationIdentityGuard(): (
             : event.action === "receipt_recorded"
               ? event.receiptId
               : event.action === "process_started" ||
-                  event.action === "process_exited"
+                  event.action === "process_exited" ||
+                  (event.action === "reconciliation_resolved" &&
+                    event.entity === "attempt" &&
+                    event.payload?.confirmedUnknownProcessExit === true)
                 ? event.attemptId
                 : undefined;
       if (id) factKey = key(event.action, id);

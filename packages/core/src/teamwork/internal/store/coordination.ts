@@ -117,7 +117,7 @@ const BATCH_TRANSITIONS: Record<string, readonly string[]> = {
 
 const WORK_TRANSITIONS: Record<string, readonly string[]> = {
   QUEUED: ["ASSIGNED", "FINAL_FAILED"],
-  ASSIGNED: ["EXECUTING", "FINAL_FAILED", "WAITING_FOR_MAIN_COMMAND"],
+  ASSIGNED: ["EXECUTING", "REPORT_PENDING", "FINAL_FAILED", "WAITING_FOR_MAIN_COMMAND"],
   EXECUTING: [
     "REPORT_PENDING",
     "ASSIGNED",
@@ -133,7 +133,7 @@ const WORK_TRANSITIONS: Record<string, readonly string[]> = {
 };
 
 const ATTEMPT_TRANSITIONS: Record<string, readonly string[]> = {
-  ASSIGNED: ["RUNNING", "FAILED", "TIMEOUT_YIELDED", "FINAL_FAILED"],
+  ASSIGNED: ["RUNNING", "REPORT_SUBMITTED", "FAILED", "TIMEOUT_YIELDED", "FINAL_FAILED"],
   RUNNING: ["REPORT_SUBMITTED", "FAILED", "TIMEOUT_YIELDED", "FINAL_FAILED"],
   REPORT_SUBMITTED: ["FAILED", "FINAL_FAILED"],
   FAILED: ["FINAL_FAILED", "ASSIGNED"],
@@ -143,7 +143,7 @@ const ATTEMPT_TRANSITIONS: Record<string, readonly string[]> = {
 };
 
 const TEAMMATE_TRANSITIONS: Record<string, readonly string[]> = {
-  ASSIGNED: ["RUNNING", "FAILED", "TIMEOUT_YIELDED"],
+  ASSIGNED: ["RUNNING", "REPORT_SUBMITTED", "FAILED", "TIMEOUT_YIELDED"],
   RUNNING: ["REPORT_SUBMITTED", "FAILED", "TIMEOUT_YIELDED"],
   REPORT_SUBMITTED: ["FAILED", "FINAL_FAILED"],
   FAILED: [],
@@ -393,7 +393,7 @@ export function reduceCoordinationState(
         `${event.seq}: reconciliation required${event.reason ? `: ${event.reason}` : ""}`,
       );
     }
-    if (event.action === "reconciliation_resolved")
+    if (event.action === "reconciliation_resolved" && event.entity === "batch")
       reconciliations.delete(event.batchId);
     if (event.action !== "state_transition") continue;
     const id = idFor(event);
@@ -412,6 +412,16 @@ export function reduceCoordinationState(
           : event.entity === "attempt"
             ? attempts.get(scopedId(event.batchId, id))?.state
             : teammates.get(scopedId(event.batchId, id))?.state;
+    if (
+      current === "ASSIGNED" &&
+      event.state === "REPORT_SUBMITTED" &&
+      (event.terminal !== true ||
+        typeof event.payload?.reportSha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(event.payload.reportSha256))
+    ) {
+      issues.push(`${event.seq}: fast report lacks terminal delivery evidence`);
+      continue;
+    }
     if (
       current === event.state &&
       event.entity === "assignment" &&

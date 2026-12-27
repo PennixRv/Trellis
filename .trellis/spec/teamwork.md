@@ -239,12 +239,21 @@ assignment／attempt／teammate、claim原字节摘要与长度、实际invocati
 intent或未知材料须保留并恢复原历史。坏原流或该矛盾不能用未知进程退出确认绕过。
 queue已发布而PREPARED未写入时只允许同一正文幂等重入。
 
+未知进程的人工确认先写attempt级`reconciliation_resolved`原事实，绑定原plan、
+assignment／attempt／teammate及原process_started序号（原本没有时为null）和理由；
+写失败不推进terminal或release。恢复可复用准确的原确认，不要求再次确认，也不能
+覆盖原理由／出生绑定。attempt确认不清除整批待核销状态；实际仍活跃的出生身份
+不能被旧确认覆盖，坏原流及独立材料矛盾仍阻断。
+
 schema-3报告收集、结果读取、核销恢复、历史结清及review共用原发送链校验：
 command原claim绑定→process_started原intent绑定→同PID／scope／boot的process_exited
 及报告字节摘要。临收集与review再次核原claim／intent字节；缺摘要、迟到或替换报告、
 变更意图不能生成新的REPORT_SUBMITTED或review摘要。已提交报告还须与原terminal和
 提交序号及摘要一致；拒绝报告同样核原对象，不能以替代报告生成final_failed裁决。
 证据不完整的收集进入RECONCILIATION_REQUIRED，保留原lease及材料。
+原启动、scope退出及报告摘要完整而dispatch确认后缀未落盘时，reconcile可从
+ASSIGNED直接记录带terminal／摘要的REPORT_SUBMITTED和REPORT_PENDING，再进入
+待审；不补造RUNNING，不重新派发。Core拒绝缺terminal或摘要的快速报告转换。
 
 review接受与拒绝均须核原terminal及提交摘要，已有disposition文件不豁免该检查。
 仅完全匹配原身份、冻结review和原决定的不可变文件可补写中断后的事件后缀；

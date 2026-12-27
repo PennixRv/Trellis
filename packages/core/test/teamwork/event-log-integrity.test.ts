@@ -199,6 +199,27 @@ describe("unfiltered Teamwork event integrity", () => {
         payload: { pid: 123, reportSha256: "b".repeat(64) },
       },
     ],
+    [
+      "manual exit confirmation",
+      {
+        kind: "coordination",
+        batchId: "batch",
+        entity: "attempt",
+        action: "reconciliation_resolved",
+        attemptId: "attempt",
+        reason: "Original operator evidence",
+        payload: { confirmedUnknownProcessExit: true, processStartSeq: null },
+      },
+      {
+        kind: "coordination",
+        batchId: "batch",
+        entity: "attempt",
+        action: "reconciliation_resolved",
+        attemptId: "attempt",
+        reason: "A replacement assertion",
+        payload: { confirmedUnknownProcessExit: true, processStartSeq: 3 },
+      },
+    ],
     ...(["digest", "decision"] as const).map(
       (change): [string, Record<string, unknown>, Record<string, unknown>] => {
         const review = {

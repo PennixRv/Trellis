@@ -18,6 +18,84 @@ function event(seq: number, extra: Record<string, unknown>): TeamworkEvent {
 }
 
 describe("coordination projection", () => {
+  it.each(["attempt", "teammate"] as const)(
+    "requires terminal delivery evidence for a fast %s report",
+    (entity) => {
+      const assigned = event(1, {
+        entity,
+        batchId: "batch",
+        action: "state_transition",
+        state: "ASSIGNED",
+        assignmentId: "work",
+        attemptId: "attempt",
+        teammateId: "teammate",
+      });
+      const report = event(2, {
+        entity,
+        batchId: "batch",
+        action: "state_transition",
+        state: "REPORT_SUBMITTED",
+        assignmentId: "work",
+        attemptId: "attempt",
+        teammateId: "teammate",
+        terminal: true,
+        payload: { reportSha256: "a".repeat(64) },
+      });
+      expect(reduceCoordinationState([assigned, report]).issues).toEqual([]);
+      expect(
+        reduceCoordinationState([
+          assigned,
+          { ...report, terminal: false } as TeamworkEvent,
+        ]).issues,
+      ).toEqual(["2: fast report lacks terminal delivery evidence"]);
+      expect(
+        reduceCoordinationState([
+          assigned,
+          { ...report, payload: {} } as TeamworkEvent,
+        ]).issues,
+      ).toEqual(["2: fast report lacks terminal delivery evidence"]);
+    },
+  );
+
+  it("keeps the batch unresolved when only one attempt exit is confirmed", () => {
+    const events = [
+      event(1, {
+        batchId: "batch",
+        entity: "batch",
+        action: "state_transition",
+        state: "PREPARED",
+      }),
+      event(2, {
+        batchId: "batch",
+        entity: "batch",
+        action: "reconciliation_required",
+        reason: "Two unresolved attempts",
+      }),
+      event(3, {
+        batchId: "batch",
+        entity: "attempt",
+        action: "reconciliation_resolved",
+        attemptId: "attempt",
+        reason: "Operator evidence for this attempt only",
+        payload: { confirmedUnknownProcessExit: true, processStartSeq: null },
+      }),
+    ];
+    expect(reduceCoordinationState(events).unresolvedBatchIds).toEqual([
+      "batch",
+    ]);
+    expect(
+      reduceCoordinationState([
+        ...events,
+        event(4, {
+          batchId: "batch",
+          entity: "batch",
+          action: "reconciliation_resolved",
+          reason: "Entire batch settled",
+        }),
+      ]).unresolvedBatchIds,
+    ).toEqual([]);
+  });
+
   it("allows matching review receipts without hiding an earlier conflicting review", () => {
     const accepted = [
       "QUEUED",

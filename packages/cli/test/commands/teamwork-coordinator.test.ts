@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import { readProcessIdentity } from "../../src/commands/teamwork/process-identity.js";
 import crypto from "node:crypto";
 import os from "node:os";
@@ -958,6 +959,40 @@ describe("TeamworkSession teammate coordinator", () => {
     await expect(
       reconcileTeamworkBatch({ ...request, execute: true }),
     ).rejects.toThrow(/preserve its lease/);
+    const file = eventsPath(plan.sessionId);
+    const beforeConfirmation = fs.readFileSync(file);
+    const open = fsp.open.bind(fsp);
+    const failConfirmation = vi
+      .spyOn(fsp, "open")
+      .mockImplementation(async (...args) => {
+        const handle = await open(...args);
+        if (args[0] === file) {
+          const write = handle.writeFile.bind(handle);
+          vi.spyOn(handle, "writeFile").mockImplementation(
+            async (data, ...options) => {
+              if (
+                typeof data === "string" &&
+                data.includes('"confirmedUnknownProcessExit":true')
+              )
+                throw new Error("confirmation persistence failed");
+              return write(data, ...options);
+            },
+          );
+        }
+        return handle;
+      });
+    try {
+      await expect(
+        reconcileTeamworkBatch({
+          ...request,
+          execute: true,
+          confirmUnknownProcessExit: true,
+        }),
+      ).rejects.toThrow("confirmation persistence failed");
+    } finally {
+      failConfirmation.mockRestore();
+    }
+    expect(fs.readFileSync(file)).toEqual(beforeConfirmation);
     await expect(
       reconcileTeamworkBatch({
         ...request,
@@ -977,6 +1012,44 @@ describe("TeamworkSession teammate coordinator", () => {
         payload: { confirmedUnknownProcessExit: true },
       }),
     );
+    const confirmation = events.find(
+      (event) =>
+        event.kind === "coordination" &&
+        event.entity === "attempt" &&
+        event.action === "reconciliation_resolved" &&
+        event.payload?.confirmedUnknownProcessExit === true,
+    );
+    expect(confirmation).toMatchObject({
+      attemptId: "work-a.attempt.0",
+      assignmentId: "work-a",
+      teammateId: "work-a.teammate.0",
+      planHash: plan.planHash,
+      payload: { processStartSeq: null },
+    });
+    if (!confirmation) throw new Error("Missing original exit confirmation");
+    const irreversible = events.find(
+      (event) =>
+        event.kind === "coordination" &&
+        (event.action === "terminal_observed" ||
+          event.action === "lease_released"),
+    );
+    if (!irreversible) throw new Error("Missing terminal settlement");
+    expect(irreversible.seq).toBeGreaterThan(confirmation.seq);
+    fs.writeFileSync(
+      file,
+      events
+        .filter((event) => event.seq <= confirmation.seq)
+        .map((event) => JSON.stringify(event))
+        .join("\n") + "\n",
+    );
+    expect(
+      (await readCoordinationState({ sessionId: plan.sessionId })).leases,
+    ).toHaveLength(1);
+    expect(
+      await reconcileTeamworkBatch({ ...request, execute: true }),
+    ).toMatchObject({
+      status: "SETTLED_WITH_FAILURE",
+    });
   });
 
   it("preserves a changed reconciliation disposition reason after an interrupted resolution", async () => {
@@ -3680,6 +3753,95 @@ describe("TeamworkSession teammate coordinator", () => {
       ).toBe("SETTLED_WITH_FAILURE");
     },
   );
+
+  it("recovers a fast schema-3 report without inventing a RUNNING prefix or another dispatch", async () => {
+    installTeammateAssets(env.projectDir);
+    const raw = constructTeamworkPlan({
+      cwd: env.projectDir,
+      taskRoot: env.taskRoot,
+      output: path.join(env.taskRoot, "fast-report.json"),
+      host,
+      draft: {
+        schema_version: 3,
+        task_id: "task-1",
+        batch_id: "fast-report",
+        session_id: "parallel",
+        phase_id: "decision_space_construction_and_merging",
+        task_route_revision: "1",
+        input_revision: "1",
+        plan_summary: "Recover the original exited report",
+        assignments: [
+          {
+            assignment_id: "work",
+            summary: "Review",
+            scope: "fixture",
+            input: "Return a cited finding.",
+            selection_reason: "Fixed fixture",
+            source_digest: sourceDigest,
+            acceptance: ["Cite a source"],
+            max_retries: 0,
+          },
+        ],
+      },
+    });
+    const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
+      writeReport(env.taskRoot, context);
+      await recordReportExit(env.taskRoot, context);
+      throw new Error("dispatch confirmation lost after provider exit");
+    });
+    const initial = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        dispatch,
+        async wait() {
+          throw new Error("no wait before confirmed dispatch");
+        },
+        async continue() {
+          throw new Error("must not redispatch");
+        },
+      },
+    });
+    expect(initial.status).toBe("RECONCILIATION_REQUIRED");
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    const recovered = await reconcileTeamworkBatch({
+      plan,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      execute: true,
+      reason: "Verified the original launch, report and scope exit",
+    });
+    expect(recovered.status).toBe("AWAITING_REVIEW");
+    const events = await readTeamworkEvents({ sessionId: plan.sessionId });
+    expect(
+      events.some(
+        (event) =>
+          event.kind === "coordination" &&
+          event.entity !== "batch" &&
+          event.state === "RUNNING",
+      ),
+    ).toBe(false);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const state = await readCoordinationState({ sessionId: plan.sessionId });
+    expect(state.issues).toEqual([]);
+    expect(state.leases).toEqual([]);
+    if (!("schemaVersion" in recovered))
+      throw new Error("Missing recovered receipt");
+    const result = await buildBatchResult(
+      plan,
+      recovered,
+      env.taskRoot,
+      env.projectDir,
+    );
+    expect(result.reports[0]).toMatchObject({
+      disposition: "pending",
+      validation: "passed",
+    });
+  });
 
   it("settles a member deadline separately and runs the entire 13-package queue at capacity eight", async () => {
     installTeammateAssets(env.projectDir);
