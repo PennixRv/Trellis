@@ -1993,6 +1993,40 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     });
   });
 
+  it("rejects the same malformed persisted scalar types in Core and the native Python reader", () => {
+    runOk(root, "phase", "init", TASK, "--task-kind", "combined",
+      "--complexity", "standard", "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        SOLUTION_DESIGN_AND_CONVERGENCE, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
+    const file = path.join(taskDirectory(root), "task.json");
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    const state = data.meta.task_workflow;
+    const admission = { task_route_revision: "1", dependencies: ["fixture"],
+      admission_state: "ready", evidence_refs: ["fixture.json"] };
+    const variants = [
+      { ...state, schema_version: true },
+      { ...state, task_route_revision: 1 },
+      { ...state, input_revision: 1 },
+      { ...state, task_kind: ["combined"] },
+      { ...state, complexity: ["standard"] },
+      { ...state, project_context: ["existing"] },
+      { ...state, route_dependency_admission: { ...admission, task_route_revision: 1 } },
+      { ...state, route_dependency_admission: { ...admission, admission_state: ["ready"] } },
+      { ...state, phases: { ...state.phases,
+        [GOAL_EXPLORATION_AND_REQUIREMENTS]: { ...state.phases[GOAL_EXPLORATION_AND_REQUIREMENTS], status: ["active"] } } },
+    ];
+    for (const variant of variants) {
+      expect(() => parseTaskWorkflowState(variant)).toThrow();
+      const before = JSON.stringify({ ...data, meta: { ...data.meta, task_workflow: variant } });
+      fs.writeFileSync(file, before);
+      const result = runTask(root, "phase", "show", TASK);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toMatch(/TASK_PHASE_(TASK_INVALID|NOT_INITIALIZED)/);
+      expect(result.stderr).not.toContain("Traceback");
+      expect(fs.readFileSync(file, "utf8")).toBe(before);
+    }
+  });
+
   it("requires Goal Exploration and Requirements Confirmation Phase, rejects stale routes, and completes an authorized delivery", () => {
     runOk(
       root,

@@ -34,9 +34,9 @@ describe("loadTaskRecord / writeTaskRecord", () => {
     });
     const raw = fs.readFileSync(path.join(dir, "task.json"), "utf-8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    expect(Object.keys(parsed).slice(0, TASK_RECORD_FIELD_ORDER.length)).toEqual([
-      ...TASK_RECORD_FIELD_ORDER,
-    ]);
+    expect(
+      Object.keys(parsed).slice(0, TASK_RECORD_FIELD_ORDER.length),
+    ).toEqual([...TASK_RECORD_FIELD_ORDER]);
     expect(raw.endsWith("\n")).toBe(true);
   });
 
@@ -169,6 +169,43 @@ describe("loadTaskRecord / writeTaskRecord", () => {
     ).toThrow(/Refusing to overwrite corrupt/);
 
     expect(fs.readFileSync(file, "utf-8")).toBe("{ not json\n");
+  });
+
+  it("preserves own prototype-named JSON keys and their enumerated order", () => {
+    const fixture = JSON.parse(
+      fs.readFileSync(
+        new URL("./fixtures/own-properties.json", import.meta.url),
+        "utf8",
+      ),
+    ) as {
+      unknown: Record<string, unknown>;
+      meta: Record<string, unknown>;
+    };
+    const dir = path.join(tmp, "own-properties");
+    fs.mkdirSync(dir);
+    const original = {
+      ...emptyTaskRecord({ id: "own", meta: fixture.meta }),
+      ...fixture.unknown,
+    };
+    fs.writeFileSync(path.join(dir, "task.json"), JSON.stringify(original));
+    const record = loadTaskRecord({ taskDir: dir });
+    expect(record.meta).toEqual(fixture.meta);
+    expect(Object.hasOwn(record.meta, "__proto__")).toBe(true);
+    writeTaskRecord({ taskDir: dir, record: { ...record, title: "updated" } });
+    const actual = JSON.parse(
+      fs.readFileSync(path.join(dir, "task.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(Object.keys(actual)).toEqual([
+      ...TASK_RECORD_FIELD_ORDER,
+      ...Object.keys(fixture.unknown),
+    ]);
+    for (const key of Object.keys(fixture.unknown)) {
+      expect(Object.hasOwn(actual, key)).toBe(true);
+      expect(actual[key]).toEqual(fixture.unknown[key]);
+    }
+    expect(actual.meta).toEqual(fixture.meta);
+    expect(Object.getPrototypeOf(record.meta)).toBe(Object.prototype);
+    expect(Object.hasOwn(Object.prototype, "prototype_like")).toBe(false);
   });
 
   it("refuses to overwrite non-object existing task.json files", () => {

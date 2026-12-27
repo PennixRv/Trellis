@@ -209,6 +209,22 @@ that shape (create/list/set-meta/validate/journal rendering) and has NO parallel
 implementation in core — jsonl validation, list tree rendering, and journal
 rendering exist only in Python.
 
+The standalone record writer emits the 24 canonical fields first, then existing
+unknown own keys in their JavaScript enumeration order. Prototype-named JSON
+keys (`constructor`, `toString`, `__proto__`) are ordinary data, including nested
+metadata. Native JSON parsing/serialization retains its existing number and key
+ordering semantics; the writer does not promise byte-identical JSON, arbitrary
+integer precision or original lexical key ordering. Python layout rollback's
+original-byte contract is separate.
+
+Workflow classification and scalar types agree with the native Python reader:
+implementation/combined routes include implementation; analysis routes exclude
+it, including valid withdrawal routes. Enum values and revision strings must
+have their declared JSON types, not values accepted through string coercion.
+Malformed persisted input is rejected without mutation. Shared record fixtures
+and dual-reader regressions exercise these boundaries without giving the Core
+writer ownership of lifecycle transitions.
+
 Rule of thumb when changing task behavior:
 
 - New/changed `task.json` **field or shape** → update `schema.ts` AND the Python

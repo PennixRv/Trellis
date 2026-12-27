@@ -179,12 +179,61 @@ describe.skipIf(!hasPython())("task.py meta (task.json.meta access)", () => {
     expect(created.status).toBe(0);
     const dir = findTaskDir(tmp, "managed-meta-task");
     const taskDir = `.trellis/tasks/planning/${dir}`;
-    for (const key of ["task_workflow", "task_cancellation", "task_lifecycle_recoveries"]) {
+    for (const key of [
+      "task_workflow",
+      "task_cancellation",
+      "task_lifecycle_recoveries",
+    ]) {
       const before = readTaskJson(tmp, dir);
       const result = runTask(tmp, "set-meta", taskDir, key, "corrupt");
       expect(result.status).toBe(1);
       expect(result.stderr).toContain("metadata key is managed by Trellis");
       expect(readTaskJson(tmp, dir)).toEqual(before);
+    }
+  });
+
+  it("preserves the Core own-properties fixture through the native Python writer", () => {
+    const fixture = JSON.parse(
+      fs.readFileSync(
+        path.resolve(
+          __dirname,
+          "../../../core/test/task/fixtures/own-properties.json",
+        ),
+        "utf8",
+      ),
+    ) as {
+      unknown: Record<string, unknown>;
+      meta: Record<string, unknown>;
+    };
+    const created = runTask(
+      tmp,
+      "create",
+      "own properties",
+      "--description",
+      "shared fixture",
+      "--slug",
+      "own-properties",
+    );
+    expect(created.status).toBe(0);
+    const dir = findTaskDir(tmp, "own-properties");
+    const taskDir = `.trellis/tasks/planning/${dir}`;
+    const original = {
+      ...readTaskJson(tmp, dir),
+      meta: fixture.meta,
+      ...fixture.unknown,
+    };
+    fs.writeFileSync(
+      path.join(tmp, taskDir, "task.json"),
+      JSON.stringify(original),
+    );
+    const result = runTask(tmp, "set-meta", taskDir, "writer", "python");
+    expect(result.status).toBe(0);
+    const actual = readTaskJson(tmp, dir);
+    expect(Object.keys(actual)).toEqual(Object.keys(original));
+    expect(actual.meta).toEqual({ ...fixture.meta, writer: "python" });
+    for (const key of Object.keys(fixture.unknown)) {
+      expect(Object.hasOwn(actual, key)).toBe(true);
+      expect(actual[key]).toEqual(fixture.unknown[key]);
     }
   });
 
@@ -202,6 +251,8 @@ describe.skipIf(!hasPython())("task.py meta (task.json.meta access)", () => {
     );
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("metadata key is managed by Trellis");
-    expect(fs.existsSync(path.join(tmp, ".trellis/tasks/planning"))).toBe(false);
+    expect(fs.existsSync(path.join(tmp, ".trellis/tasks/planning"))).toBe(
+      false,
+    );
   });
 });

@@ -31,27 +31,35 @@ describe("task phase identifiers", () => {
       task_kind: "combined",
       complexity: "standard",
       project_context: "existing",
-      phase_ids: [TASK_PHASE_IDS[0], TASK_PHASE_IDS[2], TASK_PHASE_IDS[4]],
+      phase_ids: [
+        TASK_PHASE_IDS[0],
+        TASK_PHASE_IDS[2],
+        TASK_PHASE_IDS[3],
+        TASK_PHASE_IDS[4],
+      ],
       current_phase_id: TASK_PHASE_IDS[0],
       input_revision: "1",
       phases: Object.fromEntries(
-        [TASK_PHASE_IDS[0], TASK_PHASE_IDS[2], TASK_PHASE_IDS[4]].map(
-          (phaseId, index) => [
-            phaseId,
-            {
-              status: index === 0 ? "active" : "not_started",
-              input_revision: "1",
-              artifact_revision: artifactRevision,
-              result_revision: "0",
-              artifact_refs: [],
-              result_ref: null,
-              outcome_kind: null,
-              reason: null,
-              evidence_refs: [],
-              acceptance: null,
-            },
-          ],
-        ),
+        [
+          TASK_PHASE_IDS[0],
+          TASK_PHASE_IDS[2],
+          TASK_PHASE_IDS[3],
+          TASK_PHASE_IDS[4],
+        ].map((phaseId, index) => [
+          phaseId,
+          {
+            status: index === 0 ? "active" : "not_started",
+            input_revision: "1",
+            artifact_revision: artifactRevision,
+            result_revision: "0",
+            artifact_refs: [],
+            result_ref: null,
+            outcome_kind: null,
+            reason: null,
+            evidence_refs: [],
+            acceptance: null,
+          },
+        ]),
       ),
       implementation_authorization: null,
       closeout_disposition: null,
@@ -68,13 +76,60 @@ describe("task phase identifiers", () => {
     };
 
     expect(parseTaskWorkflowState(state)).toEqual(state);
-    expect(parseTaskWorkflowState({ ...state, coverage_contract_version: 1 }))
-      .toMatchObject({ coverage_contract_version: 1 });
-    expect(() => parseTaskWorkflowState({ ...state, coverage_contract_version: 2 }))
-      .toThrow(/coverage_contract_version/);
-    expect(() => parseTaskWorkflowState({ ...state, skip_records: {
-      [TASK_PHASE_IDS[1]]: { ...state.skip_records[TASK_PHASE_IDS[1]], input_revision: "" },
-    } })).toThrow(/skip_records/);
+    for (const kind of ["implementation", "combined"]) {
+      expect(() =>
+        parseTaskWorkflowState({
+          ...state,
+          task_kind: kind,
+          phase_ids: [TASK_PHASE_IDS[0], TASK_PHASE_IDS[2], TASK_PHASE_IDS[4]],
+        }),
+      ).toThrow(/must include.*Implementation/);
+    }
+    expect(
+      parseTaskWorkflowState({
+        ...state,
+        task_kind: "analysis",
+        phase_ids: [TASK_PHASE_IDS[0], TASK_PHASE_IDS[2], TASK_PHASE_IDS[4]],
+      }),
+    ).toMatchObject({ task_kind: "analysis" });
+    for (const field of [
+      "task_kind",
+      "complexity",
+      "project_context",
+    ] as const) {
+      expect(() =>
+        parseTaskWorkflowState({ ...state, [field]: [state[field]] }),
+      ).toThrow(/classification/);
+    }
+    expect(() =>
+      parseTaskWorkflowState({
+        ...state,
+        phases: {
+          ...state.phases,
+          [TASK_PHASE_IDS[0]]: {
+            ...state.phases[TASK_PHASE_IDS[0]],
+            status: ["active"],
+          },
+        },
+      }),
+    ).toThrow(/phases.*invalid/);
+    expect(
+      parseTaskWorkflowState({ ...state, coverage_contract_version: 1 }),
+    ).toMatchObject({ coverage_contract_version: 1 });
+    expect(() =>
+      parseTaskWorkflowState({ ...state, coverage_contract_version: 2 }),
+    ).toThrow(/coverage_contract_version/);
+    expect(() =>
+      parseTaskWorkflowState({
+        ...state,
+        skip_records: {
+          [TASK_PHASE_IDS[1]]: {
+            ...state.skip_records[TASK_PHASE_IDS[1]],
+            input_revision: "",
+          },
+        },
+      }),
+    ).toThrow(/skip_records/);
     const admission = {
       task_route_revision: "1",
       dependencies: ["provider-transport"],
@@ -87,13 +142,20 @@ describe("task phase identifiers", () => {
         route_dependency_admission: admission,
       }),
     ).toMatchObject({ route_dependency_admission: admission });
-    const boundAdmission = { ...admission,
-      artifact_refs: ["runtime-receipt.json"], artifact_revision: "a".repeat(64),
+    const boundAdmission = {
+      ...admission,
+      artifact_refs: ["runtime-receipt.json"],
+      artifact_revision: "a".repeat(64),
     };
-    expect(parseTaskWorkflowState({ ...state, route_dependency_admission: boundAdmission }))
-      .toMatchObject({ route_dependency_admission: boundAdmission });
+    expect(
+      parseTaskWorkflowState({
+        ...state,
+        route_dependency_admission: boundAdmission,
+      }),
+    ).toMatchObject({ route_dependency_admission: boundAdmission });
     for (const invalid of [
       { ...admission, admission_state: "available" },
+      { ...admission, admission_state: ["ready"] },
       {
         ...admission,
         dependencies: ["provider-transport", "provider-transport"],
@@ -208,6 +270,7 @@ describe("task phase identifiers", () => {
         TASK_PHASE_IDS[0],
         TASK_PHASE_IDS[1],
         TASK_PHASE_IDS[2],
+        TASK_PHASE_IDS[3],
         TASK_PHASE_IDS[4],
       ],
       phases: { ...state.phases, [TASK_PHASE_IDS[1]]: skippedPhase },
@@ -224,6 +287,21 @@ describe("task phase identifiers", () => {
     expect(parseTaskWorkflowState(confirmedSkipState)).toEqual(
       confirmedSkipState,
     );
+    expect(() =>
+      parseTaskWorkflowState({
+        ...confirmedSkipState,
+        phases: {
+          ...confirmedSkipState.phases,
+          [TASK_PHASE_IDS[1]]: {
+            ...skippedPhase,
+            acceptance: {
+              ...skippedPhase.acceptance,
+              child_dispositions: { child: ["integrated"] },
+            },
+          },
+        },
+      }),
+    ).toThrow(/acceptance is invalid/);
 
     const returnRecord = {
       from: TASK_PHASE_IDS[2],

@@ -73,19 +73,12 @@ export function writeTaskRecord(options: WriteTaskRecordOptions): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
 
   const existing = readExistingObject(file);
-  const out: Record<string, unknown> = {};
-
-  const recordBag = record as unknown as Record<string, unknown>;
-  for (const field of TASK_RECORD_FIELD_ORDER) {
-    out[field] = recordBag[field];
-  }
-  if (existing) {
-    for (const key of Object.keys(existing)) {
-      if (!(key in out)) {
-        out[key] = existing[key];
-      }
-    }
-  }
+  const out = Object.fromEntries([
+    ...TASK_RECORD_FIELD_ORDER.map((field) => [field, record[field]]),
+    ...Object.entries(existing ?? {}).filter(
+      ([key]) => !Object.hasOwn(record, key),
+    ),
+  ]);
 
   const json = JSON.stringify(out, null, 2) + "\n";
   fs.writeFileSync(file, json, "utf-8");

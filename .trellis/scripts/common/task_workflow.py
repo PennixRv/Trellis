@@ -78,7 +78,7 @@ def _load(task_dir: Path, *, initialize_meta: bool = False) -> tuple[dict, dict]
 
 def _state(meta: dict) -> dict:
     state = meta.get("task_workflow")
-    if not isinstance(state, dict) or state.get("schema_version") != 1:
+    if not isinstance(state, dict) or type(state.get("schema_version")) is not int or state["schema_version"] != 1:
         raise TaskWorkflowError("TASK_PHASE_NOT_INITIALIZED", "task phase workflow is not initialized")
     if "coverage_contract_version" in state and (
         type(state["coverage_contract_version"]) is not int or state["coverage_contract_version"] != 1
@@ -98,12 +98,15 @@ def _state(meta: dict) -> dict:
         )
     except (TypeError, TaskWorkflowError) as error:
         raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", "task phase classification or route is invalid") from error
-    if not ROUTE_REVISION.fullmatch(str(state.get("task_route_revision", ""))) or not ROUTE_REVISION.fullmatch(str(state.get("input_revision", ""))):
+    if any(not isinstance(state.get(key), str) or not ROUTE_REVISION.fullmatch(state[key])
+           for key in ("task_route_revision", "input_revision")):
         raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", "task phase revision is invalid")
     admission = state.get("route_dependency_admission")
     if admission is not None and (
         not isinstance(admission, dict)
-        or not ROUTE_REVISION.fullmatch(str(admission.get("task_route_revision", "")))
+        or not isinstance(admission.get("task_route_revision"), str)
+        or not ROUTE_REVISION.fullmatch(admission["task_route_revision"])
+        or not isinstance(admission.get("admission_state"), str)
         or admission.get("admission_state") not in {"ready", "missing", "stale", "incompatible", "blocked"}
         or not isinstance(admission.get("dependencies"), list)
         or not admission["dependencies"]
@@ -117,7 +120,8 @@ def _state(meta: dict) -> dict:
             or not admission["artifact_refs"]
             or any(not isinstance(value, str) or value not in admission["evidence_refs"] for value in admission["artifact_refs"])
             or len(set(admission["artifact_refs"])) != len(admission["artifact_refs"])
-            or not re.fullmatch(r"[0-9a-f]{64}", str(admission.get("artifact_revision")))
+            or not isinstance(admission.get("artifact_revision"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", admission["artifact_revision"])
         )
     ):
         raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", "route dependency admission has an invalid shape")
@@ -136,7 +140,8 @@ def _state(meta: dict) -> dict:
             or not skip["evidence_refs"]
             or any(not isinstance(value, str) or not value.strip() for value in skip["evidence_refs"])
             or skip.get("task_route_revision") != state["task_route_revision"]
-            or not ROUTE_REVISION.fullmatch(str(skip.get("input_revision", "")))
+            or not isinstance(skip.get("input_revision"), str)
+            or not ROUTE_REVISION.fullmatch(skip["input_revision"])
             or not isinstance(skip.get("artifact_revision"), str)
             or not re.fullmatch(r"[a-f0-9]{64}", skip["artifact_revision"])
             or ("basis" in skip and not _evidence_binding_shape(skip["basis"]))
@@ -157,7 +162,8 @@ def _state(meta: dict) -> dict:
             raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", f"task phase skip record is invalid: {phase_id}")
     for phase_id in state["phase_ids"]:
         record = state["phases"].get(phase_id)
-        if not isinstance(record, dict) or record.get("status") not in {"not_started", "active", "waiting_user", "blocked", "accepted", "skipped"}:
+        if (not isinstance(record, dict) or not isinstance(record.get("status"), str)
+                or record["status"] not in {"not_started", "active", "waiting_user", "blocked", "accepted", "skipped"}):
             raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", f"task phase record is invalid: {phase_id}")
         if phase_id == PHASE_IDS[0] and record.get("status") == "accepted":
             acceptance = record.get("acceptance")

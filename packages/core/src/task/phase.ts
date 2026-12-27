@@ -57,11 +57,18 @@ interface WorkflowEvidenceBinding {
   requirements: string;
 }
 
-function isWorkflowEvidenceBinding(value: unknown): value is WorkflowEvidenceBinding {
-  return isRecord(value) && isStringArray(value.refs) && value.refs.length > 0 &&
+function isWorkflowEvidenceBinding(
+  value: unknown,
+): value is WorkflowEvidenceBinding {
+  return (
+    isRecord(value) &&
+    isStringArray(value.refs) &&
+    value.refs.length > 0 &&
     value.refs.every((ref) => Boolean(ref.trim())) &&
-    [value.digest, value.requirements].every((entry) =>
-      typeof entry === "string" && /^[a-f0-9]{64}$/.test(entry));
+    [value.digest, value.requirements].every(
+      (entry) => typeof entry === "string" && /^[a-f0-9]{64}$/.test(entry),
+    )
+  );
 }
 
 export interface TaskPhaseSkipRecord {
@@ -126,16 +133,23 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
   const state = value;
   if (state.schema_version !== 1)
     throw new Error("task_workflow.schema_version must be 1");
-  if ("coverage_contract_version" in state && state.coverage_contract_version !== 1)
+  if (
+    "coverage_contract_version" in state &&
+    state.coverage_contract_version !== 1
+  )
     throw new Error("task_workflow.coverage_contract_version is unsupported");
-  if ("complexity_reduction" in state && !isWorkflowEvidenceBinding(state.complexity_reduction))
+  if (
+    "complexity_reduction" in state &&
+    !isWorkflowEvidenceBinding(state.complexity_reduction)
+  )
     throw new Error("task_workflow.complexity_reduction is invalid");
   if (
-    !["analysis", "implementation", "combined"].includes(
-      String(state.task_kind),
-    ) ||
-    !["simple", "standard", "complex"].includes(String(state.complexity)) ||
-    !["new", "existing"].includes(String(state.project_context))
+    typeof state.task_kind !== "string" ||
+    !["analysis", "implementation", "combined"].includes(state.task_kind) ||
+    typeof state.complexity !== "string" ||
+    !["simple", "standard", "complex"].includes(state.complexity) ||
+    typeof state.project_context !== "string" ||
+    !["new", "existing"].includes(state.project_context)
   ) {
     throw new Error("task_workflow classification is invalid");
   }
@@ -182,6 +196,14 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
     );
   }
   if (
+    (state.task_kind === "implementation" || state.task_kind === "combined") &&
+    !phaseIds.includes(TASK_PHASE_IDS[3])
+  ) {
+    throw new Error(
+      "implementation and combined tasks must include the Task Implementation and Test Verification Phase",
+    );
+  }
+  if (
     state.current_phase_id !== null &&
     (!isTaskPhaseId(state.current_phase_id) ||
       !phaseIds.includes(state.current_phase_id))
@@ -201,6 +223,7 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
     }
     const record = phase;
     if (
+      typeof record.status !== "string" ||
       ![
         "not_started",
         "active",
@@ -208,7 +231,7 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
         "blocked",
         "accepted",
         "skipped",
-      ].includes(String(record.status)) ||
+      ].includes(record.status) ||
       !isRevision(record.input_revision) ||
       typeof record.artifact_revision !== "string" ||
       !/^[a-f0-9]{64}$/i.test(record.artifact_revision) ||
@@ -257,13 +280,17 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
       !/^[a-f0-9]{64}$/.test(skip.artifact_revision) ||
       ("basis" in skip && !isWorkflowEvidenceBinding(skip.basis)) ||
       ("bound_evidence" in skip &&
-        (phaseId !== TASK_PHASE_IDS[2] || !isWorkflowEvidenceBinding(skip.bound_evidence) ||
-          !skip.bound_evidence.refs.every((ref) => (skip.evidence_refs as string[]).includes(ref)))) ||
-      (("contract_ref" in skip || "contract_revision" in skip) && (
-        phaseId !== TASK_PHASE_IDS[2] ||
-        typeof skip.contract_ref !== "string" || !skip.evidence_refs.includes(skip.contract_ref) ||
-        typeof skip.contract_revision !== "string" || !/^[a-f0-9]{64}$/.test(skip.contract_revision)
-      )) ||
+        (phaseId !== TASK_PHASE_IDS[2] ||
+          !isWorkflowEvidenceBinding(skip.bound_evidence) ||
+          !skip.bound_evidence.refs.every((ref) =>
+            (skip.evidence_refs as string[]).includes(ref),
+          ))) ||
+      (("contract_ref" in skip || "contract_revision" in skip) &&
+        (phaseId !== TASK_PHASE_IDS[2] ||
+          typeof skip.contract_ref !== "string" ||
+          !skip.evidence_refs.includes(skip.contract_ref) ||
+          typeof skip.contract_revision !== "string" ||
+          !/^[a-f0-9]{64}$/.test(skip.contract_revision))) ||
       (phase !== undefined &&
         skip.artifact_revision !==
           (isRecord(phase) ? phase.artifact_revision : undefined))
@@ -280,17 +307,22 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
       admission.dependencies.length === 0 ||
       admission.dependencies.some((ref) => !ref.trim()) ||
       new Set(admission.dependencies).size !== admission.dependencies.length ||
+      typeof admission.admission_state !== "string" ||
       !["ready", "missing", "stale", "incompatible", "blocked"].includes(
-        String(admission.admission_state),
+        admission.admission_state,
       ) ||
       !isStringArray(admission.evidence_refs) ||
       admission.evidence_refs.some((ref) => !ref.trim()) ||
-      new Set(admission.evidence_refs).size !== admission.evidence_refs.length ||
+      new Set(admission.evidence_refs).size !==
+        admission.evidence_refs.length ||
       (("artifact_refs" in admission || "artifact_revision" in admission) &&
         (!isStringArray(admission.artifact_refs) ||
           admission.artifact_refs.length === 0 ||
-          admission.artifact_refs.some((ref) => !(admission.evidence_refs as string[]).includes(ref)) ||
-          new Set(admission.artifact_refs).size !== admission.artifact_refs.length ||
+          admission.artifact_refs.some(
+            (ref) => !(admission.evidence_refs as string[]).includes(ref),
+          ) ||
+          new Set(admission.artifact_refs).size !==
+            admission.artifact_refs.length ||
           typeof admission.artifact_revision !== "string" ||
           !/^[a-f0-9]{64}$/.test(admission.artifact_revision)))
     ) {
@@ -368,8 +400,9 @@ function validateAcceptance(value: unknown, phaseId: TaskPhaseId): void {
         Object.entries(value.child_dispositions).some(
           ([id, disposition]) =>
             !id.trim() ||
+            typeof disposition !== "string" ||
             !["integrated", "continue", "independent", "cancelled"].includes(
-              String(disposition),
+              disposition,
             ),
         )))
   ) {

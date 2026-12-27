@@ -140,7 +140,7 @@ function parseTaskRecord(input: unknown): TrellisTaskRecord {
   }
   const out = emptyTaskRecord();
   for (const field of TASK_RECORD_FIELD_ORDER) {
-    if (!(field in input)) {
+    if (!Object.hasOwn(input, field)) {
       throw new Error(`task.${field} is required`);
     }
     const value = (input as Record<string, unknown>)[field];
@@ -242,7 +242,9 @@ export function emptyTaskRecord(
   return record;
 }
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(
+  value: unknown,
+): value is Record<string, unknown> {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -255,11 +257,12 @@ function cloneJsonObject(
   value: Record<string, unknown>,
   path: string,
 ): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value)) {
-    out[key] = cloneJsonValue(child, `${path}.${key}`);
-  }
-  return out;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [
+      key,
+      cloneJsonValue(child, `${path}.${key}`),
+    ]),
+  );
 }
 
 function cloneJsonValue(value: unknown, path: string): unknown {
@@ -277,7 +280,9 @@ function cloneJsonValue(value: unknown, path: string): unknown {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item, index) => cloneJsonValue(item, `${path}[${index}]`));
+    return value.map((item, index) =>
+      cloneJsonValue(item, `${path}[${index}]`),
+    );
   }
   if (isPlainObject(value)) {
     return cloneJsonObject(value, path);

@@ -1,0 +1,15 @@
+{
+  "unknown": {
+    "constructor": {"source": "external"},
+    "toString": "external text",
+    "__proto__": {"external": true},
+    "last_external_key": [null, false, 1.5, "中文"]
+  },
+  "meta": {
+    "__proto__": {"prototype_like": "data"},
+    "constructor": {"name": "external constructor"},
+    "toString": "metadata text",
+    "nested": {"__proto__": {"depth": 2}},
+    "items": [{"__proto__": ["nested", null]}]
+  }
+}
