@@ -73,6 +73,12 @@ as waiting, artifact output, transport, and capacity. Native delegation and
 implicit-history restrictions remain role obligations; do not publish unproven
 memory-isolation or provider-feature claims in the host proof.
 
+冻结输入时，共用同一份已读取的common role正文解析prompt并计算原role摘要。
+context正文及manifest解析所用UTF-8块同时进入原contextDigest，不能为摘要再读一次
+当前文件，把后来的字节绑定到先前prompt。摘要字段、路径／NUL次序及存量计划的
+验证算法不变；manifest保留本次解码块至摘要完成，不再拼接另一份完整源字符串。
+inline、required及on-demand引用均沿这一路径，派发前仍复验当前context来源。
+
 ## Capacity policy
 
 Owner billing bindings come from the actual adapter session handshake, before

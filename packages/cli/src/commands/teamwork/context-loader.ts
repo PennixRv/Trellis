@@ -80,6 +80,8 @@ function safeHeader(s: string): string {
 }
 
 export interface AssembledContext {
+  /** Existing frozen-context digest, derived from the same captured source bytes. */
+  digest: string;
   /** Composed prompt body for `# CONTEXT FILES` (or "" if nothing loaded). */
   prompt: string;
   /** Relative paths of every file actually injected — surfaced on `spawned`. */
@@ -98,6 +100,7 @@ export function assembleContext(
 ): AssembledContext {
   const blocks: ContextBlock[] = [];
   const manifestPaths: string[] = [];
+  const manifestSources: string[][] = [];
 
   for (const spec of files) {
     for (const resolved of expandGlob(cwd, spec)) {
@@ -124,9 +127,11 @@ export function assembleContext(
     // Record the manifest path BEFORE consuming entries, so the spawned
     // event reflects "user passed this manifest" even if it's empty.
     manifestPaths.push(path.relative(cwd, jailedJsonl) || jsonlPath);
-    // Stream the manifest line-by-line instead of `readFileSync + split`,
-    // so a giant jsonl file doesn't double-allocate the string into memory.
-    for (const line of iterFileLines(jailedJsonl)) {
+    // Decode complete UTF-8 lines and retain the same chunks for the frozen digest.
+    const chunks: string[] = [];
+    for (const line of iterFileLines(jailedJsonl, (chunk) =>
+      chunks.push(chunk),
+    )) {
       const t = line.trim();
       if (!t) continue;
       let obj: {
@@ -173,10 +178,12 @@ export function assembleContext(
       else if (obj.delivery && obj.delivery !== "inline")
         throw new Error(`referenced context file is unavailable: ${obj.file}`);
     }
-  }
-
-  if (blocks.length === 0) {
-    return { prompt: "", paths: [], manifests: manifestPaths };
+    manifestSources.push([
+      "manifest\0",
+      path.relative(cwd, jailedJsonl) || jsonlPath,
+      "\0",
+      ...chunks,
+    ]);
   }
 
   // Use Buffer.byteLength so multi-byte (CJK / emoji etc.) content isn't
@@ -189,7 +196,16 @@ export function assembleContext(
     );
   }
 
+  const digest = crypto.createHash("sha256");
+  const sources = blocks
+    .map((block) => [block.path, "\0", block.content])
+    .concat(manifestSources);
+  for (const [index, parts] of sources.entries()) {
+    if (index > 0) digest.update("\0");
+    for (const part of parts) digest.update(part);
+  }
   return {
+    digest: digest.digest("hex"),
     prompt,
     paths: blocks.map((b) => b.path),
     manifests: manifestPaths,
@@ -201,7 +217,10 @@ export function assembleContext(
  * giant string. Yields each line (without trailing `\n`). Crashes /
  * non-UTF8 content fall back gracefully.
  */
-function* iterFileLines(filePath: string): Generator<string, void, unknown> {
+function* iterFileLines(
+  filePath: string,
+  capture: (chunk: string) => void,
+): Generator<string, void, unknown> {
   const fd = fs.openSync(filePath, "r");
   try {
     const buf = Buffer.allocUnsafe(64 * 1024);
@@ -210,12 +229,16 @@ function* iterFileLines(filePath: string): Generator<string, void, unknown> {
     while (true) {
       const n = fs.readSync(fd, buf, 0, buf.length, null);
       if (n <= 0) break;
-      const chunk = carry + decoder.write(buf.subarray(0, n));
+      const decoded = decoder.write(buf.subarray(0, n));
+      capture(decoded);
+      const chunk = carry + decoded;
       const lines = chunk.split("\n");
       carry = lines.pop() ?? "";
       for (const line of lines) yield line;
     }
-    carry += decoder.end();
+    const final = decoder.end();
+    capture(final);
+    carry += final;
     if (carry.length > 0) yield carry;
   } finally {
     try {

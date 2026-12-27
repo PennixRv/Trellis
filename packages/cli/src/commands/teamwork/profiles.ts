@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { z } from "zod";
 
-import { loadAgent } from "./agent-loader.js";
+import { parseAgentDefinition } from "./agent-loader.js";
 
 export const TEAMMATE_ROLE_ID = "teammate";
 export const TEAMMATE_PROFILES_PATH = ".trellis/agents/teammate-profiles.json";
@@ -187,7 +187,11 @@ export function resolveTeammateProfile(input: {
       "professional role must stay inside .trellis/agents/profiles",
     );
   const professional = readTeamworkAsset(input.cwd, professionalRolePath);
-  const agent = loadAgent(TEAMMATE_ROLE_ID, input.cwd);
+  const agent = parseAgentDefinition(
+    TEAMMATE_ROLE_ID,
+    path.resolve(input.cwd, rolePath),
+    common,
+  );
   return {
     roleId: TEAMMATE_ROLE_ID,
     provider: execution.provider,

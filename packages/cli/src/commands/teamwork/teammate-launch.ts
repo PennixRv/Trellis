@@ -284,20 +284,7 @@ export function buildTeammateLaunchSpec(input: {
   }
 
   const roleDigest = input.profile.roleDigest;
-  const contextDigest = hash(
-    assembled.paths
-      .map(
-        (filePath) =>
-          `${filePath}\0${fs.readFileSync(path.resolve(input.cwd, filePath), "utf8")}`,
-      )
-      .concat(
-        assembled.manifests.map(
-          (manifest) =>
-            `manifest\0${manifest}\0${fs.readFileSync(path.resolve(input.cwd, manifest), "utf8")}`,
-        ),
-      )
-      .join("\0"),
-  );
+  const contextDigest = assembled.digest;
   const writePolicy: TeammateWritePolicy = {
     protectedTargets: "read-only",
     gitState: "read-only",

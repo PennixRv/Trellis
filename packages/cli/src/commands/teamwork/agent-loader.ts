@@ -90,6 +90,14 @@ export function loadAgent(
   }
 
   const raw = fs.readFileSync(file, "utf-8");
+  return parseAgentDefinition(name, file, raw);
+}
+
+export function parseAgentDefinition(
+  name: string,
+  file: string,
+  raw: string,
+): AgentDefinition {
   const m = FRONTMATTER_FENCE.exec(raw);
   if (!m) {
     throw new Error(

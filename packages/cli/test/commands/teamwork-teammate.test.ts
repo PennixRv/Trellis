@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
@@ -149,6 +150,95 @@ describe("teammate adapter contract", () => {
       fs.rmSync(cwd, { recursive: true, force: true });
     }
   });
+
+  it("uses the exact hashed common role bytes for the role prompt", () => {
+    const cwd = project();
+    const role = path.join(cwd, ".trellis", "agents", "teammate.md");
+    const read = fs.readFileSync.bind(fs);
+    let roleReads = 0;
+    const spy = vi
+      .spyOn(fs, "readFileSync")
+      .mockImplementation((file, options) => {
+        const content = read(file, options);
+        if (file === role && ++roleReads === 1)
+          fs.writeFileSync(
+            role,
+            "---\nname: teammate\n---\nReplacement instructions.\n",
+          );
+        return content;
+      });
+    try {
+      const profile = resolveTeammateProfile({ cwd });
+      expect(profile.rolePrompt).toContain("Review the assigned evidence.");
+      expect(profile.rolePrompt).not.toContain("Replacement instructions.");
+      expect(roleReads).toBe(1);
+    } finally {
+      spy.mockRestore();
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(
+    ["inline", "required", "on-demand"].flatMap((delivery) =>
+      ["file", "manifest"].map((drift) => ({ delivery, drift })),
+    ),
+  )(
+    "hashes the actual captured context for $delivery with $drift drift",
+    ({ delivery, drift }) => {
+      const cwd = project();
+      const evidence = path.join(cwd, "evidence.md");
+      const manifest = path.join(cwd, "context.jsonl");
+      fs.writeFileSync(
+        manifest,
+        JSON.stringify({
+          file: "evidence.md",
+          reason: "assigned source",
+          delivery,
+        }) + "\r\n",
+      );
+      const evidenceBefore = fs.readFileSync(evidence, "utf8");
+      const manifestBefore = fs.readFileSync(manifest, "utf8");
+      const expected = crypto
+        .createHash("sha256")
+        .update(
+          `evidence.md\0${evidenceBefore}\0manifest\0context.jsonl\0${manifestBefore}`,
+        )
+        .digest("hex");
+      const profile = resolveTeammateProfile({ cwd });
+      const read = fs.readFileSync.bind(fs);
+      let evidenceReads = 0;
+      const spy = vi
+        .spyOn(fs, "readFileSync")
+        .mockImplementation((file, options) => {
+          const content = read(file, options);
+          if (file === evidence && ++evidenceReads === 1)
+            fs.writeFileSync(
+              drift === "file" ? evidence : manifest,
+              drift === "file"
+                ? "Replacement evidence.\n"
+                : manifestBefore.replace("assigned source", "changed context"),
+            );
+          return content;
+        });
+      try {
+        const launch = buildTeammateLaunchSpec({
+          cwd,
+          profile,
+          host,
+          contextManifests: ["context.jsonl"],
+        });
+        expect(launch.contextDigest).toBe(expected);
+        expect(evidenceReads).toBe(1);
+        spy.mockRestore();
+        expect(() => assertTeammateContextCurrent(launch, cwd)).toThrow(
+          /context changed/,
+        );
+      } finally {
+        spy.mockRestore();
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("freezes injected role, context, profile and host capability digests", () => {
     const cwd = project();
