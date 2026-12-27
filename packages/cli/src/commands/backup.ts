@@ -77,9 +77,7 @@ export function registerBackupCommand(program: Command): void {
             const recovery = loadAssetBackup(root, id).restore?.recovery;
             const other = listAssetBackups(root).find(
               (item) =>
-                item.id !== id &&
-                item.id !== recovery &&
-                item.problem?.startsWith("Unresolved"),
+                item.id !== id && item.id !== recovery && item.unresolved,
             );
             if (other)
               throw new Error(

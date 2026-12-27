@@ -37,6 +37,18 @@ afterEach(() => {
 });
 
 describe("project initialization selection", () => {
+  it.each([
+    { trustCodex: true, codegraph: false },
+    { trustCodex: false, codegraph: true },
+  ])(
+    "rejects selected automation without a Codex target: %j",
+    async (selection) => {
+      await expect(init({ yes: true, ...selection })).rejects.toThrow(
+        "requires selecting the Codex platform",
+      );
+      expect(fs.readdirSync(root)).toEqual([]);
+    },
+  );
   it("rejects relative or in-project CODEX_HOME before starting native writes", async () => {
     vi.stubEnv("CODEX_HOME", ".codex");
     await expect(

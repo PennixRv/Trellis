@@ -54,6 +54,15 @@ export function getTaskProgress(cwd = process.cwd()): TaskProgress {
           ? (task as { status?: unknown }).status
           : undefined;
       if (status !== expected) progress.partial = true;
+      if (status === "planning" || status === "in_progress") {
+        const prd = path.join(directory, "prd.md");
+        if (
+          !fs.lstatSync(prd).isFile() ||
+          fs.readFileSync(prd, "utf8").trim().length === 0
+        ) {
+          progress.partial = true;
+        }
+      }
       if (
         status === "planning" ||
         status === "in_progress" ||

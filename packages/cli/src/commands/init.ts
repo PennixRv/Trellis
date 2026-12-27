@@ -323,6 +323,33 @@ function logPythonAdaptationNotice(command: string): void {
 
 const BOOTSTRAP_TASK_NAME = "00-bootstrap-guidelines";
 
+function assertCompleteTaskSkeleton(directory: string, taskName: string): void {
+  try {
+    const json = path.join(directory, FILE_NAMES.TASK_JSON);
+    const prd = path.join(directory, FILE_NAMES.PRD);
+    if (
+      !fs.lstatSync(directory).isDirectory() ||
+      !fs.lstatSync(json).isFile() ||
+      !fs.lstatSync(prd).isFile()
+    ) {
+      throw new Error("Task skeleton must contain regular files");
+    }
+    const record = JSON.parse(fs.readFileSync(json, "utf8")) as TaskJson;
+    if (
+      record.id !== taskName ||
+      record.name !== taskName ||
+      fs.readFileSync(prd, "utf8").trim().length === 0
+    ) {
+      throw new Error("Task skeleton identity or PRD is invalid");
+    }
+  } catch (error) {
+    throw new Error(
+      `Incomplete or invalid task skeleton: ${directory}; restore task.json/prd.md before retrying initialization`,
+      { cause: error },
+    );
+  }
+}
+
 /**
  * Slugify a developer name for safe use in task directory names.
  *
@@ -344,8 +371,8 @@ export function slugifyDeveloperName(name: string): string {
 /**
  * Write a task skeleton (task.json + prd.md).
  *
- * Idempotent: if the task dir already exists, returns true without touching
- * anything. Shared by both creator bootstrap and joiner onboarding flows.
+ * Existing complete tasks are left untouched. New skeletons are published
+ * only after both files are written. Shared by bootstrap and onboarding.
  */
 function writeTaskSkeleton(
   cwd: string,
@@ -368,19 +395,40 @@ function writeTaskSkeleton(
     throw new Error(
       `Ambiguous existing task ${taskName}; reconcile task layout before initialization`,
     );
-  if (existing.length === 1) return true;
+  if (existing.length === 1) {
+    assertCompleteTaskSkeleton(existing[0], taskName);
+    return true;
+  }
 
+  let staging: string | undefined;
   try {
-    fs.mkdirSync(taskDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(taskDir, FILE_NAMES.TASK_JSON),
-      JSON.stringify(taskJson, null, 2),
-      "utf-8",
+    fs.mkdirSync(path.dirname(taskDir), { recursive: true });
+    staging = fs.mkdtempSync(
+      path.join(path.dirname(taskDir), `.${taskName}.preparing-`),
     );
-    fs.writeFileSync(path.join(taskDir, FILE_NAMES.PRD), prdContent, "utf-8");
+    const json = JSON.stringify(taskJson, null, 2);
+    fs.writeFileSync(path.join(staging, FILE_NAMES.TASK_JSON), json, {
+      encoding: "utf-8",
+      flag: "wx",
+    });
+    fs.writeFileSync(path.join(staging, FILE_NAMES.PRD), prdContent, {
+      encoding: "utf-8",
+      flag: "wx",
+    });
+    if (
+      fs.readFileSync(path.join(staging, FILE_NAMES.TASK_JSON), "utf8") !==
+        json ||
+      fs.readFileSync(path.join(staging, FILE_NAMES.PRD), "utf8") !== prdContent
+    ) {
+      throw new Error(`Task skeleton failed verification: ${taskName}`);
+    }
+    fs.renameSync(staging, taskDir);
     return true;
   } catch {
     return false;
+  } finally {
+    if (staging && fs.existsSync(staging))
+      fs.rmSync(staging, { recursive: true, force: true });
   }
 }
 
@@ -1135,6 +1183,17 @@ export async function init(options: InitOptions): Promise<void> {
 
     const cwd = process.cwd();
     const previousHashes = loadHashes(cwd);
+    for (const status of ["planning", "in_progress"]) {
+      const bootstrap = path.join(
+        cwd,
+        PATHS.TASKS,
+        status,
+        BOOTSTRAP_TASK_NAME,
+      );
+      if (fs.lstatSync(bootstrap, { throwIfNoEntry: false })) {
+        assertCompleteTaskSkeleton(bootstrap, BOOTSTRAP_TASK_NAME);
+      }
+    }
     const isFirstInit = !fs.existsSync(path.join(cwd, DIR_NAMES.WORKFLOW));
     // Captured here (before createWorkflowStructure + init_developer run) so
     // the three-branch dispatch at the bottom can tell "fresh clone joiner"
@@ -1506,6 +1565,14 @@ export async function init(options: InitOptions): Promise<void> {
       );
       process.exitCode = 1;
       return;
+    }
+    if (
+      (projectPlan.trustCodex || projectPlan.codegraph) &&
+      !tools.includes(AI_TOOLS.codex.cliFlag)
+    ) {
+      throw new Error(
+        "Codex project automation requires selecting the Codex platform; use --codex or disable the selected project policy",
+      );
     }
 
     // Opt-in Claude Code statusLine: confirm interactively when the flag wasn't passed
@@ -2084,13 +2151,19 @@ export async function init(options: InitOptions): Promise<void> {
       const tasksEmpty = tasksAreEmpty(cwd);
 
       if (isFirstInit || tasksEmpty) {
-        createBootstrapTask(
-          cwd,
-          developerName,
-          pythonCmd,
-          projectType,
-          monorepoPackages,
-        );
+        if (
+          !createBootstrapTask(
+            cwd,
+            developerName,
+            pythonCmd,
+            projectType,
+            monorepoPackages,
+          )
+        ) {
+          throw new Error(
+            `Bootstrap task creation failed; retry trellis init after fixing filesystem access to ${PATHS.TASKS}`,
+          );
+        }
       } else if (!hadDeveloperFileAtStart) {
         try {
           if (!createJoinerOnboardingTask(cwd, developerName, pythonCmd)) {

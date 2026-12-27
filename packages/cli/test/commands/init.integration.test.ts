@@ -1209,6 +1209,41 @@ describe("init() integration", () => {
     expect(fs.existsSync(path.join(tmpDir, ".trellis/.version"))).toBe(false);
   });
 
+  it("does not publish a half bootstrap or successful version when the PRD write fails", async () => {
+    const write = fs.writeFileSync;
+    vi.spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
+      if (
+        String(file).includes("00-bootstrap-guidelines") &&
+        String(file).endsWith("prd.md")
+      ) {
+        throw new Error("PRD write failed");
+      }
+      return write(file, data, options);
+    });
+    await expect(
+      init({ yes: true, claude: true, user: "tester" }),
+    ).rejects.toThrow(/Bootstrap task creation failed/);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".trellis/tasks/planning/00-bootstrap-guidelines"),
+      ),
+    ).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, ".trellis/.version"))).toBe(false);
+  });
+
+  it("refuses an incomplete existing bootstrap instead of reporting successful reinit", async () => {
+    await init({ yes: true, claude: true, user: "tester" });
+    const prd = path.join(
+      tmpDir,
+      ".trellis/tasks/planning/00-bootstrap-guidelines/prd.md",
+    );
+    fs.unlinkSync(prd);
+    await expect(
+      init({ yes: true, claude: true, user: "tester" }),
+    ).rejects.toThrow(/Incomplete or invalid task skeleton/);
+    expect(fs.existsSync(prd)).toBe(false);
+  });
+
   it("preserves untouched baselines and user files during a full skip-existing reinit", async () => {
     await init({ yes: true, claude: true, codex: true });
     const previous = loadHashes(tmpDir);

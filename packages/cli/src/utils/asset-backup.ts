@@ -202,7 +202,7 @@ function save(root: string, backup: AssetBackup): void {
   );
 }
 
-export function loadAssetBackup(root: string, id: string): AssetBackup {
+function readAssetManifest(root: string, id: string): AssetBackup {
   root = canonicalProjectRoot(root);
   const dir = backupDir(root, id);
   const result = manifestSchema.parse(
@@ -214,6 +214,15 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
     result.projectKey !== projectKey(root)
   )
     throw new Error("Asset backup belongs to a different project.");
+  if (result.restore && !BACKUP_ID.test(result.restore.recovery)) {
+    throw new Error("Invalid asset recovery dependency.");
+  }
+  return result;
+}
+
+export function loadAssetBackup(root: string, id: string): AssetBackup {
+  const result = readAssetManifest(root, id);
+  const dir = backupDir(root, id);
   const paths = new Set<string>();
   for (const entry of result.entries) {
     if (!assetPath(entry.path) || paths.has(entry.path))
@@ -387,6 +396,7 @@ export interface BackupInventoryItem {
   bytes: number;
   files: number;
   fingerprint: string;
+  unresolved?: boolean;
   problem?: string;
 }
 
@@ -450,6 +460,7 @@ export function listAssetBackups(root: string): BackupInventoryItem[] {
   if (!fs.existsSync(workflow)) return [];
   const result: BackupInventoryItem[] = [];
   const activeRecovery = new Set<string>();
+  let dependenciesUnknown = false;
   const createdSidecars = new Map<string, Fingerprint>();
   for (const id of fs
     .readdirSync(workflow)
@@ -463,19 +474,25 @@ export function listAssetBackups(root: string): BackupInventoryItem[] {
       bytes: 0,
       files: 0,
       fingerprint: "",
+      unresolved: BACKUP_ID.test(id),
     };
+    let manifestVerified = false;
     try {
       const location = safePath(root, relative);
+      if (BACKUP_ID.test(id)) {
+        // Control/dependency evidence remains relevant when payload verification fails.
+        const state = readAssetManifest(root, id);
+        manifestVerified = true;
+        item.unresolved =
+          state.update === "pending" || state.restore?.status === "restoring";
+        if (state.restore?.status === "restoring")
+          activeRecovery.add(state.restore.recovery);
+      }
       Object.assign(item, treeSize(location));
       item.fingerprint = digest(fingerprintPath(location));
       if (BACKUP_ID.test(id)) {
         const backup = loadAssetBackup(root, id);
-        if (backup.restore?.status === "restoring")
-          activeRecovery.add(backup.restore.recovery);
-        if (
-          backup.update === "pending" ||
-          backup.restore?.status === "restoring"
-        )
+        if (item.unresolved)
           item.problem = `Unresolved update or restore; inspect before cleanup. To recover explicitly: trellis backup restore ${id} --replace-modified`;
         else {
           item.kind = "complete";
@@ -492,14 +509,23 @@ export function listAssetBackups(root: string): BackupInventoryItem[] {
         item.kind = "legacy";
       } else item.problem = "Unknown or incomplete backup; retained.";
     } catch (error) {
+      if (BACKUP_ID.test(id) && !manifestVerified) dependenciesUnknown = true;
       item.problem = error instanceof Error ? error.message : String(error);
     }
     result.push(item);
   }
   for (const item of result) {
-    if (activeRecovery.has(item.id)) {
+    if (
+      activeRecovery.has(item.id) ||
+      (dependenciesUnknown && BACKUP_ID.test(item.id))
+    ) {
       item.kind = "protected";
-      item.problem = "Unresolved restore depends on this recovery snapshot.";
+      const dependencyProblem = dependenciesUnknown
+        ? "Asset recovery dependencies cannot be verified; snapshot retained."
+        : "Unresolved restore depends on this recovery snapshot.";
+      item.problem = item.problem
+        ? `${item.problem} ${dependencyProblem}`
+        : dependencyProblem;
     }
   }
   const hashes = loadHashes(root);
@@ -555,9 +581,7 @@ export function listAssetBackups(root: string): BackupInventoryItem[] {
 }
 
 export function assertNoAssetRecovery(root: string): void {
-  const active = listAssetBackups(root).filter((item) =>
-    item.problem?.startsWith("Unresolved"),
-  );
+  const active = listAssetBackups(root).filter((item) => item.unresolved);
   if (active.length)
     throw new Error(
       `Unresolved asset recovery: ${active.map((item) => item.id).join(", ")}. Inspect the backup before changing assets.`,
@@ -578,6 +602,18 @@ export function withAssetMaintenance<T>(
     assertNoAssetRecovery(root);
     return operation();
   });
+}
+
+function remainingCreatedSidecars(root: string, id: string): string[] {
+  return loadAssetBackup(root, id)
+    .entries.filter(
+      (entry) =>
+        entry.path.endsWith(".backup") &&
+        entry.before.kind === "absent" &&
+        entry.after?.kind === "file" &&
+        fs.lstatSync(safePath(root, entry.path), { throwIfNoEntry: false }),
+    )
+    .map((entry) => entry.path);
 }
 
 export function pruneAssetBackups(
@@ -603,7 +639,7 @@ export function pruneAssetBackups(
   if (options.includeLegacy && !options.all)
     throw new Error("Legacy cleanup requires --all --include-legacy.");
   const eligible = inventory.filter((item) => item.kind === "complete");
-  const selected = options.all
+  const candidates = options.all
     ? inventory.filter(
         (item) =>
           item.kind === "complete" ||
@@ -611,6 +647,21 @@ export function pruneAssetBackups(
             (item.kind === "legacy" || item.kind === "sidecar")),
       )
     : eligible.slice(0, Math.max(0, eligible.length - keep));
+  const selectedPaths = new Set(candidates.map((item) => item.path));
+  const selected = candidates.filter((item) => {
+    if (item.kind !== "complete") return true;
+    try {
+      const dependencies = remainingCreatedSidecars(root, item.id);
+      if (dependencies.every((relative) => selectedPaths.has(relative)))
+        return true;
+      item.problem =
+        "Retained backup: its created sidecars are outside the cleanup selection.";
+    } catch (error) {
+      item.problem = error instanceof Error ? error.message : String(error);
+    }
+    item.kind = "protected";
+    return false;
+  });
   // Sidecars must be checked while their native creation record still exists.
   selected.sort(
     (left, right) =>
@@ -632,6 +683,12 @@ export function pruneAssetBackups(
       );
       if (latest?.kind !== item.kind || latest.fingerprint !== item.fingerprint)
         throw new Error("Backup changed since cleanup preflight.");
+      if (
+        item.kind === "complete" &&
+        remainingCreatedSidecars(root, item.id).length
+      ) {
+        throw new Error("Retained backup: a created sidecar was not deleted.");
+      }
       const location = safePath(root, item.path);
       treeSize(location);
       fs.rmSync(location, { recursive: true });

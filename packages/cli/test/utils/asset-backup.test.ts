@@ -400,6 +400,42 @@ describe("asset snapshots", () => {
     ).toBe("conflict");
   });
 
+  it.each(["payload", "manifest"])(
+    "protects recovery dependencies even when the original %s is corrupt",
+    (damaged) => {
+      const id = update();
+      const plan = planAssetRestore(root, id);
+      vi.spyOn(fs, "unlinkSync").mockImplementation(() => {
+        throw new Error("interrupted restore");
+      });
+      expect(() =>
+        restoreAssetBackup(root, id, { yes: true, review: plan.review }),
+      ).toThrow("interrupted restore");
+      vi.restoreAllMocks();
+      const recovery = loadAssetBackup(root, id).restore?.recovery;
+      expect(recovery).toBeDefined();
+      const file =
+        damaged === "payload"
+          ? path.join(root, ".trellis", id, "files", workflow)
+          : manifest(id);
+      fs.writeFileSync(file, "corrupt");
+      const inventory = listAssetBackups(root);
+      expect(inventory.find((entry) => entry.id === id)?.unresolved).toBe(true);
+      expect(inventory.find((entry) => entry.id === recovery)?.kind).toBe(
+        "protected",
+      );
+      expect(() => withAssetMaintenance(root, () => undefined)).toThrow(
+        /Unresolved/,
+      );
+      expect(pruneAssetBackups(root, { all: true, yes: true }).deleted).toEqual(
+        [],
+      );
+      expect(fs.existsSync(path.join(root, ".trellis", recovery ?? ""))).toBe(
+        true,
+      );
+    },
+  );
+
   it("keeps three by default, distinguishes legacy sidecars, and permits explicit full cleanup", () => {
     for (let i = 0; i < 5; i++) createAssetBackup(root, "manual", [workflow]);
     const legacy = ".trellis/.backup-2026-11-01T01-02-03";
@@ -602,5 +638,43 @@ describe("asset snapshots", () => {
     });
     expect(result.failed).toEqual([]);
     expect(result.deleted).toEqual([relative, `.trellis/${backup.id}`]);
+  });
+
+  it("retains provenance when a created sidecar is outside the cleanup selection", () => {
+    const relative = `${workflow}.backup`;
+    const backup = createAssetBackup(root, "update", [relative]);
+    write(relative, "preserved user customization");
+    bindAssetUpdate(root, backup.id);
+    const result = pruneAssetBackups(root, { all: true, yes: true });
+    expect(result.deleted).toEqual([]);
+    expect(
+      result.protected.find((item) => item.id === backup.id)?.problem,
+    ).toMatch(/outside the cleanup selection/);
+    expect(fs.existsSync(manifest(backup.id))).toBe(true);
+  });
+
+  it("does not retire provenance after sidecar deletion fails", () => {
+    const relative = `${workflow}.backup`;
+    const backup = createAssetBackup(root, "update", [relative]);
+    write(relative, "preserved user customization");
+    bindAssetUpdate(root, backup.id);
+    const rm = fs.rmSync;
+    vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (String(target) === path.join(root, relative))
+        throw new Error("sidecar busy");
+      return rm(target, options);
+    });
+    const result = pruneAssetBackups(root, {
+      all: true,
+      includeLegacy: true,
+      yes: true,
+    });
+    expect(result.deleted).toEqual([]);
+    expect(result.failed.map((entry) => entry.path)).toEqual([
+      relative,
+      `.trellis/${backup.id}`,
+    ]);
+    expect(read(relative)).toBe("preserved user customization");
+    expect(fs.existsSync(manifest(backup.id))).toBe(true);
   });
 });

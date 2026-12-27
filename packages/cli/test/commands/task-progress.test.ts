@@ -32,6 +32,7 @@ function writeTask(directory: string, status: string): void {
     path.join(directory, "task.json"),
     JSON.stringify({ status }),
   );
+  fs.writeFileSync(path.join(directory, "prd.md"), "# Task\n");
 }
 
 describe("task progress", () => {
@@ -102,6 +103,14 @@ describe("task progress", () => {
       cancelled: 0,
       partial: true,
     });
+  });
+
+  it("does not report a task.json-only skeleton as complete", () => {
+    const project = makeProject();
+    const task = path.join(project, ".trellis/tasks/planning/partial");
+    writeTask(task, "planning");
+    fs.unlinkSync(path.join(task, "prd.md"));
+    expect(getTaskProgress(project).partial).toBe(true);
   });
 
   it("returns an empty count when the task directory does not exist", () => {

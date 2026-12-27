@@ -112,6 +112,12 @@ one of these must hold. Pick by operation:
 | Rename onto a possibly-existing target | `fs.existsSync(newPath)` first; skip/renumber instead of clobbering (`renameTracesToJournal`). Especially when the dir is excluded from backup. |
 | `rm -rf` a tree with user data (`uninstall`) | `collectUncommittedTrellisData(cwd)` (git status over `spec/tasks/workspace`); scripted `--yes` fails closed unless `TRELLIS_ALLOW_DIRTY_UNINSTALL=1`. Disclosure must name what user data is deleted. |
 
+资产维护准入读取结构化`unresolved`，不解析展示用`problem`文本。主快照payload损坏时仍先核独立manifest及restore依赖，保护恢复快照；native manifest无法解释时保留可能的依赖并阻止新维护，不能因错误消息变化解除恢复保护。
+
+携带sidecar创建证明的备份只能在该sidecar已删除后退役；sidecar未纳入清理选择或删除失败时保留证明备份。预览核完整选择，删除前再核实际依赖，不能用清理顺序代替成功证据。
+
+初始化bootstrap／joiner任务先在同目录暂存完整`task.json`及非空`prd.md`，回读后发布。bootstrap失败必须非零，成功版本标记后置；joiner失败仍按原合同警告。已有活动bootstrap缺文件或身份不符时明确要求恢复原件，不据目录存在宣称成功。`task progress`对缺PRD的活动骨架标记partial，不把新严格条件施加到合法终态历史读取。
+
 **Env override precedent**: a fail-closed guard on a `--yes`/`--force` path gets
 an explicit env bypass, mirroring `TRELLIS_ALLOW_HOMEDIR`
 (`TRELLIS_ALLOW_DIRTY_UNINSTALL=1`). Warn-and-continue is not enough on
