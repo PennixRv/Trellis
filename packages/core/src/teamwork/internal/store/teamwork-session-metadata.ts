@@ -23,7 +23,7 @@ import {
  *   - `kind:"teamwork", action:"title"` set/clear projection
  */
 export function reduceTeamworkSessionMetadata(
-  events: TeamworkEvent[],
+  events: readonly TeamworkEvent[],
 ): TeamworkSessionMetadata {
   let type: TeamworkSessionType = "chat";
   let description: string | undefined;

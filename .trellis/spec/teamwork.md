@@ -172,6 +172,10 @@ provider线程及retryCount、teammate的attempt／线程一旦出现就不能�
 输入；完全同义重放返回原事实。历史原流、追加前校验及纯coordination reducer共用
 同一身份检查，坏历史保留，展示归约报告invalidHistory而不覆盖原投影身份。
 
+create必须是原流第一条事件，判定在原session锁内的完整验证中生效，锁外exists
+只作提前诊断。thread rename的forum类型、源alias及目标占用判定与追加共用同一锁和
+原流快照；两个不同timeline并发选择同一目标时仅允许一个rename，不合并历史。
+
 CLI and Core advisory locks preserve empty or malformed holder files and any
 liveness result other than a verified `ESRCH`. An empty file may be a live
 holder's create-before-write window. Stale recovery serializes through an

@@ -6,7 +6,10 @@ import { normalizeThreadKey } from "../internal/store/schema.js";
 import {
   buildThreadAliasResolver,
 } from "../internal/store/thread-state.js";
-import { readForumTeamworkEvents } from "./assert.js";
+import {
+  assertForumTeamworkEvents,
+  readForumTeamworkEvents,
+} from "./assert.js";
 import { resolveTeamworkSession } from "./resolve.js";
 import type { PostThreadOptions, RenameThreadOptions } from "./types.js";
 
@@ -93,42 +96,11 @@ export async function renameThread(
     ...(opts.projectKey !== undefined ? { projectKey: opts.projectKey } : {}),
     ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
   });
-  const events = await readForumTeamworkEvents(
-    opts.sessionId,
-    ref.project,
-    "thread rename",
-  );
   const oldKey = normalizeThreadKey(opts.thread);
   const newKey = normalizeThreadKey(opts.newThread);
   if (oldKey === newKey) {
     throw new Error("Old and new thread keys are identical");
   }
-  // Reject renames that would silently merge two existing threads.
-  const resolver = buildThreadAliasResolver(events);
-  const oldCurrent = resolver.resolve(oldKey);
-  const currentTarget = resolver.resolve(newKey);
-  const knownKeys = new Set<string>();
-  for (const ev of events) {
-    if (
-      ev.kind === "thread" &&
-      typeof (ev as ThreadTeamworkEvent).thread === "string"
-    ) {
-      knownKeys.add(
-        resolver.resolve((ev as ThreadTeamworkEvent).thread),
-      );
-    }
-  }
-  if (!knownKeys.has(oldCurrent)) {
-    throw new Error(
-      `Thread '${oldKey}' not found in Teamwork Session '${opts.sessionId}'.`,
-    );
-  }
-  if (knownKeys.has(currentTarget) && currentTarget !== oldCurrent) {
-    throw new Error(
-      `Thread '${newKey}' already exists in Teamwork Session '${opts.sessionId}'. Refusing to merge two timelines.`,
-    );
-  }
-
   const event = await appendEvent(
     opts.sessionId,
     {
@@ -141,6 +113,25 @@ export async function renameThread(
       ...(opts.meta !== undefined ? { meta: opts.meta } : {}),
     },
     ref.project,
+    (events) => {
+      assertForumTeamworkEvents(events, opts.sessionId, "thread rename");
+      const resolver = buildThreadAliasResolver(events);
+      const oldCurrent = resolver.resolve(oldKey);
+      const currentTarget = resolver.resolve(newKey);
+      const knownKeys = new Set<string>();
+      for (const ev of events) {
+        if (ev.kind === "thread" && typeof ev.thread === "string")
+          knownKeys.add(resolver.resolve(ev.thread));
+      }
+      if (!knownKeys.has(oldCurrent))
+        throw new Error(
+          `Thread '${oldKey}' not found in Teamwork Session '${opts.sessionId}'.`,
+        );
+      if (knownKeys.has(currentTarget) && currentTarget !== oldCurrent)
+        throw new Error(
+          `Thread '${newKey}' already exists in Teamwork Session '${opts.sessionId}'. Refusing to merge two timelines.`,
+        );
+    },
   );
   return event as ThreadTeamworkEvent;
 }

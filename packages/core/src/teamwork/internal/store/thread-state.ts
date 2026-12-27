@@ -45,7 +45,7 @@ export interface ThreadAliasResolver {
 }
 
 export function buildThreadAliasResolver(
-  events: TeamworkEvent[],
+  events: readonly TeamworkEvent[],
 ): ThreadAliasResolver {
   // Map from any historical key -> current key (chain-flattened).
   const aliasToCurrent = new Map<string, string>();

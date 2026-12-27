@@ -47,6 +47,14 @@ describe("thread reducer and lifecycle", () => {
       showThread({ sessionId: "chat-read", thread: "issue" }),
     ).rejects.toThrow(/requires a forum Teamwork Session/);
     await expect(
+      renameThread({
+        sessionId: "chat-read",
+        by: "main",
+        thread: "issue",
+        newThread: "renamed",
+      }),
+    ).rejects.toThrow(/requires a forum Teamwork Session/);
+    await expect(
       addThreadContext({
         sessionId: "chat-read",
         by: "main",
@@ -110,6 +118,45 @@ describe("thread reducer and lifecycle", () => {
   });
 
   describe("thread rename alias semantics", () => {
+    it("does not merge two timelines when concurrent renames choose the same target", async () => {
+      await createTeamworkSession({
+        sessionId: "concurrent",
+        by: "main",
+        type: "forum",
+      });
+      for (const thread of ["a", "b"])
+        await postThread({
+          sessionId: "concurrent",
+          by: "main",
+          action: "opened",
+          thread,
+        });
+      const results = await Promise.allSettled(
+        ["a", "b"].map((thread) =>
+          renameThread({
+            sessionId: "concurrent",
+            by: "main",
+            thread,
+            newThread: "target",
+          }),
+        ),
+      );
+      expect(
+        results.filter((result) => result.status === "fulfilled"),
+      ).toHaveLength(1);
+      expect(
+        results.filter((result) => result.status === "rejected"),
+      ).toHaveLength(1);
+      expect(await listForumThreads({ sessionId: "concurrent" })).toHaveLength(
+        2,
+      );
+      expect(
+        (await readTeamworkEvents({ sessionId: "concurrent" })).filter(
+          (event) => event.kind === "thread" && event.action === "rename",
+        ),
+      ).toHaveLength(1);
+    });
+
     it("resolves a -> b chain into b including pre-rename and late-old-key events", async () => {
       await createTeamworkSession({ sessionId: "r", by: "main", type: "forum" });
       await postThread({

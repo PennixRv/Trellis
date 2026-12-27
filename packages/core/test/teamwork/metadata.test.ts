@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fsp from "node:fs/promises";
 
 import {
   addTeamworkSessionContext,
@@ -13,6 +14,7 @@ import {
   setTeamworkSessionTitle,
 } from "../../src/teamwork/index.js";
 import { setupTeamworkSessionTmp, type TmpEnv } from "./setup.js";
+import { sessionDir } from "../../src/teamwork/internal/store/paths.js";
 
 describe("reduceTeamworkSessionMetadata", () => {
   let env: TmpEnv;
@@ -45,6 +47,44 @@ describe("reduceTeamworkSessionMetadata", () => {
     });
     expect(md.context).toHaveLength(2);
     expect(md.title).toBeUndefined();
+  });
+
+  it("admits only one concurrent creator of the same session identity", async () => {
+    const dir = sessionDir("same-name");
+    const mkdir = fsp.mkdir.bind(fsp);
+    let ready = 0;
+    let release!: () => void;
+    const prepared = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(fsp, "mkdir").mockImplementation(async (...args) => {
+      const result = await mkdir(...args);
+      if (args[0] === dir) {
+        if (++ready === 2) release();
+        await prepared;
+      }
+      return result;
+    });
+    const results = await Promise.allSettled([
+      createTeamworkSession({
+        sessionId: "same-name",
+        by: "first",
+        type: "forum",
+      }),
+      createTeamworkSession({
+        sessionId: "same-name",
+        by: "second",
+        type: "chat",
+      }),
+    ]);
+    expect(
+      results.filter((result) => result.status === "fulfilled"),
+    ).toHaveLength(1);
+    expect(
+      results.filter((result) => result.status === "rejected"),
+    ).toHaveLength(1);
+    const events = await readTeamworkEvents({ sessionId: "same-name" });
+    expect(events.filter((event) => event.kind === "create")).toHaveLength(1);
   });
 
   it("rejects session types outside chat and forum", () => {

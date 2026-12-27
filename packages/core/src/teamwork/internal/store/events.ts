@@ -521,6 +521,7 @@ export interface AppendablePartial {
  *
  * Validate the complete original under the session lock before any write.
  * A complete EOF event may gain its delimiter; damaged evidence is retained.
+ * assertCurrent performs a typed mutation's read-only precondition in that lock.
  *
  * @internal Trellis CLI-internal write primitive — downstream consumers
  *   must go through the typed mutation APIs (`createTeamworkSession`,
@@ -530,6 +531,7 @@ export async function appendEvent(
   name: string,
   partial: AppendablePartial,
   project?: string,
+  assertCurrent?: (events: readonly TeamworkEvent[]) => void,
 ): Promise<TeamworkEvent> {
   validateEventBase(partial);
   const priorDirectory = fs.lstatSync(sessionDir(name, project), {
@@ -552,12 +554,14 @@ export async function appendEvent(
     ) as AppendablePartial;
     let existing: TeamworkEvent | undefined;
     let lastSeq = 0;
-    const bindingHistory =
-      partial.kind === "session_bound" ? ([] as TeamworkEvent[]) : undefined;
+    const history =
+      partial.kind === "session_bound" || assertCurrent
+        ? ([] as TeamworkEvent[])
+        : undefined;
     const observeIdentity = createCoordinationIdentityGuard();
     for await (const priorEvent of readValidatedEvents(jsonl, observeIdentity)) {
       lastSeq = priorEvent.seq;
-      bindingHistory?.push(priorEvent);
+      history?.push(priorEvent);
       if (
         wire.idempotencyKey !== undefined &&
         priorEvent.idempotencyKey === wire.idempotencyKey
@@ -596,6 +600,7 @@ export async function appendEvent(
       return existing;
     }
 
+    if (history) assertCurrent?.(history);
     const event = {
       ...wire,
       seq: lastSeq + 1,
@@ -609,8 +614,8 @@ export async function appendEvent(
       assertEventFile(jsonl, prior);
       return replay;
     }
-    if (bindingHistory) {
-      await recordSessionBinding(bindingHistory, partial);
+    if (partial.kind === "session_bound" && history) {
+      await recordSessionBinding(history, partial);
     }
     const handle = await fsp.open(
       jsonl,
