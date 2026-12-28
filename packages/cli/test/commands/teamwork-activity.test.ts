@@ -133,12 +133,100 @@ it("projects new timeout facts and corroborated historical budget expiry, not si
   expect(activity.coverage).toBe("partial");
   expect(rows?.filter((row) => row.assignment === "work")).toHaveLength(5);
   expect(rows?.some((row) => row.channel === "wrong-plan")).toBe(false);
+  expect(rows?.find((row) => row.channel === "legacy")?.execution).toEqual({
+    startedAt: confirmedAt,
+    elapsedMs: 300_065,
+  });
+  expect(rows?.find((row) => row.channel === "no-exit")?.execution).toEqual({
+    startedAt: confirmedAt,
+  });
   expect(
     rows
       ?.filter((row) => row.termination)
       .map((row) => row.channel)
       .sort(),
   ).toEqual(["legacy", "native"]);
+});
+
+it("measures only the current attempt, excluding review and queued time", () => {
+  const planHash = "a".repeat(64);
+  const startedAt = Date.parse("2026-12-14T02:00:00Z");
+  vi.spyOn(Date, "now").mockReturnValue(startedAt + 60_000);
+  const start = {
+    ...assignment("EXECUTING"),
+    entity: "attempt",
+    action: "execution_started",
+    state: undefined,
+    planHash,
+    payload: { confirmedAt: startedAt, remainingMs: 300_000 },
+  };
+  const events = [
+    {
+      ...assignment("PREPARED"),
+      entity: "batch",
+      planHash,
+      assignmentId: undefined,
+      attemptId: undefined,
+      teammateId: undefined,
+    },
+    ...["QUEUED", "ASSIGNED", "EXECUTING"].map(assignment),
+  ];
+  const bucket = projectKey(cwd);
+  log(bucket, "live", "thread", [...events, start]);
+  log(bucket, "review", "thread", [
+    ...events,
+    start,
+    {
+      ...start,
+      action: "process_exited",
+      ts: "2026-12-14T02:00:12Z",
+      payload: { pid: 1 },
+    },
+    ...["REPORT_PENDING", "VALIDATING", "AWAITING_REVIEW"].map(assignment),
+  ]);
+  log(bucket, "old", "thread", [...events, { ...start, attemptId: "earlier" }]);
+  const view = readTeamworkActivity(cwd, "thread", 2);
+  vi.restoreAllMocks();
+  expect(view.rows.find((row) => row.channel === "live")?.execution).toEqual({
+    startedAt,
+    elapsedMs: 60_000,
+  });
+  expect(view.rows.find((row) => row.channel === "review")?.execution).toEqual({
+    startedAt,
+    elapsedMs: 12_000,
+  });
+  expect(
+    view.rows.find((row) => row.channel === "old")?.execution,
+  ).toBeUndefined();
+  expect(
+    readTeamworkActivity(cwd, "thread").rows.some((row) => row.execution),
+  ).toBe(false);
+});
+
+it("times the interactive turn, not the worker lifetime, and stops when idle", () => {
+  const startedAt = Date.parse("2026-12-14T02:00:00Z");
+  const events = [
+    {
+      kind: "spawned",
+      as: "worker",
+      provider: "codex",
+      ts: "2026-12-14T01:00:00Z",
+    },
+    { kind: "turn_started", worker: "worker", turnId: "turn" },
+  ];
+  const bucket = projectKey(cwd);
+  log(bucket, "live", "thread", events);
+  log(bucket, "idle", "thread", [
+    ...events,
+    { kind: "turn_finished", worker: "worker", turnId: "turn" },
+  ]);
+  const view = readTeamworkActivity(cwd, "thread", 2);
+  expect(
+    view.rows.find((row) => row.channel === "live")?.execution,
+  ).toMatchObject({ startedAt });
+  expect(
+    view.rows.find((row) => row.channel === "idle")?.execution,
+  ).toBeUndefined();
 });
 
 it("projects only the exact unambiguous Codex binding for a teammate attempt", () => {

@@ -191,6 +191,12 @@ def _capsule_snapshot(args, observe):
                     break
                 try:
                     row = _project(root, child_dir, child, record, args.server_id, observe)
+                    if row["stage"] == "running":
+                        latest = record["inputs"][-1]
+                        turn = latest.get("turn_id")
+                        if (latest.get("stage") in {"execute", "followup"} and latest.get("foreign_input") is False
+                                and isinstance(turn, str) and 0 < len(turn) <= 512):
+                            row["executionTurnId"] = turn
                     native = record.get("daemon_identity") or {}
                     rows.append({**row, "childId": child["id"], "control": record["control_project_id"],
                                  "binding": record["binding"]["binding_revision"],

@@ -165,6 +165,18 @@ class Delegation(unittest.TestCase):
             self.assertEqual((projected["childId"], projected["binding"], projected["serverId"]),
                              ("child", record["binding"]["binding_revision"], "same-host"))
             self.assertFalse(projected["reconciling"])
+            for stage, delivery, foreign, expected in (
+                ("execute", "consumed", False, "this-turn"),
+                ("prepare", "consumed", False, None),
+                ("followup", "queued", False, None),
+                ("execute", "consumed", True, None),
+            ):
+                item = {"id": "input", "stage": stage, "delivery": delivery,
+                        "foreign_input": foreign, "turn_id": "this-turn"}
+                d.save(path, {**record, "status": "running", "execution_permission": "implementation", "inputs": [item]})
+                active_row = capsule.capsule(SimpleNamespace(**vars(view), view_version=2))["rows"][0]
+                self.assertEqual(active_row.get("executionTurnId"), expected)
+                self.assertNotIn("executionTurnId", capsule.capsule(view)["rows"][0])
             for fields, stage, reconciling in (
                 ({"intent": "prepare-workspace"}, "preparing", False),
                 ({"intent": "send_pending", "inputs": [{"id": "first", "delivery": "queued"}]}, "pending", False),

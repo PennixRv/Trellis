@@ -67,6 +67,7 @@ interface Row {
   failure?: string;
   termination?: "execution_budget_elapsed";
   endedAt?: number;
+  execution?: { startedAt: number; elapsedMs?: number };
 }
 
 interface Activity {
@@ -90,6 +91,35 @@ const maxChannels = 512;
 const maxRows = 128;
 const isFinished = (state: Status): boolean =>
   state === "settled" || state === "settled_failed";
+
+function execution(
+  start: CoordinationTeamworkEvent | null | undefined,
+  exit: CoordinationTeamworkEvent | null | undefined,
+  observedAt: number,
+  running: boolean,
+): Row["execution"] {
+  const startedAt = start?.payload?.confirmedAt;
+  if (
+    !start ||
+    typeof startedAt !== "number" ||
+    !Number.isSafeInteger(startedAt) ||
+    startedAt <= 0 ||
+    startedAt > observedAt
+  )
+    return;
+  const stop =
+    exit && exit.seq > start.seq
+      ? (exit.payload?.observedAt ?? Date.parse(exit.ts))
+      : exit === undefined && running
+        ? observedAt
+        : undefined;
+  return typeof stop === "number" &&
+    Number.isSafeInteger(stop) &&
+    stop >= startedAt &&
+    stop <= observedAt
+    ? { startedAt, elapsedMs: stop - startedAt }
+    : { startedAt };
+}
 
 function isExecutionBudgetTimeout(
   disposition: CoordinationTeamworkEvent,
@@ -351,6 +381,7 @@ export function readTeamworkActivity(
                   .digest("hex"),
               } as const;
               const found: Row[] = [];
+              const observedAt = Date.now();
               const unresolved = new Set(
                 version === 2 ? coordination.unresolvedBatchIds : [],
               );
@@ -515,6 +546,19 @@ export function readTeamworkActivity(
                 const endedAt = isFinished(state)
                   ? eventTimes.get(item.lastSeq)
                   : undefined;
+                const timing =
+                  attempt && !unverified.has(batchId)
+                    ? execution(
+                        executionStarts.get(attempt),
+                        processExits.get(attempt),
+                        observedAt,
+                        state === "running" &&
+                          !incomplete &&
+                          batchState !== "RECONCILIATION_REQUIRED" &&
+                          batchState !== "SUSPENDED" &&
+                          batchState !== "CANCEL_PENDING",
+                      )
+                    : undefined;
                 const key = teammateId && memberKey(batchId, teammateId);
                 const codexSessionId =
                   item.attemptId &&
@@ -534,6 +578,7 @@ export function readTeamworkActivity(
                     ? { resumedFrom: resumeOrigins.get(batchId) }
                     : {}),
                   ...(endedAt === undefined ? {} : { endedAt }),
+                  ...(timing ? { execution: timing } : {}),
                   ...(timedOut
                     ? { termination: "execution_budget_elapsed" as const }
                     : {}),
@@ -650,6 +695,9 @@ export function readTeamworkActivity(
                 }
               }
               for (const worker of reduceWorkerRegistry(events).workers) {
+                const startedAt =
+                  worker.activeTurnStartedAt &&
+                  Date.parse(worker.activeTurnStartedAt);
                 const codexSessionId =
                   worker.provider === "codex" &&
                   sessionBindings.get(memberKey(undefined, worker.workerId));
@@ -659,6 +707,20 @@ export function readTeamworkActivity(
                   assignment: null,
                   member: worker.workerId,
                   ...(codexSessionId ? { codexSessionId } : {}),
+                  ...(version === 2 &&
+                  !incomplete &&
+                  worker.lifecycle === "running" &&
+                  worker.activity === "mid-turn" &&
+                  typeof startedAt === "number" &&
+                  startedAt > 0 &&
+                  startedAt <= observedAt
+                    ? {
+                        execution: {
+                          startedAt,
+                          elapsedMs: observedAt - startedAt,
+                        },
+                      }
+                    : {}),
                   ...(version === 2 &&
                   worker.terminal &&
                   eventTimes.has(worker.lastSeq)

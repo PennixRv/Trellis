@@ -39,6 +39,7 @@ using the same native adapter support set before starting a provider process.
 | `list` | List sessions in the selected scope; supports JSON, all sessions, and all project buckets. |
 | `list --owner-session <id>` | Filter exactly the main session recorded at creation; unbound historical sessions are not guessed from cwd or task. |
 | `workers <name>` | Read interactive and managed-batch projections through Core reducers; JSON includes provider, activity, terminal time and exact bound provider sessions. Unknown batch providers fail instead of becoming zero work. |
+| `activity --owner-session <id> --view-version 2` | Optional `execution` uses epoch milliseconds for `startedAt` and a sampled `elapsedMs`, not a settlement timestamp. Managed attempts use confirmed execution and matching exit evidence. Interactive rows use the active turn only. Missing evidence does not imply zero. |
 | `sessions --owner-session <id>` | Read durable Codex descendants and explicit tracking coverage, independently of session deletion and live counts. |
 | `messages <name>` | Read or follow events with sequence, kind, author, target, thread, action, and progress filters; supports raw JSON. |
 | `send <name> [text]` | Append a message, optionally targeted to teammates and checked with a delivery mode; body may come from stdin or a file. |
