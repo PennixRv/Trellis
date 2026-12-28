@@ -154,11 +154,37 @@ it("binds fresh and resumed native sessions to the same actual configuration wit
   const f = fixture();
   const fresh = await inspectCodexSession({ ...f.input, fresh: true });
   f.tail("turn-a");
+  const settings = {
+    model: "chosen",
+    reasoning_effort: "high",
+    developer_instructions: null,
+  };
   const resumed = await inspectCodexSession({
     ...f.input,
+    effective: {
+      ...f.input.effective,
+      collaborationMode: { mode: "default", settings },
+    },
     previousTurnId: "turn-a",
   });
   expect(resumed).toEqual({ ...fresh, turnId: "turn-a" });
+  for (const collaborationMode of [
+    { mode: "plan", settings },
+    { mode: "default", settings: { ...settings, model: "other" } },
+    { mode: "default", settings: { ...settings, reasoning_effort: "low" } },
+    {
+      mode: "default",
+      settings: { ...settings, developer_instructions: "override" },
+    },
+    { mode: "default", settings: { ...settings, future: true } },
+  ]) {
+    const changed = await inspectCodexSession({
+      ...f.input,
+      effective: { ...f.input.effective, collaborationMode },
+      previousTurnId: "turn-a",
+    });
+    expect(changed.configurationSha256).not.toBe(fresh.configurationSha256);
+  }
   expect(
     f.calls
       .filter((call) => call.method === "thread/turns/list")

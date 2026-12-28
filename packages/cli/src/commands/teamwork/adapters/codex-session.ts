@@ -202,6 +202,21 @@ export async function inspectCodexSession(input: {
 }): Promise<CodexSessionState> {
   const initialized = initialization.parse(input.initialized);
   const actual = effective.parse(input.effective);
+  // Codex 0.180 omits the mode on start but reports it on resume. Only
+  // the exact default without overrides is equivalent to that omission.
+  if (
+    actual.collaborationMode &&
+    canonicalJson(actual.collaborationMode) ===
+      canonicalJson({
+        mode: "default",
+        settings: {
+          model: actual.model,
+          reasoning_effort: actual.reasoningEffort ?? null,
+          developer_instructions: null,
+        },
+      })
+  )
+    delete actual.collaborationMode;
   const sandbox =
     input.sandbox === "read-only"
       ? "readOnly"

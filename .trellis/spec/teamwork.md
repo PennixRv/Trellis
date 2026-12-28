@@ -122,6 +122,8 @@ Codex新线程首条输入前，使用同一连接的`thread/start`回执核对�
 `thread/turns/list limit=1 itemsView=notLoaded`及有界`thread/items/list`核对尾轮和未决工具。
 两条路径均在配置核验前后通过`thread/read includeTurns=false`核对线程身份和状态，
 并核对实际配置、`config/read`、完整MCP目录及加载指令来源。
+Codex 0.180 的 `thread/start` 不返回 `collaborationMode`。恢复时仅将模型及推理
+强度一致、无额外指令或其他字段的 `default` 模式视为等价；其他模式和覆盖仍参与核验。
 不加载完整对话，不以model/list代替有效配置。原生页循环、超过100页、未知状态、
 未决工具／控制、外来turn及不可读来源均不写当前输入；原有source／policy和准确
 可执行对象在发送前复验，准入检查不消耗新包执行额度。配置只保存完整性摘要，
