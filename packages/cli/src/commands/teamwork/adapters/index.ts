@@ -198,6 +198,7 @@ interface CodexRpcContext extends CodexCtx {
   initialized?: unknown;
   effective?: unknown;
   view?: SupervisorView;
+  fresh?: boolean;
 }
 
 async function codexRequest(
@@ -391,6 +392,7 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     ctx.threadId = response.thread.id;
     if (view.resume && ctx.threadId !== view.resume)
       throw new Error("Codex returned a different thread for thread/resume");
+    ctx.fresh = !view.resume;
   },
   isReady(ctx) {
     return Boolean(ctx.threadId);
@@ -411,7 +413,7 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
       effective: ctx.effective,
       threadId,
       ...view,
-      fresh: !view.resume && ctx.startRequestId === undefined && !ctx.turnId,
+      fresh: ctx.fresh,
       previousTurnId,
       interrupted,
     });
@@ -543,6 +545,8 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
         requestId: request.id,
         wire: request.line,
       });
+      // A reserved request ID is not a wire write. Consume freshness only here.
+      ctx.fresh = false;
       await waitCodexFrame(child, ctx, request, "turn/start");
     })();
     await ctx.startPending;

@@ -60,8 +60,8 @@ async function until(predicate: () => boolean): Promise<void> {
 }
 
 describe("real provider transport contracts", () => {
-  it.each(["authorized", "foreign-tail"] as const)(
-    "Codex checks native %s reuse over the real RPC transport before writing a new input",
+  it.each(["fresh", "authorized", "foreign-tail"] as const)(
+    "Codex checks native %s admission over the real RPC transport before writing a new input",
     async (condition) => {
       const cwd = process.cwd();
       const fixture = wire((frame, reply) => {
@@ -72,9 +72,14 @@ describe("real provider transport contracts", () => {
             platformOs: "linux",
             userAgent: "codex/fixture",
           });
-        if (frame.method === "thread/resume")
+        if (frame.method === "thread/resume" || frame.method === "thread/start")
           reply({
-            thread: { id: "thread-1" },
+            thread: {
+              id: "thread-1",
+              cwd,
+              status: { type: "idle" },
+              turns: [],
+            },
             cwd,
             model: "chosen",
             modelProvider: "backend",
@@ -107,20 +112,21 @@ describe("real provider transport contracts", () => {
         if (frame.method === "mcpServerStatus/list")
           reply({ data: [], nextCursor: null });
         if (frame.method === "turn/start") {
-          fixture.send({
-            jsonrpc: "2.0",
-            method: "item/completed",
-            params: {
-              threadId: "thread-1",
-              turnId: "turn-a",
-              item: {
-                id: "late-a",
-                type: "agentMessage",
-                phase: "final_answer",
-                text: "late A",
+          if (condition !== "fresh")
+            fixture.send({
+              jsonrpc: "2.0",
+              method: "item/completed",
+              params: {
+                threadId: "thread-1",
+                turnId: "turn-a",
+                item: {
+                  id: "late-a",
+                  type: "agentMessage",
+                  phase: "final_answer",
+                  text: "late A",
+                },
               },
-            },
-          });
+            });
           reply({ turn: { id: "turn-b" } });
         }
       });
@@ -133,16 +139,22 @@ describe("real provider transport contracts", () => {
       await adapter.handshake?.({
         child: fixture.child,
         ctx,
-        view: { cwd, resume: "thread-1", systemPrompt: "fixed role" },
+        view: {
+          cwd,
+          resume: condition === "fresh" ? undefined : "thread-1",
+          systemPrompt: "fixed role",
+        },
       });
       expect(
         fixture.frames.find((frame) => frame.method === "thread/resume")?.params
           ?.excludeTurns,
-      ).toBe(true);
+      ).toBe(condition === "fresh" ? undefined : true);
       const delivery = adapter.deliverMessage?.("new pack B", ctx, false, {
         async beforeSend() {
-          const proof = await adapter.inspectSession?.(ctx, "turn-a");
-          expect(proof?.turnId).toBe("turn-a");
+          const previous = condition === "fresh" ? undefined : "turn-a";
+          const proof = await adapter.inspectSession?.(ctx, previous);
+          expect(proof?.threadId).toBe("thread-1");
+          expect(proof?.turnId).toBe(previous);
         },
       });
       if (condition === "foreign-tail") {
@@ -154,6 +166,9 @@ describe("real provider transport contracts", () => {
         ).toBe(false);
       } else {
         await delivery;
+        expect(
+          fixture.frames.some((frame) => frame.method === "thread/turns/list"),
+        ).toBe(condition !== "fresh");
         expect(
           fixture.frames.filter((frame) => frame.method === "turn/start"),
         ).toHaveLength(1);
