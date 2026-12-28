@@ -719,6 +719,41 @@ class Delegation(unittest.TestCase):
                 else:
                     self.assertEqual(messages.native_lifecycle(record, require_setup=True, rpc=native)["agents"], [agent])
 
+    def test_directory_claim_failure_proves_no_submission_without_releasing_foreign_claim(self):
+        record = self.modern_record()
+        path = d.runtime_path(self.root, self.child.name)
+        other = {**record, "control_project_id": "other"}
+        d.checkout_claim(other, path)
+        for key in ("attempt_id", "workspace_id", "agent_id", "worktree_path"):
+            record.pop(key)
+        record["status"] = "bound"
+        d.save(path, record)
+        self.auth["route_dependency_admission"] = {
+            "admission_state": "ready", "task_route_revision": "1", "evidence_refs": ["native.md"],
+            "dependencies": ["pennix-lifecycle", "paseo", "git"]}
+        capability = {"identity": {"pid": 1},
+                      "features": dict.fromkeys(("queue", "queue_management", "background_work", "runtime_close"), True),
+                      "models": [{"id": "native-model", "thinkingOptions": [{"id": "high"}]}],
+                      "modes": [{"id": "full-access"}]}
+        inventory = {"identity": {"pid": 1}, "agents": [], "lifecycle": {"autoArchiveAfterMerge": False},
+                     "page_info": {"next_cursor": None, "complete": True}}
+        with patch.object(d, "get_repo_root", return_value=self.root), \
+             patch("common.task_workflow._task_dir", return_value=self.child), \
+             patch.object(d, "package_admission"), \
+             patch.object(d, "adapter", side_effect=[capability, inventory]) as native, \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(TaskWorkflowError, "another controller"):
+                d.run(argparse.Namespace(command="delegate-start", child_task=str(self.child)))
+            self.assertTrue(d.read(path)["workspace_not_submitted"])
+            with self.assertRaisesRegex(TaskWorkflowError, "not submitted"):
+                d.run(argparse.Namespace(command="delegate-reconcile", child_task=str(self.child),
+                    recover=True, workspace_id="unrelated", agent_id=None))
+            self.assertEqual(d.run(argparse.Namespace(command="delegate-reconcile", child_task=str(self.child),
+                recover=False, disposition="retained", execute=True, reason="claim unavailable", approval_ref="approved")), 0)
+            self.assertEqual([call.args[1] for call in native.call_args_list], ["capability", "inspect"])
+        self.assertTrue(d.read(path)["closure_evidence"]["resource_absent"])
+        d.checkout_claim(other, path, check=True)
+
     def test_only_confirmed_unsent_workspace_can_be_retained_without_native_identity(self):
         record = self.modern_record()
         record.update(status="starting", intent="prepare-workspace")
@@ -1044,6 +1079,54 @@ class Delegation(unittest.TestCase):
         self.assertEqual(calls, ["prepare-agent", "inspect", "execute"])
         self.assertEqual(record["inputs"][0]["stage"], "prepare")
 
+    def test_interrupt_never_replays_an_unknown_withdrawal_or_stops_a_replacement_turn(self):
+        record = self.modern_record()
+        record["inputs"] = [{"id": "queued", "stage": "execute", "delivery": "queued"}]
+        path = d.runtime_path(self.root, self.child.name)
+        calls = []
+        turn = "A"
+        delivery = self.native_delivery(record, queued=["queued"])
+
+        def native(_record, operation, payload):
+            calls.append(operation)
+            if operation == "observe":
+                return {"agent": {"id": record["agent_id"], "status": "running", "activeTurn": {"id": turn}}}
+            if operation == "withdraw":
+                raise TaskWorkflowError("unknown", "reply lost")
+            return delivery(_record, operation, payload)
+
+        with self.assertRaisesRegex(TaskWorkflowError, "reply lost"):
+            d.close_native(record, path, cancel=True, rpc=native)
+        saved = d.read(path)
+        self.assertEqual(saved["safety_intent"]["turn_id"], "A")
+        self.assertEqual(saved["safety_intent"]["queue_ids"], ["queued"])
+        turn = "B"
+        with self.assertRaisesRegex(TaskWorkflowError, "without replaying"):
+            d.close_native(saved, path, cancel=True, rpc=native)
+        self.assertEqual(calls.count("withdraw"), 1)
+        self.assertFalse({"interrupt", "close-agent", "stop-background"}.intersection(calls))
+        self.assertNotIn("native_closure", saved)
+
+    def test_turn_replacement_during_background_inventory_blocks_stop(self):
+        record = self.modern_record()
+        path = d.runtime_path(self.root, self.child.name)
+        calls = []
+        delivery = self.native_delivery(record)
+
+        def native(_record, operation, payload):
+            calls.append(operation)
+            if operation == "observe":
+                turn = "B" if "background" in calls else "A"
+                return {"agent": {"id": record["agent_id"], "status": "running", "activeTurn": {"id": turn}}}
+            if operation == "background":
+                return {"items": [{"id": "writer", "can_stop": True, "stop_token": "exact"}]}
+            return delivery(_record, operation, payload)
+
+        with self.assertRaisesRegex(TaskWorkflowError, "native turn changed"):
+            d.close_native(record, path, cancel=True, rpc=native)
+        self.assertEqual(d.read(path)["interrupt_boundary"]["turn_id"], "A")
+        self.assertFalse({"interrupt", "close-agent", "stop-background"}.intersection(calls))
+
     def test_cancellation_withdraws_only_owned_inputs_and_proves_background_closure(self):
         for withdrawal in ("withdrawn", "already_dispatching", "not_found"):
             with self.subTest(withdrawal=withdrawal):
@@ -1057,8 +1140,6 @@ class Delegation(unittest.TestCase):
                     calls.append(operation)
                     if operation == "observe":
                         return {"agent": {"id": record["agent_id"], "status": "closed" if state["closed"] else "idle", "activeTurn": None}}
-                    if operation == "interrupt":
-                        return {"writer_stop_proven": False}
                     if operation == "queue":
                         return {"held": True, "items": [{"id": "queued"}] if state["queued"] else []}
                     if operation == "timeline":
@@ -1076,23 +1157,24 @@ class Delegation(unittest.TestCase):
                         self.assertEqual(payload["stop_token"], "exact")
                         state["work"] = False
                         return {}
-                    if operation == "close-agent":
-                        state["closed"] = True
-                        return {}
                     raise AssertionError(operation)
 
+                with self.assertRaisesRegex(TaskWorkflowError, "confirm runtime closure in Paseo"):
+                    d.close_native(record, path, cancel=True, rpc=native)
+                self.assertNotIn("native_closure", record)
+                state["closed"] = True
                 if withdrawal == "not_found":
                     with self.assertRaisesRegex(TaskWorkflowError, "unknown input delivery"):
-                        d.close_native(record, path, cancel=True, rpc=native)
+                        d.close_native(record, path, cancel=False, retain=True, rpc=native)
                     self.assertNotIn("native_closure", record)
                 else:
-                    evidence = d.close_native(record, path, cancel=True, rpc=native)
+                    evidence = d.close_native(record, path, cancel=False, retain=True, rpc=native)
                     self.assertTrue(evidence["inputs_resolved"])
                     self.assertEqual(evidence["queue"]["items"], [])
                     self.assertEqual(evidence["background"]["items"], [])
                     retained = d.close_native(record, path, cancel=False, retain=True, rpc=native)
                     self.assertTrue(retained["inputs_resolved"])
-                    self.assertEqual(calls.count("close-agent"), 1)
+                    self.assertNotIn("close-agent", calls)
                 self.assertTrue(record["quarantined"])
                 self.assertEqual(calls.count("withdraw"), 1)
                 self.assertEqual(calls.count("stop-background"), 1)
@@ -1324,6 +1406,28 @@ print('second safety finished before first RPC returned')
         self.assertEqual(d.candidate(current, "blocked", input_id="prep"), blocked)
         self.assertIsNone(d.candidate(current, "ready"))
 
+    def test_conflicting_reports_in_one_turn_cannot_be_hidden_by_a_later_batch(self):
+        record = self.modern_record()
+        for stage, kind in [("prepare", "ready"), ("execute", "result")]:
+            with self.subTest(stage=stage):
+                first, second, latest = [
+                    {"id": stage + key, "stage": stage, "delivery": "consumed", "turn_id": turn}
+                    for key, turn in [("1", "shared"), ("2", "shared"), ("3", "later")]]
+                record["inputs"] = [first, second, latest]
+                batch = [first["id"], second["id"]]
+                self.modern_report(record, first, "blocked", batch=batch)
+                self.modern_report(record, second, kind, batch=batch)
+                self.modern_report(record, latest, kind)
+                for name in (kind, "blocked"):
+                    with self.assertRaisesRegex(TaskWorkflowError, "conflicting candidates"):
+                        d.candidate(record, name, current_head=False)
+                with self.assertRaisesRegex(TaskWorkflowError, "conflicting candidates"):
+                    d._validated_input_candidates(record, d.runtime_path(self.root, self.child.name))
+                with self.assertRaisesRegex(TaskWorkflowError, "conflicting candidates"):
+                    d.current_candidates(record)
+                with self.assertRaisesRegex(TaskWorkflowError, "conflicting candidates"):
+                    capsule._project(self.root, self.child, {}, record, "local")
+
     def test_preparation_continuation_keeps_latest_readiness_and_business_followup_separate(self):
         record = self.modern_record()
         first = {"id": "first", "stage": "prepare", "delivery": "consumed", "turn_id": "first-turn"}
@@ -1353,6 +1457,11 @@ print('second safety finished before first RPC returned')
                 d.send_input(self.root, self.child, record, path, "execute", rpc=native)
             ready["missing"] = []
             d.save(latest_path, ready)
+            first["foreign_input"] = True
+            with self.assertRaisesRegex(TaskWorkflowError, "consumption evidence"):
+                d.send_input(self.root, self.child, record, path, "execute", rpc=native)
+            first["foreign_input"] = False
+            self.assertEqual(sent, [])
             d.send_input(self.root, self.child, record, path, "execute", rpc=native)
             with self.assertRaisesRegex(TaskWorkflowError, "already allocated"):
                 d.send_input(self.root, self.child, record, path, "execute", rpc=native)

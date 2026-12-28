@@ -145,7 +145,7 @@ export async function perform(request, api, client, identity, tools = {}) {
     'prepare-workspace': [[api.workspaces, 'create']],
     'prepare-agent': [[api.workspaces, 'ref']],
     execute: [[api.agents, 'ref'], [client, 'sendAgentMessage']], followup: [[api.agents, 'ref'], [client, 'sendAgentMessage']],
-    observe: [[api.agents, 'ref']], wait: [[api.agents, 'ref']], interrupt: [[api.agents, 'ref'], [client, 'cancelAgent']],
+    observe: [[api.agents, 'ref']], wait: [[api.agents, 'ref']], interrupt: [[api.agents, 'ref']],
     inspect: [[api.agents, p.agent_id ? 'ref' : 'list'], [api.config, 'get'], [api.projects, 'list']],
     queue: [[api.agents, 'ref'], [client, 'listAgentQueue']],
     'writer-queue': [[api.agents, 'ref'], [client, 'listAgentQueue']],
@@ -154,7 +154,7 @@ export async function perform(request, api, client, identity, tools = {}) {
     background: [[api.agents, 'ref'], [client, 'listAgentBackgroundWork']],
     'stop-background': [[api.agents, 'ref'], [client, 'stopAgentBackgroundWork'], [client, 'listAgentBackgroundWork']],
     'archive-agent': [[api.agents, 'ref'], [api.agents, 'list'], [client, 'archiveAgent']],
-    'close-agent': [[api.agents, 'ref'], [tools, 'close']],
+    'close-agent': [[api.agents, 'ref']],
     'reuse-agent': [[api.agents, 'ref'], [client, 'listAgentQueue'], [client, 'listAgentBackgroundWork'], [client, 'updateAgent'], [client, 'refreshAgent']],
   };
   if (methods[op]?.some(([object, key]) => typeof object?.[key] !== 'function')) refuse('unsupported');
@@ -348,22 +348,18 @@ export async function perform(request, api, client, identity, tools = {}) {
     await ref.refresh();
     return { identity, agent: projectAgent(ref.current()), writer_stop_proven: false };
   }
-  if (op === 'close-agent') {
-    // An observation cannot make the ID-only native close conditional.
-    if (p.require_idle) refuse('unsupported');
-    const ref = await agent();
-    await tools.close(ref.id);
-    await ref.refresh();
-    return { identity, agent: projectAgent(ref.current()), writer_stop_proven: false };
+  if (op === 'interrupt' || op === 'close-agent') {
+    // Neither cancelAgent nor kill_agent can bind an expected turn at dispatch.
+    await agent();
+    refuse('unsupported');
   }
-  if (['observe', 'wait', 'interrupt'].includes(op)) {
+  if (['observe', 'wait'].includes(op)) {
     const ref = await agent();
     let waitStatus;
     if (op === 'wait' && ref.activeTurn) {
       if (!Number.isInteger(p.timeout_ms) || p.timeout_ms < 1 || p.timeout_ms > 3600000) refuse('invalid_input');
       waitStatus = (await ref.waitForFinish(p.timeout_ms)).status;
     }
-    if (op === 'interrupt') await client.cancelAgent(ref.id);
     await ref.refresh();
     return { identity, agent: projectAgent(ref.current()), wait_status: waitStatus, writer_stop_proven: false };
   }

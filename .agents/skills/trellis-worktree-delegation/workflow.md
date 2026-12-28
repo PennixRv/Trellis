@@ -69,7 +69,9 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 
 安全观察、映射恢复、停止和保全可在父授权撤销或 ownership/quiesce 后由准确原 owner／接手 owner 执行；它们不恢复实施许可。新实例必须重识同一 home 中的旧资源，不自动更新写入身份。历史其他 home 只能安全收尾。
 
-`delegate-reconcile` 会显示 `delegate-interrupt <child> --expected-agent <id> --expected-attempt <id> --expected-binding <revision>`。授权后按原样执行：绑定改变时拒绝停止，须重新核对。命令只撤回本控制方的准确排队 ID，按 item/token 停止可停止的后台工作，再经原生 MCP `kill_agent` 关闭运行态并保留未归档历史。`already_dispatching` 按已派发核对，`not_found` 不证明撤回；未知结果保留意图和占用。不得撤回他人输入、删除历史、按进程名清理或用取消返回代替关闭证据。取消时若有未消费或结果未知的输入，隔离旧 Agent，不再复用。
+`delegate-reconcile` 会显示 `delegate-interrupt <child> --expected-agent <id> --expected-attempt <id> --expected-binding <revision>`。确需停止派发时，获授权后按原样执行。绑定变化时先重新核对。命令只撤回本包仍在排队的消息，按准确的 item 和 token 停止可停止的后台项。`already_dispatching` 按已派发核对，`not_found` 不证明撤回；结果未知时保留意图和占用，不重发。存在未消费或结果未知的输入时，隔离旧 Agent，不再复用。
+
+Paseo 的取消和关闭只按 Agent ID 定位，可能误停随后开始的新轮。Trellis 不自动执行这两项操作。若尚未关闭，命令会提示保留检出目录占用。等当前轮结束，由用户在 Paseo 确认关闭运行态，保留未归档历史，再核对队列和后台工作并执行核销。
 
 创建仍在途时 interrupt 只登记取消要求，迟到映射不得触发准备或业务消息；随后按保存的准确资源恢复和关闭。从未创建的 bound 记录可直接 retained，无需为取消创建 Agent。
 

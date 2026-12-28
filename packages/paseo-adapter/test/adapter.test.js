@@ -161,7 +161,7 @@ test('missing inspection capability, bad pagination and excessive output stay ex
   await assert.rejects(perform(request('inspect',{}),api,{},{}), {category:'response_limit'});
   await assert.rejects(perform(request('inspect',{}),{}, {}, {}), {category:'unsupported'});
 });
-test('unknown cwd never sends, native cancellation never claims writer stop', async () => {
+test('unknown cwd never sends and an ID-only cancellation cannot stop a replacement turn', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'adapter-'));
   try {
     let sent = false, cancelled = false;
@@ -170,20 +170,18 @@ test('unknown cwd never sends, native cancellation never claims writer stop', as
     await assert.rejects(perform(request('execute', { agent_id: 'wrong-id', cwd, prompt: 'execute', client_message_id: 'message' }), api,
       { sendAgentMessage: async () => { sent = true; } }, {}), { category: 'identity_mismatch' });
     assert.equal(sent, false);
-    const result = await perform(request('interrupt', { agent_id: 'agent', cwd }), api, { cancelAgent: async () => { cancelled = true; } }, {});
-    assert.equal(cancelled, true);
-    assert.equal(result.writer_stop_proven, false);
+    await assert.rejects(perform(request('interrupt', { agent_id: 'agent', cwd }), api,
+      { cancelAgent: async () => { cancelled = true; } }, {}), { category: 'unsupported' });
+    assert.equal(cancelled, false);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
-test('exact safety control remains usable after the source directory disappears', async () => {
+test('exact safety observation remains usable after the source directory disappears', async () => {
   const cwd = '/missing-exact-native-checkout';
   const ref = { id: 'agent', refresh: async () => {}, current: () => ({ id: 'agent', cwd, labels: nativeLabels, status: 'closed' }) };
-  let cancelled = false;
   const api = { agents: { ref: () => ref } };
-  const result = await perform(request('interrupt', { agent_id: 'agent', cwd }), api,
-    { cancelAgent: async () => { cancelled = true; } }, {});
-  assert.equal(cancelled, true);
+  const result = await perform(request('observe', { agent_id: 'agent', cwd }), api, {}, {});
+  assert.equal(result.agent.status, 'closed');
   assert.equal(result.writer_stop_proven, false);
   await assert.rejects(perform(request('interrupt', { agent_id: 'agent', cwd: '/another-missing-checkout' }),
     api, { cancelAgent: async () => { throw new Error('must not cancel a mismatched target'); } }, {}), { category: 'identity_mismatch' });
@@ -212,15 +210,14 @@ test('single-instance policy rejects missing, disabled and different homes', () 
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('runtime-only close uses the exact native tool and never archives history', async () => {
+test('ID-only runtime close is refused even for an idle matching Agent', async () => {
   let closed;
   const current = { id: 'agent', cwd: '/exact', labels: nativeLabels, status: 'idle' };
   const api = { agents: { ref: () => ({ id: 'agent', refresh: async () => {}, current: () => current }) } };
   const tools = { close: async id => { closed = id; current.status = 'closed'; } };
-  const result = await perform(validate(request('close-agent', { agent_id: 'agent', cwd: '/exact' })), api, {}, {}, tools);
-  assert.equal(closed, 'agent');
-  assert.equal(result.agent.status, 'closed');
-  assert.equal(result.writer_stop_proven, false);
+  await assert.rejects(perform(validate(request('close-agent', { agent_id: 'agent', cwd: '/exact' })), api, {}, {}, tools),
+    { category: 'unsupported' });
+  assert.equal(closed, undefined);
   current.status = 'running';
   closed = undefined;
   await assert.rejects(perform(validate(request('close-agent', {

@@ -1814,8 +1814,10 @@ assert _progression_steps(task, "contract.md") == {}
     expect(rebound.status).toBe(1);
     expect(rebound.stderr).toContain("approved stop target changed");
     const stopped = run("delegate-interrupt", childId, ...stopTarget);
-    expect(stopped.status, stopped.stderr).toBe(0);
-    expect(JSON.parse(stopped.stdout).native_closure.observation.agent.status).toBe("closed");
+    expect(stopped.status).toBe(1);
+    expect(stopped.stderr).toContain("confirm runtime closure in Paseo");
+    expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).cancel_requested).toBe(true);
+    fs.writeFileSync(`${callsFile}.closed`, "");
     const preview = run("delegate-reconcile", childId);
     expect(preview.status, preview.stderr).toBe(0);
     fs.writeFileSync(
@@ -1860,7 +1862,7 @@ assert _progression_steps(task, "contract.md") == {}
     expect(
       calls.filter((call) => call.operation === "prepare-agent"),
     ).toHaveLength(1);
-    expect(calls.filter((call) => call.operation === "close-agent")).toHaveLength(1);
+    expect(calls.filter((call) => ["interrupt", "close-agent"].includes(call.operation))).toHaveLength(0);
     expect(calls.filter((call) => call.operation === "execute")).toHaveLength(
       2,
     );

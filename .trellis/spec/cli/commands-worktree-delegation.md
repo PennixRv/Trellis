@@ -39,6 +39,9 @@ Create the native UUID without an initial prompt, save identity and a stable
 Agent locator, then send the preparation input. One input ID is the native
 messageId. Store the exact prompt and immutable input context before sending.
 Candidate version 2 uses per-input paths and an exact consumed input batch.
+One native turn has one outcome across all of its input directories. Repeated
+identical copies are allowed; conflicting kinds or contents block the attempt
+even if a later turn is ready. A blocked report on a separate turn is history.
 Public timeline rows may map multiple messages to one turn. Queued/idle,
 same HEAD, a free-text delivery assertion, and an empty queue do not prove
 consumption. Preserve unresolved operations; never probe by resending them.
@@ -47,7 +50,8 @@ Before the first execute, `delegate-followup --instructions-ref` may add a new
 preparation input without raising preparation permission. Current preparation
 blocked reports are visible through wait/inspect. Reuse the same frozen inputs,
 native queue and batch evidence; do not replay prepare or add a second protocol.
-The newest preparation input must be consumed and ready before execute, so an
+All preparation inputs must have uncontaminated consumption evidence and the
+newest must be ready before execute, so an
 older ready cannot bypass queued or missing prerequisites. Clarifications still
 require the exact starting HEAD, clean source, current authority and matching
 runtime; unknown or contaminated delivery remains a failure. Recheck after RPC
@@ -65,8 +69,9 @@ and native labels before business input and acceptance.
 
 Cancellation with unconsumed or unknown inputs quarantines the old Agent.
 Withdraw only owned message IDs and respect already_dispatching/not_found.
-Only explicit interruption may stop provider background work by exact item/token
-and close the native runtime. Reconciliation observes an already-closed Agent
+Only explicit interruption may stop provider background work by exact item/token.
+The controller stops dispatch, records the observed turn and queue, and never
+issues an ID-only cancellation or close. Reconciliation observes an already-closed Agent
 and never sends a stop or close request, even when the Agent appears idle.
 Before ordinary acceptance, recheck current task authority after native reads;
 retention may preserve contaminated but resolved inputs without accepting them.
@@ -145,8 +150,8 @@ unknown outcomes, queue withdrawal, scoped safety, per-commit scope, closure
 and cross-child lock responsiveness. Live acceptance separately uses official
 Paseo with actual providers in two initialized submodules.
 
-Runtime-only closure uses the public MCP `kill_agent` on the verified native
-endpoint, not UI archive. The latter hides inventories in official 0.19.1.
+The operator confirms runtime-only closure in Paseo after the turn finishes,
+not UI archive. The latter hides inventories in official 0.19.1.
 Nonarchived closed snapshots retain daemon-work summaries; the verified empty
 summary semantics apply to 0.19.1 and 0.20.3, not as a generic error
 fallback. Historical archived records without sufficient evidence stay blocked.

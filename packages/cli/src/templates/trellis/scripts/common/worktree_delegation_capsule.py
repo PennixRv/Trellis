@@ -9,7 +9,7 @@ from .paths import get_repo_root
 from .task_move import layout_lock, require_settled_layout
 from .task_workflow import TaskWorkflowError, _load, _task_dir
 from .worktree_delegation_contract import digest, fail, read, runtime_path
-from .worktree_delegation_messages import agent_payload, candidate
+from .worktree_delegation_messages import agent_payload, current_candidates
 from .worktree_delegation_transport import adapter
 
 
@@ -88,17 +88,20 @@ def _project(root, child_dir, child, record, server_id, observe=None):
         stage = "integrated" if owner_result or _closed_accepted_attempt(record) or record.get("reused_by") and record.get("owner_acceptance") else "retained"
         result = owner_result or record.get("result_evidence")
     elif (record.get("quarantined") or record.get("cancel_requested") or record.get("safety_intent")
-          or record.get("independent_foreign_turns")):
+          or record.get("independent_foreign_turns") or any(item.get("foreign_input") for item in inputs)):
         stage = "blocked"
     elif attempt and latest:
         if latest.get("delivery") != "consumed":
             stage = "pending"
-        elif (blocked := candidate(record, "blocked", current_head=False)):
-            stage = "blocked"
-        elif (result := candidate(record, "result", current_head=False)):
-            stage = "candidate"
         else:
-            stage = "running" if record.get("execution_permission") == "implementation" else "preparing"
+            reports = current_candidates(record)
+            blocked, result = reports["blocked"], reports["result"]
+            if blocked:
+                stage = "blocked"
+            elif result:
+                stage = "candidate"
+            else:
+                stage = "running" if record.get("execution_permission") == "implementation" else "preparing"
     else:
         stage = "preparing"
     review = None

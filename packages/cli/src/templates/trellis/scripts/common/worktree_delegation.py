@@ -44,6 +44,8 @@ from .worktree_delegation_messages import (
     business_target,
     candidate as candidate,
     candidate_input as candidate_input,
+    current_candidates,
+    input_candidates as read_input_candidates,
     close_native as close_native,
     closure_inputs_resolved,
     native_lifecycle as native_lifecycle,
@@ -194,6 +196,8 @@ def _require_reuse_binding(record: dict, agent: dict) -> None:
 def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=None):
     rpc = rpc or adapter
     modern = record["binding"].get("format_version") == 3
+    if record.get("workspace_not_submitted") is True:
+        fail("workspace creation was not submitted; retain the attempt before any new binding")
     if not record.get("attempt_id") or (not record.get("intent") and not modern):
         fail("recovery requires an unresolved attempt intent")
     workspace_id = args.workspace_id or record.get("workspace_id")
@@ -318,7 +322,7 @@ def wait_for_node(args):
                     and not record.get("cancel_requested")
                     and not any(item["stage"] != "prepare" for item in record.get("inputs", []))):
                 send_input(root, child_dir, record, path, "execute", rpc=rpc)
-            reports = {kind: candidate(record, kind, current_head=False) for kind in ("ready", "result", "blocked")}
+            reports = current_candidates(record)
             print(json.dumps({"record": record, "observations": observed, "candidates": reports}, ensure_ascii=False))
             return 0
     with layout_lock(root):
@@ -339,7 +343,7 @@ def wait_for_node(args):
             latest, _ = current(root, child_dir)
             if any(latest.get(k) != record.get(k) for k in ["binding", "attempt_id", "agent_id", "workspace_id", "worktree_path"]) or latest["status"] == "retired":
                 fail("wait target changed; inspect current binding instead of using stale observations")
-            reports = {name: candidate(latest, name, current_head=False) for name in ["ready", "result", "blocked"]}
+            reports = current_candidates(latest)
             print(json.dumps({"record": latest, "observations": observations, "candidates": reports}, ensure_ascii=False))
     return 0
 
@@ -544,6 +548,8 @@ def run(args):
                     print(json.dumps(record, ensure_ascii=False))
                     return 0
                 if b.get("target_mode") == "directory":
+                    record["workspace_not_submitted"] = True
+                    save(path, record)
                     tree = Path(b["target_locator"])
                     if git(tree, "rev-parse", "HEAD") != b["base_commit"]:
                         fail("directory entry requires the exact approved HEAD")
@@ -551,6 +557,7 @@ def run(args):
                     record["checkout_git_dir"] = git(tree, "rev-parse", "--absolute-git-dir")
                     save(path, record)
                     checkout_claim(record, path)
+                    record.pop("workspace_not_submitted")
                 save(path, record)
                 try:
                     workspace = rpc(record, "prepare-workspace", {"target": b["target_locator"], "target_mode": b.get("target_mode", "worktree"), "branch": b["execution_branch"], "base_commit": b["base_commit"], "title": f"trellis-{record['attempt_id']}"})["workspace"]
@@ -610,19 +617,14 @@ def run(args):
                     return 0
                 if operation == "interrupt":
                     if not record.get("agent_id"):
-                        fail("no mapped agent to interrupt; retain an unstarted binding without creating a cancel intent")
-                    if record.get("intent"):
-                        fail("resolve prior intent before interrupt; native emergency cancellation remains available")
-                    record["intent"] = "interrupt_pending"
-                    save(path, record)
-                observations = rpc(record, "interrupt" if operation == "interrupt" else "observe" if record.get("agent_id") else "inspect", {"agent_id": record["agent_id"], "cwd": record["worktree_path"]} if record.get("agent_id") else {"target": b["target_locator"], **({"workspace_id": record["workspace_id"]} if record.get("workspace_id") else {})})
-                if operation == "interrupt":
-                    record.setdefault("interrupt_receipts", []).append(observations)
-                    record["intent"] = None
-                    save(path, record)
+                        fail("no mapped agent to interrupt; retain an unstarted binding")
+                    close_native(record, path, cancel=True, rpc=rpc)
+                    print(json.dumps(record, ensure_ascii=False))
+                    return 0
+                observations = rpc(record, "observe" if record.get("agent_id") else "inspect", {"agent_id": record["agent_id"], "cwd": record["worktree_path"]} if record.get("agent_id") else {"target": b["target_locator"], **({"workspace_id": record["workspace_id"]} if record.get("workspace_id") else {})})
                 if b.get("format_version") == 3 and record.get("agent_id"):
                     refresh_delivery(record, path, rpc=rpc)
-                reports = {name: candidate(record, name, current_head=False) for name in ["ready", "result", "blocked"]} if record.get("worktree_path") else {}
+                reports = current_candidates(record) if record.get("worktree_path") else {}
                 print(json.dumps({"record": record, "observations": observations, "candidates": reports}, ensure_ascii=False))
                 return 0
             elif operation in {"execute", "followup"}:
@@ -692,10 +694,12 @@ def run(args):
                         print(json.dumps({"status": "ready", "evidence": evidence}, ensure_ascii=False)); return 0
                     if not args.reason or not args.approval_ref:
                         fail("explicit reason and existing approval reference required")
-                    if no_submission and record.get("checkout_git_dir"):
+                    if (no_submission and record.get("checkout_git_dir")
+                            and checkout_claim(record, path, check=True, retirement_pending=True)):
                         _retire_with_claim(record, path, retirement_request, evidence)
                     else:
-                        record.update({"status": "retired", "intent": None, "closure_evidence": {**evidence, "reason": args.reason, "approval_ref": args.approval_ref}})
+                        record.update({"status": "retired", "intent": None, "execution_permission": "none",
+                                       "closure_evidence": {**evidence, "reason": args.reason, "approval_ref": args.approval_ref}})
                         save(path, record)
                     print(json.dumps(record, ensure_ascii=False)); return 0
                 if record.get("intent"):
@@ -725,7 +729,8 @@ def run(args):
                 if (not agent or agent.get("id") != record["agent_id"] or agent.get("activeTurn")
                         or agent.get("status") != "closed"):
                     fail(f"Agent {record['agent_id']} is not confirmed closed; reconciliation does not stop it. "
-                         f"If you explicitly approve stopping it, use task.py delegate-interrupt {child_dir.name} "
+                         f"Wait for the turn to finish and confirm runtime closure in Paseo. "
+                         f"To stop dispatch and withdraw owned queued inputs, use task.py delegate-interrupt {child_dir.name} "
                          f"--expected-agent {record['agent_id']} --expected-attempt {record['attempt_id']} "
                          f"--expected-binding {b['binding_revision']}")
                 preview_closed = None
@@ -839,16 +844,14 @@ def _retire_with_claim(record: dict, path: Path, request: dict, evidence: dict) 
 def _validated_input_candidates(record: dict, path: Path) -> list[dict]:
     if record.get("quarantined") or not record.get("inputs"):
         fail("quarantined or inputless attempt cannot be accepted as integrated")
-    if any(item["stage"] == "prepare" for item in record["inputs"]):
-        ready = candidate(record, "ready", current_head=False)
-        if not ready or ready.get("missing") != []:
+    reports = read_input_candidates(record)
+    if preparation := candidate_input(record, "ready"):
+        ready = reports.get(preparation["id"])
+        if not ready or ready["kind"] != "ready" or ready.get("missing") != []:
             fail("latest preparation must be ready before acceptance")
     candidates = []
     for item in record["inputs"]:
-        report = candidate(record, "ready" if item["stage"] == "prepare" else "result",
-                           current_head=False, input_id=item["id"])
-        if not report:
-            report = candidate(record, "blocked", current_head=False, input_id=item["id"])
+        report = reports.get(item["id"])
         if not report:
             fail("every consumed input batch needs its own candidate before acceptance")
         if item["stage"] != "prepare":

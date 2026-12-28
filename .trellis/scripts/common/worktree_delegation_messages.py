@@ -238,6 +238,10 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
         ready = candidate(record, "ready", current_head=stage == "execute")
         if not ready or ready.get("missing") != []:
             fail("current consumed preparation candidate with no missing requirements required")
+        if stage == "execute" and (record.get("independent_foreign_turns") or any(
+                item.get("delivery") != "consumed" or item.get("foreign_input") or not item.get("turn_id")
+                for item in record.get("inputs", []))):
+            fail("execution requires uncontaminated native consumption evidence for every preparation input")
         record["ready_evidence"] = ready
         if stage == "followup" and not any(item["stage"] == "execute" for item in record.get("inputs", [])):
             fail("followup cannot bypass the first prepared execution input")
@@ -282,48 +286,81 @@ def candidate_input(record: dict, name: str):
                  if (item["stage"] == stage if stage else item["stage"] != "prepare")), None)
 
 
-def candidate(record: dict, name: str, *, current_head=True, input_id: str | None = None):
+def input_candidates(record: dict) -> dict[str, dict]:
+    """Validate each native turn once, including earlier turns and all its candidate directories."""
     tree = assert_worktree(record)
     directory = tree / ".trellis-delegation" / record["attempt_id"]
-    modern = record["binding"].get("format_version") == 3
-    input_item = (next((item for item in record.get("inputs", []) if item["id"] == input_id), None)
-                  if input_id else candidate_input(record, name)) if modern else None
-    if modern:
-        if input_item is None:
-            return None
-        directory /= input_item["id"]
-    consumed_turn = input_item.get("turn_id") if input_item and input_item.get("delivery") == "consumed" else None
-    batch = [item["id"] for item in record.get("inputs", [])
-             if consumed_turn and item.get("turn_id") == consumed_turn and item.get("delivery") == "consumed"]
-    directories = [directory.parent / key for key in batch] if batch else [directory]
+    groups: dict[tuple, list[dict]] = {}
+    for item in record.get("inputs", []):
+        turn = item.get("turn_id") if item.get("delivery") == "consumed" else None
+        groups.setdefault(("turn", turn) if turn else ("input", item["id"]), []).append(item)
+    reports = {}
+    for items in groups.values():
+        batch = [item["id"] for item in items]
+        value = _batch_candidate(record, tree, [directory / key for key in batch], items)
+        if value is not None:
+            reports.update(dict.fromkeys(batch, value))
+    return reports
+
+
+def candidate(record: dict, name: str, *, current_head=True, input_id: str | None = None,
+              reports: dict[str, dict] | None = None):
+    if record["binding"].get("format_version") == 3:
+        selected = candidate_input(record, name) if input_id is None else None
+        key = input_id or (selected["id"] if selected else None)
+        value = (reports if reports is not None else input_candidates(record)).get(key) if key else None
+    else:
+        tree = assert_worktree(record)
+        directory = tree / ".trellis-delegation" / record["attempt_id"]
+        value = _batch_candidate(record, tree, [directory], [], legacy_kind=name)
+    if value is None or value["kind"] != name:
+        return None
+    if current_head and value.get("head_commit") != git(Path(record["worktree_path"]), "rev-parse", "HEAD"):
+        fail("candidate identity/head/authority does not match the current attempt")
+    return value
+
+
+def current_candidates(record: dict) -> dict:
+    reports = input_candidates(record) if record["binding"].get("format_version") == 3 else None
+    return {kind: candidate(record, kind, current_head=False, reports=reports)
+            for kind in ("ready", "result", "blocked")}
+
+
+def _batch_candidate(record: dict, tree: Path, directories: list[Path], items: list[dict], *, legacy_kind=None):
     value = None
+    name = None
     for candidate_dir in directories:
         if candidate_dir.resolve() != candidate_dir or (tree / ".trellis-delegation").is_symlink():
             fail("redirected candidate directory")
         if candidate_dir.exists() and any(p.name not in {"ready.json", "result.json", "blocked.json"} or p.is_symlink() or not p.is_file() or p.stat().st_size > MAX_BYTES for p in candidate_dir.iterdir()):
             fail("candidate directory contains unexpected data; preserve it")
-        path = candidate_dir / f"{name}.json"
-        if path.exists():
+        for path in candidate_dir.glob("*.json"):
+            if legacy_kind and path.stem != legacy_kind:
+                continue
             found = read(path)
-            if value is not None and found != value:
+            if value is not None and (path.stem != name or found != value):
                 fail("conflicting candidates for one consumed native input batch")
-            value = found
+            value, name = found, path.stem
     if value is None:
         return None
-    if modern and name == "result" and record.get("independent_foreign_turns"):
+    if items and name == "result" and record.get("independent_foreign_turns"):
         fail("a separate foreign turn occurred during this binding; retain for owner review instead of accepting the candidate")
     b = record["binding"]
     expected = {"version": 1, "kind": name, "attempt_id": record["attempt_id"], "binding_revision": b["binding_revision"], "base_commit": b["base_commit"], "workspace_id": record["workspace_id"], "agent_id": record["agent_id"]}
-    if input_item is not None:
+    if items:
         expected["version"] = 2
-        if input_item.get("delivery") != "consumed" or input_item.get("foreign_input") or not input_item.get("turn_id"):
+        if any(item.get("delivery") != "consumed" or item.get("foreign_input") or not item.get("turn_id")
+               for item in items):
             fail("candidate input has no uncontaminated native consumption evidence")
+        if name != "blocked" and any((item["stage"] == "prepare") != (name == "ready") for item in items):
+            fail("candidate kind does not match the consumed input stage")
+        batch = [item["id"] for item in items]
         if (not isinstance(value.get("input_ids"), list)
                 or any(not isinstance(key, str) for key in value["input_ids"])
                 or set(value["input_ids"]) != set(batch)
                 or len(value["input_ids"]) != len(batch)):
             fail("candidate must identify exactly the consumed controlled input batch")
-    if any(value.get(k) != v for k, v in expected.items()) or (current_head and value.get("head_commit") != git(tree, "rev-parse", "HEAD")) or "acceptance" in value:
+    if any(value.get(k) != v for k, v in expected.items()) or "acceptance" in value:
         fail("candidate identity/head/authority does not match the current attempt")
     if not isinstance(value.get("observations"), dict) or not isinstance(value.get("limitations"), list):
         fail("candidate observations/limitations are malformed")
@@ -350,27 +387,28 @@ def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False
     already_closed = observed.get("status") == "closed" and not observed.get("activeTurn")
     if not cancel and not already_closed:
         fail("reconciliation cannot stop a native writer; confirm closure or explicitly approve delegate-interrupt")
-    if pending.get("operation") in {"interrupt", "archive-agent", "close-agent"} and not already_closed:
-        fail("previous stop/archive outcome remains unknown; observe native closure without replaying it")
+    if cancel and pending and not already_closed:
+        fail("previous stop outcome remains unknown; observe native closure without replaying it")
     if cancel:
         record.update({"cancel_requested": True, "execution_permission": "none"})
         # Unknown or unconsumed cancellation cannot resume on the same Agent.
         if any(item.get("delivery") != "consumed" for item in record.get("inputs", [])):
             record["quarantined"] = True
         save(path, record)
-    if cancel and not already_closed:
-        record["safety_intent"] = {"operation": "interrupt"}
-        save(path, record)
-        rpc(record, "interrupt", agent_payload(record))
     refresh_delivery(record, path, rpc=rpc)
     queue = record["queue_evidence"]
     controlled = {item["id"]: item for item in record.get("inputs", [])}
+    if any(item["id"] not in controlled for item in queue["items"]):
+        fail("foreign queued input remains; preserve the quarantined agent and checkout claim")
+    boundary = {"turn_id": (observed.get("activeTurn") or {}).get("id"),
+                "queue_ids": [item["id"] for item in queue["items"]]}
+    if cancel and not pending:
+        record["interrupt_boundary"] = boundary
+        save(path, record)
     for item in queue["items"]:
-        if item["id"] not in controlled:
-            fail("foreign queued input remains; preserve the quarantined agent and checkout claim")
-        if not cancel:
+        if not cancel or pending:
             fail("normal closure requires all queued inputs to finish")
-        record["safety_intent"] = {"operation": "withdraw", "input_id": item["id"]}
+        record["safety_intent"] = {**boundary, "operation": "withdraw", "input_id": item["id"]}
         save(path, record)
         result = rpc(record, "withdraw", {**agent_payload(record), "client_message_id": item["id"]})
         record.setdefault("withdrawals", {})[item["id"]] = result
@@ -378,25 +416,36 @@ def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False
             controlled[item["id"]]["delivery"] = "withdrawn"
         elif result.get("reason") not in {"already_dispatching", "not_found"}:
             fail("withdrawal result is unknown; preserve the safety intent")
+        record.pop("safety_intent")
         save(path, record)
+    if cancel and queue["items"]:
+        refresh_delivery(record, path, rpc=rpc)
+        if record["queue_evidence"]["items"]:
+            fail("queued inputs remain after withdrawal; preserve the checkout claim")
     work = rpc(record, "background", agent_payload(record))
     if not isinstance(work.get("items"), list):
         fail("background work inventory is unavailable")
+    if cancel and not already_closed:
+        current = rpc(record, "observe", agent_payload(record)).get("agent") or {}
+        turn = (current.get("activeTurn") or {}).get("id")
+        if current.get("id") != record["agent_id"] or (turn and turn != boundary["turn_id"]):
+            fail("native turn changed during interruption; preserve the checkout claim")
     for item in work["items"]:
-        if not cancel or item.get("can_stop") is not True or not item.get("stop_token"):
+        if not cancel or pending or item.get("can_stop") is not True or not item.get("stop_token"):
             fail("background writer remains; preserve the checkout claim")
-        record["safety_intent"] = {"operation": "stop-background", "item_id": item["id"]}
+        record["safety_intent"] = {**boundary, "operation": "stop-background", "item_id": item["id"],
+                                   "started_at": item.get("started_at")}
         save(path, record)
         rpc(record, "stop-background", {**agent_payload(record), "item_id": item["id"], "stop_token": item["stop_token"]})
-    if cancel and not already_closed:
-        record["safety_intent"] = {"operation": "close-agent"}
+        record.pop("safety_intent")
         save(path, record)
-        rpc(record, "close-agent", agent_payload(record))
     if cancel:
         refresh_delivery(record, path, rpc=rpc)
         work = rpc(record, "background", agent_payload(record))
     observation = rpc(record, "observe", agent_payload(record))
     agent = observation.get("agent") or {}
+    if cancel and (agent.get("status") != "closed" or agent.get("activeTurn")):
+        fail("dispatch stopped; wait for the current turn and confirm runtime closure in Paseo before reconciliation; checkout claim retained")
     if (agent.get("id") != record["agent_id"] or agent.get("status") != "closed" or agent.get("activeTurn")
             or record["queue_evidence"]["items"] or work.get("items") != []):
         fail("native runtime, queue or background writers are not confirmed closed")

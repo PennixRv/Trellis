@@ -17,6 +17,7 @@ creations = [call for call in calls if call["operation"] == "prepare-agent"]
 agent_id = creations[-1]["payload"]["agent_id"] if creations else "agent-test-id"
 runtime_events = [call["operation"] for call in calls if call["operation"] in {"archive-agent", "close-agent", "prepare-agent", "reuse-agent"}]
 closed = bool(runtime_events and runtime_events[-1] in {"archive-agent", "close-agent"})
+closed |= Path(os.environ["PASEO_TEST_CALLS"] + ".closed").exists()
 identity = {"server_id": "fixture-local", "home": "/fixture", "pid": 1, "started_at": "fixture"}
 agent = {"id": agent_id, "workspaceId": "workspace-test-id", "cwd": str(tree), "provider": "codex", "status": "closed" if closed else "idle", "activeTurn": None,
          "backgroundWork": [], "runtimeInfo": {"model": "fixture-model", "modeId": "full-access", "thinkingOptionId": "high"},

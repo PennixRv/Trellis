@@ -24,7 +24,7 @@ Bottom-level approval/context settings use native defaults.
 In a Pennix deployment, admission and new work read `pennix config paseo --json`
 and must use its single configured local instance. Missing/incompatible policy
 is an explicit failure, not a fallback to another home. Bound safety operations
-can still observe, interrupt, withdraw and close historical resources in their
+can still observe historical resources and withdraw owned queued messages in their
 original home. Standalone use without Lifecycle retains native home selection.
 
 `prepare-workspace` supports explicit `target_mode: "directory"` as well as the
@@ -45,11 +45,12 @@ input under the unchanged approved package.
 cursor/turn evidence, without prompt or response bodies. Withdrawal distinguishes
 `withdrawn`, `not_found` and `already_dispatching`; an empty queue is not proof
 that an unknown send never happened. `background` and `stop-background` use
-exact item IDs and stop tokens without exposing command bodies. `close-agent` uses the public native MCP `kill_agent` operation to close only the
-provider runtime, preserving history and a queryable, nonarchived Agent. Admission
-requires that tool on the same verified local endpoint. It uses the native local
-credential and respects an authentication denial; it never reads injected Agent
-tokens. The historical explicit `archive-agent` operation remains available, but
+exact item IDs and stop tokens without exposing command bodies. `interrupt` and
+`close-agent` return `unsupported`: the native commands identify the Agent, not
+the expected turn. Admission checks that native runtime closure is available via
+`kill_agent` on the verified endpoint. The operator confirms closure in Paseo
+after the turn finishes, preserving a queryable, nonarchived Agent. The historical
+explicit `archive-agent` operation remains available, but
 archived Agents cannot provide the inventories needed for new acceptance or reuse. None of these calls alone
 proves that every writer has stopped. `reuse-agent` requires a closed matching
 agent with no queued input or background work; the controller separately owns
