@@ -129,6 +129,7 @@ function loadBreadcrumbs(workflowPath) {
  */
 function getActiveTask(ctx, platformInput = null) {
   const active = ctx.getActiveTask(platformInput)
+  if (active.error) return { id: active.error.file, status: "task_error", source: active.source }
   const taskRef = active.taskPath
   if (!taskRef) return null
   const taskDir = ctx.resolveTaskDir(taskRef)

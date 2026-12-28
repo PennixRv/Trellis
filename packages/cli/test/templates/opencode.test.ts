@@ -960,15 +960,74 @@ describe("opencode TrellisContext single-session fallback", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("returns the only session file when exactly one exists", () => {
+  it("does not claim the sole foreign session when a known native identity misses", () => {
     writeSessionFile(dir, "opencode_sole", ".trellis/tasks/demo-task");
     const ctx = new TrellisContext(dir);
     const active = ctx.getActiveTask({ sessionID: "missing-key" });
+
+    expect(active.taskPath).toBeNull();
+    expect(active.source).toBe("none");
+    expect(active.stale).toBe(false);
+  });
+
+  it("retains the legacy no-identity single-session reader", () => {
+    writeSessionFile(dir, "opencode_sole", ".trellis/tasks/demo-task");
+    const ctx = new TrellisContext(dir);
+    const active = ctx.getActiveTask();
 
     expect(active.taskPath).toBe(".trellis/tasks/demo-task");
     expect(active.source).toBe("session-fallback:opencode_sole");
     expect(active.stale).toBe(false);
   });
+
+  it.each(["{}", '{"current_task":null}', '{"current_task":""}'])(
+    "keeps a valid empty exact session distinct from a damaged record: %s",
+    (contents) => {
+      writeFileSync(
+        join(dir, ".trellis/.runtime/sessions/opencode_exact.json"),
+        contents,
+      );
+      expect(
+        new TrellisContext(dir).getActiveTask({ sessionID: "exact" }),
+      ).toEqual({
+        taskPath: null,
+        source: "none",
+        stale: false,
+      });
+    },
+  );
+
+  it.each(["{", "null", "[]", '{"current_task":3}', Buffer.from([0xff])])(
+    "reports a damaged exact session instead of falling through: %s",
+    async (contents) => {
+      const file = join(dir, ".trellis/.runtime/sessions/opencode_exact.json");
+      writeFileSync(file, contents);
+      const before = readFileSync(file);
+      const ctx = new TrellisContext(dir);
+      const active = ctx.getActiveTask({ sessionID: "exact" });
+      expect(active).toMatchObject({
+        taskPath: null,
+        source: "session-error:opencode_exact",
+        stale: true,
+        error: { file, message: expect.stringContaining("Preserve the file") },
+      });
+      const startup = buildSessionContext(ctx, { sessionID: "exact" });
+      expect(startup).toContain("SESSION POINTER ERROR");
+      expect(startup).not.toContain("Status: NO ACTIVE TASK");
+      expect(startup).not.toContain("Current task: none.");
+      const hooks = (await injectWorkflowStatePlugin({
+        directory: dir,
+      })) as TransformHooks;
+      const messages = [userTurn("continue", { sessionID: "exact" })];
+      await hooks[MESSAGES_TRANSFORM_HOOK]({}, { messages });
+      const breadcrumb = messages[0].parts
+        .map((part) => part.text ?? "")
+        .join("\n");
+      expect(breadcrumb).toContain("(task_error)");
+      expect(breadcrumb).not.toContain("Status: no_task");
+      expect(readFileSync(file)).toEqual(before);
+    },
+  );
 
   it("refuses to guess when two or more session files exist", () => {
     writeSessionFile(dir, "opencode_a", ".trellis/tasks/demo-task");
@@ -990,16 +1049,13 @@ describe("opencode TrellisContext single-session fallback", () => {
   });
 
   it("prefers an exact context-key match over the fallback", () => {
-    writeSessionFile(dir, "opencode_session_exact", ".trellis/tasks/demo-task");
+    writeSessionFile(dir, "opencode_exact", ".trellis/tasks/demo-task");
     writeSessionFile(dir, "opencode_other", ".trellis/tasks/demo-task");
     const ctx = new TrellisContext(dir);
     const active = ctx.getActiveTask({ sessionID: "exact" });
 
-    // sessionID="exact" maps to "opencode_exact" via buildContextKey; we
-    // wrote "opencode_session_exact" so the exact lookup misses, but the
-    // presence of ≥2 files means fallback should also refuse — proving
-    // exact match is attempted first.
-    expect(active.taskPath).toBeNull();
+    expect(active.taskPath).toBe(".trellis/tasks/demo-task");
+    expect(active.source).toBe("session:opencode_exact");
   });
 });
 
@@ -1380,8 +1436,10 @@ describe("opencode inject-workflow-state layered default (parity with Python)", 
       const taskDir = join(dir, ".trellis/tasks/task");
       mkdirSync(taskDir, { recursive: true });
       writeFileSync(join(taskDir, "task.json"), body);
+      const key = new TrellisContext(dir).getContextKey({ sessionID: "main-session" });
+      if (!key) throw new Error("Missing fixture session identity");
       writeFileSync(
-        join(dir, ".trellis/.runtime/sessions", "opencode_session-test.json"),
+        join(dir, ".trellis/.runtime/sessions", `${key}.json`),
         JSON.stringify({ current_task: taskDir }),
       );
       const text = await breadcrumb();

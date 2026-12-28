@@ -48,6 +48,7 @@ function hasCuratedJsonlEntry(jsonlPath) {
 
 function getTaskStatus(ctx, platformInput = null) {
   const active = ctx.getActiveTask(platformInput);
+  if (active.error) return `Status: SESSION POINTER ERROR\nSource: ${active.source}\n${active.error.message}`;
   const taskRef = active.taskPath;
   if (!taskRef) {
     return (
@@ -322,7 +323,9 @@ function buildCompactCurrentState(ctx, platformInput, specIndexPaths) {
   );
 
   const active = ctx.getActiveTask(platformInput);
-  if (active.taskPath) {
+  if (active.error) {
+    lines.push(`Current task: SESSION POINTER ERROR; source=${active.source}.\n${active.error.message}`);
+  } else if (active.taskPath) {
     const taskDir = ctx.resolveTaskDir(active.taskPath);
     let status = "unknown";
     if (taskDir) {
@@ -496,7 +499,7 @@ export function resolveWorkflowMd(ctx, directory, platformInput) {
   // 1. Per-task pin (session-bound explicit choice).
   let workflowId = ""
   const active = ctx.getActiveTask(platformInput)
-  if (active.error || active.stale) throw new Error(`Workflow source unavailable for session task ${active.taskPath}; inspect task.py current. No fallback guidance was loaded.`)
+  if (active.error || active.stale) throw new Error(`Workflow source unavailable for session task ${active.error?.message ?? active.taskPath}; inspect task.py current. No fallback guidance was loaded.`)
   if (active.taskPath) {
     const taskDir = ctx.resolveTaskDir(active.taskPath)
     if (!taskDir) throw new Error(`Workflow task source unavailable: ${active.taskPath}. No fallback guidance was loaded.`)

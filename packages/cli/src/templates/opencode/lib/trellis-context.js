@@ -11,11 +11,12 @@
  * Utility class for OpenCode plugins providing file reading,
  * JSONL parsing, and context building capabilities.
  */
-import { existsSync, readFileSync, appendFileSync, readdirSync, realpathSync } from "fs";
+import { existsSync, lstatSync, readFileSync, appendFileSync, readdirSync, realpathSync } from "fs";
 import { isAbsolute, join, relative } from "path";
 import { platform } from "os";
 import { execSync } from "child_process";
 import { createHash } from "crypto";
+import { isUtf8 } from "node:buffer";
 
 import process from "process"
 
@@ -113,28 +114,45 @@ export class TrellisContext {
   }
 
   readContext(contextKey) {
+    const contextPath = join(this.directory, ".trellis", ".runtime", "sessions", `${contextKey}.json`)
+    let bytes
     try {
-      const contextPath = join(this.directory, ".trellis", ".runtime", "sessions", `${contextKey}.json`)
-      if (!existsSync(contextPath)) return null
-      return JSON.parse(readFileSync(contextPath, "utf-8"))
-    } catch {
-      return null
+      bytes = readFileSync(contextPath)
+    } catch (error) {
+      if (error.code === "ENOENT" && !lstatSync(contextPath, { throwIfNoEntry: false })) return null
+      throw error
     }
+    if (!isUtf8(bytes)) throw new Error("Session pointer is not valid UTF-8")
+    const context = JSON.parse(bytes.toString("utf8"))
+    if (!context || typeof context !== "object" || Array.isArray(context)) throw new Error("Session pointer must be a JSON object")
+    if (context.current_task != null && typeof context.current_task !== "string") throw new Error("Session pointer current_task must be a string or null")
+    return context
   }
 
   /**
    * Get active task from session runtime context.
    *
-   * Resolution order (mirrors Python `active_task.resolve_active_task`):
+   * Known-identity reads follow Python `active_task.resolve_active_task`:
    *   1. Lookup the runtime file for the input-derived context key.
-   *   2. If that misses and exactly one session runtime file exists locally,
-   *      use it (`_resolveSingleSessionFallback`). Refuses to guess when 0 or
-   *      ≥2 files exist so multi-window isolation holds.
+   *   2. Only without a context key, preserve the legacy single-session reader.
+   *      A known identity that misses or is damaged never claims another file.
    */
   getActiveTask(platformInput = null) {
     const contextKey = this.getContextKey(platformInput)
     if (contextKey) {
-      const context = this.readContext(contextKey)
+      let context
+      try {
+        context = this.readContext(contextKey)
+      } catch (error) {
+        const file = join(this.directory, ".trellis", ".runtime", "sessions", `${contextKey}.json`)
+        return {
+          taskPath: null, source: `session-error:${contextKey}`, stale: true,
+          error: {
+            file, reason: error.code ?? "invalid",
+            message: `Invalid session pointer ${file}: ${error.message}. Preserve the file and restore a valid session JSON object with current_task set to the intended task path or null; then retry.`,
+          },
+        }
+      }
       const taskRef = this.normalizeTaskRef(context?.current_task || "")
       if (taskRef) {
         const taskDir = this.resolveTaskDir(taskRef)
@@ -144,6 +162,7 @@ export class TrellisContext {
           stale: !taskDir || !existsSync(taskDir),
         }
       }
+      return { taskPath: null, source: "none", stale: false }
     }
 
     const fallback = this._resolveSingleSessionFallback()
@@ -155,7 +174,7 @@ export class TrellisContext {
   }
 
   /**
-   * Mirror of Python `_resolve_single_session_fallback`. Returns the task
+   * Legacy no-identity reader, corresponding to Python's opt-in fallback. Returns the task
    * pointed at by the sole session runtime file when exactly one exists,
    * else null.
    */
@@ -173,10 +192,9 @@ export class TrellisContext {
     }
     if (files.length !== 1) return null
 
-    const sessionFile = join(sessionsDir, files[0])
     let context
     try {
-      context = JSON.parse(readFileSync(sessionFile, "utf-8"))
+      context = this.readContext(files[0].replace(/\.json$/, ""))
     } catch {
       return null
     }

@@ -543,6 +543,8 @@ Hook, statusline, or plugin output that mentions an active task should include
 the source (`session` or `session:<key>`) so cross-window mistakes are visible
 while debugging. Statuslines may shorten this to `[session]` to avoid noisy UI.
 
+OpenCode 已知原生会话身份时只读取该身份对应的 runtime 文件，未命中不得改读唯一的其他会话。损坏、非对象、非法 `current_task` 或非法 UTF-8 产生 `session-error:<key>`，SessionStart 和每轮提示显示错误及原文件定位，保留文件，不输出普通无任务操作建议。旧的无身份单会话读取入口保留；它不赋予 Task 归属或实施权限，也不用于弥补已知身份的未命中。
+
 **Also update `task_store.py` when adding a sub-agent-capable platform**:
 
 | File                                                 | Constant                        | When to update                                                                                                              |
