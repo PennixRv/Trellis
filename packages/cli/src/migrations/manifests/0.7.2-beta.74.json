@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.74",
+  "description": "Verified execution, resumable maintenance and scoped session reuse",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Node.js 22.16.0 or newer with built-in node:sqlite is required. Update and migrate no longer create automatic snapshots. Managed Teamwork supports explicit same-batch Codex thread reuse, per-attempt execution timing and resumable evidence cleanup. Task, delegation, session history and asset operations validate ownership and preserve unresolved work.",
+  "migrations": [],
+  "notes": "Wait for active work to finish before changing the installation. Keep the optional Paseo adapter on the same version. Use trellis backup create before updating if a snapshot is required. Pending updates must be resumed with the same CLI version."
+}

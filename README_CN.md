@@ -55,7 +55,7 @@
 
 ```bash
 # 1. 安装此 fork 的 0.7.2 beta 发行版
-npm install -g @pennixrv/trellis@0.7.2-beta.43
+npm install -g @pennixrv/trellis@beta
 
 # 2. 在仓库中初始化
 trellis init -u your-name

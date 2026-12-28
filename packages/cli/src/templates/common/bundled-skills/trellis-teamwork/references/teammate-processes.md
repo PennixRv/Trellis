@@ -65,8 +65,8 @@ trellis teamwork run [name] --profile exploration --configuration codex-sol --st
 trellis teamwork spawn <name> --profile review --configuration copilot-opus \
   --as reviewer --file .trellis/tasks/in_progress/<task-dir>/prd.md \
   --jsonl .trellis/tasks/in_progress/<task-dir>/research.jsonl
-trellis teamwork send <name> --as <agent> --stdin
-trellis teamwork wait <name> --as <agent> --from reviewer --json
+trellis teamwork send <name> --as <agent> --to reviewer --stdin
+trellis teamwork wait <name> --as <agent> --from reviewer --input-seq <seq> --json
 trellis teamwork interrupt <name> --as <agent> --to <teammate> --stdin
 trellis teamwork kill <name> --as <teammate>
 ```
@@ -141,7 +141,8 @@ requires an independently established exclusive writer window; a cleanup
 preview failure does not turn a complete content report into failed work.
 `run --json` returns the common machine envelope and keeps failure diagnostics;
 early supervisor errors/kills terminate the wait without hiding the cause.
-`wait --json --from <one-worker>` binds the final report to `inputSeq` and
+Save the sequence from the targeted send. `wait --json --from <one-worker>
+--input-seq <seq>` binds the final report to `inputSeq` and
 `turnId`; it does not stop the persistent worker. Default event waits retain
 their existing behavior. For a managed plan, the coordinator owns
 claim, dispatch, retry budget, terminal receipt, and reconciliation. An

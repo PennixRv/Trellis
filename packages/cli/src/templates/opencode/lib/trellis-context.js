@@ -16,7 +16,7 @@ import { isAbsolute, join, relative } from "path";
 import { platform } from "os";
 import { execSync } from "child_process";
 import { createHash } from "crypto";
-import { isUtf8 } from "node:buffer";
+import { Buffer, isUtf8 } from "node:buffer";
 
 import process from "process"
 

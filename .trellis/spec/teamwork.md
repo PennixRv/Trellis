@@ -54,7 +54,7 @@ using the same native adapter support set before starting a provider process.
 | `context add|delete|list <name>` | Add, remove, or project session- or thread-level context entries. |
 | `title set|clear <name>` | Set or clear the display title without changing the session address. |
 | `config` | Resolve the project professional profile, named configuration and mode defaults without launching a process. |
-| `plan <draft>` | Validate and freeze schema-3 execution inputs and immutable briefs under the selected task; `--dry-run` shows resolved budgets and writes nothing. |
+| `plan <draft>` | Validate and freeze schema-3/4 execution inputs and immutable briefs under the selected task; `--dry-run` shows resolved budgets and writes nothing. |
 | `batch <plan> --task <path>` | Run the foreground managed coordinator; `--preflight` checks inputs without provider calls. |
 
 The hidden `__supervisor` command is an internal child-process entry point. `__parse-trace` is a development command for exercising a registered adapter against a recorded trace. Neither is a user workflow surface.
@@ -432,7 +432,7 @@ their schema-1 report contract. Never synthesize a new valid answer from a
 legacy report.
 
 Agent callers use `run --json`, `batch --json`, or
-`wait --json --from <one-worker>`. All return one `trellis_result` envelope
+`wait --json --from <one-worker> --input-seq <seq>` for a targeted interactive send. All return one `trellis_result` envelope
 separating execution facts, content validation, model status and disposition.
 Semantic validation remains `not_run` until the main agent reviews it through
 the task workflow. Persistent results bind replies to `inputSeq`/`turnId`;

@@ -436,10 +436,10 @@ async function trustProject(cwd: string, plan: ProjectInitPlan): Promise<void> {
         cwd,
       );
     let state = await read();
-    if (
-      object(object(state.user.projects ?? {})[cwd] ?? {}).trust_level !==
-      "trusted"
-    ) {
+    const trusted = (): boolean =>
+      object(object(state.user.projects ?? {})[cwd] ?? {}).trust_level ===
+      "trusted";
+    if (!trusted()) {
       await client.request("config/batchWrite", {
         edits: [
           {
@@ -452,61 +452,85 @@ async function trustProject(cwd: string, plan: ProjectInitPlan): Promise<void> {
         reloadUserConfig: true,
       });
       state = await read();
+      if (!trusted())
+        throw new Error("Codex project trust readback did not match");
     }
-    const inventory = async (): Promise<ObjectValue[]> => {
-      const response = object(
-        await client.request("hooks/list", { cwds: [cwd] }),
-      );
-      if (!Array.isArray(response.data))
-        throw new Error("Invalid Codex Hook inventory");
-      return response.data.flatMap((entry) => {
-        const item = object(entry);
-        if (
-          item.cwd !== cwd ||
-          !Array.isArray(item.hooks) ||
-          (Array.isArray(item.errors) && item.errors.length)
-        )
-          throw new Error("Codex Hook inventory is incomplete");
-        return item.hooks.map(object);
-      });
-    };
-    const hooks = (await inventory()).filter(
-      (h) =>
-        h.source === "project" &&
-        h.sourcePath === path.join(cwd, ".codex/hooks.json"),
-    );
+    const sourcePath = path.join(cwd, ".codex/hooks.json");
     const expectedText = renderTemplateMap(collectCodexTemplates()).get(
       ".codex/hooks.json",
     );
     if (!expectedText)
       throw new Error("Bundled Trellis Hook definitions are unavailable");
-    const expected = object(JSON.parse(expectedText));
-    const count = Object.values(object(expected.hooks)).reduce<number>(
-      (sum, groups) =>
-        sum +
-        (groups as { hooks: unknown[] }[]).reduce(
-          (n, group) => n + group.hooks.length,
-          0,
-        ),
-      0,
-    );
-    if (
-      hooks.length !== count ||
-      hooks.some(
-        (h) =>
-          h.enabled !== true ||
-          h.handlerType !== "command" ||
-          typeof h.key !== "string" ||
-          typeof h.currentHash !== "string",
-      )
-    )
-      throw new Error(
-        "Managed Trellis Hook inventory is disabled or incomplete",
+    const expected = new Map<string, ObjectValue>();
+    const definitions = object(JSON.parse(expectedText));
+    for (const [event, groups] of Object.entries(object(definitions.hooks))) {
+      const slug = event.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+      const eventName = event[0].toLowerCase() + event.slice(1);
+      (groups as { matcher?: string; hooks: ObjectValue[] }[]).forEach(
+        (group, index) => {
+          group.hooks.forEach((hook, position) => {
+            expected.set(`${sourcePath}:${slug}:${index}:${position}`, {
+              eventName,
+              matcher: group.matcher ?? null,
+              command: hook.command,
+              timeoutSec: hook.timeout,
+            });
+          });
+        },
       );
+    }
+    const inventory = async (): Promise<Map<string, ObjectValue>> => {
+      const response = object(
+        await client.request("hooks/list", { cwds: [cwd] }),
+      );
+      if (!Array.isArray(response.data) || response.data.length !== 1)
+        throw new Error("Invalid Codex Hook inventory");
+      const item = object(response.data[0]);
+      if (
+        item.cwd !== cwd ||
+        !Array.isArray(item.hooks) ||
+        !Array.isArray(item.errors) ||
+        item.errors.length
+      )
+        throw new Error("Codex Hook inventory is incomplete");
+      const hooks = new Map<string, ObjectValue>();
+      for (const hook of item.hooks.map(object)) {
+        if (hook.source !== "project" && hook.sourcePath !== sourcePath)
+          continue;
+        const key = hook.key;
+        const definition = typeof key === "string" && expected.get(key);
+        if (
+          typeof key !== "string" ||
+          !definition ||
+          hooks.has(key) ||
+          hook.source !== "project" ||
+          hook.sourcePath !== sourcePath ||
+          hook.enabled !== true ||
+          hook.handlerType !== "command" ||
+          hook.async !== false ||
+          typeof hook.currentHash !== "string" ||
+          !/^sha256:[0-9a-f]{64}$/.test(hook.currentHash) ||
+          !["untrusted", "trusted", "modified"].includes(
+            String(hook.trustStatus),
+          ) ||
+          Object.entries(definition).some(
+            ([field, value]) => hook[field] !== value,
+          )
+        )
+          throw new Error(
+            "Managed Trellis Hook inventory does not match the bundled definitions",
+          );
+        hooks.set(key, hook);
+      }
+      if (hooks.size !== expected.size)
+        throw new Error("Managed Trellis Hook inventory is incomplete");
+      return hooks;
+    };
+    const hooks = await inventory();
     const approvals: ObjectValue = {};
-    for (const hook of hooks) {
+    for (const [key, hook] of hooks) {
       if (hook.trustStatus !== "trusted")
-        approvals[String(hook.key)] = { trusted_hash: hook.currentHash };
+        approvals[key] = { trusted_hash: hook.currentHash };
     }
     if (Object.keys(approvals).length) {
       verifyAssets(cwd, true);
@@ -519,19 +543,18 @@ async function trustProject(cwd: string, plan: ProjectInitPlan): Promise<void> {
       });
     }
     const after = await inventory();
-    if (
-      hooks.some(
-        (h) =>
-          !after.some(
-            (a) =>
-              a.key === h.key &&
-              a.currentHash === h.currentHash &&
-              a.trustStatus === "trusted" &&
-              a.enabled === true,
-          ),
+    for (const [key, hook] of hooks) {
+      const current = after.get(key);
+      if (
+        current?.currentHash !== hook.currentHash ||
+        current?.trustStatus !== "trusted"
       )
-    )
-      throw new Error("Codex Hook trust readback did not match");
+        throw new Error("Codex Hook trust readback did not match");
+    }
+    state = await read();
+    if (!trusted())
+      throw new Error("Codex project trust readback did not match");
+    verifyAssets(cwd, true);
     console.log("Codex project trust and managed Trellis Hooks: ready");
   } finally {
     await client.close();

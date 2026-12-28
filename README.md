@@ -55,7 +55,7 @@
 
 ```bash
 # 1. Install a version from this fork's 0.7.2 beta line
-npm install -g @pennixrv/trellis@0.7.2-beta.43
+npm install -g @pennixrv/trellis@beta
 
 # 2. Initialize in your repo
 trellis init -u your-name

@@ -222,7 +222,8 @@ trellis teamwork create <name> --type chat|forum \
   --task .trellis/tasks/in_progress/<task-dir> --description "bounded discussion"
 trellis teamwork list [--scope project|global] [--all]
 trellis teamwork messages <name> [--raw]
-trellis teamwork wait <name> --as <agent> --from <worker> --json
+trellis teamwork send <name> --as <agent> --to <worker> --stdin
+trellis teamwork wait <name> --as <agent> --from <worker> --input-seq <seq> --json
 trellis teamwork forum <name>
 trellis teamwork thread <name> <thread-key>
 trellis teamwork context list <name> [--thread <thread-key>]
@@ -271,7 +272,8 @@ archive operation.
 ## Result handling
 
 Agent callers always request the machine view: `run --json`, `batch --json`,
-or interactive `wait --json --from <one-worker>`. The common envelope has
+or interactive `wait --json --from <one-worker> --input-seq <seq>` using the
+sequence returned by the targeted send. The common envelope has
 `schemaVersion: 1`, `kind: trellis_result`, `mode`, `association`, `execution`,
 `reports`, `semanticValidation: not_run`, and `disposition`. Execution facts
 are distinct from report validation, model content status, and task acceptance.

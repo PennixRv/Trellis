@@ -5,6 +5,8 @@ import { spawnSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { init } from "../../src/commands/init.js";
 import {
+  CodexConfigClient,
+  completeProjectInit,
   resolveProjectPolicy,
   preflightProjectInit,
 } from "../../src/utils/project-init.js";
@@ -106,6 +108,63 @@ describe.skipIf(!hasCodex)("native Codex project initialization", () => {
     expect(
       fs.readFileSync(path.join(home, "config.toml"), "utf8"),
     ).not.toContain("trust_level");
+  }, 60_000);
+
+  it("never reports ready from a partial or changed native Hook readback", async () => {
+    await init({ ...options, trustCodex: true });
+    const request = CodexConfigClient.prototype.request;
+    const log = vi.mocked(console.log);
+    for (const change of ["extra", "duplicate", "command", "project"]) {
+      log.mockClear();
+      let inventories = 0;
+      let writes = 0;
+      const spy = vi
+        .spyOn(CodexConfigClient.prototype, "request")
+        .mockImplementation(async function (
+          this: CodexConfigClient,
+          method,
+          params,
+        ) {
+          const value = await request.call(this, method, params);
+          if (method === "config/batchWrite") writes++;
+          if (method === "hooks/list" && ++inventories === 2) {
+            const { hooks } = (
+              value as { data: { hooks: Record<string, unknown>[] }[] }
+            ).data[0];
+            if (change === "extra") hooks.push({ ...hooks[0], key: "extra" });
+            if (change === "duplicate") hooks[1] = hooks[0];
+            if (change === "command") hooks[0].command = "unexpected";
+          }
+          if (
+            change === "project" &&
+            method === "config/read" &&
+            inventories === 2
+          ) {
+            const layers = (
+              value as {
+                layers: {
+                  name: { type: string };
+                  config: { projects: Record<string, unknown> };
+                }[];
+              }
+            ).layers;
+            delete layers.find((layer) => layer.name.type === "user")?.config
+              .projects[root];
+          }
+          return value;
+        });
+      try {
+        await expect(
+          completeProjectInit(root, { trustCodex: true, codegraph: false }),
+        ).rejects.toThrow(/trust|inventory/i);
+        expect(writes).toBe(0);
+        expect(
+          log.mock.calls.some((args) => args[0]?.includes("Hooks: ready")),
+        ).toBe(false);
+      } finally {
+        spy.mockRestore();
+      }
+    }
   }, 60_000);
 
   it("retains explicit untrusted choice and disabled Hooks", async () => {
