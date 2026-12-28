@@ -39,6 +39,11 @@ vi.mock("node:os", async () => {
   return { ...actual, homedir: () => fakeHome };
 });
 
+vi.mock("node:fs", async () => {
+  const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+  return { ...actual, lstatSync: vi.fn(actual.lstatSync) };
+});
+
 const { claudeListSessions, claudeExtractDialogue, claudeSearch } =
   await import("../../src/mem/adapters/claude.js");
 const { claudeProjectDirFromCwd } =
@@ -506,13 +511,14 @@ describe("codexListSessions / codexExtractDialogue", () => {
     writeJsonl(file, [
       { type: "session_meta", timestamp: "2026-04-15T10:00:00Z", payload: { id: "bad", cwd: projectCwd } },
       { type: "response_item", payload: { type: "message", role: "user", content: [null] } },
+      { type: "response_item", payload: { type: "agent_message", content: [null] } },
       { type: "response_item", payload: { type: "message", role: "user", content: [{type: "input_text", text: "valid"}] } },
     ]);
     const warnings: {code: string; message: string}[] = [];
     const sessions = codexListSessions(mkFilter(), warnings);
     expect(sessions[0]?.created).toBe("2026-04-15T10:00:00Z");
     expect(codexSearch({platform: "codex", id: "bad", filePath: file}, "valid", warnings).count).toBe(1);
-    expect(warnings.map(w => w.code)).toEqual(["mem-source-unreadable", "mem-jsonl-invalid"]);
+    expect(warnings.map(w => w.code)).toEqual(["mem-source-unreadable", "mem-jsonl-invalid", "mem-jsonl-invalid"]);
   });
 
   it("lists sessions, picking up cwd from the first payload", () => {
@@ -1525,6 +1531,25 @@ describe.skipIf(!SQLITE_PY)("opencode adapter", () => {
   });
 
   // ---------- path resolution ----------
+
+  it("warns when the discovered database disappears before opening", async () => {
+    nodeFs.mkdirSync(nodePath.dirname(OPENCODE_DB), { recursive: true });
+    nodeFs.writeFileSync(OPENCODE_DB, "fixture");
+    const spy = vi.mocked(nodeFs.lstatSync);
+    const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+    spy.mockImplementation((file, options) => {
+      const result = actual.lstatSync(file, options);
+      if (file === OPENCODE_DB) nodeFs.unlinkSync(file);
+      return result;
+    });
+    try {
+      const warnings: {code: string; message: string}[] = [];
+      expect(opencodeListSessions(mkFilter(), warnings)).toEqual([]);
+      expect(warnings.map(w => w.code)).toContain("opencode-db-unreadable");
+    } finally {
+      spy.mockRestore();
+    }
+  });
 
   it("defaults the data dir to <home>/.local/share/opencode on every platform", () => {
     expect(opencodeDataDir()).toBe(

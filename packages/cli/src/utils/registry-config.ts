@@ -1,8 +1,7 @@
 import fs from "node:fs";
-import path from "node:path";
-
-import { DIR_NAMES } from "../constants/paths.js";
+import { isMap, isScalar, stringify } from "yaml";
 import { writeFileAtomic } from "./atomic-write.js";
+import { readProjectConfig, parseProjectConfig } from "./project-config.js";
 import { toPosix } from "./posix.js";
 
 export interface SpecRegistryConfig {
@@ -10,176 +9,118 @@ export interface SpecRegistryConfig {
   template?: string;
 }
 
-function configPath(cwd: string): string {
-  return path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml");
-}
-
-function stripYamlScalar(value: string): string {
-  return value.trim().replace(/^['"]|['"]$/g, "");
-}
-
-function specRegistryLines(config: SpecRegistryConfig): string[] {
-  const normalizedSource = toPosix(config.source);
-  return [
-    "  spec:",
-    `    source: ${normalizedSource}`,
-    ...(config.template ? [`    template: ${config.template}`] : []),
-  ];
-}
-
 export function loadSpecRegistryConfig(cwd: string): SpecRegistryConfig | null {
-  const filePath = configPath(cwd);
-  if (!fs.existsSync(filePath)) return null;
-
-  const lines = fs.readFileSync(filePath, "utf-8").split("\n");
-  let inRegistry = false;
-  let inSpec = false;
-  let source: string | null = null;
-  let template: string | undefined;
-
-  for (const line of lines) {
-    const trimmed = line.trimEnd();
-
-    if (/^registry:\s*$/.test(trimmed)) {
-      inRegistry = true;
-      inSpec = false;
-      continue;
-    }
-
-    if (inRegistry && /^\s{2}spec:\s*$/.test(trimmed)) {
-      inSpec = true;
-      continue;
-    }
-
-    if (inRegistry && trimmed !== "" && !trimmed.startsWith(" ")) {
-      if (source) return { source, ...(template ? { template } : {}) };
-      inRegistry = false;
-      inSpec = false;
-      continue;
-    }
-
-    if (inSpec) {
-      const sourceMatch = trimmed.match(/^\s{4}source:\s+(.+)$/);
-      if (sourceMatch) {
-        source = stripYamlScalar(sourceMatch[1]);
-        continue;
-      }
-      const templateMatch = trimmed.match(/^\s{4}template:\s+(.+)$/);
-      if (templateMatch) {
-        template = stripYamlScalar(templateMatch[1]);
-        continue;
-      }
-      if (trimmed !== "" && !trimmed.startsWith("    ")) {
-        if (source) return { source, ...(template ? { template } : {}) };
-        inSpec = false;
-      }
-    }
-  }
-
-  if (source) return { source, ...(template ? { template } : {}) };
-  return null;
+  const { document } = readProjectConfig(cwd);
+  const source = document.getIn(["registry", "spec", "source"]);
+  const template = document.getIn(["registry", "spec", "template"]);
+  if (source === undefined) return null;
+  if (
+    typeof source !== "string" ||
+    !source ||
+    (template !== undefined && typeof template !== "string")
+  )
+    throw new Error("Invalid registry.spec configuration");
+  return { source, ...(template ? { template } : {}) };
 }
 
 export function writeSpecRegistryConfig(
   cwd: string,
   config: SpecRegistryConfig,
 ): void {
-  const filePath = configPath(cwd);
-  if (!fs.existsSync(filePath)) return;
-
-  const normalizedSource = toPosix(config.source);
-  const specLines = specRegistryLines(config);
-  const content = fs.readFileSync(filePath, "utf-8");
-  if (/^registry:\s*$/m.test(content)) {
-    const lines = content.split("\n");
-    const output: string[] = [];
-    let inRegistry = false;
-    let inSpec = false;
-    let sawSpec = false;
-    let wroteSource = false;
-    let wroteTemplate = false;
-    for (const line of lines) {
-      const trimmed = line.trimEnd();
-      if (/^registry:\s*$/.test(trimmed)) {
-        inRegistry = true;
-        inSpec = false;
-        sawSpec = false;
-        wroteSource = false;
-        output.push(line);
-        continue;
-      }
-      if (inRegistry && trimmed !== "" && !trimmed.startsWith(" ")) {
-        if (inSpec) {
-          if (!wroteSource) output.push(`    source: ${normalizedSource}`);
-          if (config.template && !wroteTemplate) {
-            output.push(`    template: ${config.template}`);
-          }
-        } else if (!sawSpec) {
-          output.push(...specLines);
-        }
-        inRegistry = false;
-        inSpec = false;
-      }
-      if (inRegistry && /^\s{2}spec:\s*$/.test(trimmed)) {
-        inSpec = true;
-        sawSpec = true;
-        wroteSource = false;
-        wroteTemplate = false;
-        output.push(line);
-        continue;
-      }
-      if (inSpec && /^\s{4}source:\s+/.test(trimmed)) {
-        output.push(`    source: ${normalizedSource}`);
-        wroteSource = true;
-        continue;
-      }
-      if (inSpec && /^\s{4}template:\s+/.test(trimmed)) {
-        if (config.template) {
-          output.push(`    template: ${config.template}`);
-          wroteTemplate = true;
-        }
-        continue;
-      }
-      if (inSpec && trimmed !== "" && !trimmed.startsWith("    ")) {
-        if (!wroteSource) output.push(`    source: ${normalizedSource}`);
-        if (config.template && !wroteTemplate) {
-          output.push(`    template: ${config.template}`);
-          wroteTemplate = true;
-        }
-        inSpec = false;
-      }
-      if (inRegistry && trimmed !== "" && !trimmed.startsWith(" ")) {
-        inRegistry = false;
-      }
-      output.push(line);
+  const { file, content } = readProjectConfig(cwd);
+  if (content === null) throw new Error("Missing project configuration");
+  const newline = content.includes("\r\n") ? "\r\n" : "\n";
+  const source = toPosix(config.source);
+  const spec = {
+    source,
+    ...(config.template ? { template: config.template } : {}),
+  };
+  let next = content;
+  const document = parseProjectConfig(content);
+  const registry = document.get("registry", true);
+  const current = document.getIn(["registry", "spec"], true);
+  if (registry !== undefined && !isMap(registry))
+    throw new Error("Invalid registry mapping");
+  if (current !== undefined && !isMap(current))
+    throw new Error("Invalid registry.spec mapping");
+  const parent = current ?? registry ?? document.contents;
+  const values = current ? spec : registry ? { spec } : { registry: { spec } };
+  const missing: Record<string, unknown> = {};
+  const edits: { start: number; end: number; text: string }[] = [];
+  for (const [key, value] of Object.entries(values)) {
+    const node = isMap(parent) ? parent.get(key, true) : undefined;
+    if (node === undefined) {
+      missing[key] = value;
+      continue;
     }
-    if (inRegistry) {
-      if (inSpec) {
-        if (!wroteSource) output.push(`    source: ${normalizedSource}`);
-        if (config.template && !wroteTemplate) {
-          output.push(`    template: ${config.template}`);
-        }
-      } else if (!sawSpec) {
-        output.push(...specLines);
-      }
-    }
-    writeFileAtomic(filePath, output.join("\n"));
-    return;
+    if (!isScalar(node) || !node.range || node.anchor || node.tag)
+      throw new Error(`Cannot safely update registry.spec.${key}`);
+    edits.push({
+      start: node.range[0],
+      end: node.range[1],
+      text: stringify(value, { lineWidth: 0 }).trimEnd(),
+    });
   }
-
-  const section = [
-    "",
-    "#-------------------------------------------------------------------------------",
-    "# Registry",
-    "#-------------------------------------------------------------------------------",
-    "",
-    "# Source used to install .trellis/spec. trellis update refreshes this",
-    "# hash-tracked spec template while preserving local edits through the",
-    "# normal update conflict flow.",
-    "registry:",
-    ...specLines,
-    "",
-  ].join("\n");
-
-  writeFileAtomic(filePath, content.trimEnd() + "\n" + section);
+  if (isMap(current) && !config.template && current.has("template")) {
+    const key = current.items.find(
+      (pair) => isScalar(pair.key) && pair.key.value === "template",
+    )?.key;
+    const value = current.get("template", true);
+    if (
+      !isScalar(key) ||
+      !key.range ||
+      !isScalar(value) ||
+      !value.range ||
+      current.flow
+    )
+      throw new Error("Cannot safely remove registry.spec.template");
+    edits.push({ start: key.range[0], end: value.range[1], text: "" });
+  }
+  if (Object.keys(missing).length) {
+    if (isMap(parent) && parent.flow && parent.range) {
+      const offset = parent.range[1] - 1;
+      const fields = stringify(missing, {
+        collectionStyle: "flow",
+        lineWidth: 0,
+      })
+        .trim()
+        .slice(1, -1)
+        .trim();
+      edits.push({
+        start: offset,
+        end: offset,
+        text: (parent.items.length ? ", " : "") + fields,
+      });
+    } else {
+      if (isMap(parent) && !parent.range)
+        throw new Error("Missing registry mapping range");
+      const offset = parent?.range?.[2] ?? document.range[1];
+      const indent = isMap(parent)
+        ? (content.slice(0, parent.range?.[0]).split("\n").pop() ?? "")
+        : "";
+      const fields = stringify(missing, { lineWidth: 0 })
+        .trimEnd()
+        .split("\n")
+        .map((line) => indent + line)
+        .join(newline);
+      const prefix = offset && content[offset - 1] !== "\n" ? newline : "";
+      edits.push({
+        start: offset,
+        end: offset,
+        text: prefix + fields + newline,
+      });
+    }
+  }
+  for (const edit of edits.sort((a, b) => b.start - a.start))
+    next = next.slice(0, edit.start) + edit.text + next.slice(edit.end);
+  const parsed = parseProjectConfig(next);
+  if (
+    parsed.getIn(["registry", "spec", "source"]) !== source ||
+    parsed.getIn(["registry", "spec", "template"]) !== spec.template ||
+    readProjectConfig(cwd).content !== content
+  )
+    throw new Error("Cannot verify registry.spec configuration");
+  if (next !== content) writeFileAtomic(file, next, fs.statSync(file).mode);
+  if (readProjectConfig(cwd).content !== next)
+    throw new Error("Registry configuration readback failed");
 }

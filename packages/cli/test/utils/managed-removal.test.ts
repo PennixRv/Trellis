@@ -159,6 +159,17 @@ describe("managed-removal strict planning", () => {
     });
   });
 
+  it("does not transfer a platform receipt to an aliased user directory", () => {
+    const target = path.join(tmpDir, "user");
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, "owned.py"), "foreign");
+    fs.mkdirSync(path.join(tmpDir, ".cursor"));
+    fs.symlinkSync(target, path.join(tmpDir, ".cursor/hooks"), "dir");
+    expect(() =>
+      buildManagedRemovalPlan(tmpDir, { ".cursor/hooks/owned.py": "claimed" }),
+    ).toThrow();
+  });
+
   it("rejects a platform-parent alias into protected task data", () => {
     const target = path.join(tmpDir, ".trellis/tasks/private");
     fs.mkdirSync(target, { recursive: true });

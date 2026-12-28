@@ -350,7 +350,11 @@ export function wrapWithOmpFrontmatter(name: string, content: string): string {
 // ---------------------------------------------------------------------------
 
 import path from "node:path";
-import { ensureDir, writeFile } from "../utils/file-writer.js";
+import {
+  assertLiteralTarget,
+  ensureDir,
+  writeFile,
+} from "../utils/file-writer.js";
 import {
   type CommonTemplate,
   getBundledSkillTemplates,
@@ -543,7 +547,10 @@ export async function writeTemplateMap(
   cwd: string,
   files: Map<string, string>,
 ): Promise<void> {
-  for (const [relPath, content] of renderTemplateMap(files)) {
+  const rendered = renderTemplateMap(files);
+  for (const relative of rendered.keys())
+    assertLiteralTarget(cwd, path.join(cwd, relative));
+  for (const [relPath, content] of rendered) {
     const absPath = path.join(cwd, ...relPath.split("/"));
     ensureDir(path.dirname(absPath));
     await writeFile(absPath, content);

@@ -397,6 +397,7 @@ function cmdContext(argv: Argv): void {
           turns: result.turns.map((t) => ({
             idx: t.idx,
             role: t.role,
+            ...(t.kind && { kind: t.kind }),
             text: t.text,
             is_hit: t.isHit,
             ...(t.origin && { origin: t.origin }),
@@ -434,7 +435,7 @@ function cmdContext(argv: Argv): void {
   for (const t of result.turns) {
     const marker = t.isHit ? "  ← hit" : "";
     console.log(
-      `## turn ${t.idx} (${t.role})${originLabel(t.origin)}${marker}\n`,
+      `## turn ${t.idx} (${t.kind ?? t.role})${originLabel(t.origin)}${marker}\n`,
     );
     console.log(t.text);
     console.log("\n---\n");
@@ -505,7 +506,9 @@ function cmdExtract(argv: Argv): void {
   for (const g of result.groups) {
     if (g.label !== null) console.log(`--- task: ${g.label} ---\n`);
     for (const t of g.turns) {
-      console.log(`## ${t.role === "user" ? "Human" : "Assistant"}\n`);
+      console.log(
+        `## ${t.kind === "marker" ? "Compaction" : t.role === "user" ? "Human" : "Assistant"}\n`,
+      );
       console.log(t.text);
       console.log("\n---\n");
     }

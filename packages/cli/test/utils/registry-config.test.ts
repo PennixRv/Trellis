@@ -38,6 +38,20 @@ describe("registry-config", () => {
     });
   });
 
+  it.each([
+    "registry: # comment\r\n  other: keep\r\n",
+    "registry: {other: keep} # comment\r\n",
+  ])("preserves existing registry mappings and comments: %s", (input) => {
+    const file = path.join(tmpDir, ".trellis/config.yaml");
+    fs.writeFileSync(file, input);
+    writeSpecRegistryConfig(tmpDir, { source: "gh:org/spec" });
+    const content = fs.readFileSync(file, "utf8");
+    expect(content).toContain("# comment");
+    expect(content).toContain("other: keep");
+    expect(content.replaceAll("\r\n", "")).not.toContain("\n");
+    expect(loadSpecRegistryConfig(tmpDir)).toEqual({ source: "gh:org/spec" });
+  });
+
   it("writes and reads registry marketplace template source", () => {
     fs.writeFileSync(
       path.join(tmpDir, ".trellis", "config.yaml"),

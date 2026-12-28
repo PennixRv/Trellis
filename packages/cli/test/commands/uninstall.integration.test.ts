@@ -165,6 +165,28 @@ describe("uninstall() integration", () => {
     expect(loadUninstallRecovery(tmpDir)).toBeNull();
   });
 
+  it("retains the original hook scope after a failed config removal", async () => {
+    await init({ yes: true, cursor: true, force: true });
+    const config = path.join(tmpDir, ".cursor/hooks.json");
+    const unlink = fs.unlinkSync;
+    const failure = vi.spyOn(fs, "unlinkSync").mockImplementation((file) => {
+      if (file === config) throw new Error("config busy");
+      unlink(file);
+    });
+    await uninstall({ yes: true });
+    failure.mockRestore();
+    expect(
+      fs.existsSync(path.join(tmpDir, ".cursor/hooks/session-start.py")),
+    ).toBe(false);
+    process.exitCode = 0;
+    await uninstall({ yes: true });
+    expect(
+      fs.existsSync(config) &&
+        fs.readFileSync(config, "utf8").includes("session-start.py"),
+    ).toBe(false);
+    expect(loadUninstallRecovery(tmpDir)).toBeNull();
+  });
+
   it("does not start deletion when recovery publication fails", async () => {
     await init({ yes: true, claude: true, force: true });
     const before = fingerprintPath(tmpDir);

@@ -420,6 +420,7 @@ export function opencodeListSessions(
       ]);
       return { rows, cwdColumn };
     },
+    !process.env.OPENCODE_DB?.trim(),
   );
   if (!listed) return [];
   const { rows, cwdColumn } = listed;

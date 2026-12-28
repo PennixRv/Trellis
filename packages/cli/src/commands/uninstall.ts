@@ -33,6 +33,8 @@ import { DIR_NAMES } from "../constants/paths.js";
 import { loadHashes } from "../utils/template-hash.js";
 import {
   canonicalProjectRoot,
+  fingerprintPath,
+  fingerprintsEqual,
   projectKey,
   getTransactionPaths,
   loadAblationTransaction,
@@ -289,11 +291,29 @@ export async function uninstall(options: UninstallOptions = {}): Promise<void> {
             allPosixPaths: [],
             removeTrellisDir: true,
           }
-        : buildManagedRemovalPlan(cwd, prunedHashes);
+        : buildManagedRemovalPlan(cwd, prunedHashes, {
+            originalPaths: recovery?.originalPaths,
+          });
     if (recovery)
       console.log(
         "Resuming the recorded uninstall scope; completed platform work is not re-admitted.",
       );
+    const platformFiles = [...plan.deletions, ...plan.modifications].filter(
+      (item) => !item.posixPath.startsWith(`${DIR_NAMES.WORKFLOW}/`),
+    );
+    if (recovery?.stage === "platforms") {
+      for (const item of platformFiles) {
+        const actual = fingerprintPath(item.absPath);
+        const before = recovery.before?.[item.posixPath];
+        if (
+          actual.kind !== "absent" &&
+          (!before || !fingerprintsEqual(actual, before))
+        )
+          throw new Error(
+            `Uninstall target changed since the original preview: ${item.posixPath}`,
+          );
+      }
+    }
     renderPlan(cwd, plan);
 
     // .trellis/ holds user-authored specs, task PRDs, and journals that have no
@@ -375,6 +395,13 @@ export async function uninstall(options: UninstallOptions = {}): Promise<void> {
         projectKey: projectKey(cwd),
         stage: "platforms",
         hashes: prunedHashes,
+        originalPaths: Object.keys(prunedHashes),
+        before: Object.fromEntries(
+          platformFiles.map((item) => [
+            item.posixPath,
+            fingerprintPath(item.absPath),
+          ]),
+        ),
         failures: [],
       } satisfies UninstallRecovery;
       saveUninstallRecovery(cwd, recovery);
@@ -387,6 +414,11 @@ export async function uninstall(options: UninstallOptions = {}): Promise<void> {
         recovery.failures
           .filter((failure) => !Object.hasOwn(recovery.hashes, failure.path))
           .map((failure) => failure.path),
+        (relative) => {
+          if (!recovery || !Object.hasOwn(recovery.hashes, relative)) return;
+          Reflect.deleteProperty(recovery.hashes, relative);
+          saveUninstallRecovery(cwd, recovery);
+        },
       );
       summary.deletedFiles += platformResult.deletedFiles;
       summary.modifiedFiles += platformResult.modifiedFiles;

@@ -239,6 +239,14 @@ describe("loadUpdateSkipPaths", () => {
     const paths = loadUpdateSkipPaths(tmpDir);
     expect(paths).toEqual([]);
   });
+
+  it("reads flow YAML and rejects unreadable rules", () => {
+    const file = path.join(tmpDir, ".trellis/config.yaml");
+    fs.writeFileSync(file, "update: {skip: [.agents/skills]}\n");
+    expect(loadUpdateSkipPaths(tmpDir)).toEqual([".agents/skills"]);
+    fs.writeFileSync(file, "update: [");
+    expect(() => loadUpdateSkipPaths(tmpDir)).toThrow("Invalid");
+  });
 });
 
 // =============================================================================
@@ -534,8 +542,23 @@ describe("classifyMigrations rename-dir ownership gate", () => {
     expect(result.skip[0].from).toBe(".windsurf/workflows");
   });
 
-  it("auto-migrates when Trellis owns the source dir (manifest has entries)", () => {
-    const hashes = { ".windsurf/workflows/user.md": "some-hash" };
+  it("preserves mixed source trees even when a single file is tracked", () => {
+    const hashes = {
+      ".windsurf/workflows/user.md": computeHash("user workflow"),
+    };
+    fs.writeFileSync(
+      path.join(tmpDir, ".windsurf/workflows/extra.md"),
+      "foreign",
+    );
+    expect(
+      classifyMigrations(migration, tmpDir, hashes, new Map()).auto,
+    ).toHaveLength(0);
+  });
+
+  it("auto-migrates a completely owned source directory", () => {
+    const hashes = {
+      ".windsurf/workflows/user.md": computeHash("user workflow"),
+    };
     const result = classifyMigrations(migration, tmpDir, hashes, new Map());
     expect(result.skip).toHaveLength(0);
     expect(result.auto).toHaveLength(1);
@@ -583,11 +606,28 @@ describe("classifyMigrations rename-dir ownership gate", () => {
     expect(result.conflict).toHaveLength(1);
   });
 
+  it("keeps tracked sources missing a canonical replacement", () => {
+    const target = ".devin/workflows/canonical.md";
+    fs.mkdirSync(path.dirname(path.join(tmpDir, target)), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, target), "canonical");
+    const hashes = {
+      ".windsurf/workflows/user.md": computeHash("user workflow"),
+    };
+    expect(
+      classifyMigrations(
+        migration,
+        tmpDir,
+        hashes,
+        new Map([[target, "canonical"]]),
+      ).conflict,
+    ).toEqual(migration);
+  });
+
   it.each(["source", "target"])(
     "rechecks the %s deletion side immediately before applying",
     async (side) => {
       const source = ".windsurf/workflows/user.md";
-      const target = ".devin/workflows/canonical.md";
+      const target = ".devin/workflows/user.md";
       const hashes = { [source]: computeHash("user workflow") };
       fs.mkdirSync(path.dirname(path.join(tmpDir, target)), {
         recursive: true,

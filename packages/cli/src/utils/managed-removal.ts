@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { readManagedMarkdown } from "./managed-markdown.js";
 import { writeFileAtomic } from "./atomic-write.js";
+import { assertLiteralTarget } from "./file-writer.js";
 import {
   CODEX_CONFIG_PATH,
   ownedCodexConfig,
@@ -77,6 +78,7 @@ export interface ManagedRemovalPlan {
 }
 
 export interface BuildManagedRemovalPlanOptions {
+  originalPaths?: readonly string[];
   /** Strict path/symlink handling required by reversible ablation. */
   strictPaths?: boolean;
 }
@@ -329,6 +331,7 @@ export function buildManagedRemovalPlan(
 
   for (const posixPath of allPosixPaths) {
     const absPath = assertSafeManagedPath(cwd, posixPath);
+    assertLiteralTarget(cwd, path.dirname(absPath), true);
     if (posixPath === CODEX_CONFIG_PATH) {
       const originalContent = readCodexConfig(absPath);
       const owned =
@@ -384,7 +387,7 @@ export function buildManagedRemovalPlan(
     }
 
     const content = fs.readFileSync(absPath, "utf-8");
-    const result = spec.scrub(content, allPosixPaths);
+    const result = spec.scrub(content, options.originalPaths ?? allPosixPaths);
     if (
       options.strictPaths &&
       !result.fullyEmpty &&
@@ -428,6 +431,7 @@ export function executeManagedRemovalPlan(
   cwd: string,
   plan: ManagedRemovalPlan,
   retryDirectories: readonly string[] = [],
+  settled?: (relative: string) => void,
 ): {
   deletedFiles: number;
   modifiedFiles: number;
@@ -440,6 +444,7 @@ export function executeManagedRemovalPlan(
 
   for (const modification of plan.modifications) {
     assertSafeManagedPath(cwd, modification.posixPath);
+    assertLiteralTarget(cwd, modification.absPath);
     if (modification.posixPath === CODEX_CONFIG_PATH) {
       if (
         readCodexConfig(modification.absPath) !== modification.originalContent
@@ -459,7 +464,9 @@ export function executeManagedRemovalPlan(
           path: modification.posixPath,
           error: error instanceof Error ? error.message : String(error),
         });
+        continue;
       }
+      settled?.(modification.posixPath);
       continue;
     }
     if (
@@ -482,7 +489,10 @@ export function executeManagedRemovalPlan(
         `Structured configuration changed before removal: ${modification.posixPath}`,
       );
     }
-    if (modification.result.content === modification.originalContent) continue;
+    if (modification.result.content === modification.originalContent) {
+      settled?.(modification.posixPath);
+      continue;
+    }
     try {
       writeFileAtomic(
         modification.absPath,
@@ -495,11 +505,14 @@ export function executeManagedRemovalPlan(
         path: modification.posixPath,
         error: error instanceof Error ? error.message : String(error),
       });
+      continue;
     }
+    settled?.(modification.posixPath);
   }
 
   const deletedDirCandidates = new Set<string>(retryDirectories);
   for (const deletion of plan.deletions) {
+    if (deletion.missing) settled?.(deletion.posixPath);
     if (
       deletion.missing ||
       deletion.posixPath === DIR_NAMES.WORKFLOW ||
@@ -507,6 +520,7 @@ export function executeManagedRemovalPlan(
     )
       continue;
     assertSafeManagedPath(cwd, deletion.posixPath);
+    assertLiteralTarget(cwd, path.dirname(deletion.absPath), true);
     if (
       deletion.posixPath === CODEX_CONFIG_PATH &&
       readCodexConfig(deletion.absPath) !== deletion.originalContent
@@ -539,7 +553,9 @@ export function executeManagedRemovalPlan(
         path: deletion.posixPath,
         error: error instanceof Error ? error.message : String(error),
       });
+      continue;
     }
+    settled?.(deletion.posixPath);
   }
 
   let deletedDirs = 0;
@@ -557,6 +573,7 @@ export function executeManagedRemovalPlan(
     .filter((dir) => dir !== DIR_NAMES.WORKFLOW)
     .sort((left, right) => right.split("/").length - left.split("/").length);
   for (const managedDir of sortedManagedDirs) {
+    let activeDir = managedDir;
     try {
       const abs = assertSafeManagedPath(cwd, managedDir);
       const stat = lstatIfPresent(abs);
@@ -567,6 +584,7 @@ export function executeManagedRemovalPlan(
 
       let parentPosix = path.posix.dirname(managedDir);
       while (parentPosix !== "." && parentPosix.length > 0) {
+        activeDir = parentPosix;
         const parentAbs = assertSafeManagedPath(cwd, parentPosix);
         const parentStat = lstatIfPresent(parentAbs);
         if (
@@ -582,7 +600,7 @@ export function executeManagedRemovalPlan(
       }
     } catch (error) {
       failures.push({
-        path: managedDir,
+        path: activeDir,
         error: error instanceof Error ? error.message : String(error),
       });
     }

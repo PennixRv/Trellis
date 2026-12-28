@@ -43,6 +43,32 @@ let writeRecorder: Set<string> | null = null;
 /** Project root used to convert absolute write paths to POSIX-relative keys. */
 let writeRecorderRoot: string | null = null;
 
+/** A write receipt applies to its literal path, not an alias of another tree. */
+export function assertLiteralTarget(
+  root: string,
+  target: string,
+  directory = false,
+): void {
+  const relative = path.relative(root, target);
+  if (
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  )
+    throw new Error(`Write target outside project: ${target}`);
+  if (!relative) return;
+  let current = path.resolve(root);
+  const parts = relative.split(path.sep);
+  for (const [index, part] of parts.entries()) {
+    current = path.join(current, part);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) return;
+    const folder = directory || index < parts.length - 1;
+    if (folder ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1)
+      throw new Error(`Unsafe managed target: ${current}`);
+  }
+}
+
 /**
  * Begin recording every write into the returned Set. Calls accumulate into the
  * same set until `stopRecordingWrites` runs. POSIX relative paths (relative to
@@ -116,12 +142,13 @@ export async function writeFile(
   content: string,
   options?: { executable?: boolean },
 ): Promise<boolean> {
+  if (writeRecorderRoot) assertLiteralTarget(writeRecorderRoot, filePath);
   const exists = fs.existsSync(filePath);
   const displayPath = getRelativePath(filePath);
 
   if (!exists) {
     // File doesn't exist, write directly
-    writeFileAtomic(filePath, content);
+    writeFileAtomic(filePath, content, undefined, true);
     if (options?.executable) {
       fs.chmodSync(filePath, "755");
     }
@@ -191,6 +218,9 @@ export async function writeFile(
     },
   ]);
 
+  if (writeRecorderRoot) assertLiteralTarget(writeRecorderRoot, filePath);
+  if (fs.readFileSync(filePath, "utf8") !== existingContent)
+    throw new Error(`File changed during confirmation: ${displayPath}`);
   if (action === "skip") {
     console.log(chalk.gray(`  ○ Skipped: ${displayPath}`));
     return false;
@@ -243,5 +273,6 @@ export async function writeFile(
  * Ensure directory exists
  */
 export function ensureDir(dirPath: string): void {
+  if (writeRecorderRoot) assertLiteralTarget(writeRecorderRoot, dirPath, true);
   fs.mkdirSync(dirPath, { recursive: true });
 }

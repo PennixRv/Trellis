@@ -865,6 +865,19 @@ describe("asset snapshots", () => {
     expect(() => loadAssetBackup(root, backup.id)).toThrow(/integrity/);
   });
 
+  it("does not delete a user file through an alias created after the snapshot", () => {
+    const backup = createAssetBackup(root, "update", [added]);
+    write("user.txt", "foreign");
+    const alias = path.join(root, added);
+    fs.mkdirSync(path.dirname(alias), { recursive: true });
+    fs.symlinkSync(path.join(root, "user.txt"), alias);
+    const plan = planAssetRestore(root, backup.id, true);
+    expect(plan.entries.find((entry) => entry.path === added)?.action).toBe(
+      "conflict",
+    );
+    expect(read("user.txt")).toBe("foreign");
+  });
+
   it("allows in-project symlinks and refuses paths that resolve outside", () => {
     if (process.platform === "win32") return;
     write(".trellis/external", "keep");
@@ -1120,6 +1133,22 @@ describe("asset snapshots", () => {
         (entry) => entry.path === workflow,
       )?.action,
     ).toBe("conflict");
+  });
+
+  it("requires the actual recovery payload before resuming a restore", () => {
+    const id = update();
+    const plan = planAssetRestore(root, id);
+    vi.spyOn(fs, "unlinkSync").mockImplementation(() => {
+      throw new Error("disk failure");
+    });
+    expect(() =>
+      restoreAssetBackup(root, id, { yes: true, review: plan.review }),
+    ).toThrow();
+    vi.restoreAllMocks();
+    const recovery = loadAssetBackup(root, id).restore?.recovery;
+    if (!recovery) throw new Error("Missing recovery");
+    fs.unlinkSync(path.join(root, ".trellis", recovery, "files", workflow));
+    expect(() => planAssetRestore(root, id)).toThrow(/integrity/);
   });
 
   it.each(["payload", "manifest"])(

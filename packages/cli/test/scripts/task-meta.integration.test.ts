@@ -85,6 +85,23 @@ describe.skipIf(!hasPython())("task.py meta (task.json.meta access)", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
+  it.each(["../escape", "/absolute", "bad\nname", " name ", "alias"])(
+    "refuses unsafe developer %s before writing identity",
+    (name) => {
+      const identity = path.join(tmp, ".trellis/.developer");
+      fs.unlinkSync(identity);
+      fs.symlinkSync(tmp, path.join(tmp, ".trellis/workspace/alias"), "dir");
+      const result = spawnSync(
+        "python3",
+        [".trellis/scripts/init_developer.py", name],
+        { cwd: tmp },
+      );
+      expect(result.status).toBe(1);
+      expect(fs.existsSync(identity)).toBe(false);
+      expect(fs.existsSync(path.join(tmp, "index.md"))).toBe(false);
+    },
+  );
+
   it("create --meta (repeatable) populates task.json.meta", () => {
     const r = runTask(
       tmp,

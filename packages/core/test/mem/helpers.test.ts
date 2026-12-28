@@ -199,6 +199,16 @@ describe("context budget", () => {
     expect(selected.turns.every((t) => t.idx !== 2 || !t.isHit)).toBe(true);
   });
 
+  it.each(["alpha beta", "alpha far away from beta alpha"])("keeps a complete multiword hit in %s", (text) => {
+    const selected = selectContextTurns([{ role: "user", text }], "alpha beta", 1, 0, 10);
+    expect(selected.turns[0]?.isHit).toBe(true);
+    expect(selected.budgetUsed).toBe(10);
+  });
+
+  it("retains marker identity even when the summary is clipped", () => {
+    expect(selectContextTurns([turns[2]], undefined, 1, 0, 1).turns[0]?.kind).toBe("marker");
+  });
+
   it("does not claim a hit that cannot fit in one character", () => {
     const selected = selectContextTurns(turns, "needle", 3, 1, 1);
     expect(selected.totalHitTurns).toBe(1);

@@ -1136,6 +1136,8 @@ const uninstallRecoverySchema = z
     projectKey: z.string(),
     stage: z.enum(["platforms", "tree"]),
     hashes: z.record(z.string(), z.string()),
+    originalPaths: z.array(z.string()).optional(),
+    before: z.record(z.string(), fingerprintSchema).optional(),
     failures: z.array(
       z.object({ path: z.string(), error: z.string() }).strict(),
     ),
@@ -1160,6 +1162,10 @@ function parseUninstallRecovery(
     throw new Error("Uninstall recovery belongs to a different project");
   }
   for (const relative of Object.keys(state.hashes))
+    validateManagedRelativePath(relative);
+  for (const relative of state.originalPaths ?? [])
+    validateManagedRelativePath(relative);
+  for (const relative of Object.keys(state.before ?? {}))
     validateManagedRelativePath(relative);
   for (const failure of state.failures)
     validateManagedRelativePath(failure.path);

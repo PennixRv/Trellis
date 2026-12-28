@@ -115,6 +115,7 @@ export interface MemSearchResult {
 
 export interface MemContextTurn {
   idx: number;
+  kind?: "marker";
   role: DialogueRole;
   text: string;
   isHit: boolean;

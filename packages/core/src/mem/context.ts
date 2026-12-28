@@ -118,10 +118,26 @@ export function selectContextTurns(
     const cap = Math.min(remaining, Math.max(1, Math.floor(maxChars / 2)));
     if (text.length > cap) {
       truncated = true;
-      const token = hit ? (tokens[0] ?? "") : "";
-      const anchor = text.toLowerCase().indexOf(token);
-      const length = token.length;
-      if (length > remaining) continue;
+      let anchor = 0;
+      let length = 0;
+      if (hit) {
+        const hay = text.toLowerCase();
+        const words = [...new Set(tokens)];
+        const positions = words.map((word) => hay.indexOf(word));
+        length = Infinity;
+        // Advance the earliest occurrence until no window contains every word.
+        while (positions.every((pos) => pos >= 0)) {
+          const first = Math.min(...positions);
+          const end = Math.max(...positions.map((pos, i) => pos + words[i].length));
+          if (end - first < length) {
+            anchor = first;
+            length = end - first;
+          }
+          const index = positions.indexOf(first);
+          positions[index] = hay.indexOf(words[index], first + 1);
+        }
+        if (length > remaining) continue;
+      }
       const width = Math.max(cap, length);
       const start = Math.max(
         0,
@@ -135,6 +151,7 @@ export function selectContextTurns(
     out.push({
       idx: i,
       role: t.role,
+      ...(t.kind && { kind: t.kind }),
       text,
       isHit: hit && matchesTurn({ ...t, text }, tokens),
       ...(t.origin && { origin: t.origin }),

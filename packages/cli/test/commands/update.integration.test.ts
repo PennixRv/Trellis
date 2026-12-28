@@ -2566,7 +2566,7 @@ describe("update() integration", () => {
     expectSettledWithoutBackup();
   });
 
-  it.each(["original", "replacement", "changed record"])(
+  it.each(["original", "replacement", "changed record", "new unrelated write"])(
     "checks the %s object after an interrupted move",
     async (object) => {
       await setupProject();
@@ -2593,6 +2593,14 @@ describe("update() integration", () => {
         ),
       ).toBe(true);
       expect(readProjectFile(target)).toBe("local content");
+      if (object === "new unrelated write") {
+        writeProjectFile(".trellis/workflow.md", "new user text");
+        await expect(update({ force: true })).rejects.toThrow(
+          "Migration changed outside",
+        );
+        expect(readProjectFile(".trellis/workflow.md")).toBe("new user text");
+        return;
+      }
       if (object === "changed record") {
         const record = pendingUpdate();
         if (!record.migration)
@@ -2874,11 +2882,10 @@ describe("update() integration", () => {
       expect(mismatchedEntries()).toEqual([]);
     });
 
-    it("adds an entry that is missing entirely for a pristine file", async () => {
+    it("does not infer ownership from an identical file without a receipt", async () => {
       await setupProject();
 
       const hashes = readHashesV2(hashFilePath());
-      const correct = hashes[MANAGED_FILE];
       writeHashesV2(
         hashFilePath(),
         removeHashEntry(hashes, MANAGED_FILE) as Record<string, string>,
@@ -2887,7 +2894,7 @@ describe("update() integration", () => {
 
       await update({ yes: true });
 
-      expect(readHashesV2(hashFilePath())[MANAGED_FILE]).toBe(correct);
+      expect(readHashesV2(hashFilePath())[MANAGED_FILE]).toBeUndefined();
     });
 
     it("does not re-hash a file the user actually customized", async () => {

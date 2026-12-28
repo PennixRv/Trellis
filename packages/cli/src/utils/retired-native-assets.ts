@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { isMap, isScalar } from "yaml";
+import { parseProjectConfig } from "./project-config.js";
 import retired, {
   retiredConfigComments,
 } from "../migrations/retired-native-paths.js";
@@ -91,17 +93,33 @@ function scrubConfig(relative: string, content: string): string {
     ).content;
   }
   if (relative === ".trellis/config.yaml") {
-    return content.replace(
-      /^codex:[^\n]*\n(?:(?:[ \t]+[^\n]*|[ \t]*)\n)*/gm,
-      (section) => {
-        const remaining = section
-          .split("\n")
-          .filter((line) => !/^\s+dispatch_mode\s*:/.test(line));
-        return remaining.slice(1).some((line) => /^\s+[^#\s][^:]*:/.test(line))
-          ? remaining.join("\n")
-          : "";
-      },
-    );
+    const codex = parseProjectConfig(content).get("codex", true);
+    if (!isMap(codex) || !codex.has("dispatch_mode")) return content;
+    const key = codex.items.find(
+      (pair) => isScalar(pair.key) && pair.key.value === "dispatch_mode",
+    )?.key;
+    const value = codex.get("dispatch_mode", true);
+    if (
+      !isScalar(key) ||
+      !key.range ||
+      !isScalar(value) ||
+      !value.range ||
+      codex.flow
+    )
+      throw new Error("Cannot safely retire codex.dispatch_mode");
+    const start = content.lastIndexOf("\n", key.range[0]) + 1;
+    const end = value.range[1];
+    const suffix = content.slice(end);
+    const next =
+      content.slice(0, start) +
+      (suffix.match(/^[ \t]*\r?\n/)
+        ? suffix.replace(/^[ \t]*\r?\n/, "")
+        : suffix);
+    if (
+      parseProjectConfig(next).getIn(["codex", "dispatch_mode"]) !== undefined
+    )
+      throw new Error("Cannot verify retirement of codex.dispatch_mode");
+    return next;
   }
   return content;
 }

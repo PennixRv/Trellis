@@ -30,7 +30,12 @@ import {
   guidesCodeReuseThinkingGuideContent,
 } from "../templates/markdown/index.js";
 
-import { writeFile, ensureDir, recordWrite } from "../utils/file-writer.js";
+import {
+  assertLiteralTarget,
+  writeFile,
+  ensureDir,
+  recordWrite,
+} from "../utils/file-writer.js";
 import { replacePythonCommandLiterals } from "./shared.js";
 import { readProjectConfig } from "../utils/project-config.js";
 import { writeFileAtomic } from "../utils/atomic-write.js";
@@ -106,6 +111,7 @@ const JOURNAL_MERGE_UNION_PATTERN = /journal-\*\.md\s+merge=union/;
  */
 export function planGitattributes(cwd: string): string | undefined {
   const targetPath = path.join(cwd, ".gitattributes");
+  assertLiteralTarget(cwd, targetPath);
 
   if (!fs.existsSync(targetPath)) {
     return gitattributesTemplate;
@@ -122,8 +128,12 @@ export function planGitattributes(cwd: string): string | undefined {
 
 export function ensureGitattributes(cwd: string): void {
   const content = planGitattributes(cwd);
-  if (content !== undefined)
-    fs.writeFileSync(path.join(cwd, ".gitattributes"), content);
+  if (content === undefined) return;
+  const target = path.join(cwd, ".gitattributes");
+  const stat = lstatIfPresent(target);
+  if (planGitattributes(cwd) !== content)
+    throw new Error("Changed .gitattributes during publication");
+  writeFileAtomic(target, content, stat?.mode, !stat);
 }
 
 /**
@@ -231,19 +241,10 @@ export async function createWorkflowStructure(
 
 function safeSpecPath(cwd: string, relativePath: string): string {
   const target = assertSafeManagedPath(cwd, relativePath);
-  let current = path.resolve(cwd);
-  const parts = relativePath.split("/");
-  for (const [index, part] of parts.entries()) {
-    current = path.join(current, part);
-    const stat = lstatIfPresent(current);
-    if (
-      stat &&
-      (stat.isSymbolicLink() ||
-        (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()))
-    ) {
-      throw new Error(`Unsafe spec path: ${relativePath}`);
-    }
-  }
+  const stat = lstatIfPresent(target);
+  if (stat && !stat.isFile())
+    throw new Error(`Unsafe spec path: ${relativePath}`);
+  assertLiteralTarget(cwd, target);
   return target;
 }
 

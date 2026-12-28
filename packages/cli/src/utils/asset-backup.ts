@@ -72,7 +72,7 @@ const updateDirectorySchema = z
   .object({
     path: z.string(),
     stagedPath: z.string(),
-    object: objectSchema,
+    object: objectSchema.optional(),
     mode: z.number().int().min(0).max(0o7777),
     complete: z.literal(true).optional(),
   })
@@ -168,6 +168,7 @@ const migrationSchema = z
     ),
     receipt: fingerprintSchema,
     templateRevision: z.string(),
+    otherInputs: z.string(),
   })
   .strict();
 const manifestSchema = z
@@ -203,6 +204,7 @@ const manifestSchema = z
           .optional(),
         steps: z.array(updateStepSchema),
         directories: z.array(updateDirectorySchema),
+        sidecars: z.array(migrationMoveSchema).default([]),
         specObservations: z.array(specObservationSchema).default([]),
         journalRenames: z.array(journalRenameSchema).default([]),
         task: migrationTaskPlanSchema.optional(),
@@ -265,7 +267,8 @@ function safePath(root: string, relative: string, literal = false): string {
   )
     throw new Error(`Unsafe shared configuration: ${relative}`);
   let cursor = root;
-  for (const part of relative.split("/")) {
+  const parts = relative.split("/");
+  for (const [index, part] of parts.entries()) {
     cursor = path.join(cursor, part);
     try {
       const stat = fs.lstatSync(cursor);
@@ -298,8 +301,9 @@ function safePath(root: string, relative: string, literal = false): string {
       if (stat.isSymbolicLink() && isProtectedAssetPath(rel))
         throw new Error(`Asset alias enters protected data: ${relative}`);
       const targetStat = stat.isSymbolicLink() ? fs.statSync(cursor) : stat;
-      if (cursor !== path.join(root, relative) && !targetStat.isDirectory())
+      if (index < parts.length - 1 && !targetStat.isDirectory())
         throw new Error(`Invalid asset parent: ${relative}`);
+      cursor = resolved;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
@@ -500,6 +504,7 @@ function loadUpdateRecord(root: string, id: string): AssetBackup {
         candidate: z.string(),
         steps: z.array(updateStepSchema),
         directories: z.array(updateDirectorySchema),
+        sidecars: z.array(migrationMoveSchema).default([]),
         specObservations: z.array(specObservationSchema).default([]),
         journalRenames: z.array(journalRenameSchema).default([]),
         task: migrationTaskPlanSchema.optional(),
@@ -511,6 +516,8 @@ function loadUpdateRecord(root: string, id: string): AssetBackup {
       frozen.candidate !== result.updatePlan.candidate ||
       frozen.steps.length !== result.updatePlan.steps.length ||
       frozen.directories.length !== result.updatePlan.directories.length ||
+      JSON.stringify(frozen.sidecars) !==
+        JSON.stringify(result.updatePlan.sidecars) ||
       JSON.stringify(frozen.specObservations) !==
         JSON.stringify(result.updatePlan.specObservations) ||
       frozen.journalRenames.length !==
@@ -522,6 +529,9 @@ function loadUpdateRecord(root: string, id: string): AssetBackup {
         "Frozen update plan does not match its recovery control.",
       );
     let pendingJournal = false;
+    if (forwardPending) {
+      for (const move of frozen.sidecars) verifyMigrationSidecar(root, move);
+    }
     const journalPaths = new Set<string>();
     for (const [index, move] of result.updatePlan.journalRenames.entries()) {
       const original = frozen.journalRenames[index];
@@ -565,8 +575,12 @@ function loadUpdateRecord(root: string, id: string): AssetBackup {
       if (
         !original ||
         original.complete ||
-        JSON.stringify({ ...directory, complete: undefined }) !==
-          JSON.stringify(original) ||
+        (directory.complete && !directory.object) ||
+        JSON.stringify({
+          ...directory,
+          object: original.object,
+          complete: undefined,
+        }) !== JSON.stringify(original) ||
         directoryPaths.has(directory.path) ||
         (directoryPending && directory.complete)
       )
@@ -781,6 +795,21 @@ export function recordMigration(root: string, record: AssetBackup): void {
   save(root, record);
 }
 
+export function verifyMigrationSidecar(
+  root: string,
+  move: MigrationMove,
+): void {
+  if (!move.sidecar) return;
+  const file = safePath(root, move.sidecar, true);
+  if (
+    move.sidecar !== `${move.to ?? move.from}.backup` ||
+    !move.sidecarObject ||
+    !sameObject(objectIdentity(file), move.sidecarObject) ||
+    !fingerprintsEqual(fingerprintPath(file), move.source)
+  )
+    throw new Error(`Migration sidecar changed: ${move.sidecar}`);
+}
+
 /** Freeze only the proposed writes, not a copy of the installed assets. */
 export function prepareAssetUpdate(
   root: string,
@@ -800,6 +829,8 @@ export function prepareAssetUpdate(
   if (backup.migration && backup.migration.candidate !== candidate)
     throw new Error("Migration candidate changed.");
   const continuingMigration = !!backup.migration;
+  const sidecars = backup.migration?.moves.filter((move) => move.sidecar) ?? [];
+  for (const move of sidecars) verifyMigrationSidecar(root, move);
   delete backup.migration;
   id = backup.id;
   if (backup.update !== "pending" || backup.updatePlan)
@@ -878,18 +909,14 @@ export function prepareAssetUpdate(
     let parent = path.dirname(target);
     while (!fs.existsSync(parent)) parent = path.dirname(parent);
     parent = fs.realpathSync(parent);
-    const staged = fs.mkdtempSync(
-      path.join(parent, `.${path.basename(target)}.update-`),
+    const staged = path.join(
+      parent,
+      `.${path.basename(target)}.update-${randomUUID()}`,
     );
     const mode = process.platform === "win32" ? 0 : 0o777 & ~process.umask();
-    if (process.platform !== "win32") fs.chmodSync(staged, mode);
-    const object = objectIdentity(staged, true);
-    if (!object)
-      throw new Error(`Update directory staging disappeared: ${relative}`);
     directories.push({
       path: relative,
       stagedPath: path.relative(root, staged).split(path.sep).join("/"),
-      object,
       mode,
     });
   }
@@ -897,7 +924,7 @@ export function prepareAssetUpdate(
     task?.kind === "new"
       ? `.${path.posix.basename(task.relativePath)}.preparing-${randomUUID()}`
       : undefined;
-  const payload = `${JSON.stringify({ schema: 1, candidate, steps, directories, task, taskStagingName, specObservations, journalRenames })}\n`;
+  const payload = `${JSON.stringify({ schema: 1, candidate, steps, directories, sidecars, task, taskStagingName, specObservations, journalRenames })}\n`;
   const dir = backupDir(root, id);
   if (id === UPDATE_RECORD && !continuingMigration) createUpdateDirectory(root);
   const payloadPath = safePath(dir, "update-plan.json", true);
@@ -906,6 +933,7 @@ export function prepareAssetUpdate(
     candidate,
     steps,
     directories,
+    sidecars,
     task,
     taskStagingName,
     specObservations,
@@ -1123,6 +1151,14 @@ export function executeAssetUpdate(
   for (const directory of plan.directories) {
     const target = assertSafeManagedPath(root, directory.path);
     const staged = safePath(root, directory.stagedPath, true);
+    if (!directory.object) {
+      if (
+        fs.lstatSync(target, { throwIfNoEntry: false }) ||
+        fs.lstatSync(staged, { throwIfNoEntry: false })
+      )
+        drift(directory.path);
+      continue;
+    }
     if (directoryMatches(target, directory)) continue;
     if (
       directory.complete ||
@@ -1229,6 +1265,12 @@ export function executeAssetUpdate(
     if (directory.complete) continue;
     const target = assertSafeManagedPath(root, directory.path);
     const staged = safePath(root, directory.stagedPath, true);
+    if (!directory.object) {
+      fs.mkdirSync(staged, { mode: directory.mode });
+      directory.object = objectIdentity(staged, true);
+      if (!directory.object) drift(directory.path);
+      save(root, backup);
+    }
     if (!directoryMatches(target, directory)) {
       if (
         fs.lstatSync(target, { throwIfNoEntry: false }) ||
@@ -1369,6 +1411,7 @@ export function executeAssetUpdate(
   inspectTask();
   verifyUnchanged();
   verifyJournals();
+  for (const move of plan.sidecars) verifyMigrationSidecar(root, move);
   for (const directory of plan.directories)
     if (
       !directoryMatches(assertSafeManagedPath(root, directory.path), directory)
@@ -2010,6 +2053,7 @@ export interface AssetRestorePlan {
   review: string;
   entries: {
     path: string;
+    physical: string;
     action: "write" | "delete" | "keep" | "conflict";
     current: Fingerprint;
     desired: Fingerprint;
@@ -2095,7 +2139,29 @@ export function planAssetRestore(
     throw new Error(
       "Task layout/phase runtime compatibility cannot be verified; assets were not changed.",
     );
+  if (backup.restore?.status === "restoring") {
+    const recovery = loadAssetBackup(root, backup.restore.recovery);
+    if (
+      recovery.reason !== "restore-recovery" ||
+      recovery.entries.length !== backup.restore.entries.length ||
+      !backup.restore.entries.every((entry) => {
+        const saved = recovery.entries.find((item) => item.path === entry.path);
+        return (
+          saved &&
+          (saved.codexPrefix
+            ? entry.current.kind === saved.before.kind
+            : fingerprintsEqual(entry.current, saved.before))
+        );
+      })
+    )
+      throw new Error("Invalid asset restore recovery.");
+  }
+  const targets = new Set<string>();
   const entries = backup.entries.map((entry) => {
+    const physical = safePath(root, entry.path);
+    if (targets.has(physical))
+      throw new Error(`Overlapping asset restore target: ${entry.path}`);
+    targets.add(physical);
     const actual = current(root, entry.path);
     const resumed =
       backup.restore?.status === "restoring"
@@ -2108,6 +2174,7 @@ export function planAssetRestore(
     )
       return {
         path: entry.path,
+        physical,
         current: actual,
         desired: actual,
         action: "keep" as const,
@@ -2181,8 +2248,12 @@ export function planAssetRestore(
           (!entry.codexPrefix ||
             !safe ||
             (actual.kind === "file" && !codexActive))));
+    const aliasedDeletion =
+      desired.kind === "absent" &&
+      actual.kind !== "absent" &&
+      physical !== path.join(canonicalProjectRoot(root), entry.path);
     const action: AssetRestorePlan["entries"][number]["action"] =
-      unsafeMixedRestore
+      unsafeMixedRestore || aliasedDeletion
         ? "conflict"
         : same
           ? "keep"
@@ -2191,7 +2262,7 @@ export function planAssetRestore(
               ? "delete"
               : "write"
             : "conflict";
-    return { path: entry.path, current: actual, desired, action };
+    return { path: entry.path, current: actual, desired, action, physical };
   });
   return { id, review: digest({ id, replaceModified, entries }), entries };
 }
@@ -2233,10 +2304,17 @@ export function restoreAssetBackup(
   for (const entry of plan.entries) {
     if (entry.action === "keep") continue;
     const target = safePath(root, entry.path);
-    if (!fingerprintsEqual(current(root, entry.path), entry.current))
+    if (
+      target !== entry.physical ||
+      !fingerprintsEqual(current(root, entry.path), entry.current)
+    )
       throw new Error(`Asset changed during restore: ${entry.path}`);
-    if (entry.action === "delete") fs.unlinkSync(target);
-    else {
+    if (entry.action === "delete") {
+      const literal = path.join(canonicalProjectRoot(root), entry.path);
+      if (target !== literal)
+        throw new Error(`Aliased deletion: ${entry.path}`);
+      fs.unlinkSync(literal);
+    } else {
       const data = desiredContent(root, backup, entry.path);
       if (data === undefined || entry.desired.kind !== "file")
         throw new Error("Missing restore payload.");

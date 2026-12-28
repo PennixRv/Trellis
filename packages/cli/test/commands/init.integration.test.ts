@@ -128,6 +128,25 @@ describe("init() integration", () => {
     expect(loadHashes(tmpDir)[".codex/hooks.json"]).toBe(previousHash);
   });
 
+  it.each([".cursor/commands", ".gitattributes"])(
+    "does not write through an existing %s alias",
+    async (relative) => {
+      const target = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-foreign-"));
+      try {
+        const alias = path.join(tmpDir, relative);
+        fs.mkdirSync(path.dirname(alias), { recursive: true });
+        const file = path.join(target, "user");
+        fs.writeFileSync(file, "foreign");
+        fs.symlinkSync(relative === ".gitattributes" ? file : target, alias);
+        await expect(init({ yes: true, cursor: true })).rejects.toThrow();
+        expect(fs.readdirSync(target)).toEqual(["user"]);
+        expect(fs.readFileSync(file, "utf8")).toBe("foreign");
+      } finally {
+        fs.rmSync(target, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("#1 creates expected directory structure with defaults", async () => {
     await init({ yes: true });
 
@@ -292,13 +311,7 @@ describe("init() integration", () => {
     ]) {
       fs.rmSync(index, { force: true });
       fs.writeFileSync(config, original + "\n" + declaration);
-      if (declaration.startsWith("registry: {")) {
-        await expect(init({ yes: true })).rejects.toThrow(
-          "Cannot determine spec registry source",
-        );
-      } else {
-        await init({ yes: true });
-      }
+      await init({ yes: true });
       expect(fs.existsSync(index)).toBe(false);
       expect(fs.readFileSync(config, "utf8")).toBe(
         original + "\n" + declaration,
@@ -1241,6 +1254,19 @@ describe("init() integration", () => {
       "root publish failed",
     );
     expect(fs.existsSync(path.join(tmpDir, ".trellis/.version"))).toBe(false);
+  });
+
+  it("completes a missing version stamp and repairs an explicitly selected Codex config", async () => {
+    const options = { yes: true, codex: true, user: "tester" };
+    const version = path.join(tmpDir, ".trellis/.version");
+    const config = path.join(tmpDir, ".codex/config.toml");
+    await init(options);
+    fs.unlinkSync(version);
+    await init(options);
+    expect(fs.readFileSync(version, "utf8")).toBe(VERSION);
+    fs.unlinkSync(config);
+    await init(options);
+    expect(fs.existsSync(config)).toBe(true);
   });
 
   it("does not publish a half bootstrap or successful version when the PRD write fails", async () => {

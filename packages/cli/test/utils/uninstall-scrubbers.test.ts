@@ -54,6 +54,27 @@ const TEST_BLOCK_START = "<!-- TRELLIS:TEST:START -->";
 const TEST_BLOCK_END = "<!-- TRELLIS:TEST:END -->";
 
 describe("scrubHooksJson — nested schema", () => {
+  it("keeps a user-modified timeout even when the command matches", () => {
+    const content = JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            matcher: "startup",
+            hooks: [
+              {
+                type: "command",
+                command: "python3 .claude/hooks/session-start.py",
+                timeout: 91,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(scrubHooksJson(content, CLAUDE_DELETE_PATHS, "nested").content).toBe(
+      content,
+    );
+  });
   it.each([
     "echo .claude/hooks/session-start.py",
     "echo ready && python3 .claude/hooks/session-start.py",
@@ -188,7 +209,7 @@ describe("scrubHooksJson — nested schema", () => {
               {
                 type: "command",
                 command: "python3 .claude/hooks/session-start.py",
-                timeout: 10,
+                timeout: 30,
               },
             ],
           },
@@ -199,7 +220,7 @@ describe("scrubHooksJson — nested schema", () => {
               {
                 type: "command",
                 command: "python3 .claude/hooks/inject-workflow-state.py",
-                timeout: 5,
+                timeout: 15,
               },
             ],
           },
@@ -281,7 +302,7 @@ describe("scrubHooksJson — nested schema", () => {
               {
                 type: "command",
                 command: "python3 .claude/hooks/session-start.py",
-                timeout: 10,
+                timeout: 30,
               },
               {
                 type: "command",
@@ -318,7 +339,7 @@ describe("scrubHooksJson — nested schema", () => {
               {
                 type: "command",
                 command: "python3 .claude/hooks/session-start.py",
-                timeout: 10,
+                timeout: 30,
               },
             ],
           },
@@ -434,7 +455,7 @@ describe("scrubHooksJson — flat schema", () => {
           },
         ],
         sessionStart: [
-          { command: "python3 .cursor/hooks/session-start.py", timeout: 10 },
+          { command: "python3 .cursor/hooks/session-start.py", timeout: 30 },
         ],
       },
     };
@@ -486,7 +507,7 @@ describe("scrubHooksJson — flat schema", () => {
           {
             type: "command",
             command: "python3 .github/copilot/hooks/session-start.py",
-            timeout: 10,
+            timeout: 30,
           },
         ],
         userPromptSubmitted: [
@@ -495,7 +516,7 @@ describe("scrubHooksJson — flat schema", () => {
             bash: "python3 .github/copilot/hooks/inject-workflow-state.py",
             powershell:
               "python3 .github/copilot/hooks/inject-workflow-state.py",
-            timeoutSec: 5,
+            timeoutSec: 15,
           },
         ],
       },
@@ -513,7 +534,7 @@ describe("scrubHooksJson — flat schema", () => {
     const input = {
       hooks: {
         sessionStart: [
-          { command: "python3 .cursor/hooks/session-start.py", timeout: 10 },
+          { command: "python3 .cursor/hooks/session-start.py", timeout: 30 },
         ],
       },
     };
@@ -664,6 +685,13 @@ describe("scrubPiSettings", () => {
     });
     expect(result.content.replaceAll("\r\n", "")).not.toContain("\n");
     expect(scrubPiSettings(result.content).content).toBe(result.content);
+  });
+
+  it("keeps user additions to a Pi package registration", () => {
+    const input = JSON.stringify({
+      packages: [{ source: "npm:pi-subagents", custom: true }],
+    });
+    expect(scrubPiSettings(input).content).toBe(input);
   });
 
   it("strips trellis entries and reports fullyEmpty", () => {

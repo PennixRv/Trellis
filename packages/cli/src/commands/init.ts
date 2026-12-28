@@ -1,6 +1,14 @@
 import { execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
-import { assertCurrentExecutionTree } from "../utils/retired-native-assets.js";
+import {
+  assertCurrentExecutionAsset,
+  assertCurrentExecutionTree,
+} from "../utils/retired-native-assets.js";
+import {
+  readProjectConfig,
+  parseProjectConfig,
+} from "../utils/project-config.js";
+import { stringify } from "yaml";
 import path from "node:path";
 import readline from "node:readline";
 import chalk from "chalk";
@@ -709,7 +717,13 @@ async function handleReinit(
       for (const tool of platformsToAdd) {
         const platformId = resolveCliFlag(tool as CliFlag);
         if (platformId) {
-          if (configuredPlatforms.has(platformId)) {
+          if (
+            configuredPlatforms.has(platformId) &&
+            !(
+              platformId === "codex" &&
+              !fs.existsSync(path.join(cwd, CODEX_CONFIG_PATH))
+            )
+          ) {
             console.log(
               chalk.gray(
                 `  ○ ${AI_TOOLS[platformId].name} already configured, skipping`,
@@ -766,19 +780,8 @@ async function handleReinit(
       path.join(cwd, DIR_NAMES.WORKFLOW, FILE_NAMES.DEVELOPER),
     );
 
-    try {
-      initializeDeveloper(cwd, pythonCmd, devName);
-      console.log(chalk.green(`✓ Developer "${devName}" initialized`));
-    } catch {
-      console.log(
-        chalk.yellow("⚠ Could not initialize developer. Run manually:"),
-      );
-      console.log(
-        chalk.gray(
-          `  ${pythonCmd} .trellis/scripts/init_developer.py ${devName}`,
-        ),
-      );
-    }
+    initializeDeveloper(cwd, pythonCmd, devName);
+    console.log(chalk.green(`✓ Developer "${devName}" initialized`));
 
     // Create joiner onboarding task for fresh checkouts (no prior .developer).
     // Runs outside the init_developer try/catch so failures surface as warnings.
@@ -883,25 +886,14 @@ const _cliFlagCheck: _AssertCliFlagsInOptions = true;
  * Appends packages: and default_package: without disturbing existing config.
  */
 function writeMonorepoConfig(cwd: string, packages: DetectedPackage[]): void {
-  const configPath = path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml");
-  let content = "";
-
-  try {
-    content = fs.readFileSync(configPath, "utf-8");
-  } catch {
-    // Config not created yet; will be created by createWorkflowStructure
-    return;
-  }
-
-  // Don't overwrite if packages: already exists (re-init case)
-  if (/^packages\s*:/m.test(content)) {
-    return;
-  }
+  const { file, content, document } = readProjectConfig(cwd);
+  if (content === null) throw new Error("Missing project configuration");
+  if (document.has("packages")) return;
 
   const lines = ["\n# Auto-detected monorepo packages", "packages:"];
   for (const pkg of packages) {
     lines.push(`  ${sanitizePkgName(pkg.name)}:`);
-    lines.push(`    path: ${pkg.path}`);
+    lines.push(`    path: ${stringify(pkg.path, { lineWidth: 0 }).trimEnd()}`);
     if (pkg.isSubmodule) {
       lines.push("    type: submodule");
     } else if (pkg.isGitRepo) {
@@ -912,15 +904,32 @@ function writeMonorepoConfig(cwd: string, packages: DetectedPackage[]): void {
   // Use first non-submodule package as default, fallback to first package
   const defaultPkg =
     packages.find((p) => !p.isSubmodule)?.name ?? packages[0]?.name;
-  if (defaultPkg) {
+  if (defaultPkg && !document.has("default_package")) {
     lines.push(`default_package: ${sanitizePkgName(defaultPkg)}`);
   }
 
-  fs.writeFileSync(
-    configPath,
-    content.trimEnd() + "\n" + lines.join("\n") + "\n",
-    "utf-8",
-  );
+  const newline = content.includes("\r\n") ? "\r\n" : "\n";
+  const offset = document.range[1];
+  const before = content.slice(0, offset);
+  const next =
+    before +
+    (before.endsWith("\n") ? "" : newline) +
+    lines.join("\n").replaceAll("\n", newline) +
+    newline +
+    content.slice(offset);
+  const parsed = parseProjectConfig(next);
+  if (
+    packages.some(
+      (pkg) =>
+        parsed.getIn(["packages", sanitizePkgName(pkg.name), "path"]) !==
+        pkg.path,
+    ) ||
+    readProjectConfig(cwd).content !== content
+  )
+    throw new Error("Cannot verify monorepo configuration");
+  writeFileAtomic(file, next, fs.statSync(file).mode);
+  if (readProjectConfig(cwd).content !== next)
+    throw new Error("Monorepo configuration readback failed");
 }
 
 interface InitAnswers {
@@ -933,6 +942,14 @@ export async function init(options: InitOptions): Promise<void> {
   // Existing legacy projects must use the ownership-aware update transaction.
   assertCurrentExecutionTree(process.cwd());
   const projectRoot = fs.realpathSync(process.cwd());
+  if (
+    (options.trustCodex || options.codegraph) &&
+    !options.codex &&
+    !fs.existsSync(path.join(projectRoot, CODEX_CONFIG_PATH))
+  )
+    throw new Error(
+      "Codex project automation requires selecting the Codex platform",
+    );
   const otherPlatformSelected =
     !options.codex &&
     Object.values(AI_TOOLS).some((tool) => options[tool.cliFlag] === true);
@@ -1065,6 +1082,7 @@ export async function init(options: InitOptions): Promise<void> {
       !options.force &&
       !options.skipExisting &&
       !tasksEmptyEarly &&
+      fs.existsSync(path.join(cwd, DIR_NAMES.WORKFLOW, ".version")) &&
       !hasTemplateRequest
     ) {
       const reinitDone = await handleReinit(
@@ -1680,6 +1698,7 @@ export async function init(options: InitOptions): Promise<void> {
         source: options.workflowSource,
       });
       if (resolved.id !== NATIVE_WORKFLOW_ID) {
+        assertCurrentExecutionAsset(".trellis/workflow.md", resolved.content);
         workflowMdOverride = resolved.content;
         console.log(
           chalk.blue(`🧭 Using workflow template: ${chalk.cyan(resolved.id)}`),
@@ -1938,11 +1957,7 @@ export async function init(options: InitOptions): Promise<void> {
 
     // Initialize developer identity (silent - no output)
     if (developerName) {
-      try {
-        initializeDeveloper(cwd, pythonCmd, developerName);
-      } catch {
-        // Silent failure - user can run init_developer.py manually
-      }
+      initializeDeveloper(cwd, pythonCmd, developerName);
 
       // Three-branch dispatch using flags captured at init() start (before
       // createWorkflowStructure/init_developer ran, so they reflect the disk

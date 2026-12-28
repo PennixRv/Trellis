@@ -5,12 +5,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import chalk from "chalk";
 import inquirer from "inquirer";
+import { isScalar, isSeq } from "yaml";
 import {
   managedBlock,
   mergeManagedMarkdown,
   readManagedMarkdown,
 } from "../utils/managed-markdown.js";
 import { writeFileAtomic, publishPreparedFile } from "../utils/atomic-write.js";
+import { assertLiteralTarget } from "../utils/file-writer.js";
 import {
   fingerprintPath,
   fingerprintsEqual,
@@ -57,7 +59,6 @@ import {
   isTemplateModified,
   computeHash,
   serializeHashes,
-  shouldExcludeFromHash,
 } from "../utils/template-hash.js";
 import { compareVersions } from "../utils/compare-versions.js";
 import { toPosix } from "../utils/posix.js";
@@ -70,6 +71,7 @@ import {
   sameObject,
   type AssetBackup,
   type MigrationMove,
+  verifyMigrationSidecar,
   withAssetMaintenance,
   prepareAssetUpdate,
   executeAssetUpdate,
@@ -419,20 +421,15 @@ function collectSafeFileDeletes(
       continue;
     }
 
-    try {
-      const content = fs.readFileSync(fullPath, "utf-8");
-      const fileHash = computeHash(content);
-      if (item.allowed_hashes.includes(fileHash)) {
-        results.push({
-          item,
-          action: "delete",
-          before: fingerprintPath(fullPath),
-        });
-      } else {
-        results.push({ item, action: "skip-modified" });
-      }
-    } catch {
-      results.push({ item, action: "skip-missing" });
+    const fileHash = computeHash(fs.readFileSync(fullPath, "utf-8"));
+    if (item.allowed_hashes.includes(fileHash)) {
+      results.push({
+        item,
+        action: "delete",
+        before: fingerprintPath(fullPath),
+      });
+    } else {
+      results.push({ item, action: "skip-modified" });
     }
   }
 
@@ -458,9 +455,9 @@ function collectSafeFileDeletes(
       );
     }
     const cacheDir = path.join(path.dirname(item.from), "__pycache__");
-    try {
-      const fullCacheDir = path.join(cwd, cacheDir);
-      if (fs.lstatSync(fullCacheDir).isSymbolicLink()) continue;
+    const fullCacheDir = path.join(cwd, cacheDir);
+    const cache = lstatIfPresent(fullCacheDir);
+    if (cache?.isDirectory()) {
       if (fs.realpathSync(fullCacheDir) !== path.resolve(fullCacheDir))
         continue;
       for (const entry of fs.readdirSync(fullCacheDir, {
@@ -500,8 +497,6 @@ function collectSafeFileDeletes(
           action: skipped ? "skip-update-skip" : "delete",
         });
       }
-    } catch {
-      // Missing or unreadable caches are not cleanup candidates.
     }
   }
 
@@ -565,66 +560,15 @@ function printSafeFileDeleteSummary(
  * @internal Exported for testing only
  */
 export function loadUpdateSkipPaths(cwd: string): string[] {
-  const configPath = path.join(cwd, DIR_NAMES.WORKFLOW, "config.yaml");
-  if (!fs.existsSync(configPath)) return [];
-
-  try {
-    const content = fs.readFileSync(configPath, "utf-8");
-    const lines = content.split("\n");
-    const paths: string[] = [];
-    let inUpdate = false;
-    let inSkip = false;
-
-    for (const line of lines) {
-      const trimmed = line.trimEnd();
-
-      // Check for "update:" section (no indentation or at root level)
-      if (/^update:\s*$/.test(trimmed)) {
-        inUpdate = true;
-        inSkip = false;
-        continue;
-      }
-
-      // Check for "skip:" under update (indented)
-      if (inUpdate && /^\s+skip:\s*$/.test(trimmed)) {
-        inSkip = true;
-        continue;
-      }
-
-      // Collect list items under skip
-      if (inSkip) {
-        const match = trimmed.match(/^\s+-\s+(.+)$/);
-        if (match) {
-          paths.push(match[1].trim().replace(/^['"]|['"]$/g, ""));
-          continue;
-        }
-        // If line is non-empty and not a list item, we've left the skip section
-        if (trimmed !== "" && !trimmed.startsWith("#")) {
-          inSkip = false;
-          inUpdate = false;
-        }
-      }
-
-      // If we're in update but hit a non-indented line, we've left the update section
-      if (
-        inUpdate &&
-        trimmed !== "" &&
-        !trimmed.startsWith(" ") &&
-        !trimmed.startsWith("#")
-      ) {
-        inUpdate = false;
-        inSkip = false;
-      }
-    }
-
-    return paths;
-  } catch {
-    // Config exists but failed to parse — warn user that skip rules won't apply
-    console.warn(
-      `Warning: failed to parse ${configPath}, update.skip rules will not be applied`,
-    );
-    return [];
-  }
+  const node = readProjectConfig(cwd).document.getIn(["update", "skip"]);
+  if (node == null) return [];
+  if (!isSeq(node))
+    throw new Error("Invalid update.skip in .trellis/config.yaml");
+  return node.items.map((item) => {
+    if (!isScalar(item) || typeof item.value !== "string" || !item.value.trim())
+      throw new Error("Invalid update.skip in .trellis/config.yaml");
+    return item.value;
+  });
 }
 
 /**
@@ -1189,27 +1133,7 @@ function analyzeChanges(
 }
 
 /**
- * Receipt entries that are wrong or missing for a file that is already
- * byte-identical to its template.
- *
- * Nothing else repairs these. `analyzeChanges` classifies such a file
- * `unchanged`, and the write-back draws only from `newFiles`,
- * `autoUpdateFiles` and overwritten `changedFiles` — so a poisoned or absent
- * entry beside a pristine file survives every subsequent `trellis update`,
- * however many times it is run. Identical template content across versions is
- * not what saves such an entry from going stale; it is precisely what freezes
- * it, because the file never leaves the `unchanged` bucket.
- *
- * Recording the template's hash here cannot bless a local edit. Membership in
- * `unchangedFiles` means the file on disk already *is* the template, byte for
- * byte, so the value written is the one a correct receipt would already hold.
- * A genuinely customized file differs from its template, lands in
- * `changedFiles`, and is never seen by this function.
- *
- * That also leaves the mixed-ownership paths — `AGENTS.md`,
- * `.github/copilot-instructions.md`, `.trellis/config.yaml` — free to differ
- * from their recorded hash, which for them is the correct state: once the
- * repository has appended its own content they are no longer `unchanged`.
+ * Repair existing receipts only. Matching template bytes do not prove ownership.
  */
 function collectUnchangedFileHashRepairs(
   changes: ChangeAnalysis,
@@ -1235,22 +1159,9 @@ function collectUnchangedFileHashRepairs(
     )
       continue;
 
-    if (recorded === undefined) {
-      if (key === FILE_NAMES.AGENTS) continue;
-      // A missing entry is only an omission for a path the receipt is meant
-      // to carry. `EXCLUDE_FROM_HASH` holds paths deliberately left out —
-      // `.trellis/.gitignore` among them — and adding those here would put
-      // this path in disagreement with `initializeHashes` about what the
-      // receipt tracks at all.
-      if (!shouldExcludeFromHash(key)) {
-        files.set(key, file.newContent);
-      }
-      continue;
-    }
+    // Identical bytes cannot distinguish a skipped user file from a lost receipt.
+    if (recorded === undefined) continue;
 
-    // An entry that already exists and disagrees with the file is repaired
-    // whatever the path: a wrong value is strictly worse than an absent one,
-    // because it reads as a real local modification.
     if (recorded !== computeHash(file.newContent)) {
       files.set(key, file.newContent);
     }
@@ -1485,6 +1396,7 @@ function collectAllFiles(dirPath: string, cwd = process.cwd()): string[] {
     if (!currentDir) continue;
 
     const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    if (!entries.length && currentDir !== dirPath) files.push(currentDir);
     for (const entry of entries) {
       const fullPath = path.join(currentDir, entry.name);
       const relativePath = path.relative(cwd, fullPath);
@@ -1504,96 +1416,56 @@ function collectAllFiles(dirPath: string, cwd = process.cwd()): string[] {
   return files;
 }
 
-/**
- * Whether every file under `dirRelativePath` byte-matches the CURRENT
- * template content for its path. Stricter than {@link isDirectorySafeToReplace},
- * which also accepts files that are merely unmodified relative to an old
- * stored hash (i.e. stale-but-untouched). Used to decide the safe *direction*
- * of a rename-dir merge when both source and target exist: if the target
- * already holds canonical current-version bytes, the source (however it got
- * there) must not be allowed to overwrite it with older/differently-flavored
- * content (#447 — a legacy `.pi/skills/` copy rendered with the Pi-specific
- * resolver must not clobber the shared, neutral `.agents/skills/` content
- * Codex/Gemini already wrote).
- */
-function dirMatchesCurrentTemplates(
+// A move preserves tracked edits. Retirement (#447) additionally requires
+// a complete canonical replacement for each unchanged source file.
+function canMigrateDirectory(
   cwd: string,
-  dirRelativePath: string,
-  templates: Map<string, string>,
-): boolean {
-  const dirFullPath = path.join(cwd, dirRelativePath);
-  if (!fs.existsSync(dirFullPath)) return false;
-
-  const files = collectAllFiles(dirFullPath, cwd);
-  if (files.length === 0) return false;
-
-  for (const fullPath of files) {
-    const relativePath = toPosix(path.relative(cwd, fullPath));
-    if (
-      !fs.lstatSync(fullPath).isFile() ||
-      isProtectedPath(relativePath) ||
-      shouldExcludeFromBackup(relativePath)
-    )
-      return false;
-    const templateContent = templates.get(relativePath);
-    if (templateContent === undefined) return false;
-    if (fs.readFileSync(fullPath, "utf-8") !== templateContent) return false;
-  }
-
-  return true;
-}
-
-/**
- * Check if a directory only contains unmodified template files
- * Returns true if safe to delete:
- * - All files are tracked and unmodified, OR
- * - All files match current template content (even if not tracked)
- */
-function isDirectorySafeToReplace(
-  cwd: string,
-  dirRelativePath: string,
+  from: string,
+  to: string,
   hashes: TemplateHashes,
   templates: Map<string, string>,
 ): boolean {
-  const dirFullPath = path.join(cwd, dirRelativePath);
-  if (!fs.existsSync(dirFullPath)) return true;
-
-  const files = collectAllFiles(dirFullPath, cwd);
-  if (files.length === 0) return true; // Empty directory is safe
-
-  for (const fullPath of files) {
-    // POSIX-normalize: hashes/templates keys are persisted as POSIX, but
-    // `path.relative` returns OS-native separators (backslash on Windows).
-    const relativePath = toPosix(path.relative(cwd, fullPath));
-    if (
-      !fs.lstatSync(fullPath).isFile() ||
-      isProtectedPath(relativePath) ||
-      shouldExcludeFromBackup(relativePath)
-    )
-      return false;
-    const storedHash = hashes[relativePath];
-    const templateContent = templates.get(relativePath);
-
-    // Check if file matches template content (handles untracked files)
-    if (templateContent !== undefined) {
-      const currentContent = fs.readFileSync(fullPath, "utf-8");
-      if (currentContent === templateContent) {
-        // File matches template - safe
-        continue;
-      }
-    }
-
-    // Check if file is tracked and unmodified
-    if (storedHash && !isTemplateModified(cwd, relativePath, hashes)) {
-      // Tracked and unmodified - safe
-      continue;
-    }
-
-    // File is either user-created or user-modified - not safe
+  const source = path.join(cwd, from);
+  const target = path.join(cwd, to);
+  assertLiteralTarget(cwd, source, true);
+  assertLiteralTarget(cwd, target, true);
+  const files = collectAllFiles(source, cwd);
+  const retire = Boolean(lstatIfPresent(target));
+  const regular = (file: string, relative: string): boolean => {
+    const stat = fs.lstatSync(file);
+    return (
+      stat.isFile() &&
+      stat.nlink === 1 &&
+      !isProtectedPath(relative) &&
+      !shouldExcludeFromBackup(relative)
+    );
+  };
+  if (
+    !files.length ||
+    !files.every((file) => {
+      const relative = toPosix(path.relative(cwd, file));
+      return (
+        regular(file, relative) &&
+        Boolean(hashes[relative]) &&
+        (!retire ||
+          (!isTemplateModified(cwd, relative, hashes) &&
+            lstatIfPresent(
+              path.join(target, path.relative(source, file)),
+            )?.isFile()))
+      );
+    })
+  )
     return false;
-  }
-
-  return true;
+  return (
+    !retire ||
+    collectAllFiles(target, cwd).every((file) => {
+      const relative = toPosix(path.relative(cwd, file));
+      return (
+        regular(file, relative) &&
+        templates.get(relative) === fs.readFileSync(file, "utf8")
+      );
+    })
+  );
 }
 
 /**
@@ -1757,29 +1629,12 @@ export function classifyMigrations(
       const newPath = path.join(cwd, item.to);
       const newExists = fs.existsSync(newPath);
 
-      if (newExists) {
-        // Target exists - check if it only contains unmodified template files
-        if (
-          isDirectorySafeToReplace(cwd, item.to, hashes, templates) &&
-          (!dirMatchesCurrentTemplates(cwd, item.to, templates) ||
-            isDirectorySafeToReplace(cwd, item.from, hashes, templates))
-        ) {
-          // Safe to delete target and rename source
-          result.auto.push(item);
-        } else {
-          // Target has user modifications - conflict
-          result.conflict.push(item);
-        }
-      } else if (dirHasManifestEntries(item.from, hashes)) {
-        // Trellis created this directory (the manifest tracks files under it),
-        // so the rename is ours to make.
+      if (canMigrateDirectory(cwd, item.from, item.to, hashes, templates)) {
         result.auto.push(item);
+      } else if (newExists) {
+        result.conflict.push(item);
       } else {
-        // Target absent and the source has no manifest record: this is very
-        // likely a user-owned directory that merely shares a path with a
-        // retired Trellis platform dir (e.g. a real `.windsurf/` editor
-        // config). Skipping avoids silently moving the user's data out from
-        // under their editor — even under --force, since skip never executes.
+        // Mixed or unowned directories are not eligible even under --force.
         result.skip.push(item);
       }
     } else if (item.type === "delete") {
@@ -2112,11 +1967,7 @@ function applyMigrationMove(
       move.sidecarObject = objectIdentity(sidecar);
       persist();
     }
-    if (
-      !sameObject(objectIdentity(sidecar), move.sidecarObject) ||
-      !fingerprintsEqual(fingerprintPath(sidecar), move.source)
-    )
-      return changed();
+    verifyMigrationSidecar(cwd, move);
   }
   if (!move.moved) {
     if (matches(from, move.source)) {
@@ -2127,7 +1978,8 @@ function applyMigrationMove(
       )
         return changed();
       if (directory && !move.retire && lstatIfPresent(destination))
-        removeDirectoryRecursive(destination);
+        return changed();
+      assertLiteralTarget(cwd, path.dirname(destination), true);
       fs.mkdirSync(path.dirname(destination), { recursive: true });
       fs.renameSync(from, destination);
     }
@@ -2247,12 +2099,9 @@ export async function executeMigrations(
     const input = migrationInput(cwd, item);
     const directory = item.type === "rename-dir";
     let retire = item.type === "delete";
-    if (directory && item.to && input.target?.kind !== "absent") {
-      retire = dirMatchesCurrentTemplates(cwd, item.to, templates);
-      if (
-        !isDirectorySafeToReplace(cwd, item.to, hashes, templates) ||
-        (retire && !isDirectorySafeToReplace(cwd, item.from, hashes, templates))
-      )
+    if (directory && item.to) {
+      retire = input.target?.kind !== "absent";
+      if (!canMigrateDirectory(cwd, item.from, item.to, hashes, templates))
         throw new Error(
           `Migration changed: ${item.from}; preserving both directories`,
         );
@@ -2978,6 +2827,7 @@ export async function update(options: UpdateOptions): Promise<void> {
         );
       const consumed = new Set<string>();
       for (const move of [...previous.moves].reverse()) {
+        if (move.complete) verifyMigrationSidecar(cwd, move);
         if (
           !allMigrations.some(
             (item) => item.from === move.from && item.to === move.to,
@@ -3100,6 +2950,36 @@ export async function update(options: UpdateOptions): Promise<void> {
     const journalPlan = options.migrate
       ? collectTraceRenames(path.join(cwd, PATHS.WORKSPACE))
       : { moves: [], skipped: [] };
+    const migrationInputs = previous?.inputs ?? [
+      ...(classifiedMigrations?.auto ?? []),
+      ...(classifiedMigrations?.confirm ?? []),
+    ];
+    const otherInputs = computeHash(
+      JSON.stringify({
+        deletes: safeFileDeletes.filter((entry) => entry.action === "delete"),
+        retired: nativeRetirement.deletions,
+        journals: journalPlan.moves,
+        assets: [...templates.keys()]
+          .filter(
+            (relative) =>
+              !migrationInputs.some((item) =>
+                [item.from, item.to].some(
+                  (prefix) =>
+                    prefix &&
+                    (relative === prefix || relative.startsWith(`${prefix}/`)),
+                ),
+              ),
+          )
+          .map((relative) => [
+            relative,
+            fingerprintPath(assertSafeManagedPath(cwd, relative)),
+          ]),
+      }),
+    );
+    if (previous && previous.otherInputs !== otherInputs)
+      throw new Error(
+        "Migration changed outside the approved moves; preserve the original update record.",
+      );
     const migrationTask =
       cliVsProject > 0 && projectVersion !== "unknown"
         ? prepareMigrationTask(cwd, projectVersion, cliVersion)
@@ -3331,6 +3211,7 @@ export async function update(options: UpdateOptions): Promise<void> {
         record = beginMigration(cwd, {
           candidate,
           templateRevision,
+          otherInputs,
           receipt,
           inputs,
           moves: [],

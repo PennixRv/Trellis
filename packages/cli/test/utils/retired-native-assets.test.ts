@@ -280,6 +280,17 @@ describe("native execution retirement", () => {
     ).not.toThrow();
   });
 
+  it("retires only direct codex.dispatch_mode and retains comments", () => {
+    const file = ".trellis/config.yaml";
+    write(
+      file,
+      "codex:\r\n  # user note\r\n  dispatch_mode: auto\r\n  custom:\r\n    dispatch_mode: keep\r\n",
+    );
+    expect(planNativeRetirement(root, {}, []).edits.get(file)).toBe(
+      "codex:\r\n  # user note\r\n  custom:\r\n    dispatch_mode: keep\r\n",
+    );
+  });
+
   it("preserves the ordinary Reasonix check method", () => {
     write(
       ".reasonix/skills/trellis-check/SKILL.md",

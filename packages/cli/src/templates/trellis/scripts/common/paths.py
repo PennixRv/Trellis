@@ -203,6 +203,21 @@ def get_tasks_dir(repo_root: Path | None = None) -> Path:
 # Workspace Directory
 # =============================================================================
 
+def developer_workspace(repo_root: Path, name: str) -> Path:
+    from pathlib import PureWindowsPath
+
+    if (not name or name != name.strip() or name.splitlines() != [name]
+            or "\\" in name or "\0" in name or PureWindowsPath(name).drive
+            or any(part in ("", ".", "..") for part in name.split("/"))):
+        raise ValueError("Invalid developer name")
+    current = repo_root
+    for part in (DIR_WORKFLOW, DIR_WORKSPACE, *name.split("/")):
+        current /= part
+        if current.is_symlink() or (current.exists() and not current.is_dir()):
+            raise ValueError(f"Unsafe developer workspace: {current}")
+    return current
+
+
 def get_workspace_dir(repo_root: Path | None = None) -> Path | None:
     """Get developer workspace directory.
 
@@ -217,7 +232,7 @@ def get_workspace_dir(repo_root: Path | None = None) -> Path | None:
 
     developer = get_developer(repo_root)
     if developer:
-        return repo_root / DIR_WORKFLOW / DIR_WORKSPACE / developer
+        return developer_workspace(repo_root, developer)
     return None
 
 

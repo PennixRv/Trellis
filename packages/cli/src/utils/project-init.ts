@@ -455,6 +455,9 @@ async function trustProject(cwd: string, plan: ProjectInitPlan): Promise<void> {
       if (!trusted())
         throw new Error("Codex project trust readback did not match");
     }
+    console.log(
+      "Codex project trust: verified; checking managed Trellis Hooks",
+    );
     const sourcePath = path.join(cwd, ".codex/hooks.json");
     const expectedText = renderTemplateMap(collectCodexTemplates()).get(
       ".codex/hooks.json",
@@ -598,7 +601,8 @@ export async function completeProjectInit(
   plan: ProjectInitPlan,
 ): Promise<void> {
   if (!plan.trustCodex && !plan.codegraph) return;
-  if (!fs.existsSync(path.join(cwd, ".codex/config.toml"))) return;
+  if (!fs.existsSync(path.join(cwd, ".codex/config.toml")))
+    throw new Error("Codex project automation requires .codex/config.toml");
   await preflightProjectInit(cwd, plan);
   if (plan.codegraph) {
     if (!plan.graphCommand)

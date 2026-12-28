@@ -22,6 +22,7 @@ from .paths import (
     FILE_DEVELOPER,
     FILE_JOURNAL_PREFIX,
     get_repo_root,
+    developer_workspace,
     get_developer,
     check_developer,
 )
@@ -54,28 +55,20 @@ def init_developer(name: str, repo_root: Path | None = None) -> bool:
         repo_root = get_repo_root()
 
     dev_file = repo_root / DIR_WORKFLOW / FILE_DEVELOPER
-    workspace_dir = repo_root / DIR_WORKFLOW / DIR_WORKSPACE / name
-
-    # Create .developer file
-    initialized_at = datetime.now().isoformat()
     try:
-        dev_file.write_text(
-            f"name={name}\ninitialized_at={initialized_at}\n",
-            encoding="utf-8"
-        )
-    except (OSError, IOError) as e:
-        print(f"Error: Failed to create .developer file: {e}", file=sys.stderr)
-        return False
-
-    # Create workspace directory structure
-    try:
+        workspace_dir = developer_workspace(repo_root, name)
+        journal_file = workspace_dir / f"{FILE_JOURNAL_PREFIX}1.md"
+        index_file = workspace_dir / "index.md"
+        for target in (dev_file, journal_file, index_file):
+            if target.is_symlink() or (target.exists() and
+                    (not target.is_file() or target.stat().st_nlink != 1)):
+                raise ValueError(f"Unsafe developer file: {target}")
         workspace_dir.mkdir(parents=True, exist_ok=True)
-    except (OSError, IOError) as e:
+    except (OSError, ValueError) as e:
         print(f"Error: Failed to create workspace directory: {e}", file=sys.stderr)
         return False
 
     # Create initial journal file
-    journal_file = workspace_dir / f"{FILE_JOURNAL_PREFIX}1.md"
     if not journal_file.exists():
         today = datetime.now().strftime("%Y-%m-%d")
         journal_content = f"""# Journal - {name} (Part 1)
@@ -87,13 +80,13 @@ def init_developer(name: str, repo_root: Path | None = None) -> bool:
 
 """
         try:
-            journal_file.write_text(journal_content, encoding="utf-8")
+            with journal_file.open("x", encoding="utf-8") as stream:
+                stream.write(journal_content)
         except (OSError, IOError) as e:
             print(f"Error: Failed to create journal file: {e}", file=sys.stderr)
             return False
 
     # Create index.md with markers for auto-update
-    index_file = workspace_dir / "index.md"
     if not index_file.exists():
         index_content = f"""# Workspace Index - {name}
 
@@ -137,10 +130,18 @@ def init_developer(name: str, repo_root: Path | None = None) -> bool:
 - Use `add_session.py` to record sessions
 """
         try:
-            index_file.write_text(index_content, encoding="utf-8")
+            with index_file.open("x", encoding="utf-8") as stream:
+                stream.write(index_content)
         except (OSError, IOError) as e:
             print(f"Error: Failed to create index.md: {e}", file=sys.stderr)
             return False
+
+    try:
+        with dev_file.open("x", encoding="utf-8") as stream:
+            stream.write(f"name={name}\ninitialized_at={datetime.now().isoformat()}\n")
+    except OSError as e:
+        print(f"Error: Failed to create .developer file: {e}", file=sys.stderr)
+        return False
 
     print(f"Developer initialized: {name}")
     print(f"  .developer file: {dev_file}")

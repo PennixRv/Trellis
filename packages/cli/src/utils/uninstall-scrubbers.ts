@@ -78,8 +78,13 @@ function isOwnedEntry(
   // Unknown entry fields may contain user configuration; leave that entry intact.
   if (Object.keys(entry).some((key) => !Object.hasOwn(expected, key)))
     return false;
-  if (entry.type !== undefined && entry.type !== expected.type) return false;
-  if (entry.matcher !== expected.matcher) return false;
+  for (const key of Object.keys(entry)) {
+    if (
+      !["command", "bash", "powershell"].includes(key) &&
+      entry[key] !== expected[key]
+    )
+      return false;
+  }
   const commands = ["command", "bash", "powershell"].filter(
     (key) => Object.hasOwn(entry, key) || Object.hasOwn(expected, key),
   );
@@ -289,7 +294,16 @@ export function scrubPiSettings(content: string): ScrubResult {
         !Array.isArray(entry)
       ) {
         const obj = entry as Record<string, unknown>;
-        return obj.source !== PI_SUBAGENTS_PACKAGE;
+        return (
+          obj.source !== PI_SUBAGENTS_PACKAGE ||
+          Object.entries(obj).some(
+            ([key, value]) =>
+              key !== "source" &&
+              (!["extensions", "skills", "prompts", "themes"].includes(key) ||
+                !Array.isArray(value) ||
+                value.length !== 0),
+          )
+        );
       }
       // String entries — keep unless they exactly match the package name
       return entry !== PI_SUBAGENTS_PACKAGE;

@@ -131,7 +131,8 @@ function validEvent(event: CodexEvent): boolean {
   if (p === undefined) return true;
   if (!isRecord(p) || (p.id !== undefined && typeof p.id !== "string") ||
       (p.cwd !== undefined && typeof p.cwd !== "string")) return false;
-  if (p.type === "message" && !validBlocks(p.content)) return false;
+  if ((p.type === "message" || (p.type === "agent_message" && p.content !== undefined))
+      && !validBlocks(p.content)) return false;
   const retained = p.replacement_history;
   return retained === undefined || (Array.isArray(retained) && retained.every(item =>
     isRecord(item) && (item.type !== "message" || validBlocks(item.content))));
