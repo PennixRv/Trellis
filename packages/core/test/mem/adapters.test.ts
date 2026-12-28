@@ -501,6 +501,20 @@ describe("codexListSessions / codexExtractDialogue", () => {
     expect(codexListSessions(mkFilter())).toEqual([]);
   });
 
+  it("reports a malformed rollout filename without losing a valid header or later messages", () => {
+    const file = nodePath.join(CODEX_SESSIONS, "rollout-2026-99-99T12-00-00-bad.jsonl");
+    writeJsonl(file, [
+      { type: "session_meta", timestamp: "2026-04-15T10:00:00Z", payload: { id: "bad", cwd: projectCwd } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [null] } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{type: "input_text", text: "valid"}] } },
+    ]);
+    const warnings: {code: string; message: string}[] = [];
+    const sessions = codexListSessions(mkFilter(), warnings);
+    expect(sessions[0]?.created).toBe("2026-04-15T10:00:00Z");
+    expect(codexSearch({platform: "codex", id: "bad", filePath: file}, "valid", warnings).count).toBe(1);
+    expect(warnings.map(w => w.code)).toEqual(["mem-source-unreadable", "mem-jsonl-invalid"]);
+  });
+
   it("lists sessions, picking up cwd from the first payload", () => {
     writeJsonl(sessionFile, [
       {
@@ -1045,6 +1059,17 @@ describe("piListSessions / piExtractDialogue", () => {
   it("returns no sessions when the Pi sessions root doesn't exist", () => {
     rimraf(PI_SESSIONS);
     expect(piListSessions(mkFilter())).toEqual([]);
+  });
+
+  it("uses the valid entry timestamp instead of an out-of-range Pi message time", () => {
+    writeJsonl(sessionFile, [
+      { type: "session", id: sessionId, cwd: projectCwd, timestamp: "2026-06-18T10:00:00Z" },
+      { type: "message", id: "m", timestamp: "2026-06-18T10:05:00Z",
+        message: { role: "user", timestamp: 9e15, content: "hello" } },
+    ]);
+    const warnings: {code: string; message: string}[] = [];
+    expect(piListSessions(mkFilter(), warnings)[0]?.updated).toBe("2026-06-18T10:05:00.000Z");
+    expect(warnings[0]?.message).toContain("invalid message timestamp");
   });
 
   it("lists metadata and uses the latest session_info.name as title", () => {
@@ -2311,6 +2336,15 @@ describe.skipIf(!ZCODE_PY)("zcodeListSessions / zcodeExtractDialogue", () => {
     });
     // The bootstrap user turn is dropped; only the assistant reply survives.
     expect(turns).toEqual([{ role: "assistant", text: "real reply" }]);
+  });
+
+  it("does not throw for an out-of-range ZCode time with a valid end point", () => {
+    buildZcodeDb({
+      sessions: [{id: "s1", directory: "/p", time_created: 9e15, time_updated: 1234}],
+    });
+    const rows = zcodeListSessions(mkFilter({ cwd: undefined }));
+    expect(rows[0]?.created).toBeUndefined();
+    expect(rows[0]?.updated).toBe("1970-01-01T00:00:01.234Z");
   });
 
   it("joins multiple text parts of one message with blank-line separator", () => {

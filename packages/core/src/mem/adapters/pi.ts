@@ -12,7 +12,6 @@
  * the compaction entry as a boundary marker in place.
  */
 
-import * as fs from "node:fs";
 import * as path from "node:path";
 
 import {
@@ -21,8 +20,8 @@ import {
   isBootstrapTurn,
 } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
-import { readJsonl, readJsonlFirst } from "../internal/jsonl.js";
-import { piSessionRoots, walkDir } from "../internal/paths.js";
+import { isRecord, readJsonl, readJsonlFirst, sourceWarning, validContent, validTimestamp } from "../internal/jsonl.js";
+import { piSessionRoots, sourceModified, walkDir } from "../internal/paths.js";
 import { parseTaskPyCommandsAll } from "../phase.js";
 import { searchInDialogue } from "../search.js";
 import type {
@@ -30,6 +29,7 @@ import type {
   DialogueTurn,
   MemFilter,
   MemSessionInfo,
+  MemWarning,
   SearchHit,
   TaskPyEvent,
 } from "../types.js";
@@ -79,10 +79,21 @@ interface PiBuilt {
 
 // ---------- list ----------
 
-export function piListSessions(f: MemFilter): MemSessionInfo[] {
+function validEntry(entry: PiEntry): boolean {
+  if (typeof entry.type !== "string" || (entry.id !== undefined && typeof entry.id !== "string") ||
+      (entry.parentId != null && typeof entry.parentId !== "string")) return false;
+  if (entry.type === "session") return entry.cwd === undefined || typeof entry.cwd === "string";
+  if (entry.type === "message") {
+    return isRecord(entry.message) && typeof entry.message.role === "string" &&
+      (entry.message.content === undefined || validContent(entry.message.content));
+  }
+  return entry.content === undefined || validContent(entry.content);
+}
+
+export function piListSessions(f: MemFilter, warnings?: MemWarning[]): MemSessionInfo[] {
   const out: MemSessionInfo[] = [];
-  for (const filePath of candidateFiles(f)) {
-    const header = readJsonlFirst<PiEntry>(filePath);
+  for (const filePath of candidateFiles(f, warnings)) {
+    const header = readJsonlFirst<PiEntry>(filePath, warnings, validEntry);
     if (header?.type !== "session") continue;
 
     const id = typeof header.id === "string" ? header.id : idFromFile(filePath);
@@ -92,6 +103,9 @@ export function piListSessions(f: MemFilter): MemSessionInfo[] {
     let title: string | undefined;
     let lastActivityMs: number | undefined;
     readJsonl<PiEntry>(filePath, (entry) => {
+      if (entry.timestamp !== undefined && timestampMs(entry.timestamp) === undefined) {
+        sourceWarning(warnings, filePath, "invalid entry timestamp");
+      }
       if (entry.type === "session_info") {
         title =
           typeof entry.name === "string" && entry.name.trim()
@@ -102,26 +116,19 @@ export function piListSessions(f: MemFilter): MemSessionInfo[] {
       if (entry.type !== "message") return;
       const role = entry.message?.role;
       if (role !== "user" && role !== "assistant") return;
-      const activityMs =
-        timestampMs(entry.message?.timestamp) ?? timestampMs(entry.timestamp);
+      const messageTime = timestampMs(entry.message?.timestamp);
+      if (messageTime === undefined && entry.message?.timestamp !== undefined) {
+        sourceWarning(warnings, filePath, "invalid message timestamp");
+      }
+      const activityMs = messageTime ?? timestampMs(entry.timestamp);
       if (activityMs !== undefined)
         lastActivityMs = Math.max(lastActivityMs ?? 0, activityMs);
-    });
+    }, warnings, validEntry);
 
-    let updated: string | undefined;
-    try {
-      updated =
-        lastActivityMs !== undefined
-          ? new Date(lastActivityMs).toISOString()
-          : fs.statSync(filePath).mtime.toISOString();
-    } catch {
-      updated =
-        lastActivityMs !== undefined
-          ? new Date(lastActivityMs).toISOString()
-          : undefined;
-    }
-    const created =
-      typeof header.timestamp === "string" ? header.timestamp : undefined;
+    const modified = sourceModified(filePath, warnings);
+    if (!modified) continue;
+    const updated = lastActivityMs !== undefined ? new Date(lastActivityMs).toISOString() : modified;
+    const created = validTimestamp(header.timestamp) ? header.timestamp : undefined;
     if (!inRangeOverlap(created, updated, f)) continue;
 
     out.push({
@@ -137,13 +144,12 @@ export function piListSessions(f: MemFilter): MemSessionInfo[] {
   return out;
 }
 
-function candidateFiles(f: MemFilter): string[] {
+function candidateFiles(f: MemFilter, warnings?: MemWarning[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
 
   const pushJsonlFiles = (root: string): void => {
-    if (!fs.existsSync(root)) return;
-    for (const file of walkDir(root)) {
+    for (const file of walkDir(root, warnings)) {
       if (!file.endsWith(".jsonl")) continue;
       const normalized = path.resolve(file);
       if (seen.has(normalized)) continue;
@@ -152,7 +158,7 @@ function candidateFiles(f: MemFilter): string[] {
     }
   };
 
-  for (const root of piSessionRoots(f.cwd)) {
+  for (const root of piSessionRoots(f.cwd, warnings)) {
     pushJsonlFiles(root);
   }
   return out;
@@ -165,7 +171,7 @@ function idFromFile(filePath: string): string {
 }
 
 function timestampMs(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 8.64e15) return value;
   if (typeof value !== "string") return undefined;
   const ms = new Date(value).getTime();
   return Number.isNaN(ms) ? undefined : ms;
@@ -173,20 +179,20 @@ function timestampMs(value: unknown): number | undefined {
 
 // ---------- extract/search/phase ----------
 
-export function piExtractDialogue(s: MemSessionInfo): DialogueTurn[] {
-  return buildPiTurnsAndEvents(s).turns;
+export function piExtractDialogue(s: MemSessionInfo, warnings?: MemWarning[]): DialogueTurn[] {
+  return buildPiTurnsAndEvents(s, warnings).turns;
 }
 
-export function piSearch(s: MemSessionInfo, kw: string): SearchHit {
-  return searchInDialogue(piExtractDialogue(s), kw);
+export function piSearch(s: MemSessionInfo, kw: string, warnings?: MemWarning[]): SearchHit {
+  return searchInDialogue(piExtractDialogue(s, warnings), kw);
 }
 
-export function collectPiTurnsAndEvents(s: MemSessionInfo): PiBuilt {
-  return buildPiTurnsAndEvents(s);
+export function collectPiTurnsAndEvents(s: MemSessionInfo, warnings?: MemWarning[]): PiBuilt {
+  return buildPiTurnsAndEvents(s, warnings);
 }
 
-function buildPiTurnsAndEvents(s: MemSessionInfo): PiBuilt {
-  const activePath = piActivePath(s.filePath);
+function buildPiTurnsAndEvents(s: MemSessionInfo, warnings?: MemWarning[]): PiBuilt {
+  const activePath = piActivePath(s.filePath, warnings);
   const turns: DialogueTurn[] = [];
   const events: TaskPyEvent[] = [];
 
@@ -202,18 +208,24 @@ function buildPiTurnsAndEvents(s: MemSessionInfo): PiBuilt {
 /** Walk parent links back from the last entry — the branch the session ended
  * on, in chronological order. No compaction truncation: a `compaction` entry is
  * Pi's context rule, and the entries it excluded are still on this path. */
-function piActivePath(filePath: string): PiEntry[] {
+function piActivePath(filePath: string, warnings?: MemWarning[]): PiEntry[] {
   const entries: PiEntry[] = [];
   readJsonl<PiEntry>(filePath, (entry) => {
     if (entry.type === "session") return;
     if (typeof entry.id !== "string") return;
     entries.push(entry);
-  });
+  }, warnings, validEntry);
   if (entries.length === 0) return [];
 
   const byId = new Map<string, PiEntry>();
   for (const entry of entries) {
-    if (typeof entry.id === "string") byId.set(entry.id, entry);
+    if (typeof entry.id === "string") {
+      if (byId.has(entry.id)) {
+        sourceWarning(warnings, filePath, "duplicate Pi entry id");
+        return [];
+      }
+      byId.set(entry.id, entry);
+    }
   }
 
   const leaf = entries[entries.length - 1];
@@ -222,15 +234,21 @@ function piActivePath(filePath: string): PiEntry[] {
   let current: PiEntry | undefined = leaf;
   const seen = new Set<string>();
   while (current) {
-    if (typeof current.id !== "string" || seen.has(current.id)) break;
+    if (typeof current.id !== "string" || seen.has(current.id)) {
+      sourceWarning(warnings, filePath, "cyclic Pi parent chain");
+      return [];
+    }
     seen.add(current.id);
-    activePath.unshift(current);
+    activePath.push(current);
+    if (typeof current.parentId === "string" && !byId.has(current.parentId)) {
+      sourceWarning(warnings, filePath, "missing Pi parent");
+    }
     current =
       typeof current.parentId === "string"
         ? byId.get(current.parentId)
         : undefined;
   }
-  return activePath;
+  return activePath.reverse();
 }
 
 function turnFromEntry(entry: PiEntry): DialogueTurn | null {

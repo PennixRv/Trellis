@@ -10,12 +10,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { MemWarning } from "../types.js";
+import { readJsonFile, sourceWarning } from "./jsonl.js";
 
 export const HOME = os.homedir();
 export const CLAUDE_PROJECTS = path.join(HOME, ".claude", "projects");
 export const CODEX_SESSIONS = path.join(HOME, ".codex", "sessions");
 /** ZCode (Zhipu) persisted-session SQLite store. The companion `-wal` file is
- * auto-detected by the readonly parser. */
+ * handled by SQLite on the read-only connection. */
 export const ZCODE_DB = path.join(HOME, ".zcode", "cli", "db", "db.sqlite");
 /** Grok CLI session root: `<cwd url-encoded>/<session-id>/chat_history.jsonl`.
  * The sibling `session_search.sqlite` is a search index only and is not read —
@@ -162,19 +163,17 @@ export const PI_SESSIONS = expandHome(
     path.join(PI_AGENT_DIR, "sessions"),
 );
 
-function readPiSettingsSessionDir(settingsFile: string): string | undefined {
-  try {
-    const raw: unknown = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-    const sessionDir = (raw as { sessionDir?: unknown }).sessionDir;
-    if (typeof sessionDir !== "string" || !sessionDir.trim()) return undefined;
-    const expanded = expandHome(sessionDir);
-    return path.isAbsolute(expanded)
-      ? expanded
-      : path.resolve(path.dirname(settingsFile), expanded);
-  } catch {
+function readPiSettingsSessionDir(settingsFile: string, warnings?: MemWarning[]): string | undefined {
+  const sessionDir = readJsonFile<{ sessionDir?: unknown }>(settingsFile, warnings)?.sessionDir;
+  if (sessionDir === undefined) return undefined;
+  if (typeof sessionDir !== "string" || !sessionDir.trim()) {
+    sourceWarning(warnings, settingsFile, "invalid sessionDir");
     return undefined;
   }
+  const expanded = expandHome(sessionDir);
+  return path.isAbsolute(expanded)
+    ? expanded
+    : path.resolve(path.dirname(settingsFile), expanded);
 }
 
 /** Claude sanitizes a cwd into its on-disk project dir name by replacing
@@ -209,15 +208,17 @@ export function piProjectDirFromCwd(cwd: string): string {
 }
 
 /** Discover Pi session roots visible from the current process and project. */
-export function piSessionRoots(cwd?: string): string[] {
+export function piSessionRoots(cwd?: string, warnings?: MemWarning[]): string[] {
   const roots = [path.join(PI_AGENT_DIR, "sessions"), PI_SESSIONS];
   const globalSettingsDir = readPiSettingsSessionDir(
     path.join(PI_AGENT_DIR, "settings.json"),
+    warnings,
   );
   if (globalSettingsDir) roots.push(globalSettingsDir);
   if (cwd) {
     const projectSettingsDir = readPiSettingsSessionDir(
       path.join(path.resolve(cwd), ".pi", "settings.json"),
+      warnings,
     );
     if (projectSettingsDir) roots.push(projectSettingsDir);
   }
@@ -233,24 +234,35 @@ export function piSessionRoots(cwd?: string): string[] {
   return out;
 }
 
-/** Lazy stack-based recursive file walk — yields every file path under
- * `root`. Missing roots and unreadable directories are skipped silently. */
-export function* walkDir(root: string): Generator<string> {
-  if (!fs.existsSync(root)) return;
+export function sourceEntries(dir: string, warnings?: MemWarning[], optional = false): fs.Dirent[] {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (!optional || (error as NodeJS.ErrnoException).code !== "ENOENT") sourceWarning(warnings, dir, error);
+    return [];
+  }
+}
+
+export function sourceModified(file: string, warnings?: MemWarning[]): string | undefined {
+  try {
+    return fs.statSync(file).mtime.toISOString();
+  } catch (error) {
+    sourceWarning(warnings, file, error);
+    return undefined;
+  }
+}
+
+/** Missing optional roots are normal; a failed scan of a discovered directory is not. */
+export function* walkDir(root: string, warnings?: MemWarning[]): Generator<string> {
   const stack: string[] = [root];
   while (stack.length) {
     const cur = stack.pop();
     if (cur === undefined) break;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(cur, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const e of entries) {
+    for (const e of sourceEntries(cur, warnings, cur === root)) {
       const p = path.join(cur, e.name);
       if (e.isDirectory()) stack.push(p);
       else if (e.isFile()) yield p;
+      else if (e.isSymbolicLink() && e.name.endsWith(".jsonl")) sourceWarning(warnings, p, "unverified symlink");
     }
   }
 }

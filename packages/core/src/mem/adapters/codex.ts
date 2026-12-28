@@ -22,7 +22,6 @@
  * the following `response_item` / `message` / `assistant` and stays excluded.
  */
 
-import * as fs from "node:fs";
 import * as path from "node:path";
 
 import {
@@ -32,8 +31,8 @@ import {
   turnKey,
 } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
-import { readJsonl, readJsonlFirst } from "../internal/jsonl.js";
-import { CODEX_SESSIONS, walkDir } from "../internal/paths.js";
+import { isRecord, readJsonl, readJsonlFirst, sourceWarning, validBlocks, validTimestamp } from "../internal/jsonl.js";
+import { CODEX_SESSIONS, sourceModified, walkDir } from "../internal/paths.js";
 import { parseTaskPyCommandsAll } from "../phase.js";
 import { searchInDialogue } from "../search.js";
 import type {
@@ -127,29 +126,41 @@ export function commandFromCodexArguments(argsRaw: unknown): string | undefined 
 
 // ---------- list ----------
 
-export function codexListSessions(f: MemFilter): MemSessionInfo[] {
-  if (!fs.existsSync(CODEX_SESSIONS)) return [];
+function validEvent(event: CodexEvent): boolean {
+  const p = event.payload;
+  if (p === undefined) return true;
+  if (!isRecord(p) || (p.id !== undefined && typeof p.id !== "string") ||
+      (p.cwd !== undefined && typeof p.cwd !== "string")) return false;
+  if (p.type === "message" && !validBlocks(p.content)) return false;
+  const retained = p.replacement_history;
+  return retained === undefined || (Array.isArray(retained) && retained.every(item =>
+    isRecord(item) && (item.type !== "message" || validBlocks(item.content))));
+}
+
+export function codexListSessions(f: MemFilter, warnings?: MemWarning[]): MemSessionInfo[] {
   const out: MemSessionInfo[] = [];
-  for (const file of walkDir(CODEX_SESSIONS)) {
+  for (const file of walkDir(CODEX_SESSIONS, warnings)) {
     if (!file.endsWith(".jsonl")) continue;
     const base = path.basename(file, ".jsonl");
     const m = base.match(
       /^rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-(.+)$/,
     );
-    const tsFromName = m?.[1]
-      ? new Date(
-          m[1].replace(/T(\d{2})-(\d{2})-(\d{2})/, "T$1:$2:$3") + "Z",
-        ).toISOString()
-      : undefined;
-
-    const first = readJsonlFirst<CodexEvent>(file);
+    const fromName = m?.[1] && m[1].replace(/T(\d{2})-(\d{2})-(\d{2})/, "T$1:$2:$3") + "Z";
+    const tsFromName = validTimestamp(fromName) && new Date(fromName).toISOString().startsWith(fromName.slice(0, 19))
+      ? new Date(fromName).toISOString() : undefined;
+    const first = readJsonlFirst<CodexEvent>(file, warnings, validEvent);
+    if (!first) continue;
     const meta = first?.payload;
     const id = meta?.id ?? m?.[2] ?? base;
     const cwd = meta?.cwd;
-    const created = first?.timestamp ?? tsFromName ?? "";
+    const created = validTimestamp(first.timestamp) ? first.timestamp : tsFromName;
+    if ((first.timestamp !== undefined && !validTimestamp(first.timestamp)) || (fromName && !tsFromName)) {
+      sourceWarning(warnings, file, "invalid session timestamp");
+    }
 
     if (f.cwd && !sameProject(cwd, f.cwd)) continue;
-    const updated = fs.statSync(file).mtime.toISOString();
+    const updated = sourceModified(file, warnings);
+    if (!updated) continue;
     if (!inRangeOverlap(created, updated, f)) continue;
 
     out.push({
@@ -311,7 +322,7 @@ function pushWarningOnce(
   message: string,
 ): void {
   if (!warnings) return;
-  if (warnings.some((w) => w.code === code)) return;
+  if (warnings.some((w) => w.code === code && w.message === message)) return;
   warnings.push({ code, message });
 }
 
@@ -322,10 +333,8 @@ export function codexExtractDialogue(
   return collectCodexTurnsAndEvents(s, warnings).turns;
 }
 
-export function codexSearch(s: MemSessionInfo, kw: string): SearchHit {
-  // No warnings sink: search fans out over the whole corpus and a per-session
-  // notice would be printed thousands of times.
-  return searchInDialogue(codexExtractDialogue(s), kw);
+export function codexSearch(s: MemSessionInfo, kw: string, warnings?: MemWarning[]): SearchHit {
+  return searchInDialogue(codexExtractDialogue(s, warnings), kw);
 }
 
 /**
@@ -351,6 +360,9 @@ export function collectCodexTurnsAndEvents(
   let encryptedInterAgent = 0;
 
   readJsonl<CodexEvent>(s.filePath, (obj) => {
+    if (obj.timestamp !== undefined && !validTimestamp(obj.timestamp)) {
+      sourceWarning(warnings, s.filePath, "invalid session timestamp");
+    }
     if (obj.type === "compacted") {
       const rh = obj.payload?.replacement_history;
       const recovered = Array.isArray(rh) ? pool.absorbRetainedHistory(rh) : [];
@@ -399,7 +411,7 @@ export function collectCodexTurnsAndEvents(
       for (const parsed of parsedAll) {
         const ev: TaskPyEvent = {
           action: parsed.action,
-          timestamp: obj.timestamp ?? "",
+          timestamp: validTimestamp(obj.timestamp) ? obj.timestamp : "",
           turnIndex: pool.length,
           ...(parsed.action === "create"
             ? { slug: parsed.slug }
@@ -415,7 +427,7 @@ export function collectCodexTurnsAndEvents(
     if (!role) return;
     const turn = buildTurnFromMessage(role, p.content);
     if (turn) pool.push(turn);
-  });
+  }, warnings, validEvent);
 
   if (encryptedInterAgent > 0) {
     pushWarningOnce(

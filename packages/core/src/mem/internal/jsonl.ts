@@ -1,20 +1,38 @@
 /**
  * Streaming JSONL / JSON readers for the persisted-session adapters.
  *
- * Zero-dependency on purpose — `@pennixrv/trellis-core` does not depend on
- * `zod`. The original CLI implementation validated every line against a Zod
- * schema; the external session formats were all declared `.loose()` with every
- * field `.optional()`, so the only thing the schema actually rejected was a
- * top-level non-object line — which the `0x7b` byte-prefix fast-reject already
- * filters. Adapters therefore receive each parsed line cast to a hand-written
- * loose interface and read fields defensively.
+ * The reader validates the record boundary; platform adapters check the
+ * fields they consume. Never treat a visitor failure as malformed JSON.
  */
 
 import * as fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
+import type { MemWarning } from "../types.js";
 
 const CHUNK = 256 * 1024;
-const OPEN_BRACE = 0x7b; // '{'
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function validBlocks(blocks: unknown): boolean {
+  return Array.isArray(blocks) && blocks.every(block => isRecord(block) &&
+    typeof block.type === "string" && (block.text === undefined || typeof block.text === "string"));
+}
+
+export function validContent(content: unknown): boolean {
+  return typeof content === "string" || validBlocks(content);
+}
+
+export function validTimestamp(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+export function sourceWarning(warnings: MemWarning[] | undefined, file: string, error: unknown): void {
+  const message = `Cannot read ${file}: ${String(error)}`;
+  if (warnings && !warnings.some(w => w.message === message)) {
+    warnings.push({ code: "mem-source-unreadable", message });
+  }
+}
 
 /**
  * Walk a JSONL file line-by-line, invoking `onLine` with each parsed object.
@@ -26,24 +44,52 @@ const OPEN_BRACE = 0x7b; // '{'
  * `"stop"` short-circuit that avoids reading the whole file when only the head
  * is needed.
  *
- * Byte-prefix fast-reject: a JSONL event line virtually always begins with `{`.
- * Lines whose first byte is not `{` are blanks / log preambles / partial writes
- * and are skipped before paying the `JSON.parse` cost.
  */
-export function readJsonl<T>(file: string, onLine: (obj: T) => unknown): void {
+export function readJsonl<T>(
+  file: string,
+  onLine: (obj: T) => unknown,
+  warnings?: MemWarning[],
+  valid?: (obj: T) => boolean,
+): void {
   let fd: number;
   try {
     fd = fs.openSync(file, "r");
-  } catch {
+  } catch (error) {
+    sourceWarning(warnings, file, error);
     return;
   }
+  let lineNumber = 0;
+  const visit = (line: string, tail: boolean): boolean => {
+    lineNumber++;
+    if (!line.trim()) return false;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(line);
+    } catch {
+      raw = undefined;
+    }
+    if (!isRecord(raw) || (valid && !valid(raw as T))) {
+      const incomplete = tail && raw === undefined;
+      const code = incomplete ? "mem-jsonl-incomplete-tail" : "mem-jsonl-invalid";
+      const message = `${file}:${lineNumber}: ${incomplete ? "incomplete final record" : "invalid JSONL record"}`;
+      if (warnings && !warnings.some(w => w.message === message)) warnings.push({ code, message });
+      return false;
+    }
+    return onLine(raw as T) === "stop";
+  };
   const buf = Buffer.alloc(CHUNK);
   const decoder = new StringDecoder("utf8");
   let leftover = "";
   try {
     let stop = false;
     while (!stop) {
-      const n = fs.readSync(fd, buf, 0, CHUNK, null);
+      let n: number;
+      try {
+        n = fs.readSync(fd, buf, 0, CHUNK, null);
+      } catch (error) {
+        sourceWarning(warnings, file, error);
+        return;
+      }
       if (n === 0) break;
       const chunk = leftover + decoder.write(buf.subarray(0, n));
       let from = 0;
@@ -55,45 +101,26 @@ export function readJsonl<T>(file: string, onLine: (obj: T) => unknown): void {
         }
         const line = chunk.slice(from, nl);
         from = nl + 1;
-        if (!line) continue;
-        if (line.charCodeAt(0) !== OPEN_BRACE) continue;
-        let raw: unknown;
-        try {
-          raw = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (onLine(raw as T) === "stop") {
+        if (visit(line, false)) {
           stop = true;
           break;
         }
       }
     }
     if (!stop) leftover += decoder.end();
-    if (!stop && leftover) {
-      // File ended without a trailing newline — process the last partial line.
-      const line = leftover;
-      if (line.charCodeAt(0) === OPEN_BRACE) {
-        try {
-          const raw: unknown = JSON.parse(line);
-          onLine(raw as T);
-        } catch {
-          /* skip */
-        }
-      }
-    }
+    if (!stop && leftover) visit(leftover, true);
   } finally {
     fs.closeSync(fd);
   }
 }
 
 /** Read just the first parseable JSONL object (stops after one line). */
-export function readJsonlFirst<T>(file: string): T | undefined {
+export function readJsonlFirst<T>(file: string, warnings?: MemWarning[], valid?: (obj: T) => boolean): T | undefined {
   let result: T | undefined;
   readJsonl<T>(file, (obj) => {
     result = obj;
     return "stop";
-  });
+  }, warnings, valid);
   return result;
 }
 
@@ -103,6 +130,8 @@ export function findInJsonl<T>(
   file: string,
   predicate: (obj: T) => boolean,
   maxLines = 200,
+  warnings?: MemWarning[],
+  valid?: (obj: T) => boolean,
 ): T | undefined {
   let count = 0;
   let hit: T | undefined;
@@ -113,16 +142,19 @@ export function findInJsonl<T>(
       return "stop";
     }
     if (count >= maxLines) return "stop";
-  });
+  }, warnings, valid);
   return hit;
 }
 
 /** Read and JSON-parse a whole file; returns `undefined` on read / parse
  * failure. The caller is responsible for shape-checking the result. */
-export function readJsonFile<T>(file: string): T | undefined {
+export function readJsonFile<T>(file: string, warnings?: MemWarning[]): T | undefined {
   try {
-    return JSON.parse(fs.readFileSync(file, "utf8")) as T;
-  } catch {
+    const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!isRecord(raw)) throw new Error("expected a JSON object");
+    return raw as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") sourceWarning(warnings, file, error);
     return undefined;
   }
 }

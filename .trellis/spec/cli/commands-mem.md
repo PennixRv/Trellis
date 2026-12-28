@@ -88,6 +88,12 @@ preserve their array return types and accept an optional `onWarning` sink. The
 CLI decides how to print warnings and what exit code to use; core never prints
 or exits.
 
+Missing optional roots are normal. Report unreadable directories, disappearing
+selected files and malformed records with their source path. JSONL validates
+the record and the fields used by each adapter. Distinguish a malformed line
+from an incomplete final line; continue past bad records without swallowing
+visitor errors. CLI diagnostics go to stderr even with `--json`.
+
 ---
 
 ## Subcommand surface
@@ -231,10 +237,8 @@ export function collectPiTurnsAndEvents(s: MemSessionInfo): {
 - **Active branch**: Pi JSONL is tree-shaped. Build `id -> entry`, choose the
   last non-header entry in file order as the active leaf, then walk `parentId`
   to root. Never scan all rows linearly for dialogue/search.
-- **Compaction**: if the active path contains compactions, use the latest one:
-  emit `[compact summary]` first, then entries from `firstKeptEntryId` up to the
-  compaction entry, then entries after compaction. Discard older pre-compaction
-  entries and their `task.py` boundary events.
+- **Compaction**: keep the active path and its tool events. A compaction is a
+  boundary marker, not a replacement for the earlier turns on that path.
 - **Cleaning**: keep user text, assistant `text` blocks, `custom_message` text,
   `[branch summary]`, and `[compact summary]`. Drop thinking, tool results,
   bash output, image payloads, and tool-call arguments from dialogue.
@@ -247,10 +251,10 @@ export function collectPiTurnsAndEvents(s: MemSessionInfo): {
 | Condition                                            | Required behavior                                   |
 | ---------------------------------------------------- | --------------------------------------------------- |
 | Missing Pi roots                                     | Return `[]` silently                                |
-| Malformed JSONL row or unknown entry type            | Skip silently                                       |
+| Malformed JSONL row or unknown entry type            | Warn for malformed rows; ignore unknown valid types |
 | Header has unknown cwd under `--cwd` scope           | Drop the session                                    |
 | Abandoned branch contains matching text              | `search` / `extract` must not include it            |
-| Discarded pre-compaction text contains matching text | `search` / `extract` must not include it            |
+| Pre-compaction text on the active path matches       | Include the turn, not the repeated summary as a hit |
 | `--phase brainstorm` has no Pi `task.py` boundary    | Shared no-boundary warning + full dialogue fallback |
 | `--phase implement` has no Pi `task.py` boundary     | Shared no-boundary warning + empty result           |
 

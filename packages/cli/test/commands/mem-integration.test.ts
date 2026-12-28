@@ -356,6 +356,15 @@ describe("runMem subcommand integration", () => {
 
   // ---------- search ----------
 
+  it.each(["search", "context", "extract"])("keeps JSON parseable and reports damaged JSONL rows on stderr for %s", command => {
+    const file = nodePath.join(projectDir, `${sessionId}.jsonl`);
+    nodeFs.appendFileSync(file, '{"type":"assistant","message":{"role":"assistant","content":[null]}}\n{"partial":');
+    runMem([command, command === "search" ? "memory" : sessionId, "--cwd", projectCwd, "--platform", "claude", "--json"]);
+    expect(JSON.parse(logs.join("\n"))).toBeDefined();
+    expect(errs.join("\n")).toContain("invalid JSONL record");
+    expect(errs.join("\n")).toContain("incomplete final record");
+  });
+
   it("search: surfaces the matching session and its hit count", () => {
     runMem(["search", "memory", "--cwd", projectCwd]);
     const joined = logs.join("\n");

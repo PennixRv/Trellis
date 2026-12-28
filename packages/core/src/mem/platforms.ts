@@ -82,23 +82,23 @@ export interface MemPlatformAdapter {
 export const MEM_PLATFORMS: Record<MemSourceKind, MemPlatformAdapter> = {
   claude: {
     phaseSupported: true,
-    list: (f) => claudeListSessions(f),
-    extract: (s) => claudeExtractDialogue(s),
-    search: (s, kw) => claudeSearch(s, kw),
-    collect: (s) => collectClaudeTurnsAndEvents(s),
+    list: claudeListSessions,
+    extract: claudeExtractDialogue,
+    search: claudeSearch,
+    collect: collectClaudeTurnsAndEvents,
   },
   codex: {
     phaseSupported: true,
-    list: (f) => codexListSessions(f),
+    list: codexListSessions,
     extract: (s, warnings) => codexExtractDialogue(s, warnings),
-    search: (s, kw) => codexSearch(s, kw),
+    search: codexSearch,
     collect: (s, warnings) => collectCodexTurnsAndEvents(s, warnings),
   },
   grok: {
     phaseSupported: true,
-    list: (f) => grokListSessions(f),
+    list: grokListSessions,
     extract: (s, warnings) => grokExtractDialogue(s, warnings),
-    search: (s, kw) => grokSearch(s, kw),
+    search: grokSearch,
     collect: (s, warnings) => collectGrokTurnsAndEvents(s, warnings),
   },
   opencode: {
@@ -115,10 +115,10 @@ export const MEM_PLATFORMS: Record<MemSourceKind, MemPlatformAdapter> = {
   },
   pi: {
     phaseSupported: true,
-    list: (f) => piListSessions(f),
-    extract: (s) => piExtractDialogue(s),
-    search: (s, kw) => piSearch(s, kw),
-    collect: (s) => collectPiTurnsAndEvents(s),
+    list: piListSessions,
+    extract: piExtractDialogue,
+    search: piSearch,
+    collect: collectPiTurnsAndEvents,
   },
   zcode: {
     phaseSupported: true,

@@ -35,8 +35,8 @@ import {
   isBootstrapTurn,
 } from "../dialogue.js";
 import { inRangeOverlap, sameProject } from "../filter.js";
-import { readJsonFile, readJsonl } from "../internal/jsonl.js";
-import { GROK_SESSIONS, grokCwdFromProjectDir } from "../internal/paths.js";
+import { isRecord, readJsonFile, readJsonl, sourceWarning, validContent, validTimestamp } from "../internal/jsonl.js";
+import { GROK_SESSIONS, grokCwdFromProjectDir, sourceEntries, sourceModified } from "../internal/paths.js";
 import { parseTaskPyCommandsAll } from "../phase.js";
 import { searchInDialogue } from "../search.js";
 import type {
@@ -85,17 +85,11 @@ const WARN_COMPACTION_UNRECOVERABLE = "grok-compaction-unrecoverable";
 // ---------- list ----------
 
 /** Yield `<projectDir>/<sessionDir>` pairs that contain a chat history. */
-function* grokSessionDirs(f: MemFilter): Generator<{
+function* grokSessionDirs(f: MemFilter, warnings?: MemWarning[]): Generator<{
   projectDir: string;
   sessionDir: string;
 }> {
-  if (!fs.existsSync(GROK_SESSIONS)) return;
-  let projects: fs.Dirent[];
-  try {
-    projects = fs.readdirSync(GROK_SESSIONS, { withFileTypes: true });
-  } catch {
-    return;
-  }
+  const projects = sourceEntries(GROK_SESSIONS, warnings, true);
   for (const project of projects) {
     if (!project.isDirectory()) continue;
     // Fast path: the dir name is the cwd, so an out-of-scope project can be
@@ -105,46 +99,48 @@ function* grokSessionDirs(f: MemFilter): Generator<{
       if (!sameProject(cwd, f.cwd)) continue;
     }
     const projectDir = path.join(GROK_SESSIONS, project.name);
-    let sessions: fs.Dirent[];
-    try {
-      sessions = fs.readdirSync(projectDir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
+    const sessions = sourceEntries(projectDir, warnings);
     for (const session of sessions) {
       if (!session.isDirectory()) continue;
       const sessionDir = path.join(projectDir, session.name);
-      if (!fs.existsSync(path.join(sessionDir, CHAT_HISTORY))) continue;
+      try {
+        if (!fs.lstatSync(path.join(sessionDir, CHAT_HISTORY), { throwIfNoEntry: false })) continue;
+      } catch (error) {
+        sourceWarning(warnings, sessionDir, error);
+        continue;
+      }
       yield { projectDir, sessionDir };
     }
   }
 }
 
-export function grokListSessions(f: MemFilter): MemSessionInfo[] {
+export function grokListSessions(f: MemFilter, warnings?: MemWarning[]): MemSessionInfo[] {
   const out: MemSessionInfo[] = [];
-  for (const { projectDir, sessionDir } of grokSessionDirs(f)) {
+  for (const { projectDir, sessionDir } of grokSessionDirs(f, warnings)) {
     const filePath = path.join(sessionDir, CHAT_HISTORY);
-    const summary = readJsonFile<GrokSummary>(
-      path.join(sessionDir, "summary.json"),
-    );
+    const summaryPath = path.join(sessionDir, "summary.json");
+    const summary = readJsonFile<GrokSummary>(summaryPath, warnings);
+    if (summary && ((summary.info !== undefined && !isRecord(summary.info)) ||
+      (summary.info?.id !== undefined && typeof summary.info.id !== "string") ||
+      (summary.info?.cwd !== undefined && typeof summary.info.cwd !== "string") ||
+      (summary.session_summary !== undefined && typeof summary.session_summary !== "string") ||
+      (summary.created_at !== undefined && !validTimestamp(summary.created_at)) ||
+      (summary.updated_at !== undefined && !validTimestamp(summary.updated_at)))) {
+      sourceWarning(warnings, summaryPath, "invalid session metadata");
+    }
 
-    const id = summary?.info?.id ?? path.basename(sessionDir);
+    const id = typeof summary?.info?.id === "string" ? summary.info.id : path.basename(sessionDir);
     const cwd =
-      summary?.info?.cwd ?? grokCwdFromProjectDir(path.basename(projectDir));
+      typeof summary?.info?.cwd === "string" ? summary.info.cwd : grokCwdFromProjectDir(path.basename(projectDir));
     if (f.cwd && !sameProject(cwd, f.cwd)) continue;
 
-    const created = summary?.created_at;
-    let updated = summary?.updated_at;
-    if (!updated) {
-      try {
-        updated = fs.statSync(filePath).mtime.toISOString();
-      } catch {
-        updated = undefined;
-      }
-    }
+    const created = validTimestamp(summary?.created_at) ? summary.created_at : undefined;
+    const modified = sourceModified(filePath, warnings);
+    if (!modified) continue;
+    const updated = validTimestamp(summary?.updated_at) ? summary.updated_at : modified;
     if (!inRangeOverlap(created, updated, f)) continue;
 
-    const title = summary?.session_summary?.trim() ?? "";
+    const title = typeof summary?.session_summary === "string" ? summary.session_summary.trim() : "";
     out.push({
       platform: "grok",
       id,
@@ -186,9 +182,8 @@ export function grokExtractDialogue(
   return collectGrokTurnsAndEvents(s, warnings).turns;
 }
 
-export function grokSearch(s: MemSessionInfo, kw: string): SearchHit {
-  // No warnings sink on the search path — it fans out over the whole corpus.
-  return searchInDialogue(grokExtractDialogue(s), kw);
+export function grokSearch(s: MemSessionInfo, kw: string, warnings?: MemWarning[]): SearchHit {
+  return searchInDialogue(grokExtractDialogue(s, warnings), kw);
 }
 
 /**
@@ -247,7 +242,9 @@ export function collectGrokTurnsAndEvents(
 
     const { text } = grokText(obj.content);
     if (text) turns.push({ role: "assistant", text });
-  });
+  }, warnings, event =>
+    (event.content === undefined || validContent(event.content)) &&
+    (event.tool_calls === undefined || (Array.isArray(event.tool_calls) && event.tool_calls.every(isRecord))));
 
   if (compactions > 0 && warnings) {
     const archive = path.join(path.dirname(s.filePath), "compaction");

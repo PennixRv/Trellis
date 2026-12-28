@@ -397,7 +397,7 @@ export function zcodeListSessions(
 }
 
 function toIso(epochMs: unknown): string | undefined {
-  return typeof epochMs === "number" && epochMs > 0
+  return typeof epochMs === "number" && epochMs > 0 && epochMs <= 8.64e15
     ? new Date(epochMs).toISOString()
     : undefined;
 }

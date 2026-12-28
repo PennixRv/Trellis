@@ -5,7 +5,6 @@
  * optional `<projectDir>/sessions-index.json` providing cwd / created / title.
  */
 
-import * as fs from "node:fs";
 import * as path from "node:path";
 
 import {
@@ -16,17 +15,22 @@ import {
 import { inRangeOverlap, sameProject } from "../filter.js";
 import {
   findInJsonl,
+  isRecord,
+  validContent,
+  validTimestamp,
+  sourceWarning,
   readJsonFile,
   readJsonl,
   readJsonlFirst,
 } from "../internal/jsonl.js";
-import { CLAUDE_PROJECTS } from "../internal/paths.js";
+import { CLAUDE_PROJECTS, sourceEntries, sourceModified } from "../internal/paths.js";
 import { parseTaskPyCommandsAll } from "../phase.js";
 import { searchInDialogue } from "../search.js";
 import type {
   DialogueTurn,
   MemFilter,
   MemSessionInfo,
+  MemWarning,
   SearchHit,
   TaskPyEvent,
 } from "../types.js";
@@ -66,28 +70,33 @@ interface ClaudeIndex {
 
 // ---------- list ----------
 
-export function claudeListSessions(f: MemFilter): MemSessionInfo[] {
-  if (!fs.existsSync(CLAUDE_PROJECTS)) return [];
+function validEvent(event: ClaudeEvent): boolean {
+  return (event.cwd === undefined || typeof event.cwd === "string") &&
+    (event.timestamp === undefined || validTimestamp(event.timestamp)) &&
+    (event.message === undefined || (isRecord(event.message) &&
+      (event.message.content === undefined || validContent(event.message.content))));
+}
+
+export function claudeListSessions(f: MemFilter, warnings?: MemWarning[]): MemSessionInfo[] {
   const out: MemSessionInfo[] = [];
   // Bucket spellings are lossy and historical aliases may coexist. Only
   // session metadata can establish project membership.
-  const projectDirs = fs
-    .readdirSync(CLAUDE_PROJECTS)
-    .map((d) => path.join(CLAUDE_PROJECTS, d));
+  const projectDirs = sourceEntries(CLAUDE_PROJECTS, warnings, true)
+    .filter(entry => entry.isDirectory())
+    .map((entry) => path.join(CLAUDE_PROJECTS, entry.name));
 
   for (const dir of projectDirs) {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
+    const entries = sourceEntries(dir, warnings);
 
     const indexFile = path.join(dir, "sessions-index.json");
-    const index = readJsonFile<ClaudeIndex>(indexFile);
+    const index = readJsonFile<ClaudeIndex>(indexFile, warnings);
     const indexById = new Map<string, ClaudeIndexEntry>();
     for (const e of Array.isArray(index?.entries) ? index.entries : []) {
-      if (typeof e.id === "string") indexById.set(e.id, e);
+      if (isRecord(e) && typeof e.id === "string" &&
+          (e.cwd === undefined || typeof e.cwd === "string") &&
+          (e.created === undefined || validTimestamp(e.created)) &&
+          (e.title === undefined || typeof e.title === "string")) indexById.set(e.id, e);
+      else sourceWarning(warnings, indexFile, "invalid session metadata");
     }
 
     for (const e of entries) {
@@ -104,16 +113,18 @@ export function claudeListSessions(f: MemFilter): MemSessionInfo[] {
           filePath,
           (o) => typeof o.cwd === "string",
           100,
+          warnings,
+          validEvent,
         );
         cwd = cwd ?? evt?.cwd;
         created =
           created ??
           evt?.timestamp ??
-          readJsonlFirst<ClaudeEvent>(filePath)?.timestamp;
+          readJsonlFirst<ClaudeEvent>(filePath, warnings, validEvent)?.timestamp;
       }
 
-      const stat = fs.statSync(filePath);
-      const updated = stat.mtime.toISOString();
+      const updated = sourceModified(filePath, warnings);
+      if (!updated) continue;
       // Interval overlap: cross-day sessions that started before --since but
       // were still active inside the window must survive.
       if (!inRangeOverlap(created, updated, f)) continue;
@@ -149,49 +160,12 @@ function claudeText(content: string | ClaudeBlock[] | undefined): string {
   return parts.join("\n\n");
 }
 
-export function claudeExtractDialogue(s: MemSessionInfo): DialogueTurn[] {
-  // - user: type=="user" + role=="user" + content is a string
-  // - assistant: type=="assistant" + role=="assistant", keep only `text` blocks
-  // - thinking / tool_use blocks dropped entirely; injection tags stripped
-  // - compaction: an `isCompactSummary` user event marks the boundary. Claude
-  //   keeps writing to the same file, so every pre-compaction turn is still
-  //   here; the summary becomes marker content instead of replacing them.
-  const turns: DialogueTurn[] = [];
-  readJsonl<ClaudeEvent>(s.filePath, (obj) => {
-    const t = obj.type;
-    const msg = obj.message;
-    if (!msg) return;
-    const content = msg.content;
-    if (t === "user" && obj.isCompactSummary === true) {
-      turns.push(
-        compactionBoundaryTurn(
-          "context compacted here; the turns above are the conversation Claude summarized",
-          claudeText(content),
-        ),
-      );
-      return;
-    }
-    if (t === "user" && msg.role === "user") {
-      if (typeof content === "string") {
-        const text = stripInjectionTags(content);
-        if (text && !isBootstrapTurn(text, content.length)) {
-          turns.push({ role: "user", text });
-        }
-      }
-    } else if (
-      t === "assistant" &&
-      msg.role === "assistant" &&
-      Array.isArray(content)
-    ) {
-      const text = claudeText(content);
-      if (text) turns.push({ role: "assistant", text });
-    }
-  });
-  return turns;
+export function claudeExtractDialogue(s: MemSessionInfo, warnings?: MemWarning[]): DialogueTurn[] {
+  return collectClaudeTurnsAndEvents(s, warnings).turns;
 }
 
-export function claudeSearch(s: MemSessionInfo, kw: string): SearchHit {
-  return searchInDialogue(claudeExtractDialogue(s), kw);
+export function claudeSearch(s: MemSessionInfo, kw: string, warnings?: MemWarning[]): SearchHit {
+  return searchInDialogue(claudeExtractDialogue(s, warnings), kw);
 }
 
 /**
@@ -201,7 +175,7 @@ export function claudeSearch(s: MemSessionInfo, kw: string): SearchHit {
  * `turnIndex`. Compaction keeps both `turns` and `events` — the turns those
  * indices point at are still in the pool.
  */
-export function collectClaudeTurnsAndEvents(s: MemSessionInfo): {
+export function collectClaudeTurnsAndEvents(s: MemSessionInfo, warnings?: MemWarning[]): {
   turns: DialogueTurn[];
   events: TaskPyEvent[];
 } {
@@ -267,7 +241,7 @@ export function collectClaudeTurnsAndEvents(s: MemSessionInfo): {
       if (parts.length)
         turns.push({ role: "assistant", text: parts.join("\n\n") });
     }
-  });
+  }, warnings, validEvent);
 
   return { turns, events };
 }

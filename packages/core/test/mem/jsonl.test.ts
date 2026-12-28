@@ -43,4 +43,26 @@ describe("streaming JSONL reader", () => {
     expect(rows).toEqual([{ value: 1 }]);
     expect(readJsonlFirst(file)).toEqual({ value: 1 });
   });
+
+  it("distinguishes a malformed row, a non-object row and an incomplete tail", () => {
+    fs.writeFileSync(file, '{"ok":1}\n{bad}\n[]\n{"ok":2}\n{"tail":');
+    const rows: unknown[] = [];
+    const warnings: {code: string; message: string}[] = [];
+    readJsonl(file, row => rows.push(row), warnings);
+    expect(rows).toEqual([{ok: 1}, {ok: 2}]);
+    expect(warnings.map(w => w.code)).toEqual(["mem-jsonl-invalid", "mem-jsonl-invalid", "mem-jsonl-incomplete-tail"]);
+    expect(warnings.every(w => w.message.includes(file))).toBe(true);
+  });
+
+  it.each(["", "\n"])("does not swallow a visitor failure at EOF (%j)", newline => {
+    fs.writeFileSync(file, `{"ok":true}${newline}`);
+    expect(() => readJsonl(file, () => { throw new Error("visitor failed"); })).toThrow("visitor failed");
+  });
+
+  it("reports an unavailable selected source", () => {
+    const warnings: {code: string; message: string}[] = [];
+    readJsonl(file, () => undefined, warnings);
+    expect(warnings[0]?.code).toBe("mem-source-unreadable");
+    expect(warnings[0]?.message).toContain(file);
+  });
 });
