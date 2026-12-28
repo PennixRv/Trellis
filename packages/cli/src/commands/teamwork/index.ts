@@ -595,8 +595,21 @@ export function registerTeamworkCommand(program: Command): void {
     )
     .requiredOption("--task <path>", "owning task directory")
     .option("--confirm <digest>", "confirm the exact current preview digest")
+    .option("--continue <cursor>", "continue the exact native evidence scan")
+    .option(
+      "--exclusive-window <ref>",
+      "cite the operator's current agreement that all external evidence writers are paused",
+    )
     .action(
-      async (file: string, options: { task: string; confirm?: string }) => {
+      async (
+        file: string,
+        options: {
+          task: string;
+          confirm?: string;
+          continue?: string;
+          exclusiveWindow?: string;
+        },
+      ) => {
         const taskRoot = path.resolve(options.task);
         const plan = validateTeamworkPlan(
           readPlanFile(path.resolve(file)),
@@ -611,6 +624,8 @@ export function registerTeamworkCommand(program: Command): void {
               taskRoot,
               process.cwd(),
               options.confirm,
+              options.continue,
+              options.exclusiveWindow,
             ),
           ),
         );
@@ -890,6 +905,15 @@ export function registerTeamworkCommand(program: Command): void {
     )
     .option("--scope <scope>", "Teamwork session scope: project | global")
     .option(
+      "--project <bucket>",
+      "exact native project bucket from the cleanup preview",
+    )
+    .option("--continue <cursor>", "continue the exact native evidence scan")
+    .option(
+      "--exclusive-window <ref>",
+      "cite the operator's current exclusive evidence-writer agreement",
+    )
+    .option(
       "--confirm <digest>",
       "confirm the exact current session preview digest",
     )
@@ -897,7 +921,13 @@ export function registerTeamworkCommand(program: Command): void {
       try {
         await teamworkSessionRm(
           name,
-          raw as { scope?: string; confirm?: string },
+          raw as {
+            project?: string;
+            scope?: string;
+            confirm?: string;
+            continue?: string;
+            exclusiveWindow?: string;
+          },
         );
       } catch (err) {
         console.error(
@@ -932,6 +962,10 @@ export function registerTeamworkCommand(program: Command): void {
     )
     .option("--yes", "actually delete (default is dry-run)")
     .option(
+      "--exclusive-window <ref>",
+      "cite the operator's current exclusive evidence-writer agreement",
+    )
+    .option(
       "--confirm <digest>",
       "confirm the exact current prune preview digest",
     )
@@ -948,6 +982,7 @@ export function registerTeamworkCommand(program: Command): void {
         ephemeral?: boolean;
         yes?: boolean;
         confirm?: string;
+        exclusiveWindow?: string;
         dryRun?: boolean;
         keep?: string;
         scope?: string;
@@ -960,6 +995,7 @@ export function registerTeamworkCommand(program: Command): void {
           ephemeral: opts.ephemeral,
           yes: opts.yes,
           confirm: opts.confirm,
+          exclusiveWindow: opts.exclusiveWindow,
           dryRun: !opts.yes,
           keep: parseCsv(opts.keep),
           scope: opts.scope,

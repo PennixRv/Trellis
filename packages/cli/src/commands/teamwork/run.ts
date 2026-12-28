@@ -1,12 +1,12 @@
 /**
  * `teamwork run` — one-shot wrapper for short tasks: create an ephemeral
  * Teamwork Session, spawn one teammate, send a single prompt, wait for `done`,
- * print the teammate's final message, and clean up.
+ * print the teammate's final message, and retain its cleanup locator.
  *
  * Scope (decided in plan-r2):
  *   - single teammate only (multi-unit plans use `teamwork batch`)
- *   - failure preserves the Teamwork Session and prints its path so the user can
- *     inspect; success removes it
+ *   - cleanup requires an independently established exclusive writer window;
+ *     retaining a session does not turn successful work into a model failure
  */
 
 import crypto from "node:crypto";
@@ -167,30 +167,27 @@ export async function teamworkSessionRun(opts: RunOptions): Promise<void> {
     if (result.reports[0]) result.reports[0].error = message;
   } finally {
     if (succeeded) {
-      // Clean removal — the Teamwork Session served its purpose.
       try {
         const preview = await teamworkSessionRm(name, { force: true });
-        if (preview.eligible) {
-          await teamworkSessionRm(name, {
-            force: true,
-            confirm: preview.digest,
-          });
-          result.execution.stopped = true;
-        } else {
-          result.execution.stopped =
-            workerName !== null && !hasRuntimeFiles(name, workerName);
-          result.diagnosticsPath = sessionDir(name);
-          process.stderr.write(
-            `Teamwork Session retained: ${preview.blockers.join("; ")}\n`,
-          );
-        }
+        result.execution.stopped =
+          workerName !== null && !hasRuntimeFiles(name, workerName);
+        result.diagnosticsPath = sessionDir(name);
+        process.stderr.write(
+          `Teamwork Session retained: ${preview.blockers.join("; ") || "an explicit exclusive evidence-writer window is required"}\n` +
+            `Cleanup cwd: ${JSON.stringify(preview.cwd)}\n` +
+            `Cleanup: ${
+              preview.continuation?.argv.join(" ") ??
+              `trellis teamwork rm ${name} --project ${preview.project}`
+            }\n`,
+        );
       } catch (error) {
-        failure = error;
-        succeeded = false;
-        result.execution.status = "uncertain";
-        result.execution.stopped = false;
-        result.execution.reason =
-          error instanceof Error ? error.message : String(error);
+        result.execution.stopped =
+          workerName !== null && !hasRuntimeFiles(name, workerName);
+        result.diagnosticsPath = sessionDir(name);
+        process.stderr.write(
+          `Teamwork Session retained; cleanup preview failed: ${error instanceof Error ? error.message : String(error)}\n` +
+            `Cleanup: trellis teamwork rm ${name}\n`,
+        );
       }
     }
     if (!succeeded && created) {

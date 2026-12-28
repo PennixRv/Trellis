@@ -3,6 +3,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTeamworkSession } from "../../src/commands/teamwork/create.js";
 import { teamworkSessionKill } from "../../src/commands/teamwork/kill.js";
@@ -24,6 +25,10 @@ import {
   workerFile,
 } from "../../src/commands/teamwork/store/paths.js";
 import { isCleanupEligibleState } from "../../src/commands/teamwork/cleanup-policy.js";
+import {
+  acquireProviderSessionGuard,
+  releaseProviderSessionGuard,
+} from "../../src/commands/teamwork/provider-session-guard.js";
 
 describe("Teamwork cleanup preserves unverified process evidence", () => {
   let root: string;
@@ -205,6 +210,7 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
       all: true,
       yes: true,
       confirm: preview.digest,
+      exclusiveWindow: "fixture: all external writers paused",
     });
     expect(fs.existsSync(sessionDir("cleanup"))).toBe(true);
     expect(console.log).toHaveBeenCalledWith(
@@ -226,6 +232,7 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
       all: true,
       yes: true,
       confirm: preview.digest,
+      exclusiveWindow: "fixture: all external writers paused",
     });
     expect(fs.existsSync(sessionDir("cleanup"))).toBe(false);
     expect(console.log).toHaveBeenCalledWith(
@@ -343,8 +350,279 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
     const preview = await teamworkSessionRm("cleanup");
     expect(preview.references.mentions).not.toHaveLength(0);
     expect(preview.eligible).toBe(true);
-    await teamworkSessionRm("cleanup", { confirm: preview.digest });
+    await teamworkSessionRm("cleanup", {
+      confirm: preview.digest,
+      exclusiveWindow: "fixture: all external writers paused",
+    });
     expect(fs.existsSync(sessionDir("cleanup"))).toBe(false);
+  });
+
+  it("keeps an eligible session when confirmation has no exclusive writer agreement", async () => {
+    const preview = await teamworkSessionRm("cleanup");
+    const confirmed = await teamworkSessionRm("cleanup", {
+      confirm: preview.digest,
+    });
+    expect(confirmed.status).toBe("preview");
+    expect(confirmed.cleanupWindow).toEqual({
+      required: true,
+      agreement: null,
+    });
+    expect(fs.existsSync(sessionDir("cleanup"))).toBe(true);
+    const prune = await teamworkSessionPrune({ all: true });
+    if (!prune) throw new Error("missing preview");
+    const result = await teamworkSessionPrune({
+      all: true,
+      yes: true,
+      confirm: prune.digest,
+    });
+    expect(result?.removed).toBe(0);
+    expect(fs.existsSync(sessionDir("cleanup"))).toBe(true);
+  });
+
+  it.each(["original", "foreign"] as const)(
+    "keeps the original evidence of an %s native provider lease without making other owners permanent",
+    async (owner) => {
+      const guard = await acquireProviderSessionGuard(
+        "native-thread",
+        {
+          kind: "interactive",
+          project: root,
+          sessionId: owner === "original" ? "cleanup" : "other-session",
+          workerId: "teammate",
+        },
+        randomUUID(),
+      );
+      try {
+        const preview = await teamworkSessionRm("cleanup");
+        expect(preview.eligible).toBe(owner === "foreign");
+        if (owner === "original") {
+          expect(preview.blockers.join(" ")).toContain(
+            "Native provider lease still owns",
+          );
+          await expect(
+            teamworkSessionRm("cleanup", { confirm: preview.digest }),
+          ).rejects.toThrow("Session evidence protected");
+        } else {
+          const result = await teamworkSessionRm("cleanup", {
+            confirm: preview.digest,
+            exclusiveWindow: "fixture exclusive window",
+          });
+          expect(result.status).toBe("removed");
+          expect(fs.existsSync(guard.file)).toBe(true);
+        }
+      } finally {
+        releaseProviderSessionGuard(guard);
+      }
+    },
+  );
+
+  it.each(["second-file", "directory"] as const)(
+    "resumes native session retirement after a %s failure without reconstructing its creation log",
+    async (failure) => {
+      const dir = sessionDir("cleanup");
+      fs.writeFileSync(
+        workerFile("cleanup", "teammate", "log"),
+        "retained diagnostic",
+      );
+      const preview = await teamworkSessionRm("cleanup");
+      const ordered = preview.files
+        .filter((item) => item.path !== "events.jsonl")
+        .map((item) => item.path)
+        .sort()
+        .concat("events.jsonl");
+      const second = ordered[1];
+      if (!second || second === "events.jsonl")
+        throw new Error("fixture lacks a dependent creation-log tail");
+      const unlink = fs.unlinkSync;
+      const rmdir = fs.rmdirSync;
+      const removeFile = vi
+        .spyOn(fs, "unlinkSync")
+        .mockImplementation((file) => {
+          if (
+            failure === "second-file" &&
+            String(file) === path.join(dir, second)
+          )
+            throw Object.assign(new Error("second file removal failed"), {
+              code: "EIO",
+            });
+          unlink(file);
+        });
+      const removeDirectory = vi
+        .spyOn(fs, "rmdirSync")
+        .mockImplementation((file) => {
+          if (failure === "directory" && String(file) === dir)
+            throw Object.assign(new Error("empty directory removal failed"), {
+              code: "EIO",
+            });
+          rmdir(file);
+        });
+      const first = await teamworkSessionRm("cleanup", {
+        confirm: preview.digest,
+        exclusiveWindow: "fixture exclusive window",
+      });
+      removeFile.mockRestore();
+      removeDirectory.mockRestore();
+      expect(first.status).toBe("partial");
+      expect(first.failed).toHaveLength(1);
+      expect(fs.existsSync(eventsPath("cleanup"))).toBe(
+        failure === "second-file",
+      );
+      if (!first.scan?.next_cursor)
+        throw new Error("missing native session continuation");
+      const resumed = await teamworkSessionRm("cleanup", {
+        project: preview.project,
+        confirm: preview.digest,
+        continue: first.scan.next_cursor,
+        exclusiveWindow: "fixture exclusive window",
+      });
+      expect(resumed.status).toBe("removed");
+      expect(resumed.removed).toHaveLength(preview.files.length);
+      expect(resumed.digest).toBe(preview.digest);
+      expect(resumed.scan?.next_cursor).toBeNull();
+      expect(fs.existsSync(dir)).toBe(false);
+    },
+  );
+
+  it.each(["creation-log", "directory"] as const)(
+    "retains an unknown %s removal when its native after fact could not be published",
+    async (failure) => {
+      const dir = sessionDir("cleanup");
+      const log = eventsPath("cleanup");
+      const preview = await teamworkSessionRm("cleanup");
+      let afterRemoval = false;
+      const unlink = fs.unlinkSync;
+      const rmdir = fs.rmdirSync;
+      const rename = fs.renameSync;
+      const removeFile = vi
+        .spyOn(fs, "unlinkSync")
+        .mockImplementation((file) => {
+          unlink(file);
+          if (failure === "creation-log" && String(file) === log)
+            afterRemoval = true;
+        });
+      const removeDirectory = vi
+        .spyOn(fs, "rmdirSync")
+        .mockImplementation((file) => {
+          rmdir(file);
+          if (failure === "directory" && String(file) === dir)
+            afterRemoval = true;
+        });
+      const publish = vi
+        .spyOn(fs, "renameSync")
+        .mockImplementation((from, to) => {
+          if (
+            afterRemoval &&
+            path.basename(path.dirname(String(to))) ===
+              "teamwork-evidence-scans"
+          )
+            throw Object.assign(
+              new Error("native after fact publication failed"),
+              { code: "EIO" },
+            );
+          rename(from, to);
+        });
+      const result = await teamworkSessionRm("cleanup", {
+        confirm: preview.digest,
+        exclusiveWindow: "fixture exclusive window",
+      });
+      removeFile.mockRestore();
+      removeDirectory.mockRestore();
+      publish.mockRestore();
+      expect(result.status).toBe("partial");
+      expect(result.failed).toHaveLength(1);
+      expect(fs.existsSync(log)).toBe(false);
+      expect(fs.existsSync(dir)).toBe(failure === "creation-log");
+      if (!result.scan?.next_cursor)
+        throw new Error("missing original unknown-removal checkpoint");
+      await expect(
+        teamworkSessionRm("cleanup", {
+          project: preview.project,
+          confirm: preview.digest,
+          continue: result.scan.next_cursor,
+          exclusiveWindow: "fixture exclusive window",
+        }),
+      ).rejects.toThrow("unknown after interruption");
+    },
+  );
+
+  it("finishes from the exact native completed-directory fact if final checkpoint retirement was interrupted", async () => {
+    const dir = sessionDir("cleanup");
+    const preview = await teamworkSessionRm("cleanup");
+    const unlink = fs.unlinkSync;
+    const retire = vi.spyOn(fs, "unlinkSync").mockImplementation((file) => {
+      if (
+        path.basename(path.dirname(String(file))) ===
+          "teamwork-evidence-scans" &&
+        String(file).endsWith(".json")
+      )
+        throw Object.assign(new Error("checkpoint retirement failed"), {
+          code: "EIO",
+        });
+      unlink(file);
+    });
+    await expect(
+      teamworkSessionRm("cleanup", {
+        confirm: preview.digest,
+        exclusiveWindow: "fixture exclusive window",
+      }),
+    ).rejects.toThrow("checkpoint retirement failed");
+    retire.mockRestore();
+    expect(fs.existsSync(dir)).toBe(false);
+    const records = fs
+      .readdirSync(path.join(root, ".trellis/.runtime/teamwork-evidence-scans"))
+      .filter((file) => file.endsWith(".json"));
+    expect(records).toHaveLength(1);
+    const completed = await teamworkSessionRm("cleanup", {
+      project: preview.project,
+      confirm: preview.digest,
+      continue: `refscan.${records[0].slice(0, -5)}`,
+      exclusiveWindow: "fixture exclusive window",
+    });
+    expect(completed.status).toBe("removed");
+    expect(completed.scan?.next_cursor).toBeNull();
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it("keeps partial sessions resumable without making prune's eligible single-page digest depend on random cursors", async () => {
+    const spec = path.join(root, ".trellis/spec");
+    fs.mkdirSync(spec, { recursive: true });
+    for (let index = 0; index < 10_050; index++)
+      fs.writeFileSync(
+        path.join(spec, `${String(index).padStart(5, "0")}.md`),
+        "source",
+      );
+    const ordinary = path.join(root, "ordinary");
+    fs.mkdirSync(ordinary);
+    await createTeamworkSession("small", { by: "main", cwd: ordinary });
+    const preview = await teamworkSessionPrune({ all: true });
+    if (!preview) throw new Error("missing mixed preview");
+    const partial = preview.candidates.find((item) => item.name === "cleanup");
+    expect(partial?.status).toBe("partial");
+    expect(partial?.continuation).toEqual({
+      cwd: root,
+      argv: [
+        "trellis",
+        "teamwork",
+        "rm",
+        "cleanup",
+        "--project",
+        partial?.project,
+        "--continue",
+        partial?.scan?.next_cursor,
+      ],
+    });
+    const confirmed = await teamworkSessionPrune({
+      all: true,
+      yes: true,
+      confirm: preview.digest,
+      exclusiveWindow: "fixture: all external writers paused",
+    });
+    expect(confirmed?.digest).toBe(preview.digest);
+    expect(confirmed?.removed).toBe(1);
+    expect(fs.existsSync(sessionDir("cleanup"))).toBe(true);
+    expect(
+      confirmed?.candidates.find((item) => item.name === "cleanup")?.status,
+    ).toBe("partial");
   });
 });
 

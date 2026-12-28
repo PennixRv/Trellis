@@ -69,15 +69,15 @@ describe("one-shot Teamwork startup barrier", () => {
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     vi.spyOn(process.stderr, "write").mockReturnValue(true);
     vi.spyOn(process.stdout, "write").mockReturnValue(true);
-    mocks.spawn
-      .mockReset()
-      .mockResolvedValue({
-        worker: "teammate",
-        pid: 1234,
-        log: "teammate.log",
-      });
+    mocks.spawn.mockReset().mockResolvedValue({
+      worker: "teammate",
+      pid: 1234,
+      log: "teammate.log",
+    });
     mocks.send.mockReset().mockImplementation(sendInput);
     mocks.rm.mockReset().mockResolvedValue({
+      cwd: root,
+      project: "fixture",
       eligible: true,
       digest: "verified-preview",
       blockers: [],
@@ -277,12 +277,49 @@ describe("one-shot Teamwork startup barrier", () => {
         disposition: "not_applicable",
         reports: [{ report, validation: "passed" }],
       });
-      expect(mocks.rm).toHaveBeenCalledTimes(status === "complete" ? 2 : 0);
+      expect(mocks.rm).toHaveBeenCalledTimes(status === "complete" ? 1 : 0);
       expect(process.exitCode).toBe(
         status === "complete" ? previousExitCode : 1,
       );
     },
   );
+  it("keeps a successful result when its cleanup preview fails instead of inventing a model failure", async () => {
+    completeAfterSend(
+      JSON.stringify({
+        schema_version: 2,
+        status: "complete",
+        answer: "ready",
+        evidence: [
+          { id: "input", locator: "task-input", summary: "given data" },
+        ],
+        limitations: [],
+        unresolved: [],
+        deviations: [],
+      }),
+    );
+    mocks.rm.mockRejectedValueOnce(new Error("evidence scan unavailable"));
+    await teamworkSessionRun({
+      name: "retained-success",
+      message: "run",
+      json: true,
+      timeoutMs: 100,
+    });
+    const result = JSON.parse(
+      String(vi.mocked(console.log).mock.calls[0]?.[0]),
+    );
+    expect(result.execution).toMatchObject({
+      status: "completed",
+      stopped: true,
+    });
+    expect(result.reports[0].validation).toBe("passed");
+    expect(result.diagnosticsPath).toBe(sessionDir("retained-success"));
+    expect(process.exitCode).toBe(previousExitCode);
+    expect(mocks.rm).toHaveBeenCalledTimes(1);
+    expect(process.stderr.write).toHaveBeenCalledWith(
+      expect.stringContaining("evidence scan unavailable"),
+    );
+  });
+
   it.each(["not-json", "{}"])(
     "rejects invalid content without fabricating completion: %s",
     async (text) => {

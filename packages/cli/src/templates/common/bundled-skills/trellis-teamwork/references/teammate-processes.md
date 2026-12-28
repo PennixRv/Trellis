@@ -136,7 +136,9 @@ removal and prune preserve sessions with unresolved batch reservations.
 
 For short independent work, `teamwork run` creates an ephemeral session,
 injects the selected context, sends one prompt, waits for `done`, prints the
-answer, and removes the session only after a valid complete content report.
+answer, and retains the session with its cleanup locator. Removing evidence
+requires an independently established exclusive writer window; a cleanup
+preview failure does not turn a complete content report into failed work.
 `run --json` returns the common machine envelope and keeps failure diagnostics;
 early supervisor errors/kills terminate the wait without hiding the cause.
 `wait --json --from <one-worker>` binds the final report to `inputSeq` and
@@ -150,7 +152,10 @@ Teamwork Session event log follows its own lifecycle.
 
 `teamwork cleanup-artifacts <plan> --task <task-dir>` previews the exact retained
 report/worklog/stderr files of a durably settled batch. Only an explicit repeat
-with `--confirm <preview-digest>` deletes those files; a changed preview or an
+with `--confirm <preview-digest> --exclusive-window <agreement-ref>` deletes
+those files; cite an actual, still-effective agreement that external evidence
+writers are paused. Native maintenance, Task-layout and Teamwork locks do not
+prove external editors are stopped. A changed preview or an
 unresolved reservation is rejected. Read and accept needed evidence before
 cleanup. Session removal alone does not delete task-owned attempt evidence.
 
@@ -160,6 +165,16 @@ only for an explicitly authorized global session or cleanup. Review exact
 eligibility and retained evidence before confirming a preview; a live or
 unresolved session is not eligible, and cleanup does not grant authority to
 stop its process.
+
+Both cleanup commands page their reference scan. When `scan.complete` is false,
+continue the exact command with `--continue <cursor>`; do not confirm a partial
+preview. Confirmation pages keep the original digest and the same writer-window
+agreement. Prune preserves partial sessions and returns their exact native rm
+continuation. Native deletion checkpoints also retain exact completed removals:
+after a failure, continue with the original confirmation rather than treating
+missing files as proof of success. Unknown deletions preserve their dependencies.
+Cross-pack and approved recovery reports retain their shared-history proof;
+cycles remain protected rather than being deleted as a multi-file transaction.
 
 For a capsule or status discrepancy, run `teamwork activity --owner-session
 <main-session-id> --view-version 2` for the exact main session. A `partial`

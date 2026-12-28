@@ -2087,11 +2087,496 @@ describe("TeamworkSession teammate coordinator", () => {
           env.taskRoot,
           env.projectDir,
           preview.digest,
+          undefined,
+          "fixture: all external writers paused",
         )
       ).status,
     ).toBe("removed");
     expect(fs.existsSync(path.join(env.taskRoot, artifactPath))).toBe(false);
   });
+
+  it.each([
+    "second-delete-failure",
+    "external-change-after-removal",
+    "after-unlink-checkpoint-failure",
+    "cycle",
+  ] as const)(
+    "keeps retained report dependencies through native cleanup: %s",
+    async (condition) => {
+      const raw = createPlan(env.taskRoot, ["work-a", "work-b", "work-c"], 0);
+      const reportPath = (id: string): string =>
+        path.join(
+          env.taskRoot,
+          "teammates/batch-1",
+          id,
+          "attempts",
+          `${id}.attempt.0`,
+          "report.json",
+        );
+      await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(context) {
+            const id = context.assignment.assignmentId;
+            const dependencies =
+              id === "work-a"
+                ? ["work-b"]
+                : id === "work-b"
+                  ? condition === "cycle"
+                    ? ["work-a", "work-c"]
+                    : ["work-c"]
+                  : [];
+            writeReport(
+              env.taskRoot,
+              context,
+              dependencies.length
+                ? dependencies.map((target, index) => ({
+                    id: `proof-${index}`,
+                    locator: reportPath(target),
+                    summary: "Required original report.",
+                  }))
+                : undefined,
+            );
+          },
+          async wait() {
+            return { kind: "report", terminal: true };
+          },
+          continue: vi.fn(),
+        },
+      });
+      const plan = validateTeamworkPlan(raw, env.taskRoot);
+      for (const id of ["work-a", "work-b", "work-c"])
+        await reviewTeamworkReport({
+          plan,
+          taskRoot: env.taskRoot,
+          cwd: env.projectDir,
+          assignmentId: id,
+          decision: "accepted",
+          reason: "Evidence accepted",
+          reportSha256: crypto
+            .createHash("sha256")
+            .update(fs.readFileSync(reportPath(id)))
+            .digest("hex"),
+        });
+      const preview = await cleanupTeamworkAttemptEvidence(
+        plan,
+        env.taskRoot,
+        env.projectDir,
+      );
+      if (condition === "cycle") {
+        expect(preview.files).toEqual([]);
+        expect(
+          preview.protected.filter((item) =>
+            item.reasons.join().includes("Cyclic"),
+          ),
+        ).toHaveLength(3);
+      }
+      const unlink = fs.unlinkSync;
+      const rename = fs.renameSync;
+      const record = vi
+        .spyOn(fs, "renameSync")
+        .mockImplementation((from, to) => {
+          if (
+            condition === "after-unlink-checkpoint-failure" &&
+            path.basename(path.dirname(String(to))) ===
+              "teamwork-evidence-scans"
+          )
+            throw Object.assign(
+              new Error("removal fact could not be published"),
+              { code: "EIO" },
+            );
+          rename(from, to);
+        });
+      const deletions: string[] = [];
+      const remove = vi.spyOn(fs, "unlinkSync").mockImplementation((file) => {
+        const current = String(file);
+        if (current.endsWith("report.json")) {
+          deletions.push(current);
+          if (
+            (condition === "second-delete-failure" ||
+              condition === "external-change-after-removal") &&
+            current === reportPath("work-b")
+          )
+            throw Object.assign(new Error("second report removal failed"), {
+              code: "EIO",
+            });
+        }
+        unlink(file);
+      });
+      const result = await cleanupTeamworkAttemptEvidence(
+        plan,
+        env.taskRoot,
+        env.projectDir,
+        preview.digest,
+        undefined,
+        "fixture: all external writers paused",
+      );
+      remove.mockRestore();
+      record.mockRestore();
+      if (
+        condition === "second-delete-failure" ||
+        condition === "external-change-after-removal"
+      ) {
+        expect(deletions).toEqual([reportPath("work-a"), reportPath("work-b")]);
+        expect(result.status).toBe("partial");
+        expect(result.removed).toEqual([
+          {
+            scope: "task",
+            path: path.relative(env.taskRoot, reportPath("work-a")),
+          },
+        ]);
+        expect(result.failed).toHaveLength(1);
+        expect(fs.existsSync(reportPath("work-a"))).toBe(false);
+        expect(
+          result.protected.some(
+            (item) =>
+              item.path === path.relative(env.taskRoot, reportPath("work-c")),
+          ),
+        ).toBe(true);
+        expect(fs.existsSync(reportPath("work-b"))).toBe(true);
+        expect(fs.existsSync(reportPath("work-c"))).toBe(true);
+        if (!result.scan?.next_cursor)
+          throw new Error("missing original deletion continuation");
+        if (condition === "external-change-after-removal") {
+          const docs = path.join(env.projectDir, "docs");
+          fs.mkdirSync(docs);
+          const changed = path.join(docs, "new-reference.json");
+          fs.writeFileSync(
+            changed,
+            JSON.stringify({ evidence_refs: [reportPath("work-c")] }),
+          );
+          const resume = (): ReturnType<
+            typeof cleanupTeamworkAttemptEvidence
+          > =>
+            cleanupTeamworkAttemptEvidence(
+              plan,
+              env.taskRoot,
+              env.projectDir,
+              preview.digest,
+              result.scan?.next_cursor ?? undefined,
+              "fixture: all external writers paused",
+            );
+          await expect(resume()).rejects.toThrow(
+            "appeared during confirmation",
+          );
+          fs.unlinkSync(changed);
+          fs.rmdirSync(docs);
+          await expect(resume()).rejects.toThrow(
+            "confirmation was invalidated",
+          );
+          expect(fs.existsSync(reportPath("work-b"))).toBe(true);
+          expect(fs.existsSync(reportPath("work-c"))).toBe(true);
+          return;
+        }
+        const resumed = await cleanupTeamworkAttemptEvidence(
+          plan,
+          env.taskRoot,
+          env.projectDir,
+          preview.digest,
+          result.scan.next_cursor,
+          "fixture: all external writers paused",
+        );
+        expect(resumed.status).toBe("removed");
+        expect(resumed.removed).toHaveLength(3);
+        expect(resumed.digest).toBe(preview.digest);
+        expect(resumed.scan?.next_cursor).toBeNull();
+        expect(fs.existsSync(reportPath("work-b"))).toBe(false);
+        expect(fs.existsSync(reportPath("work-c"))).toBe(false);
+      } else if (condition === "after-unlink-checkpoint-failure") {
+        expect(deletions).toEqual([reportPath("work-a")]);
+        expect(result.status).toBe("partial");
+        expect(result.removed).toEqual([]);
+        expect(fs.existsSync(reportPath("work-a"))).toBe(false);
+        expect(fs.existsSync(reportPath("work-b"))).toBe(true);
+        expect(fs.existsSync(reportPath("work-c"))).toBe(true);
+        if (!result.scan?.next_cursor)
+          throw new Error("missing unknown-removal checkpoint");
+        await expect(
+          cleanupTeamworkAttemptEvidence(
+            plan,
+            env.taskRoot,
+            env.projectDir,
+            preview.digest,
+            result.scan.next_cursor,
+            "fixture: all external writers paused",
+          ),
+        ).rejects.toThrow("unknown after interruption");
+      } else {
+        expect(deletions).toEqual([]);
+        expect(fs.existsSync(reportPath("work-a"))).toBe(true);
+      }
+      if (condition === "cycle") {
+        expect(fs.existsSync(reportPath("work-b"))).toBe(true);
+        expect(fs.existsSync(reportPath("work-c"))).toBe(true);
+      }
+    },
+  );
+
+  it.each(["entry-budget", "byte-budget"] as const)(
+    "pages both real cleanup CLI entrypoints through preview and exact confirmation without deleting an incomplete %s scan",
+    async (budget) => {
+      const raw = createPlan(env.taskRoot, ["work-a"], 0);
+      const file = path.join(env.taskRoot, "cleanup-plan.json");
+      fs.writeFileSync(file, JSON.stringify(raw));
+      await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(context) {
+            writeReport(env.taskRoot, context);
+          },
+          async wait() {
+            return { kind: "report", terminal: true };
+          },
+          continue: vi.fn(),
+        },
+      });
+      const report = path.join(
+        env.taskRoot,
+        "teammates/batch-1/work-a/attempts/work-a.attempt.0/report.json",
+      );
+      await reviewTeamworkReport({
+        plan: validateTeamworkPlan(raw, env.taskRoot),
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        assignmentId: "work-a",
+        decision: "accepted",
+        reason: "Accepted native fixture evidence",
+        reportSha256: crypto
+          .createHash("sha256")
+          .update(fs.readFileSync(report))
+          .digest("hex"),
+      });
+      const spec = path.join(env.projectDir, ".trellis/spec");
+      fs.mkdirSync(spec);
+      const content =
+        budget === "byte-budget" ? Buffer.alloc(8 * 1024 * 1024, 32) : "source";
+      for (
+        let index = 0;
+        index < (budget === "byte-budget" ? 17 : 10_050);
+        index++
+      )
+        fs.writeFileSync(
+          path.join(spec, `${String(index).padStart(5, "0")}.md`),
+          content,
+        );
+      interface Preview {
+        status: string;
+        digest: string;
+        project: string;
+        scan: { complete: boolean; next_cursor: string | null };
+        removed: unknown[];
+      }
+      const cli = path.resolve(__dirname, "../../bin/trellis.js");
+      const query = (args: string[]): Preview => {
+        const result = spawnSync(process.execPath, [cli, "teamwork", ...args], {
+          cwd: env.projectDir,
+          env: process.env,
+          encoding: "utf8",
+          timeout: 15_000,
+        });
+        expect(result.status, result.stderr).toBe(0);
+        return JSON.parse(result.stdout) as Preview;
+      };
+      const complete = (args: string[], page: Preview): Preview => {
+        let pages = 0;
+        while (page.scan.next_cursor) {
+          expect(++pages).toBeLessThanOrEqual(2);
+          expect(page.status).toBe("partial");
+          expect(fs.existsSync(report)).toBe(args[0] === "cleanup-artifacts");
+          page = query([...args, "--continue", page.scan.next_cursor]);
+        }
+        return page;
+      };
+      const artifacts = ["cleanup-artifacts", file, "--task", env.taskRoot];
+      const partial = query(artifacts);
+      expect(partial.scan.complete).toBe(false);
+      expect(fs.existsSync(report)).toBe(true);
+      const preview = complete(artifacts, partial);
+      expect(preview.status).toBe("preview");
+      const artifactConfirm = [
+        ...artifacts,
+        "--confirm",
+        preview.digest,
+        "--exclusive-window",
+        "fixture exclusive window",
+      ];
+      const confirming = query(artifactConfirm);
+      expect(confirming.scan.complete).toBe(false);
+      expect(fs.existsSync(report)).toBe(true);
+      const removed = complete(artifactConfirm, confirming);
+      expect(removed.status).toBe("removed");
+      expect(removed.removed).toHaveLength(1);
+      expect(fs.existsSync(report)).toBe(false);
+      const sessionPreview = complete(
+        ["rm", "parallel"],
+        query(["rm", "parallel"]),
+      );
+      expect(sessionPreview.status).toBe("preview");
+      const pruning = spawnSync(
+        process.execPath,
+        [cli, "teamwork", "prune", "--all", "--dry-run"],
+        {
+          cwd: env.projectDir,
+          env: process.env,
+          encoding: "utf8",
+          timeout: 15_000,
+        },
+      );
+      expect(pruning.status, pruning.stderr).toBe(0);
+      const pruneLine = pruning.stdout
+        .split("\n")
+        .find((line) => line.startsWith('{"status":"preview"'));
+      if (!pruneLine)
+        throw new Error("real prune CLI did not expose its structured preview");
+      const prune = JSON.parse(pruneLine) as {
+        candidates: {
+          status: string;
+          continuation: { cwd: string; argv: string[] };
+        }[];
+      };
+      expect(prune.candidates).toHaveLength(1);
+      expect(prune.candidates[0].status).toBe("partial");
+      expect(prune.candidates[0].continuation.cwd).toBe(env.projectDir);
+      expect(prune.candidates[0].continuation.argv).toEqual(
+        expect.arrayContaining(["rm", "parallel", "--project", "--continue"]),
+      );
+      const rm = [
+        "rm",
+        "parallel",
+        "--project",
+        sessionPreview.project,
+        "--confirm",
+        sessionPreview.digest,
+        "--exclusive-window",
+        "fixture exclusive window",
+      ];
+      const sessionConfirming = query(rm);
+      expect(sessionConfirming.scan.complete).toBe(false);
+      const sessionRemoved = complete(rm, sessionConfirming);
+      expect(sessionRemoved.status).toBe("removed");
+    },
+    30_000,
+  );
+
+  it.each([
+    "oversize-document",
+    "nested-json",
+    "deep-directory",
+    "redirected-scope",
+    "damaged-handoff",
+  ] as const)(
+    "preserves evidence with a named %s failure through both real cleanup CLI entrypoints",
+    async (failure) => {
+      const raw = createPlan(env.taskRoot, ["work-a"], 0);
+      const file = path.join(env.taskRoot, "cleanup-plan.json");
+      fs.writeFileSync(file, JSON.stringify(raw));
+      await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(context) {
+            writeReport(env.taskRoot, context);
+          },
+          async wait() {
+            return { kind: "report", terminal: true };
+          },
+          continue: vi.fn(),
+        },
+      });
+      const report = path.join(
+        env.taskRoot,
+        "teammates/batch-1/work-a/attempts/work-a.attempt.0/report.json",
+      );
+      await reviewTeamworkReport({
+        plan: validateTeamworkPlan(raw, env.taskRoot),
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        assignmentId: "work-a",
+        decision: "accepted",
+        reason: "Accepted native fixture evidence",
+        reportSha256: crypto
+          .createHash("sha256")
+          .update(fs.readFileSync(report))
+          .digest("hex"),
+      });
+      const docs = path.join(env.projectDir, "docs");
+      if (failure === "redirected-scope")
+        fs.symlinkSync(env.taskRoot, docs, "dir");
+      else fs.mkdirSync(docs);
+      if (failure === "oversize-document")
+        fs.writeFileSync(
+          path.join(docs, "too-large.md"),
+          Buffer.alloc(8 * 1024 * 1024 + 1, 32),
+        );
+      if (failure === "nested-json") {
+        let nested: unknown = { evidence_refs: [report] };
+        for (let depth = 0; depth < 66; depth++) nested = { child: nested };
+        fs.writeFileSync(
+          path.join(docs, "too-deep.json"),
+          JSON.stringify(nested),
+        );
+      }
+      if (failure === "deep-directory") {
+        let directory = docs;
+        for (let depth = 0; depth < 18; depth++) {
+          directory = path.join(directory, "child");
+          fs.mkdirSync(directory);
+        }
+      }
+      if (failure === "damaged-handoff") {
+        const handoffs = path.join(env.projectDir, ".trellis/session-handoffs");
+        fs.mkdirSync(handoffs);
+        fs.writeFileSync(
+          path.join(handoffs, "20261228T000000000000Z.zip"),
+          "not an archive",
+        );
+      }
+      const cli = path.resolve(__dirname, "../../bin/trellis.js");
+      for (const args of [
+        ["cleanup-artifacts", file, "--task", env.taskRoot],
+        ["rm", "parallel"],
+      ]) {
+        const result = spawnSync(process.execPath, [cli, "teamwork", ...args], {
+          cwd: env.projectDir,
+          env: process.env,
+          encoding: "utf8",
+          timeout: 15_000,
+        });
+        expect(result.status, result.stderr).toBe(0);
+        const preview = JSON.parse(result.stdout) as {
+          status: string;
+          references: { complete: boolean; issues: string[] };
+        };
+        expect(preview.status).toBe("partial");
+        expect(preview.references.complete).toBe(false);
+        expect(preview.references.issues.join(" ")).toMatch(
+          {
+            "oversize-document": /byte limit.*too-large\.md/,
+            "nested-json": /too-deep\.json.*nesting limit/,
+            "deep-directory": /directory depth limit/,
+            "redirected-scope": /Redirected|non-directory/,
+            "damaged-handoff": /Cannot verify archived handoff/,
+          }[failure],
+        );
+        expect(fs.existsSync(report)).toBe(true);
+      }
+    },
+    30_000,
+  );
 
   it("rejects a changed frozen reference during read-only batch preflight", async () => {
     const reference = path.join(env.projectDir, "reference.md");

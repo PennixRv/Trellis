@@ -81,16 +81,21 @@ function physicalDirectories(directory: string): void {
   }
 }
 
-export function providerSessionGuardPath(sessionId: string): string {
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId))
-    throw new Error(
-      "Provider session guard requires an exact native Codex thread",
-    );
+function providerSessionGuardDirectory(): string {
   const directory = path.join(
     projectDir(GLOBAL_PROJECT_KEY),
     ".provider-thread-locks",
   );
   physicalDirectories(directory);
+  return directory;
+}
+
+export function providerSessionGuardPath(sessionId: string): string {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId))
+    throw new Error(
+      "Provider session guard requires an exact native Codex thread",
+    );
+  const directory = providerSessionGuardDirectory();
   return path.join(directory, `codex.${sessionId}.lock`);
 }
 
@@ -205,6 +210,45 @@ export function readProviderSessionGuard(
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/** A retained lease still needs its original session evidence, even after its owner died. */
+export function providerSessionLeasesFor(
+  project: string,
+  sessionId: string,
+): string[] {
+  const directory = providerSessionGuardDirectory();
+  let entries: fs.Dir;
+  try {
+    entries = fs.opendirSync(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const threads: string[] = [];
+  let count = 0;
+  try {
+    for (let entry = entries.readSync(); entry; entry = entries.readSync()) {
+      if (++count > 4096)
+        throw new Error(
+          "Native provider lease inventory exceeds 4096 entries; preserve session evidence",
+        );
+      if (/^codex\.[A-Za-z0-9_-]{1,128}\.lock\.recovery$/.test(entry.name))
+        continue;
+      const match = entry.name.match(/^codex\.([A-Za-z0-9_-]{1,128})\.lock$/);
+      if (!match || !entry.isFile() || entry.isSymbolicLink())
+        throw new Error(`Unknown native provider lease entry: ${entry.name}`);
+      const record = readProviderSessionGuard(match[1]);
+      if (
+        record?.owner.project === project &&
+        record.owner.sessionId === sessionId
+      )
+        threads.push(record.threadId);
+    }
+  } finally {
+    entries.closeSync();
+  }
+  return threads.sort();
 }
 
 /** Caller must first verify the original scope exit; this retires only that exact lease. */

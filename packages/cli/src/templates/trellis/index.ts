@@ -147,6 +147,10 @@ export function getAllScripts(): Map<string, string> {
     readTemplate("scripts/teamwork_historical_owner.py"),
   );
   scripts.set(
+    "teamwork_cleanup_window.py",
+    readTemplate("scripts/teamwork_cleanup_window.py"),
+  );
+  scripts.set(
     "common/worktree_delegation.py",
     readTemplate("scripts/common/worktree_delegation.py"),
   );

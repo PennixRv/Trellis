@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import crypto from "node:crypto";
 
 import {
   eventsPath,
@@ -53,6 +52,7 @@ import {
 import { readTeamworkEvents } from "./store/events.js";
 import {
   evidenceDigest,
+  evidenceReferenceIdentity,
   inspectEvidenceReferences,
 } from "./evidence-references.js";
 import {
@@ -71,6 +71,13 @@ import {
 import { readProcessIdentity } from "./process-identity.js";
 import { settleHistoricalTeamwork } from "./historical-settlement.js";
 import { assertTeamworkPlanLineage } from "./lineage.js";
+import { planEvidenceRetirement } from "./evidence-retirement.js";
+import { withEvidenceWindow } from "./evidence-window.js";
+import {
+  evidenceFileFingerprint,
+  readEvidenceContinuation,
+  type EvidenceScanCheckpoint,
+} from "./evidence-scan.js";
 
 export async function teamworkBatch(
   planPath: string,
@@ -846,291 +853,308 @@ export async function cleanupTeamworkAttemptEvidence(
   taskRoot: string,
   cwd: string,
   confirm?: string,
+  continueCursor?: string,
+  exclusiveWindow?: string,
 ): Promise<{
   status: "preview" | "removed" | "partial";
   digest: string;
   files: string[];
   runtimeFiles: string[];
   protected: { scope: string; path: string; reasons: string[] }[];
-  references: ReturnType<typeof inspectEvidenceReferences>;
+  references: Awaited<ReturnType<typeof inspectEvidenceReferences>>;
   failed: { scope: string; path: string; reason: string }[];
+  removed: { scope: string; path: string }[];
+  cleanupWindow: { required: true; agreement: string | null };
+  scan?: Awaited<ReturnType<typeof inspectEvidenceReferences>>["scan"];
 }> {
   cwd = teamworkTaskProject(taskRoot) ?? cwd;
-  if (!(await readSettledTeamworkReceipt(plan, cwd)))
-    throw new Error("Only durably settled batch evidence can be cleaned");
-  const ref = await resolveTeamworkBatchSession({
-    sessionId: plan.sessionId,
-    batchId: plan.batchId,
-    planHash: plan.planHash,
-    cwd,
-  });
-  const bucket = projectDir(ref.project);
-  const lock = path.join(bucket, ".worker-guard.lock");
-  const handle = await acquireLock(lock);
-  try {
-    if (
-      readBatchReservations(bucket).some(
-        (entry) =>
-          entry.sessionId === plan.sessionId && entry.batchId === plan.batchId,
-      )
-    )
-      throw new Error(
-        "Batch still has a capacity reservation; reconcile it first",
-      );
-    const projection = await readCoordinationState({
+  const execute = async (
+    assertWindowHeld: () => void,
+  ): Promise<Awaited<ReturnType<typeof cleanupTeamworkAttemptEvidence>>> => {
+    if (!(await readSettledTeamworkReceipt(plan, cwd)))
+      throw new Error("Only durably settled batch evidence can be cleaned");
+    const ref = await resolveTeamworkBatchSession({
       sessionId: plan.sessionId,
       batchId: plan.batchId,
-      projectKey: ref.project,
+      planHash: plan.planHash,
       cwd,
     });
-    const receipt = await readSettledTeamworkReceipt(plan, cwd);
-    if (
-      !receipt ||
-      !isCleanupEligibleState(receipt.status) ||
-      projection.issues.length
-    )
-      throw new Error("Settled evidence changed or requires reconciliation");
-    const candidates: {
-      scope: "task" | "project-runtime";
-      path: string;
-      absolute: string;
-      fingerprint: unknown[];
-      reasons: string[];
-    }[] = [];
-    for (const attempt of projection.attempts.filter(
-      (entry) => entry.batchId === plan.batchId,
-    )) {
-      const assignment = plan.assignments.find(
-        (entry) => entry.assignmentId === attempt.assignmentId,
-      );
+    const bucket = projectDir(ref.project);
+    const lock = path.join(bucket, ".worker-guard.lock");
+    const handle = await acquireLock(lock);
+    try {
       if (
-        !assignment ||
-        !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(attempt.attemptId)
+        readBatchReservations(bucket).some(
+          (entry) =>
+            entry.sessionId === plan.sessionId &&
+            entry.batchId === plan.batchId,
+        )
       )
-        throw new Error("Invalid settled attempt identity");
-      const locations: {
-        scope: "task" | "project-runtime";
-        relative: string;
-      }[] = ["report.json", "worklog.md", "provider-stderr.log"].map(
-        (name) => ({
-          scope: "task",
-          relative: path.join(
-            path.dirname(assignment.briefPath),
-            "attempts",
-            attempt.attemptId,
-            name,
-          ),
-        }),
-      );
-      locations.push({
-        scope: "project-runtime",
-        relative: path.join(
-          ".trellis/.runtime/teamwork-diagnostics",
-          plan.batchId,
-          attempt.attemptId,
-          "provider-stderr.log",
-        ),
-      });
-      for (const location of locations) {
-        const { scope, relative } = location;
-        const file = safePath(scope === "task" ? taskRoot : cwd, relative);
-        if (!fs.existsSync(file)) continue;
-        const stat = fs.lstatSync(file);
-        if (!stat.isFile())
-          throw new Error("Attempt evidence must be a regular file");
-        if (stat.size > 8 * 1024 * 1024)
-          throw new Error("Attempt evidence exceeds the bounded cleanup limit");
-        const reasons: string[] = [];
-        if (scope !== "task") {
-          try {
-            const sessions = fs
-              .readdirSync(bucket, { withFileTypes: true })
-              .filter(
-                (entry) => entry.isDirectory() && !entry.name.startsWith("."),
-              );
-            if (sessions.length > 256)
-              throw new Error("session scan limit exceeded");
-            for (const session of sessions) {
-              const events = safePath(
-                bucket,
-                path.join(session.name, "events.jsonl"),
-              );
-              if (fs.statSync(events).size > 64 * 1024 * 1024)
-                throw new Error("event scan limit exceeded");
-              const text = fs.readFileSync(events, "utf8");
-              if (
-                !text.includes(plan.batchId) ||
-                !text.includes(attempt.attemptId)
-              )
-                continue;
-              for (const line of text
-                .split("\n")
-                .filter((line) => line.trim())) {
-                const event = JSON.parse(line) as Record<string, unknown>;
-                if (
-                  session.name !== plan.sessionId &&
-                  event.kind === "coordination" &&
-                  event.batchId === plan.batchId &&
-                  event.attemptId === attempt.attemptId
-                )
-                  reasons.push(
-                    "Legacy diagnostic identity occurs in another session",
-                  );
-              }
-            }
-          } catch {
-            reasons.push(
-              "Cannot verify the legacy diagnostic's session association",
-            );
-          }
-        }
-        candidates.push({
-          scope,
-          path: relative,
-          absolute: file,
-          reasons,
-          fingerprint: [
-            stat.dev,
-            stat.ino,
-            stat.size,
-            stat.mtimeMs,
-            stat.ctimeMs,
-            crypto
-              .createHash("sha256")
-              .update(fs.readFileSync(file))
-              .digest("hex"),
-          ],
-        });
-      }
-    }
-    const references = inspectEvidenceReferences(
-      cwd,
-      candidates.map((item) => item.absolute),
-    );
-    for (const item of candidates) {
-      if (!references.complete) item.reasons.push(...references.issues);
-    }
-    // A referenced retained report protects its dependencies. A whole eligible
-    // attempt bundle may exit together without making its internal links permanent.
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const reference of references.protected) {
-        const source = candidates.find(
-          (item) => item.absolute === path.resolve(cwd, reference.source),
+        throw new Error(
+          "Batch still has a capacity reservation; reconcile it first",
         );
-        const target = candidates.find(
-          (item) => item.absolute === reference.target,
+      const projection = await readCoordinationState({
+        sessionId: plan.sessionId,
+        batchId: plan.batchId,
+        projectKey: ref.project,
+        cwd,
+      });
+      const receipt = await readSettledTeamworkReceipt(plan, cwd);
+      if (
+        !receipt ||
+        !isCleanupEligibleState(receipt.status) ||
+        projection.issues.length
+      )
+        throw new Error("Settled evidence changed or requires reconciliation");
+      const candidates: {
+        scope: "task" | "project-runtime";
+        path: string;
+        absolute: string;
+        fingerprint: unknown[];
+        reasons: string[];
+      }[] = [];
+      const continued = continueCursor
+        ? readEvidenceContinuation(cwd, continueCursor, "artifacts")
+        : undefined;
+      for (const attempt of projection.attempts.filter(
+        (entry) => entry.batchId === plan.batchId,
+      )) {
+        const assignment = plan.assignments.find(
+          (entry) => entry.assignmentId === attempt.assignmentId,
         );
         if (
-          target &&
-          !target.reasons.length &&
-          (!source || source.reasons.length)
-        ) {
-          target.reasons.push(`${reference.role}: ${reference.source}`);
-          changed = true;
-        }
-      }
-    }
-    const eligible = candidates.filter((item) => !item.reasons.length);
-    const files = eligible
-      .filter((item) => item.scope === "task")
-      .map((item) => item.path);
-    const runtimeFiles = eligible
-      .filter((item) => item.scope === "project-runtime")
-      .map((item) => item.path);
-    const digest = evidenceDigest([
-      plan.planHash,
-      receipt,
-      projection,
-      candidates,
-      references,
-    ]);
-    const failed: { scope: string; path: string; reason: string }[] = [];
-    if (confirm !== undefined) {
-      if (confirm !== digest)
-        throw new Error(
-          "Cleanup preview changed; inspect a fresh preview before confirming",
+          !assignment ||
+          !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(attempt.attemptId)
+        )
+          throw new Error("Invalid settled attempt identity");
+        const locations: {
+          scope: "task" | "project-runtime";
+          relative: string;
+        }[] = ["report.json", "worklog.md", "provider-stderr.log"].map(
+          (name) => ({
+            scope: "task",
+            relative: path.join(
+              path.dirname(assignment.briefPath),
+              "attempts",
+              attempt.attemptId,
+              name,
+            ),
+          }),
         );
-      for (const item of eligible) {
-        try {
-          const file = safePath(
-            item.scope === "task" ? taskRoot : cwd,
-            item.path,
-          );
-          const stat = fs.lstatSync(file);
-          const fingerprint = [
-            stat.dev,
-            stat.ino,
-            stat.size,
-            stat.mtimeMs,
-            stat.ctimeMs,
-            crypto
-              .createHash("sha256")
-              .update(fs.readFileSync(file))
-              .digest("hex"),
-          ];
-          if (
-            !stat.isFile() ||
-            evidenceDigest(fingerprint) !== evidenceDigest(item.fingerprint)
-          )
-            throw new Error("Evidence changed after confirmation");
-          const current = inspectEvidenceReferences(cwd, [item.absolute]);
-          const external = current.protected.filter((reference) => {
-            const source = eligible.find(
-              (candidate) =>
-                candidate.absolute === path.resolve(cwd, reference.source),
+        locations.push({
+          scope: "project-runtime",
+          relative: path.join(
+            ".trellis/.runtime/teamwork-diagnostics",
+            plan.batchId,
+            attempt.attemptId,
+            "provider-stderr.log",
+          ),
+        });
+        for (const location of locations) {
+          const { scope, relative } = location;
+          const file = safePath(scope === "task" ? taskRoot : cwd, relative);
+          const prior = continued?.removed.find((item) => item.path === file);
+          if (!fs.existsSync(file) && !prior) continue;
+          const stat = prior ? undefined : fs.lstatSync(file);
+          if (stat && !stat.isFile())
+            throw new Error("Attempt evidence must be a regular file");
+          if (stat && stat.size > 8 * 1024 * 1024)
+            throw new Error(
+              "Attempt evidence exceeds the bounded cleanup limit",
             );
-            if (!source) return true;
-            const sourceStat = fs.lstatSync(source.absolute);
-            const sourceFingerprint = [
-              sourceStat.dev,
-              sourceStat.ino,
-              sourceStat.size,
-              sourceStat.mtimeMs,
-              sourceStat.ctimeMs,
-              crypto
-                .createHash("sha256")
-                .update(fs.readFileSync(source.absolute))
-                .digest("hex"),
-            ];
-            return (
-              !sourceStat.isFile() ||
-              evidenceDigest(sourceFingerprint) !==
-                evidenceDigest(source.fingerprint)
-            );
-          });
-          if (!current.complete || external.length)
-            throw new Error("Evidence references changed after confirmation");
-          fs.unlinkSync(file);
-        } catch (error) {
-          failed.push({
-            scope: item.scope,
-            path: item.path,
-            reason: error instanceof Error ? error.message : String(error),
+          const reasons: string[] = [];
+          if (scope !== "task") {
+            try {
+              const sessions = fs
+                .readdirSync(bucket, { withFileTypes: true })
+                .filter(
+                  (entry) => entry.isDirectory() && !entry.name.startsWith("."),
+                );
+              if (sessions.length > 256)
+                throw new Error("session scan limit exceeded");
+              for (const session of sessions) {
+                const events = safePath(
+                  bucket,
+                  path.join(session.name, "events.jsonl"),
+                );
+                if (fs.statSync(events).size > 64 * 1024 * 1024)
+                  throw new Error("event scan limit exceeded");
+                const text = fs.readFileSync(events, "utf8");
+                if (
+                  !text.includes(plan.batchId) ||
+                  !text.includes(attempt.attemptId)
+                )
+                  continue;
+                for (const line of text
+                  .split("\n")
+                  .filter((line) => line.trim())) {
+                  const event = JSON.parse(line) as Record<string, unknown>;
+                  if (
+                    session.name !== plan.sessionId &&
+                    event.kind === "coordination" &&
+                    event.batchId === plan.batchId &&
+                    event.attemptId === attempt.attemptId
+                  )
+                    reasons.push(
+                      "Legacy diagnostic identity occurs in another session",
+                    );
+                }
+              }
+            } catch {
+              reasons.push(
+                "Cannot verify the legacy diagnostic's session association",
+              );
+            }
+          }
+          candidates.push({
+            scope,
+            path: relative,
+            absolute: file,
+            reasons,
+            fingerprint: prior?.fingerprint ?? evidenceFileFingerprint(file),
           });
         }
       }
-    }
-    return {
-      status:
-        confirm === undefined
-          ? "preview"
-          : failed.length
+      let outcome:
+        | Awaited<ReturnType<typeof cleanupTeamworkAttemptEvidence>>
+        | undefined;
+      const consumeReferences = async (
+        references: Awaited<ReturnType<typeof inspectEvidenceReferences>>,
+        checkpoint?: EvidenceScanCheckpoint,
+      ): Promise<void> => {
+        for (const item of candidates) {
+          if (!references.complete) item.reasons.push(...references.issues);
+        }
+        const retirement = planEvidenceRetirement(cwd, candidates, references);
+        const eligible = retirement.ordered;
+        const files = eligible
+          .filter((item) => item.scope === "task")
+          .map((item) => item.path);
+        const runtimeFiles = eligible
+          .filter((item) => item.scope === "project-runtime")
+          .map((item) => item.path);
+        const digest = evidenceDigest([
+          plan.planHash,
+          receipt,
+          projection,
+          candidates,
+          evidenceReferenceIdentity(references),
+        ]);
+        const failed: { scope: string; path: string; reason: string }[] = [];
+        const removed: { scope: string; path: string }[] = candidates
+          .filter((item) =>
+            checkpoint?.removed.some((prior) => prior.path === item.absolute),
+          )
+          .map(({ scope, path }) => ({ scope, path }));
+        if (confirm !== undefined && references.complete) {
+          if (confirm !== digest)
+            throw new Error(
+              "Cleanup preview changed; inspect a fresh preview before confirming",
+            );
+          for (const item of exclusiveWindow ? eligible : []) {
+            if (
+              checkpoint?.removed.some((prior) => prior.path === item.absolute)
+            )
+              continue;
+            if (item.reasons.length) continue;
+            try {
+              assertWindowHeld();
+              if (!checkpoint)
+                throw new Error(
+                  "Evidence removal requires its original native checkpoint",
+                );
+              const file = safePath(
+                item.scope === "task" ? taskRoot : cwd,
+                item.path,
+              );
+              checkpoint.remove(file, item.fingerprint);
+              removed.push({ scope: item.scope, path: item.path });
+            } catch (error) {
+              const reason =
+                error instanceof Error ? error.message : String(error);
+              retirement.retain(
+                item,
+                `Retained referencer ${item.path}: ${reason}`,
+              );
+              failed.push({
+                scope: item.scope,
+                path: item.path,
+                reason,
+              });
+              if (
+                checkpoint?.pendingRemoval &&
+                !fs.lstatSync(checkpoint.pendingRemoval.path, {
+                  throwIfNoEntry: false,
+                })
+              ) {
+                for (const candidate of eligible)
+                  if (
+                    !removed.some(
+                      (entry) =>
+                        entry.scope === candidate.scope &&
+                        entry.path === candidate.path,
+                    )
+                  )
+                    retirement.retain(
+                      candidate,
+                      "A removal has unknown durable state; retain the remaining scope",
+                    );
+                break;
+              }
+            }
+          }
+          if (!failed.length) checkpoint?.finish();
+        }
+        outcome = {
+          status: !references.complete
             ? "partial"
-            : "removed",
-      digest,
-      files,
-      runtimeFiles,
-      protected: candidates
-        .filter((item) => item.reasons.length)
-        .map(({ scope, path, reasons }) => ({ scope, path, reasons })),
-      references,
-      failed,
-    };
-  } finally {
-    releaseLock(lock, handle);
-  }
+            : confirm === undefined || !exclusiveWindow
+              ? "preview"
+              : failed.length
+                ? "partial"
+                : "removed",
+          digest,
+          files,
+          runtimeFiles,
+          protected: candidates
+            .filter((item) => item.reasons.length)
+            .map(({ scope, path, reasons }) => ({ scope, path, reasons })),
+          references,
+          scan: references.scan,
+          failed,
+          removed,
+          cleanupWindow: { required: true, agreement: exclusiveWindow ?? null },
+        };
+      };
+      const references = await inspectEvidenceReferences(
+        cwd,
+        candidates.map((item) => item.absolute),
+        undefined,
+        {
+          continue: continueCursor,
+          operation: "artifacts",
+          stage: confirm === undefined ? "preview" : "confirm",
+          input: {
+            planHash: plan.planHash,
+            receipt,
+            projection,
+            candidates,
+            confirmation: confirm ?? null,
+            exclusiveWindow: exclusiveWindow ?? null,
+          },
+          consume: consumeReferences,
+        },
+      );
+      if (!outcome) await consumeReferences(references);
+      if (!outcome) throw new Error("Evidence cleanup has no native result");
+      return { ...outcome, references, scan: references.scan };
+    } finally {
+      releaseLock(lock, handle);
+    }
+  };
+  return confirm !== undefined && exclusiveWindow
+    ? withEvidenceWindow(cwd, exclusiveWindow, execute)
+    : execute(() => undefined);
 }
 
 /** A view over durable facts and validated artifacts; it does not accept task results. */
