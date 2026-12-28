@@ -200,7 +200,9 @@ export function readTeamworkActivity(
       const priority = new Set<string>();
       if (version === 2) {
         try {
-          reservations = readBatchReservations(directory);
+          reservations = readBatchReservations(directory, () => {
+            coverage = "partial";
+          });
           for (const reservation of reservations)
             priority.add(reservation.sessionId);
         } catch {
@@ -276,7 +278,11 @@ export function readTeamworkActivity(
               ) as TeamworkEvent;
               if (!isCreateEvent(first) || first.seq !== 1)
                 throw new Error("Invalid Teamwork create event");
-              if (first.ownerSessionId !== owner) continue;
+              if (first.ownerSessionId !== owner) {
+                if (priority.has(name) && !first.ownerSessionId)
+                  coverage = "partial";
+                continue;
+              }
               if (!Number.isFinite(Date.parse(first.ts)))
                 throw new Error("Invalid Teamwork creation time");
               if (
@@ -362,6 +368,16 @@ export function readTeamworkActivity(
                   batch.planHash,
                 ]),
               );
+              const channelReservations = (reservations ?? []).filter(
+                (entry) => entry.sessionId === name,
+              );
+              const unverified = new Set<string>();
+              for (const reservation of channelReservations) {
+                if (plans.get(reservation.batchId) !== reservation.planHash) {
+                  unverified.add(reservation.batchId);
+                  coverage = "partial";
+                }
+              }
               const dispositions = new Map<string, CoordinationTeamworkEvent>();
               const executionStarts = new Map<
                 string,
@@ -467,9 +483,16 @@ export function readTeamworkActivity(
                 const { batchId, assignmentId, teammateId } = item;
                 const batchState = batches.get(batchId);
                 const state = assignmentStatus[item.state];
-                const disposition = dispositions.get(
+                const failureEvent = dispositions.get(
                   JSON.stringify([batchId, assignmentId]),
                 );
+                const disposition =
+                  item.state === "FINAL_FAILED" &&
+                  failureEvent?.attemptId === item.attemptId &&
+                  (!failureEvent?.planHash ||
+                    failureEvent.planHash === plans.get(batchId))
+                    ? failureEvent
+                    : undefined;
                 const detail = disposition?.payload;
                 const failure = detail?.failureCategory;
                 const report = detail?.reportState;
@@ -539,7 +562,8 @@ export function readTeamworkActivity(
                     : {}),
                   state:
                     !isFinished(state) &&
-                    (batchState === "RECONCILIATION_REQUIRED" ||
+                    (unverified.has(batchId) ||
+                      batchState === "RECONCILIATION_REQUIRED" ||
                       batchState === "SUSPENDED" ||
                       batchState === "CANCEL_PENDING")
                       ? "needs_reconciliation"
@@ -578,15 +602,14 @@ export function readTeamworkActivity(
                     ? "needs_reconciliation"
                     : batchActivity[batch.state];
                   const receipt = receipts.get(batch.batchId);
-                  const reservation = reservations?.find(
-                    (entry) =>
-                      entry.sessionId === name &&
-                      entry.batchId === batch.batchId,
+                  const reservation = channelReservations.find(
+                    (entry) => entry.batchId === batch.batchId,
                   );
                   if (
-                    reservation &&
-                    !isFinished(state) &&
-                    batchOwnerState(reservation) !== "alive"
+                    unverified.has(batch.batchId) ||
+                    (reservation &&
+                      !isFinished(state) &&
+                      batchOwnerState(reservation) !== "alive")
                   )
                     state = "needs_reconciliation";
                   if (
@@ -609,26 +632,21 @@ export function readTeamworkActivity(
                     });
                   }
                 }
-                if (incomplete) {
-                  // A reservation still proves unresolved activity without a complete log.
-                  reservations ??= readBatchReservations(directory);
-                  for (const reservation of reservations) {
-                    if (
-                      reservation.sessionId !== name ||
-                      batches.has(reservation.batchId)
-                    )
-                      continue;
-                    found.push({
-                      ...base,
-                      batch: reservation.batchId,
-                      member: null,
-                      assignment: null,
-                      state:
-                        batchOwnerState(reservation) === "alive"
-                          ? "running"
-                          : "needs_reconciliation",
-                    });
-                  }
+                // Admission reserves capacity before PREPARED. A reservation alone
+                // does not prove dispatch, even when the coordinator PID is alive.
+                for (const reservation of channelReservations) {
+                  if (
+                    batches.has(reservation.batchId) ||
+                    activeBatches.has(reservation.batchId)
+                  )
+                    continue;
+                  found.push({
+                    ...base,
+                    batch: reservation.batchId,
+                    member: null,
+                    assignment: null,
+                    state: "needs_reconciliation",
+                  });
                 }
               }
               for (const worker of reduceWorkerRegistry(events).workers) {
@@ -674,7 +692,10 @@ export function readTeamworkActivity(
               fs.closeSync(fd);
             }
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+            if (
+              priority.has(name) ||
+              (error as NodeJS.ErrnoException).code !== "ENOENT"
+            )
               coverage = "partial";
           }
         }

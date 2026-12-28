@@ -326,6 +326,102 @@ it("retains proven rows in the same channel when a sibling batch and the tail ar
   });
 });
 
+it("keeps a pre-PREPARED reservation visible beside a live worker without attributing it to another owner", () => {
+  const bucket = projectKey(cwd);
+  const folder = path.join(directory, "teamwork", bucket);
+  log(bucket, "mixed", "thread", [
+    assignment("QUEUED"),
+    assignment("ASSIGNED"),
+    assignment("EXECUTING"),
+  ]);
+  log(bucket, "foreign", "other", []);
+  for (const sessionId of ["mixed", "foreign"]) {
+    writeBatchReservation(folder, {
+      schemaVersion: 1,
+      sessionId,
+      batchId: "reserved",
+      planHash: "a".repeat(64),
+      ownerPid: process.pid,
+      capacity: 1,
+    });
+  }
+  const view = readTeamworkActivity(cwd, "thread", 2);
+  expect(view.rows.map((row) => [row.channel, row.batch, row.state])).toEqual([
+    ["mixed", "batch", "running"],
+    ["mixed", "reserved", "needs_reconciliation"],
+  ]);
+  expect(view.activeCoverage).toBe("partial");
+});
+
+it("keeps valid reservations visible when a sibling reservation is malformed", () => {
+  const bucket = projectKey(cwd);
+  const folder = path.join(directory, "teamwork", bucket);
+  log(bucket, "mixed", "thread", []);
+  writeBatchReservation(folder, {
+    schemaVersion: 1,
+    sessionId: "mixed",
+    batchId: "held",
+    planHash: "a".repeat(64),
+    ownerPid: process.pid,
+    capacity: 1,
+  });
+  fs.writeFileSync(path.join(folder, ".malformed.batch-reservation.json"), "{");
+  const view = readTeamworkActivity(cwd, "thread", 2);
+  expect(view.coverage).toBe("partial");
+  expect(view.rows).toMatchObject([
+    { batch: "held", state: "needs_reconciliation" },
+  ]);
+});
+
+it("marks missing reserved sessions partial and never invents an owner for them", () => {
+  const bucket = projectKey(cwd);
+  const folder = path.join(directory, "teamwork", bucket);
+  log(bucket, "known", "thread", [assignment("QUEUED")]);
+  writeBatchReservation(folder, {
+    schemaVersion: 1,
+    sessionId: "missing",
+    batchId: "reserved",
+    planHash: "a".repeat(64),
+    ownerPid: process.pid,
+    capacity: 1,
+  });
+  const view = readTeamworkActivity(cwd, "thread", 2);
+  expect(view.activeCoverage).toBe("partial");
+  expect(view.rows.map((row) => row.channel)).toEqual(["known"]);
+});
+
+it("does not let an active assignment mask a reservation for a different plan", () => {
+  const bucket = projectKey(cwd);
+  log(bucket, "mismatched", "thread", [
+    {
+      kind: "coordination",
+      action: "state_transition",
+      entity: "batch",
+      batchId: "batch",
+      state: "PREPARED",
+      planHash: "a".repeat(64),
+    },
+    assignment("QUEUED"),
+    assignment("ASSIGNED"),
+    assignment("EXECUTING"),
+  ]);
+  writeBatchReservation(path.join(directory, "teamwork", bucket), {
+    schemaVersion: 1,
+    sessionId: "mismatched",
+    batchId: "batch",
+    planHash: "b".repeat(64),
+    ownerPid: process.pid,
+    capacity: 1,
+  });
+  const view = readTeamworkActivity(cwd, "thread", 2);
+  expect(view.activeCoverage).toBe("partial");
+  expect(
+    view.rows.some(
+      (row) => row.batch === "batch" && row.state === "needs_reconciliation",
+    ),
+  ).toBe(true);
+});
+
 it("does not hide a held batch whose start precedes extensive output", () => {
   const bucket = projectKey(cwd);
   log(bucket, "long", "thread", [
@@ -335,6 +431,7 @@ it("does not hide a held batch whose start precedes extensive output", () => {
       entity: "batch",
       batchId: "old",
       state: "PREPARED",
+      planHash: "a".repeat(64),
     },
     ...Array.from({ length: 2400 }, () => ({
       kind: "message",

@@ -15,7 +15,7 @@ from .worktree_delegation_transport import adapter
 
 def _rows(root, parent_dir, parent, server_id, invalid=None):
     children = parent.get("children", [])
-    if not isinstance(children, list) or len(children) > 128:
+    if not isinstance(children, list) or (invalid is None and len(children) > 128):
         fail("controller child inventory is unavailable")
     for name in children:
         try:
@@ -183,8 +183,12 @@ def _capsule_snapshot(args, observe):
         rows, current, coverage, more = [], [], "complete", False
         invalid = []
         try:
-            for child_dir, child, record in _rows(root, parent_dir, parent, args.server_id, invalid):
-                current.append((child_dir, child, record))
+            current = sorted(_rows(root, parent_dir, parent, args.server_id, invalid),
+                             key=lambda entry: entry[2].get("status") == "retired")
+            for child_dir, child, record in current:
+                if len(rows) == 128:
+                    more = True
+                    break
                 try:
                     row = _project(root, child_dir, child, record, args.server_id, observe)
                     native = record.get("daemon_identity") or {}
@@ -195,7 +199,7 @@ def _capsule_snapshot(args, observe):
                                                      or record.get("closure_recheck_pending")
                                                      or record.get("safety_intent")
                                                      or record.get("intent") == "interrupt_pending")})
-                except (TaskWorkflowError, OSError):
+                except (TaskWorkflowError, OSError, AttributeError, TypeError, KeyError):
                     coverage = "partial"
         except (TaskWorkflowError, OSError):
             coverage = "partial"
@@ -205,6 +209,8 @@ def _capsule_snapshot(args, observe):
         try:
             seen_history = 0
             for child_dir, child, record in current:
+                if more:
+                    break
                 path = runtime_path(root, child_dir.name)
                 for historical in itertools.islice(path.parent.glob("retired-*.json"), 129 - seen_history):
                     seen_history += 1

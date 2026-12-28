@@ -111,7 +111,10 @@ export function findBatchReservation(
 }
 
 /** Dead coordinators do not prove that their provider processes stopped. */
-export function readBatchReservations(bucket: string): BatchReservation[] {
+export function readBatchReservations(
+  bucket: string,
+  onInvalid?: () => void,
+): BatchReservation[] {
   if (!fs.existsSync(bucket)) return [];
   const seen = new Set<string>();
   return fs
@@ -119,9 +122,20 @@ export function readBatchReservations(bucket: string): BatchReservation[] {
     .filter((name) => name.endsWith(".batch-reservation.json"))
     .flatMap((name) => {
       const file = path.join(bucket, name);
-      const value = readReservation(bucket, file);
+      let value: BatchReservation | undefined;
+      try {
+        value = readReservation(bucket, file);
+      } catch (error) {
+        if (!onInvalid) throw error;
+        onInvalid();
+        return [];
+      }
       if (!value) return [];
       const key = batchReservationPath(bucket, value.sessionId, value.batchId);
+      if (seen.has(key) && onInvalid) {
+        onInvalid();
+        return [];
+      }
       if (seen.has(key))
         throw new Error("Duplicate batch capacity reservation");
       seen.add(key);

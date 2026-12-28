@@ -408,6 +408,12 @@ The runtime state machine is event-sourced through Core `coordination` events. T
 
 Activity v2 has separate active and history coverage indicators. The canonical event writer keeps a cursor over an optional lifecycle-only sidecar under the existing session lock. Only the sidecar is rebuilt by `teamwork activity-rebuild`; it does not modify events. Legacy logs are read in bounded pages, and a source/cursor mismatch yields partial coverage if the available scan cannot establish a complete result. Progress remains in the log and does not occupy the compact lifecycle stream.
 
+An owned reservation can precede `PREPARED`. Show it as an unresolved batch,
+not as a dispatched worker. Check the channel owner and batch plan hash
+independently of sibling workers. Unverified ownership or plan evidence makes
+coverage partial. Keep valid rows when another reservation is unreadable;
+admission and cleanup still reject invalid inventories.
+
 Activity v2 keeps report status and provider failure separate from the optional `termination: "execution_budget_elapsed"`. Old rows receive that value only when the original timeout disposition agrees with start and process-exit evidence for the same attempt.
 
 Before returning a terminal receipt, the CLI verifies the frozen plan, exact assignment set and dispositions, terminal attempt/teammate facts, absence of capacity leases and projection issues, and a unique matching receipt event. Recovery may recreate a missing receipt only from those consistent durable facts. A conflicting receipt or projection remains in reconciliation and cannot release an unresolved reservation.

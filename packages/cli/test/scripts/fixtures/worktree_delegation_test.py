@@ -109,6 +109,25 @@ class Delegation(unittest.TestCase):
         d.save(path, value)
         return value
 
+    def test_capsule_pages_current_rows_and_prioritizes_active_over_retired(self):
+        record = self.modern_record()
+        children = []
+        for i in range(129):
+            child = self.child.with_name(f"child-{i}")
+            children.append((child, {"id": child.name}, {**record,
+                "status": "retired" if i < 128 else "running", "attempt_id": f"{i:032x}"}))
+        active = SimpleNamespace(error=None, stale=False, task_path=str(self.child))
+        view = SimpleNamespace(thread="controller", server_id="same-host", archive=None, view_version=2)
+        with patch.object(capsule, "get_repo_root", return_value=self.root), \
+                patch.object(capsule, "_task_dir", return_value=self.child), \
+                patch.object(capsule, "_load", return_value=({"id": "parent"}, {})), \
+                patch.object(capsule, "resolve_active_task", return_value=active), \
+                patch.object(capsule, "_rows", return_value=children):
+            result = capsule.capsule(view)
+        self.assertTrue(result["more"])
+        self.assertEqual(len(result["rows"]), 128)
+        self.assertEqual(result["rows"][0]["childId"], "child-128")
+
     def test_capsule_projects_current_native_state_and_leaves_archive_to_the_user(self):
         record = self.modern_record()
         closure = {"observation": {"agent": {"id": record["agent_id"], "status": "closed"}},
