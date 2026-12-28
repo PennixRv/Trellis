@@ -1,9 +1,10 @@
 import { test } from 'node:test';
+import { execFileSync, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { validate, perform, verifyDaemonInfo, verifyLifecyclePolicy, backgroundInventory } from '../src/adapter.js';
+import { validate, perform, verifyDaemonInfo, verifyLifecyclePolicy, backgroundInventory, encodeResponse, MAX_BYTES, verifyLocalTarget } from '../src/adapter.js';
 
 const ATTEMPT = 'a'.repeat(32);
 const nativeLabels = { 'trellis.attempt': ATTEMPT };
@@ -254,6 +255,53 @@ test('workspace setup projection uses native detail and omits setup logs', async
   }
 });
 
+test('the wire counts the newline and never echoes unbounded invalid identities', () => {
+  const action = request('writer-queue', {});
+  const encode = n => encodeResponse(action, { ok: true, observations: { text: 'x'.repeat(n) } });
+  const room = MAX_BYTES - Buffer.byteLength(encode(0));
+  assert.equal(Buffer.byteLength(encode(room)), MAX_BYTES);
+  assert.throws(() => encode(room + 1), { category: 'response_limit' });
+  const bin = new URL('../bin/adapter.js', import.meta.url).pathname;
+  const roomForId = MAX_BYTES - Buffer.byteLength(JSON.stringify({ ...action, attempt_id: '' }));
+  for (const identity of [{ attempt_id: 'x'.repeat(roomForId) }, { binding_revision: ['b'.repeat(64)] }]) {
+    const input = JSON.stringify({ ...action, ...identity });
+    assert.ok(Buffer.byteLength(input) <= MAX_BYTES);
+    const result = spawnSync(process.execPath, [bin], { input });
+    assert.equal(result.status, 1);
+    assert.ok(result.stdout.length <= MAX_BYTES);
+    const error = JSON.parse(result.stdout);
+    assert.equal(error.error.category, 'invalid_input');
+    assert.equal(error[Object.keys(identity)[0]], undefined);
+    assert.equal(error.operation, 'writer-queue');
+  }
+});
+
+test('the Python pre-admission transport reaches the real writer-queue validator without a new attempt', async () => {
+  const scripts = new URL('../../cli/src/templates/trellis/scripts/', import.meta.url);
+  const input = execFileSync('python3', ['-B', '-c', `
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from common import worktree_delegation_transport as transport
+def capture(*args, **kwargs):
+    sys.stdout.buffer.write(kwargs["input"])
+    raise SystemExit(0)
+with patch.object(transport.subprocess, "run", capture):
+    transport.adapter({"settings": {}, "binding": {"binding_revision": "b" * 64},
+        "daemon_identity": {"home": "/local", "server_id": "home", "pid": 123, "started_at": "original"}},
+        "writer-queue", {"agent_id": "old", "cwd": "/exact", "workspace_id": "workspace"})
+`, scripts.pathname], { encoding: 'utf8' });
+  const action = validate(JSON.parse(input));
+  assert.equal(action.attempt_id, null);
+  assert.deepEqual(action.daemon_selector, { home: '/local', server_id: 'home', pid: 123, started_at: 'original' });
+  await assert.rejects(perform(action, {}, {}, { ...action.daemon_selector, pid: 124 }), { category: 'identity_mismatch' });
+  for (const invalid of [
+    { attempt_id: undefined }, { attempt_id: '' }, { binding_revision: null },
+    { binding_revision: ['b'.repeat(64)] }, { operation: 'withdraw' }, { operation: 'queue' },
+    { daemon_selector: { server_id: 'home' } },
+  ]) assert.throws(() => validate({ ...action, ...invalid }), { category: 'invalid_input' });
+});
+
 test('writer queue inspection rechecks that the exact prior writer remains closed', async () => {
   const current = { id: 'old', cwd: '/exact', workspaceId: 'workspace', status: 'closed',
     labels: { 'trellis.attempt': 'prior-attempt' }, backgroundWork: [] };
@@ -279,7 +327,7 @@ test('verified closed nonarchived snapshots distinguish empty state from hidden 
   assert.deepEqual(await backgroundInventory(ref, client),
     { items: [], evidence: 'closed_nonarchived_snapshot_v0.19.1' });
   assert.equal(calls, 0);
-  for (const verifiedVersion of ['0.20.3', '0.21.1', '0.21.3', '0.21.5']) {
+  for (const verifiedVersion of ['0.20.3', '0.21.1', '0.21.3']) {
     version = verifiedVersion;
     assert.deepEqual(await backgroundInventory(ref, client),
       { items: [], evidence: `closed_nonarchived_snapshot_v${version}` });
@@ -298,8 +346,9 @@ test('verified closed nonarchived snapshots distinguish empty state from hidden 
     { items: [{ id: 'daemon-service' }], evidence: 'native_inventory' });
   client.listAgentBackgroundWork = async () => { throw new Error('native inventory unavailable'); };
   current = { status: 'closed', archivedAt: null };
-  version = '0.21.2';
-  await assert.rejects(backgroundInventory(ref, client), /native inventory unavailable/);
+  for (version of ['0.21.2', '0.21.5']) {
+    await assert.rejects(backgroundInventory(ref, client), /native inventory unavailable/);
+  }
   version = '0.19.1'; features = {};
   await assert.rejects(backgroundInventory(ref, client), /native inventory unavailable/);
 });
@@ -482,6 +531,14 @@ test('resource-preview remains a public alias of the same complete inspection', 
     projects: { list: async () => ({ projects: [] }) } };
   assert.deepEqual(await perform(validate(request('resource-preview', {})), api, {}, {}),
     await perform(validate(request('inspect', {})), api, {}, {}));
+});
+
+test('only local endpoints from the pinned SDK parser can receive daemon traffic', async () => {
+  const { parseHostTarget } = await import('@getpaseo/client/node');
+  for (const local of ['127.0.0.1:6767', '[::1]:6767', 'localhost:6767', 'unix:///tmp/daemon.sock'])
+    verifyLocalTarget(parseHostTarget(local));
+  for (const remote of ['example.org:6767', 'ws://localhost.example.org:6767', '0.0.0.0:6767'])
+    assert.throws(() => verifyLocalTarget(parseHostTarget(remote)), { category: 'unsupported' });
 });
 
 test('pinned public SDK exports provide queue, timeline, identity and background operations', async () => {

@@ -4,7 +4,8 @@ This package is installed explicitly through Pennix Lifecycle. It requires Node 
 and a running local Paseo daemon with the public operations used by the request. The ordinary Trellis CLI/core do not depend on it.
 
 `trellis-paseo-adapter` accepts one version-1 JSON request on stdin and returns one bounded
-JSON response. Task commands own authorization, attempts, receipts and acceptance. The
+JSON response. The 256 KiB response limit includes the trailing newline; invalid
+identifiers are not echoed. Task commands own authorization, attempts, receipts and acceptance. The
 adapter uses only public SDK exports, connects to a verified running local daemon, and
 never starts a service, installs a provider, archives a workspace or approves permissions.
 An unknown write outcome requires native reconciliation, never automatic replay.
@@ -15,7 +16,8 @@ The packaged SDK is pinned for reproducible installation; daemon admission uses
 the public server-info identity, operation methods and actual response contracts,
 without a general daemon version allowlist. The closed-snapshot background rule
 below is limited to the verified 0.19.1, 0.20.3, 0.21.1 and 0.21.3 semantics. Missing identity or required methods, other
-providers and remote transports are refused. Capability output distinguishes
+providers and remote transports are refused. The SDK-parsed target must be an
+absolute local socket or a WebSocket on localhost, 127.0.0.1 or ::1. Capability output distinguishes
 `sdk_version` from the informational `daemon_version`.
 Bottom-level approval/context settings use native defaults.
 
@@ -52,6 +54,12 @@ archived Agents cannot provide the inventories needed for new acceptance or reus
 proves that every writer has stopped. `reuse-agent` requires a closed matching
 agent with no queued input or background work; the controller separately owns
 new authorization, context switching and whether reuse is permitted.
+
+Before allocating an attempt, the controller can issue `writer-queue` with an
+explicit `attempt_id: null`, a valid binding revision and the verified daemon
+home, server ID, PID and start time. It checks the exact closed writer and its
+workspace, cwd and background state before and after reading the native queue.
+This read does not allocate an attempt or authorize a write.
 
 `inspect` and `resource-preview` accept optional `page_size` (1–100) and `cursor`.
 Paged replies include `page_info.next_cursor` and `page_info.complete`; consume

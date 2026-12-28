@@ -13,7 +13,7 @@ def adapter(record: dict, operation: str, payload: dict):
         request["daemon_selector"]["home"] = record["daemon_identity"]["home"]
     if record.get("daemon_identity") and operation != "inspect":
         request["daemon_selector"]["server_id"] = record["daemon_identity"]["server_id"]
-        if operation in {"prepare-workspace", "prepare-agent", "execute", "followup", "reuse-agent",
+        if operation in {"prepare-workspace", "prepare-agent", "execute", "followup", "reuse-agent", "writer-queue",
                          "interrupt", "withdraw", "stop-background", "close-agent", "archive-agent"}:
             request["daemon_selector"]["pid"] = record["daemon_identity"]["pid"]
             request["daemon_selector"]["started_at"] = record["daemon_identity"]["started_at"]

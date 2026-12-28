@@ -9,6 +9,22 @@ export const MAX_BYTES = 256 * 1024;
 const operations = new Set(['capability', 'inspect', 'prepare-workspace', 'prepare-agent', 'execute', 'followup', 'observe', 'wait', 'interrupt', 'resource-preview', 'queue', 'writer-queue', 'withdraw', 'timeline', 'background', 'stop-background', 'archive-agent', 'close-agent', 'reuse-agent']);
 const admissionOperations = new Set(['capability', 'prepare-workspace', 'prepare-agent', 'execute', 'followup', 'reuse-agent']);
 export function refuse(category) { throw Object.assign(new Error(category), { category }); }
+function identifier(value, pattern) {
+  return typeof value === 'string' && pattern.test(value);
+}
+const validAttempt = value => identifier(value, /^[a-f0-9]{32}$/);
+const validBinding = value => identifier(value, /^[a-f0-9]{64}$/);
+export function encodeResponse(request, response) {
+  const { operation, attempt_id, binding_revision } = request ?? {};
+  const output = JSON.stringify({
+    version: 1, operation: operations.has(operation) ? operation : undefined,
+    attempt_id: attempt_id === null || validAttempt(attempt_id) ? attempt_id : undefined,
+    binding_revision: binding_revision === null || validBinding(binding_revision) ? binding_revision : undefined,
+    ...response,
+  }) + '\n';
+  if (Buffer.byteLength(output) > MAX_BYTES) refuse('response_limit');
+  return output;
+}
 export function verifyLifecyclePolicy(home, policy) {
   if (policy?.schema_version !== 1 || policy.instance_policy !== 'single' || typeof policy.enabled !== 'boolean' || !isAbsolute(policy.home ?? '')) refuse('unsupported');
   let configured;
@@ -28,6 +44,13 @@ export function verifyDaemonInfo(info, serverId) {
   if (info?.serverId !== serverId) refuse('identity_mismatch');
   if (typeof info.version !== 'string' || !info.version) refuse('unsupported');
 }
+export function verifyLocalTarget(target) {
+  if (target.kind !== 'socket') refuse('unsupported');
+  if (target.socketPath && isAbsolute(target.socketPath)) return;
+  const url = new URL(target.url);
+  if (target.socketPath || !['ws:', 'wss:'].includes(url.protocol)
+      || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) refuse('unsupported');
+}
 function text(value) { if (typeof value !== 'string' || !value || value.length > 65536 || value.includes('\0')) refuse('invalid_input'); return value; }
 function keys(object, allowed) {
   if (!object || typeof object !== 'object' || Array.isArray(object) || Object.keys(object).some(k => !allowed.includes(k))) refuse('invalid_input');
@@ -41,10 +64,12 @@ export function validate(request) {
     if (!Number.isSafeInteger(selector.pid) || selector.pid <= 0 || !selector.server_id) refuse('invalid_input');
     text(selector.started_at);
   }
-  if (!['capability', 'inspect', 'resource-preview'].includes(request.operation) || request.attempt_id !== undefined && request.attempt_id !== null) {
-    if (!/^[a-f0-9]{32}$/.test(request.attempt_id) || !/^[a-f0-9]{64}$/.test(request.binding_revision)) refuse('invalid_input');
+  if (request.operation === 'writer-queue' && request.attempt_id === null) {
+    if (!validBinding(request.binding_revision) || selector.pid === undefined || !selector.home) refuse('invalid_input');
+  } else if (!['capability', 'inspect', 'resource-preview'].includes(request.operation) || request.attempt_id !== undefined && request.attempt_id !== null) {
+    if (!validAttempt(request.attempt_id) || !validBinding(request.binding_revision)) refuse('invalid_input');
   }
-  if (request.binding_revision != null && !/^[a-f0-9]{64}$/.test(request.binding_revision)) refuse('invalid_input');
+  if (request.binding_revision != null && !validBinding(request.binding_revision)) refuse('invalid_input');
   const fields = {
     capability: ['cwd'], inspect: ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size', 'workspace_setup'], 'resource-preview': ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size'],
     'prepare-workspace': ['target', 'branch', 'base_commit', 'title', 'target_mode'],
@@ -93,7 +118,7 @@ export async function backgroundInventory(ref, client) {
   return { items, evidence: 'native_inventory' };
 }
 function hasClosedEmptyInventory(snapshot, info) {
-  return ['0.19.1', '0.20.3', '0.21.1', '0.21.3', '0.21.5'].includes(info?.version) && info.features?.agentBackgroundWork === true
+  return ['0.19.1', '0.20.3', '0.21.1', '0.21.3'].includes(info?.version) && info.features?.agentBackgroundWork === true
     && snapshot?.status === 'closed' && !snapshot.activeTurn && snapshot.archivedAt === null
     && snapshot.backgroundWork === undefined;
 }
@@ -112,7 +137,8 @@ function workspace(w) {
 }
 export async function perform(request, api, client, identity, tools = {}) {
   if (request.daemon_selector?.pid !== undefined &&
-      (request.daemon_selector.pid !== identity.pid || request.daemon_selector.started_at !== identity.started_at)) refuse('identity_mismatch');
+      (request.daemon_selector.pid !== identity.pid || request.daemon_selector.started_at !== identity.started_at ||
+       request.daemon_selector.server_id !== identity.server_id)) refuse('identity_mismatch');
   const p = request.payload ?? {}, op = request.operation === 'resource-preview' ? 'inspect' : request.operation;
   const methods = {
     capability: [[api.providers, 'listModels'], [api.providers, 'listModes']],
@@ -407,6 +433,8 @@ export async function dispatch(input) {
   const instance = await waitForDaemonReady(home, { timeoutMs: 15000, instance: original });
   if (process.env.PASEO_HOST && process.env.PASEO_HOST !== instance.listen) refuse('identity_mismatch');
   if (!isSameDaemonInstance(original, instance) || instance.hostname !== hostname() || !instance.serverId || (request.daemon_selector?.server_id && request.daemon_selector.server_id !== instance.serverId)) refuse('identity_mismatch');
+  const target = parseHostTarget(instance.listen);
+  verifyLocalTarget(target);
   const client = createHostClient(instance.listen, { clientId: `trellis-${randomUUID()}`, clientType: 'cli', appVersion: 'trellis-adapter-v1', localCredential: () => readLocalCredentialForTarget(home, instance.listen) ?? undefined, connectTimeoutMs: 15000, reconnect: { enabled: false } });
   let api;
   try {
@@ -415,7 +443,12 @@ export async function dispatch(input) {
     if (!isSameDaemonInstance(instance, await readDaemonInstance(home))) refuse('identity_mismatch');
     api = createPaseoApi(client);
     const observations = await perform(request, api, client, { server_id: instance.serverId, home, pid: instance.pid, started_at: instance.startedAt },
-      nativeTools(parseHostTarget(instance.listen), readLocalCredentialForTarget(home, instance.listen)));
+      nativeTools(target, readLocalCredentialForTarget(home, instance.listen)));
+    if (request.operation === 'writer-queue') {
+      const after = await readDaemonInstance(home);
+      if (!after || !isSameDaemonInstance(instance, after) || after.serverId !== instance.serverId
+          || after.listen !== instance.listen) refuse('identity_mismatch');
+    }
     return policy ? { ...observations, lifecycle_policy: policy } : observations;
   } finally { if (api) await api.dispose(); await client.close(); }
 }
