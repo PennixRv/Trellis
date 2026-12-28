@@ -233,7 +233,9 @@ def require_current_route_admission(task_dir: Path, state: dict) -> None:
 
 def implementation_start_ready(data: dict, task_dir: Path) -> bool:
     meta = data.get("meta")
-    state = meta.get("task_workflow") if isinstance(meta, dict) else None
+    if not isinstance(meta, dict):
+        return False
+    state = meta.get("task_workflow")
     if not isinstance(state, dict) or state.get("current_phase_id") != PHASE_IDS[3]:
         return False
     state = _state(meta)
