@@ -144,7 +144,7 @@ def get_developer_workflow(repo_root: Path | None = None) -> str | None:
     Reads an optional ``workflow=<id>`` line from the gitignored ``.developer``
     file — the per-developer, git-excluded override that outranks the
     team-shared ``default_workflow`` in config.yaml. Returns None when the file
-    or the line is absent/blank. Never raises. Additive to ``get_developer``:
+    or the line is absent/blank. Other read errors propagate. Additive to ``get_developer``:
     the ``name=`` reader ignores this line and vice versa.
     """
     if repo_root is None:
@@ -152,16 +152,19 @@ def get_developer_workflow(repo_root: Path | None = None) -> str | None:
 
     dev_file = repo_root / DIR_WORKFLOW / FILE_DEVELOPER
 
-    if not dev_file.is_file():
-        return None
-
     try:
-        content = dev_file.read_text(encoding="utf-8")
-        for line in content.splitlines():
-            if line.startswith("workflow="):
-                return line.split("=", 1)[1].strip() or None
-    except (OSError, IOError):
-        pass
+        content = dev_file.read_bytes().decode("utf-8")
+    except UnicodeError as error:
+        raise ValueError(f"{dev_file}: invalid UTF-8: {error}") from error
+    except FileNotFoundError:
+        if dev_file.is_symlink():
+            raise
+        return None
+    choices = [line.split("=", 1)[1].strip() for line in content.splitlines() if line.startswith("workflow=")]
+    if len(choices) > 1:
+        raise ValueError(f"{dev_file}: duplicate workflow selection")
+    if choices:
+        return choices[0] or None
 
     return None
 

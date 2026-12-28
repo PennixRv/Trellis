@@ -249,7 +249,7 @@ def _read_workflow(root: Path, task_dir: Path | None, task_record: dict | None) 
         return candidate, content
     except ImportError:
         return None
-    return read_workflow_for_task(root, task_dir, task_record=task_record or {})
+    return read_workflow_for_task(root, task_dir, task_record=task_record)
 
 
 def load_breadcrumbs(root: Path, task_dir: Path | None, task_record: dict | None) -> dict[str, str]:
@@ -267,7 +267,7 @@ def load_breadcrumbs(root: Path, task_dir: Path | None, task_record: dict | None
     try:
         selected = _read_workflow(root, task_dir, task_record)
     except (OSError, ValueError) as error:
-        return {"__source__": f"Workflow source unavailable: {error}"}
+        return {"__source__": str(error)}
     if selected is None:
         return {}
 
@@ -362,7 +362,9 @@ def build_breadcrumb(
     - `no_task` pseudo-status (task_id is None) → header omits task info
     """
     body = templates.get(status)
-    if templates == {}:
+    if body is None and templates.get("__source__", "").startswith("Workflow source unavailable"):
+        body = "Workflow prompt unavailable; repair the selected source and inspect `task.py phase show <task>` before continuing."
+    elif templates == {}:
         body = "Refer to workflow.md only after verifying the native workflow source. With a task, inspect `task.py phase show <task>` first."
     elif body is None:
         body = "Refer to workflow.md for current step. If the current phase has no matching prompt, verify it with `task.py phase show <task>`."
@@ -456,7 +458,10 @@ def main() -> int:
 
     active = _resolve_active_task(root, data)
     task_dir, task_record = _task_record(root, active)
-    templates = load_breadcrumbs(root, task_dir, task_record)
+    if active.error or active.stale:
+        templates = {"__source__": f"Workflow source unavailable for {active.source}: {active.error or active.task_path}; inspect task.py current. No fallback guidance was loaded."}
+    else:
+        templates = load_breadcrumbs(root, task_dir, task_record)
     platform = _detect_platform(data)
     task = _describe_active_task(active, task_record)
     if task is None:

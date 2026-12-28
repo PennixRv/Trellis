@@ -157,6 +157,76 @@ function createMinimalTrellisRoot(): string {
 }
 
 describe("pi templates", () => {
+  it.each([".developer", "config.yaml", "workflow.md"])(
+    "rejects invalid UTF-8 in workflow source %s",
+    (name) => {
+      const root = createMinimalTrellisRoot();
+      try {
+        writeFileSync(join(root, ".trellis", name), Buffer.from([0xff]));
+        const { workflowBreadcrumbForTest } = loadExtensionInternals(root);
+        const text = workflowBreadcrumbForTest(root, null);
+        expect(text).toContain("Invalid UTF-8");
+        expect(text).toContain(name);
+        expect(text).not.toContain("Guidance source:");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([
+    "|\n  native",
+    "*default",
+    "[native]",
+    "{id: native}",
+    "\n  id: native",
+    "native\ndefault_workflow: tdd",
+  ])(
+    "diagnoses invalid team workflow defaults without substituting global: %s",
+    (value) => {
+      const root = createMinimalTrellisRoot();
+      try {
+        writeFileSync(
+          join(root, ".trellis/config.yaml"),
+          `default_workflow: ${value}\n`,
+        );
+        const { workflowBreadcrumbForTest } = loadExtensionInternals(root);
+        const text = workflowBreadcrumbForTest(root, null);
+        expect(text).toContain("Workflow source unavailable");
+        expect(text).toContain("default_workflow");
+        expect(text).not.toContain("First classify");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["{", "[]", "null", '{"workflow":false}', "missing"])(
+    "diagnoses damaged task metadata without substituting global: %s",
+    (body) => {
+      const root = createMinimalTrellisRoot();
+      try {
+        const taskDir = join(root, ".trellis/tasks/task");
+        mkdirSync(taskDir, { recursive: true });
+        if (body !== "missing") writeFileSync(join(taskDir, "task.json"), body);
+        mkdirSync(join(root, ".trellis/.runtime/sessions"), {
+          recursive: true,
+        });
+        writeFileSync(
+          join(root, ".trellis/.runtime/sessions/pi-source.json"),
+          JSON.stringify({ current_task: taskDir }),
+        );
+        const { workflowBreadcrumbForTest } = loadExtensionInternals(root);
+        const text = workflowBreadcrumbForTest(root, "pi-source");
+        expect(text).toContain("Workflow source unavailable");
+        expect(text).toContain("task.json");
+        expect(text).not.toContain("First classify");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
 
   it("settings no longer list a private skills root — Pi discovers shared .agents/skills/ natively (#447)", () => {
     const settings = JSON.parse(getSettingsTemplate().content) as {

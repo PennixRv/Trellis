@@ -48,7 +48,10 @@ def workflow_source_notice(path: Path, content: str) -> str:
 
 def _read_current_workflow(candidate: Path) -> str:
     """Validate the exact text the consumer will use."""
-    content = candidate.read_bytes().decode("utf-8")
+    try:
+        content = candidate.read_bytes().decode("utf-8")
+    except UnicodeError as error:
+        raise ValueError(f"{candidate}: invalid UTF-8: {error}") from error
     if re.search(
         r"planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径",
         content,
@@ -80,23 +83,17 @@ def workflow_variant(repo_root: Path, workflow_id: str | None) -> Path | None:
 
 
 def _developer_workflow_id(repo_root: Path) -> str | None:
-    """Personal override id from the gitignored .developer file (fail-open)."""
-    try:
-        from .paths import get_developer_workflow
+    """Personal override; only an absent or blank selection is unset."""
+    from .paths import get_developer_workflow
 
-        return get_developer_workflow(repo_root)
-    except Exception:
-        return None
+    return get_developer_workflow(repo_root)
 
 
 def _config_default_id(repo_root: Path) -> str | None:
-    """Team-shared default id from config.yaml `default_workflow` (fail-open)."""
-    try:
-        from .config import get_default_workflow
+    """Team default; do not erase source errors into a different policy."""
+    from .config import get_default_workflow
 
-        return get_default_workflow(repo_root)
-    except Exception:
-        return None
+    return get_default_workflow(repo_root)
 
 
 def _default_workflow_md(repo_root: Path) -> Path:
@@ -125,17 +122,18 @@ def _task_pin_variant(repo_root: Path, task_dir: Path | None, *, task_record: di
 
     raw = task_record
     if raw is None:
+        task_file = task_dir / FILE_TASK_JSON
         try:
-            raw = json.loads((task_dir / FILE_TASK_JSON).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
+            raw = json.loads(task_file.read_bytes().decode("utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{task_file}: {error}") from error
     if not isinstance(raw, dict):
-        return None
+        raise ValueError(f"{task_dir / FILE_TASK_JSON}: expected a task object")
     workflow_id = raw.get("workflow")
-    if workflow_id is None or workflow_id == "":
+    if "workflow" not in raw or workflow_id == "":
         return None
     if not isinstance(workflow_id, str) or not WORKFLOW_ID_RE.match(workflow_id):
-        raise ValueError(f"Task '{task_dir.name}' has invalid workflow id {workflow_id!r}; explicitly select a valid workflow with task.py workflow. No fallback guidance was loaded.")
+        raise ValueError(f"{task_dir / FILE_TASK_JSON} has invalid workflow id {workflow_id!r}; explicitly select a valid workflow with task.py workflow. No fallback guidance was loaded.")
     variant = _variant_path(repo_root, workflow_id)
     if variant is None:
         raise ValueError(f"Task '{task_dir.name}' selects workflow '{workflow_id}' but "
@@ -152,9 +150,12 @@ def read_workflow_for_task(repo_root: Path, task_dir: Path | None, *, task_recor
     per-task pin -> personal (.developer) -> team (config.yaml) -> global.
     A present rejected source raises instead of loading a different policy.
     """
-    pin = _task_pin_variant(repo_root, task_dir, task_record=task_record)
-    path = pin if pin is not None else _default_workflow_md(repo_root)
-    return path, _read_current_workflow(path)
+    try:
+        pin = _task_pin_variant(repo_root, task_dir, task_record=task_record)
+        path = pin if pin is not None else _default_workflow_md(repo_root)
+        return path, _read_current_workflow(path)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Workflow source unavailable: {error}. No fallback guidance was loaded.") from error
 
 
 def workflow_md_for_task(repo_root: Path, task_dir: Path | None, *, task_record: dict | None = None) -> Path:
@@ -183,6 +184,8 @@ def resolve_workflow(
     from .active_task import resolve_active_task, resolve_task_ref
 
     active = resolve_active_task(repo_root, input_data, platform)
+    if active.error or active.stale:
+        raise ValueError(f"Workflow source unavailable for {active.source}: {active.error or active.task_path}; inspect task.py current and repair the session pointer. No fallback guidance was loaded.")
     task_dir: Path | None = None
     if active.task_path:
         task_dir = resolve_task_ref(active.task_path, repo_root)

@@ -1,7 +1,8 @@
 /* global process */
-import { existsSync, readFileSync, readdirSync, statSync } from "fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "fs";
 import { join } from "path";
 import { createHash } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import { execFileSync } from "child_process";
 import { platform } from "os";
 import { debugLog } from "./trellis-context.js";
@@ -403,6 +404,40 @@ function buildCompactCurrentState(ctx, platformInput, specIndexPaths) {
 // .trellis/workflows/.
 const WORKFLOW_ID_RE = /^[A-Za-z0-9_-]+$/
 
+export function readWorkflowText(path, optional = false) {
+  let bytes
+  try {
+    bytes = readFileSync(path)
+  } catch (error) {
+    if (optional && error.code === "ENOENT" && !lstatSync(path, { throwIfNoEntry: false })) return ""
+    throw error
+  }
+  if (!isUtf8(bytes)) throw new Error(`Invalid UTF-8 workflow source: ${path}`)
+  return bytes.toString("utf8")
+}
+
+export function stripInlineComment(value) {
+  let inQuote = null
+  for (let idx = 0; idx < value.length; idx++) {
+    const ch = value[idx]
+    if (inQuote) {
+      if (ch === inQuote) inQuote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch
+      continue
+    }
+    if (ch === "#" && (idx === 0 || /\s/.test(value[idx - 1]))) return value.slice(0, idx)
+  }
+  return value
+}
+
+export function unquoteYaml(s) {
+  if (s.length >= 2 && s[0] === s[s.length - 1] && (s[0] === '"' || s[0] === "'")) return s.slice(1, -1)
+  return s
+}
+
 // Map a workflow id to its .trellis/workflows/<id>.md file if valid and
 // present, else "". Shared by every resolution layer. Never throws.
 function libraryVariant(directory, workflowId) {
@@ -417,32 +452,28 @@ function libraryVariant(directory, workflowId) {
 }
 
 // Personal override id from the gitignored .developer file (`workflow=<id>`
-// line). "" when absent/unreadable. Never throws.
+// line). Only absent/blank is unset; source errors propagate.
 function developerWorkflowId(directory) {
-  try {
-    const text = readFileSync(join(directory, ".trellis", ".developer"), "utf-8")
-    for (const line of text.split(/\r?\n/)) {
-      if (line.startsWith("workflow=")) return line.slice("workflow=".length).trim()
-    }
-  } catch {
-    // No .developer / unreadable — no personal override.
-  }
-  return ""
+  const file = join(directory, ".trellis", ".developer")
+  const choices = [...readWorkflowText(file, true).matchAll(/^workflow=(.*)$/gm)]
+  if (choices.length > 1) throw new Error(`Duplicate workflow selection: ${file}`)
+  return choices[0]?.[1]?.trim() ?? ""
 }
 
 // Team-shared default id from config.yaml's top-level `default_workflow:` key.
 // Commented lines (starting with '#') are naturally excluded by the anchor.
-// "" when unset/unreadable. Never throws.
-const DEFAULT_WORKFLOW_RE = /^default_workflow:\s*(['"]?)([A-Za-z0-9_-]+)\1\s*(?:#.*)?$/m
+// Parse only this scalar; unrelated YAML retains its existing interpretation.
 function configDefaultWorkflowId(directory) {
-  try {
-    const text = readFileSync(join(directory, ".trellis", "config.yaml"), "utf-8")
-    const m = text.match(DEFAULT_WORKFLOW_RE)
-    if (m) return m[2]
-  } catch {
-    // No config.yaml / unreadable — no team default.
-  }
-  return ""
+  const file = join(directory, ".trellis", "config.yaml")
+  const lines = readWorkflowText(file, true).split(/\r?\n/)
+  const defaults = lines.map((line, index) => ({ line, index })).filter(({ line }) => /^default_workflow[ \t]*:/.test(line))
+  if (defaults.length > 1) throw new Error(`Duplicate default_workflow: ${file}`)
+  const entry = defaults[0]
+  const raw = entry ? stripInlineComment(entry.line.slice(entry.line.indexOf(":") + 1)).trim() : ""
+  const id = unquoteYaml(raw)
+  const next = entry ? lines.slice(entry.index + 1).find((line) => line.trim() && !line.trim().startsWith("#")) : undefined
+  if ((id && !WORKFLOW_ID_RE.test(id)) || (entry && !raw && next && /^\s/.test(next))) throw new Error(`Invalid default_workflow scalar: ${file}`)
+  return id
 }
 
 /**
@@ -464,18 +495,20 @@ export function resolveWorkflowMd(ctx, directory, platformInput) {
 
   // 1. Per-task pin (session-bound explicit choice).
   let workflowId = ""
-  try {
-    const active = ctx.getActiveTask(platformInput)
-    if (active.taskPath && !active.stale) {
-      const taskDir = ctx.resolveTaskDir(active.taskPath)
-      if (taskDir) {
-        const data = JSON.parse(readFileSync(join(taskDir, "task.json"), "utf-8"))
-        if (data && typeof data.workflow === "string") workflowId = data.workflow
-      }
+  const active = ctx.getActiveTask(platformInput)
+  if (active.error || active.stale) throw new Error(`Workflow source unavailable for session task ${active.taskPath}; inspect task.py current. No fallback guidance was loaded.`)
+  if (active.taskPath) {
+    const taskDir = ctx.resolveTaskDir(active.taskPath)
+    if (!taskDir) throw new Error(`Workflow task source unavailable: ${active.taskPath}. No fallback guidance was loaded.`)
+    const file = join(taskDir, "task.json")
+    let data
+    try {
+      data = JSON.parse(readWorkflowText(file))
+    } catch (error) {
+      throw new Error(`Workflow source unavailable: ${file}: ${error}. No fallback guidance was loaded.`)
     }
-  } catch {
-    // No active task / unreadable task.json — not a selection.
-    workflowId = ""
+    if (!data || typeof data !== "object" || Array.isArray(data) || ("workflow" in data && typeof data.workflow !== "string")) throw new Error(`Invalid task workflow selection: ${file}. No fallback guidance was loaded.`)
+    workflowId = data.workflow ?? ""
   }
   if (workflowId) {
     const pinned = libraryVariant(directory, workflowId)
@@ -484,7 +517,8 @@ export function resolveWorkflowMd(ctx, directory, platformInput) {
   }
 
   // 2. Personal override, then 3. team default. Only unset layers fall through.
-  for (const id of [developerWorkflowId(directory), configDefaultWorkflowId(directory)]) {
+  for (const getId of [developerWorkflowId, configDefaultWorkflowId]) {
+    const id = getId(directory)
     if (!id) continue
     const selected = libraryVariant(directory, id)
     if (selected) return selected
@@ -531,7 +565,7 @@ Trellis compact SessionStart context. Use it to orient the session; load details
   let workflowSource = "";
   try {
     workflowSource = resolveWorkflowMd(ctx, directory, platformInput);
-    workflowContent = readFileSync(workflowSource, "utf-8");
+    workflowContent = readWorkflowText(workflowSource);
     if (/planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(workflowContent)) {
       throw new Error(`Retired workflow source rejected: ${workflowSource}`);
     }

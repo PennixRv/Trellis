@@ -1334,6 +1334,62 @@ describe("opencode inject-workflow-state layered default (parity with Python)", 
     expect(await breadcrumb()).toContain("GLOBAL_BREADCRUMB");
   });
 
+  it.each([".developer", "config.yaml", "workflow.md"])(
+    "rejects invalid UTF-8 in workflow source %s",
+    async (name) => {
+      writeFileSync(join(dir, ".trellis", name), Buffer.from([0xff]));
+      const text = await breadcrumb();
+      expect(text).toContain("Workflow source unavailable");
+      expect(text).not.toContain("Guidance source:");
+      expect(buildSessionContext(new TrellisContext(dir))).not.toContain(
+        "Guidance source:",
+      );
+    },
+  );
+
+  it.each([
+    "|\n  native",
+    "*default",
+    "[native]",
+    "{id: native}",
+    "\n  id: native",
+    "native\ndefault_workflow: tdd",
+  ])("does not treat an invalid team default as unset: %s", async (value) => {
+    writeFileSync(
+      join(dir, ".trellis/config.yaml"),
+      `default_workflow: ${value}\n`,
+    );
+    const text = await breadcrumb();
+    expect(text).toContain("Workflow source unavailable");
+    expect(text).toContain("default_workflow");
+    expect(text).not.toContain("GLOBAL_BREADCRUMB");
+    const startup = buildSessionContext(new TrellisContext(dir));
+    expect(startup).toContain("Workflow source unavailable");
+    expect(startup).not.toContain("Guidance source:");
+  });
+
+  it("does not read a damaged team config after a valid personal selection", async () => {
+    writeFileSync(join(dir, ".trellis/.developer"), "workflow=native\n");
+    mkdirSync(join(dir, ".trellis/config.yaml"));
+    expect(await breadcrumb()).toContain("NATIVE_BREADCRUMB");
+  });
+
+  it.each(["{", "[]", "null", '{"workflow":false}'])(
+    "diagnoses damaged active task metadata: %s",
+    async (body) => {
+      const taskDir = join(dir, ".trellis/tasks/task");
+      mkdirSync(taskDir, { recursive: true });
+      writeFileSync(join(taskDir, "task.json"), body);
+      writeFileSync(
+        join(dir, ".trellis/.runtime/sessions", "opencode_session-test.json"),
+        JSON.stringify({ current_task: taskDir }),
+      );
+      const text = await breadcrumb();
+      expect(text).toContain("Workflow source unavailable");
+      expect(text).not.toContain("GLOBAL_BREADCRUMB");
+    },
+  );
+
   it("identifies same-ID guidance updates consistently in SessionStart and turn context", async () => {
     writeFileSync(join(dir, ".trellis/config.yaml"), "default_workflow: tdd\n");
     const source = join(dir, ".trellis/workflows/tdd.md");

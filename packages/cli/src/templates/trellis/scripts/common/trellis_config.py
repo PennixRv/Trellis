@@ -133,7 +133,8 @@ def _skip_indented_body(lines: list[str], start: int, indent: int) -> int:
 
 
 def _parse_yaml_block(
-    lines: list[str], start: int, min_indent: int, target: dict, source: str
+    lines: list[str], start: int, min_indent: int, target: dict, source: str,
+    strict_keys: frozenset[str] = frozenset(),
 ) -> int:
     i = start
     current_list: list | None = None
@@ -174,12 +175,16 @@ def _parse_yaml_block(
 
             key, _, value = stripped.partition(":")
             key = key.strip()
+            if key in strict_keys and key in target:
+                raise ValueError(f"{source}:{i + 1}: duplicate {key}")
             value = _strip_inline_comment(value).strip()
             was_quoted = len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'")
 
             if not was_quoted:
                 reason = _unsupported_value(key, value)
                 if reason is not None:
+                    if key in strict_keys:
+                        raise ValueError(f"{source}:{i + 1}: {key}: {reason}")
                     _warn_unsupported(source, i + 1, line, reason)
                     current_list = None
                     i = _skip_indented_body(lines, i + 1, indent)
@@ -232,7 +237,10 @@ def _parse_yaml_block(
     return i
 
 
-def parse_simple_yaml(content: str, source: str = "config.yaml") -> dict:
+def parse_simple_yaml(
+    content: str, source: str = "config.yaml", *,
+    strict_keys: frozenset[str] = frozenset(),
+) -> dict:
     """Parse simple YAML with nested dict support (no dependencies).
 
     Supports:
@@ -253,13 +261,15 @@ def parse_simple_yaml(content: str, source: str = "config.yaml") -> dict:
     Args:
         content: YAML content string.
         source: Label used in warnings, normally the config file path.
+        strict_keys: Top-level keys whose unsupported or duplicate values must
+            raise rather than disappear. Other keys retain tolerant parsing.
 
     Returns:
         Parsed dict (values can be str, list[str], or dict).
     """
     lines = content.splitlines()
     result: dict = {}
-    _parse_yaml_block(lines, 0, 0, result, source)
+    _parse_yaml_block(lines, 0, 0, result, source, strict_keys)
     return result
 
 

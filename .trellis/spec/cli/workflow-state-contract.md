@@ -113,20 +113,19 @@ in the user-managed library `.trellis/workflows/<id>.md`, populated by
 consumer of workflow markdown resolves the path with the same rule, whose
 single source is `.trellis/scripts/common/workflow_selection.py`. It is a
 **precedence chain**, highest to lowest — each layer maps an id to
-`.trellis/workflows/<id>.md` and falls through when the id is unset, invalid
-(fails `^[A-Za-z0-9_-]+$`), or names a missing file:
+`.trellis/workflows/<id>.md`. Only an absent or blank selection falls through:
 
 1. **Per-task pin** — active task's task.json `workflow` (session-bound,
    explicit; writers: `task.py create --workflow <id>`, `task.py workflow
-   <id>` / `--clear`). An invalid id or missing variant file emits one warning
-   line on **stderr** (never stdout — stdout is hook JSON) and then falls
-   through to the default chain below (it does not abort to global).
+   <id>` / `--clear`). Invalid ids, missing sources, and unreadable or malformed
+   task.json are selection errors, not unset pins.
 2. **Personal override** — `.developer` `workflow=<id>` line. The `.developer`
    file is gitignored and per-developer, so this is a local, un-committed
-   override that outranks the team default. Silent on miss (a default, not an
-   explicit per-task choice — a per-turn warning would be noise).
+   override that outranks the team default. A missing file or blank selection
+   is unset; read errors, invalid UTF-8 and duplicate selections are diagnosed.
 3. **Team default** — config.yaml `default_workflow: <id>` (top-level key).
-   Committed, so the whole team shares it. Silent on miss.
+   Committed, so the whole team shares it. Missing/blank is unset; source
+   errors, unsupported values, non-scalar values and duplicate keys are errors.
 4. **Global** — `.trellis/workflow.md`.
 
 With neither a per-task pin nor the personal/team keys set, resolution is
@@ -141,10 +140,9 @@ behavior).
 > explicit per-task pin above that developer-wide default. See task
 > `07-24-workflow-config-default/prd.md`.
 
-The resolver never raises. The hooks additionally wrap the
-`common.workflow_selection` import itself in try/except and fall back to the
-global path (older installed projects may not ship the module; hooks must
-never crash the session).
+Python resolver 的读取、解析和选择错误向调用方传播。CLI 返回失败；Hook、OMP、Pi 和 OpenCode 给出所选来源及修复定位，不加载低优先级或全局指导。`task.json` 必须是对象；未声明 `workflow` 或显式空字符串才表示无 pin，`null`、布尔、数组等类型不能冒充未设置。损坏或失效的活动会话指针同样不能作为普通无任务处理。
+
+只有真正缺少旧版选择模块的历史项目才使用既有 legacy 入口；模块内部导入错误、权限或解析失败不触发该兼容分支。团队配置复用 `common.trellis_config.parse_simple_yaml`，对 `default_workflow` 启用重复及不支持语法的严格诊断，其他配置键保持原有容错合同。低优先级来源只在前一层确实未设置时读取，损坏的团队配置不影响已经选定的任务或个人来源。
 
 Consumers that resolve per-task:
 
@@ -155,11 +153,10 @@ Consumers that resolve per-task:
 | `scripts/common/workflow_phase.py` (`get_context.py --mode phase`) | phase/step detail bodies |
 | `opencode/plugins/inject-workflow-state.js` (`resolveWorkflowMd`) | per-turn breadcrumbs (JS port; mirrors the Python rule for the same inputs) |
 | `pi/extensions/trellis/index.ts.txt` (`resolveWorkflowMd`) | per-turn breadcrumbs (TS port; mirrors the Python rule for the same inputs) |
+| `omp/extensions/trellis/index.ts.txt` (`resolveWorkflowMd`) | SessionStart and per-turn breadcrumbs; same selection and error precedence |
 | `codex/hooks/session-start.py` + `copilot/hooks/session-start.py` (`_resolve_workflow_md`) | platform-specific SessionStart Phase Index TOC |
 
-Known degradation: the OMP extension keeps injecting the global
-`.trellis/workflow.md` regardless of per-task, personal, or team selection.
-Parity there is a tracked follow-up.
+OMP、Pi 和 OpenCode 的独立模板读取同一标量合同，并以真实模板执行测试核对任务载体损坏、团队默认值错误及来源优先级。OpenCode 的 SessionStart 与每轮提示共用 `session-utils.js`，不分别维护选择规则；YAML 注释与引号处理也由已有共享辅助函数承担。
 
 Absent a per-task pin **and** the personal/team default keys, every consumer
 resolves to the global `.trellis/workflow.md` — output is byte-identical to a

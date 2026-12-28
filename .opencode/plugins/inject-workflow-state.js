@@ -27,7 +27,7 @@
 
 import { existsSync, readFileSync } from "fs"
 import { join } from "path"
-import { resolveWorkflowMd, workflowSourceNotice } from "../lib/session-utils.js"
+import { readWorkflowText, resolveWorkflowMd, stripInlineComment, unquoteYaml, workflowSourceNotice } from "../lib/session-utils.js"
 import {
   MESSAGES_TRANSFORM_HOOK,
   latestUserPromptText,
@@ -44,28 +44,6 @@ const TAG_RE = /\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n([\s\S]*?)\n\s*\[\/workf
 // `common.config.get_prompt_injection_config()` / the shared Python hook's
 // `_resolve_skip_keyword()` + `prompt_has_skip_keyword()`.
 const DEFAULT_PROMPT_INJECTION_SKIP_KEYWORD = "no-trellis"
-
-function stripInlineComment(value) {
-  let inQuote = null
-  for (let idx = 0; idx < value.length; idx++) {
-    const ch = value[idx]
-    if (inQuote) {
-      if (ch === inQuote) inQuote = null
-      continue
-    }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch
-      continue
-    }
-    if (ch === "#" && (idx === 0 || /\s/.test(value[idx - 1]))) return value.slice(0, idx)
-  }
-  return value
-}
-
-function unquoteYaml(s) {
-  if (s.length >= 2 && s[0] === s[s.length - 1] && (s[0] === '"' || s[0] === "'")) return s.slice(1, -1)
-  return s
-}
 
 /**
  * Line-based parser for ONLY the `prompt_injection:` block of
@@ -130,7 +108,7 @@ function loadBreadcrumbs(workflowPath) {
   if (!existsSync(workflowPath)) return unavailable
   let content
   try {
-    content = readFileSync(workflowPath, "utf-8")
+    content = readWorkflowText(workflowPath)
   } catch {
     return unavailable
   }
@@ -194,7 +172,9 @@ function getActiveTask(ctx, platformInput = null) {
 function buildBreadcrumb(id, status, templates, phaseStatus = null, lifecycle = null) {
   let body = templates[status]
   if (body === undefined) {
-    body = "Refer to workflow.md for current step. Verify unavailable workflow context with task.py phase show <task>."
+    body = templates.__source__?.startsWith("Workflow source unavailable")
+      ? "Workflow prompt unavailable; repair the selected source and inspect task.py phase show <task> before continuing."
+      : "Refer to workflow.md for current step. Verify unavailable workflow context with task.py phase show <task>."
   }
   const header = id === null
     ? `Status: ${status}`
@@ -238,7 +218,7 @@ export default async ({ directory }) => {
           try {
             templates = loadBreadcrumbs(resolveWorkflowMd(ctx, directory, platformInput))
           } catch (error) {
-            templates = { __source__: String(error) }
+            templates = { __source__: `Workflow source unavailable: ${String(error)}; inspect task.py phase show <task>. No fallback guidance was loaded.` }
           }
           const task = getActiveTask(ctx, platformInput)
           const breadcrumb = task

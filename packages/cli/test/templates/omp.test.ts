@@ -92,6 +92,101 @@ async function runSessionStart(root: string, sessionId: string): Promise<string>
 
 describe("omp templates", () => {
 
+  it.each([".developer", "config.yaml", "workflow.md"])(
+    "rejects invalid UTF-8 in workflow source %s",
+    async (name) => {
+      const { root, sessionId } = makeOmpProject();
+      try {
+        fs.writeFileSync(
+          path.join(root, ".trellis", name),
+          Buffer.from([0xff]),
+        );
+        const handlers = captureOmpHandlers();
+        const ctx = {
+          cwd: root,
+          sessionManager: { getSessionId: () => sessionId },
+        };
+        const result = (await requiredHandler(handlers, "before_agent_start")(
+          {},
+          ctx,
+        )) as { message: { content: string } };
+        expect(result.message.content).toContain("Invalid UTF-8");
+        expect(result.message.content).toContain(name);
+        expect(result.message.content).not.toContain("Guidance source:");
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([
+    "|\n  native",
+    "*default",
+    "[native]",
+    "{id: native}",
+    "\n  id: native",
+    "native\ndefault_workflow: tdd",
+  ])(
+    "diagnoses a malformed team workflow default instead of substituting global: %s",
+    async (value) => {
+      const { root, sessionId } = makeOmpProject();
+      try {
+        fs.writeFileSync(
+          path.join(root, ".trellis/config.yaml"),
+          `default_workflow: ${value}\n`,
+        );
+        fs.writeFileSync(
+          path.join(root, ".trellis/workflow.md"),
+          "[workflow-state:in_progress]\nGLOBAL FALLBACK\n[/workflow-state:in_progress]\n",
+        );
+        const handlers = captureOmpHandlers();
+        const ctx = {
+          cwd: root,
+          sessionManager: { getSessionId: () => sessionId },
+        };
+        const result = (await requiredHandler(handlers, "before_agent_start")(
+          {},
+          ctx,
+        )) as { message: { content: string } };
+        expect(result.message.content).toContain("Workflow source unavailable");
+        expect(result.message.content).toContain("default_workflow");
+        expect(result.message.content).not.toContain("GLOBAL FALLBACK");
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["{", "[]", "null", '{"workflow":false}', "missing"])(
+    "does not load fallback guidance for damaged task metadata: %s",
+    async (body) => {
+      const { root, taskDir, sessionId } = makeOmpProject();
+      try {
+        const file = path.join(taskDir, "task.json");
+        if (body === "missing") fs.unlinkSync(file);
+        else fs.writeFileSync(file, body);
+        fs.writeFileSync(
+          path.join(root, ".trellis/workflow.md"),
+          "[workflow-state:no_task]\nGLOBAL FALLBACK\n[/workflow-state:no_task]\n",
+        );
+        const handlers = captureOmpHandlers();
+        const ctx = {
+          cwd: root,
+          sessionManager: { getSessionId: () => sessionId },
+        };
+        const result = (await requiredHandler(handlers, "before_agent_start")(
+          {},
+          ctx,
+        )) as { message: { content: string } };
+        expect(result.message.content).toContain("Workflow source unavailable");
+        expect(result.message.content).toContain("task.json");
+        expect(result.message.content).not.toContain("GLOBAL FALLBACK");
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it.each([1, 250, 4096])("reports actionable task-context degradation without exceeding a %i-byte content budget", async (cap) => {
     const { root, taskDir, sessionId } = makeOmpProject();
     try {

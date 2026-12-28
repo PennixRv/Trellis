@@ -6070,7 +6070,10 @@ print(json.dumps({
     };
     const context = parsed.hookSpecificOutput.additionalContext;
     expect(context).toContain("Task: issue-106 (task_error)");
-    expect(context).toContain(
+    expect(context).toContain("Workflow source unavailable");
+    expect(context).toContain("task.json");
+    expect(context).toContain("No fallback guidance was loaded");
+    expect(context).not.toContain(
       "Repair the active task record before continuing.",
     );
     expect(context).not.toContain("Status: no_task");
@@ -6122,7 +6125,10 @@ print(json.dumps({
     };
     const context = parsed.hookSpecificOutput.additionalContext;
     expect(context).toContain("Task: issue-106 (task_error)");
-    expect(context).toContain(
+    expect(context).toContain("Workflow source unavailable");
+    expect(context).toContain("task.json");
+    expect(context).toContain("No fallback guidance was loaded");
+    expect(context).not.toContain(
       "Repair the active task record before continuing.",
     );
     expect(context).not.toContain("Status: no_task");

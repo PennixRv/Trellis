@@ -159,14 +159,26 @@ def get_default_workflow(repo_root: Path | None = None) -> str | None:
     ``.trellis/workflows/<id>.md``. Returns None when unset or blank. This is
     the git-tracked, team-shared default; a per-developer override lives in the
     gitignored ``.developer`` file (``workflow=<id>``, see
-    ``paths.get_developer_workflow``) and outranks it. Fail-open: a missing or
-    non-string value simply means "no team default" — no warning (this is read
-    on every turn by hooks and must not add per-turn noise).
+    ``paths.get_developer_workflow``) and outranks it. Only a missing file/key
+    or blank value is unset; read/parse/type errors propagate to the selector.
     """
-    config = _load_config(repo_root)
-    raw = config.get("default_workflow")
-    if not isinstance(raw, str):
+    config_file = _get_config_path(repo_root)
+    try:
+        content = config_file.read_bytes().decode("utf-8")
+    except UnicodeError as error:
+        raise ValueError(f"{config_file}: invalid UTF-8: {error}") from error
+    except FileNotFoundError:
+        if config_file.is_symlink():
+            raise
         return None
+    config = parse_simple_yaml(
+        content, source=str(config_file), strict_keys=frozenset({"default_workflow"}),
+    )
+    raw = config.get("default_workflow")
+    if raw is None or raw == {}:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"{config_file}: default_workflow must be a scalar workflow id or blank")
     return raw.strip() or None
 
 

@@ -1,5 +1,5 @@
 
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -388,12 +388,13 @@ function containInRoot(root: string, candidate: string): string | null {
   }
 }
 
-function readTaskDir(root: string, key: string | null): string | null {
+function readTaskDir(root: string, key: string | null, strict = false): string | null {
   if (!key) return null;
+  const file = join(root, ".trellis", ".runtime", "sessions", `${key}.json`);
   try {
-    const ctx = JSON.parse(
-      readText(join(root, ".trellis", ".runtime", "sessions", `${key}.json`)),
-    ) as JsonObject;
+    if (!lstatSync(file, { throwIfNoEntry: false })) return null;
+    const ctx = JSON.parse(readWorkflowText(file)) as JsonObject;
+    if (!isObj(ctx)) throw new Error(`Invalid session object: ${file}`);
     let ref = str(ctx.current_task);
     if (!ref) return null;
     ref = ref;
@@ -404,16 +405,29 @@ function readTaskDir(root: string, key: string | null): string | null {
       : isAbsolute(ref)
         ? ref
         : join(root, ".trellis", "tasks", ref);
-    return containInRoot(root, candidate);
-  } catch {
+    const selected = containInRoot(root, candidate);
+    if (!selected) throw new Error(`Invalid session task pointer: ${file}`);
+    return selected;
+  } catch (error) {
+    if (strict) throw new Error(`Workflow source unavailable: ${file}: ${String(error)}. No fallback guidance was loaded.`);
     return null;
   }
 }
 
 // ── Workflow State Breadcrumb ─────────────────────────────────────────
 const WORKFLOW_ID_RE = /^[A-Za-z0-9_-]+$/;
-const DEFAULT_WORKFLOW_RE =
-  /^default_workflow:\s*(['"]?)([A-Za-z0-9_-]+)\1\s*(?:#.*)?$/m;
+
+function readWorkflowText(path: string, optional = false): string {
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(path);
+  } catch (error) {
+    if (optional && (error as NodeJS.ErrnoException).code === "ENOENT" && !lstatSync(path, { throwIfNoEntry: false })) return "";
+    throw error;
+  }
+  if (!isUtf8(bytes)) throw new Error(`Invalid UTF-8 workflow source: ${path}`);
+  return bytes.toString("utf8");
+}
 
 function workflowVariant(root: string, workflowId: string): string {
   if (!WORKFLOW_ID_RE.test(workflowId)) return "";
@@ -422,35 +436,39 @@ function workflowVariant(root: string, workflowId: string): string {
 }
 
 function developerWorkflowId(root: string): string {
-  for (const line of readText(join(root, ".trellis", ".developer")).split(
-    /\r?\n/,
-  )) {
-    if (line.startsWith("workflow="))
-      return line.slice("workflow=".length).trim();
-  }
-  return "";
+  const file = join(root, ".trellis", ".developer");
+  const choices = [...readWorkflowText(file, true).matchAll(/^workflow=(.*)$/gm)];
+  if (choices.length > 1) throw new Error(`Duplicate workflow selection: ${file}`);
+  return choices[0]?.[1]?.trim() ?? "";
 }
 
 function configDefaultWorkflowId(root: string): string {
-  return (
-    readText(join(root, ".trellis", "config.yaml")).match(
-      DEFAULT_WORKFLOW_RE,
-    )?.[2] ?? ""
-  );
+  const file = join(root, ".trellis", "config.yaml");
+  const lines = readWorkflowText(file, true).split(/\r?\n/);
+  const defaults = lines.map((line, index) => ({ line, index })).filter(({ line }) => /^default_workflow[ \t]*:/.test(line));
+  if (defaults.length > 1) throw new Error(`Duplicate default_workflow: ${file}`);
+  const entry = defaults[0];
+  const raw = entry ? stripInlineComment(entry.line.slice(entry.line.indexOf(":") + 1)).trim() : "";
+  const id = unquoteYaml(raw);
+  const next = entry ? lines.slice(entry.index + 1).find((line) => line.trim() && !line.trim().startsWith("#")) : undefined;
+  if ((id && !WORKFLOW_ID_RE.test(id)) || (entry && !raw && next && /^\s/.test(next))) throw new Error(`Invalid default_workflow scalar: ${file}`);
+  return id;
 }
 
 /** Mirrors common/workflow_selection.py without spawning another Python
  * process on every Pi turn. Only unset selections fall through. */
 function resolveWorkflowMd(root: string, key: string | null): string {
-  const taskDir = readTaskDir(root, key);
+  const taskDir = readTaskDir(root, key, true);
   let workflowId = "";
   if (taskDir) {
+    const file = join(taskDir, "task.json");
     try {
-      const task = JSON.parse(
-        readText(join(taskDir, "task.json")),
-      ) as JsonObject;
+      const task = JSON.parse(readWorkflowText(file)) as JsonObject;
+      if (!isObj(task) || ("workflow" in task && typeof task.workflow !== "string")) throw new Error("Invalid task workflow selection");
       workflowId = typeof task.workflow === "string" ? task.workflow : "";
-    } catch {}
+    } catch (error) {
+      throw new Error(`Workflow source unavailable: ${file}: ${String(error)}. No fallback guidance was loaded.`);
+    }
   }
   if (workflowId) {
     const pinned = workflowVariant(root, workflowId);
@@ -458,7 +476,8 @@ function resolveWorkflowMd(root: string, key: string | null): string {
     throw new Error(`Workflow source unavailable for task selection ${JSON.stringify(workflowId)} in ${join(root, ".trellis", "workflows")}; restore the source or explicitly change/clear it with task.py workflow. No fallback guidance was loaded.`);
   }
 
-  for (const id of [developerWorkflowId(root), configDefaultWorkflowId(root)]) {
+  for (const getId of [developerWorkflowId, configDefaultWorkflowId]) {
+    const id = getId(root);
     if (!id) continue;
     const selected = workflowVariant(root, id);
     if (selected) return selected;
@@ -471,12 +490,13 @@ const WF_RE =
   /\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n([\s\S]*?)\n\s*\[\/workflow-state:\1\]/g;
 function workflowBreadcrumb(root: string, key: string | null): string {
   let source: string;
+  let wf: string;
   try {
     source = resolveWorkflowMd(root, key);
+    wf = readWorkflowText(source);
   } catch (error) {
-    return `<workflow-state>\n${String(error)}\nInspect task.py phase show <task>; accepted task contracts remain authoritative.\n</workflow-state>`;
+    return `<workflow-state>\nWorkflow source unavailable: ${String(error)}\nInspect task.py phase show <task>; accepted task contracts remain authoritative. No fallback guidance was loaded.\n</workflow-state>`;
   }
-  const wf = readText(source);
   if (!wf || /planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(wf)) {
     return `<workflow-state>\nWorkflow source unavailable: ${source}; restore the source and verify task.py phase show <task>. No fallback guidance was loaded.\n</workflow-state>`;
   }

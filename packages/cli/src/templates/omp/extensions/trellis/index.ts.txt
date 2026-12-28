@@ -3,6 +3,7 @@ import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, re
 import { join, dirname, basename, isAbsolute, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 
 // ---------------------------------------------------------------------------
 // Project root detection
@@ -235,8 +236,9 @@ function resolveActiveTaskStatus(
    let sessionData: Record<string, unknown>;
    try {
       sessionData = JSON.parse(readFileSync(sessionFilePath, "utf-8"));
+      if (!sessionData || typeof sessionData !== "object" || Array.isArray(sessionData)) throw new Error("Invalid session record");
    } catch {
-      return { status: "no_task", phaseStatus: null, taskDir: null, taskTitle: null };
+      return { status: "task_error", phaseStatus: null, taskDir: null, taskTitle: null };
    }
 
    const currentTask = sessionData.current_task;
@@ -249,15 +251,16 @@ function resolveActiveTaskStatus(
    // rewrite session files — so a poisoned pointer outlives the upgrade that
    // closed the writer.
    const taskDir = resolveProjectFile(projectRoot, currentTask, resolveTrustedRoots(projectRoot));
-   if (!taskDir) return { status: "no_task", phaseStatus: null, taskDir: null, taskTitle: null };
+   if (!taskDir) return { status: "task_error", phaseStatus: null, taskDir: null, taskTitle: null };
    const taskJsonPath = join(taskDir, "task.json");
-   if (!existsSync(taskJsonPath)) return { status: "no_task", phaseStatus: null, taskDir: null, taskTitle: null };
+   if (!existsSync(taskJsonPath)) return { status: "task_error", phaseStatus: null, taskDir, taskTitle: null };
 
    let taskData: Record<string, unknown>;
    try {
       taskData = JSON.parse(readFileSync(taskJsonPath, "utf-8"));
+      if (!taskData || typeof taskData !== "object" || Array.isArray(taskData)) throw new Error("Invalid task record");
    } catch {
-      return { status: "no_task", phaseStatus: null, taskDir: null, taskTitle: null };
+      return { status: "task_error", phaseStatus: null, taskDir, taskTitle: null };
    }
 
    const taskMeta = taskData.meta;
@@ -809,6 +812,18 @@ function shouldSkipWorkflowState(
 const SESSION_OVERVIEW_TEXT =
    "Trellis workflow system active. Use skills and agents as directed by the workflow state.";
 
+function readWorkflowText(path: string, optional = false): string {
+   let bytes: Buffer;
+   try {
+      bytes = readFileSync(path);
+   } catch (error) {
+      if (optional && (error as NodeJS.ErrnoException).code === "ENOENT" && !lstatSync(path, { throwIfNoEntry: false })) return "";
+      throw error;
+   }
+   if (!isUtf8(bytes)) throw new Error(`Invalid UTF-8 workflow source: ${path}`);
+   return bytes.toString("utf8");
+}
+
 function resolveWorkflowMd(root: string, taskDir: string | null): string {
    const selectedSource = (id: string): string => {
       if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error(`Invalid workflow selection ${JSON.stringify(id)}; explicitly correct task.py workflow or the configured default. No fallback guidance was loaded.`);
@@ -818,20 +833,28 @@ function resolveWorkflowMd(root: string, taskDir: string | null): string {
    };
    let pinned = "";
    if (taskDir) {
-      const task = JSON.parse(readFileSync(join(taskDir, "task.json"), "utf-8"));
-      pinned = typeof task.workflow === "string" ? task.workflow : "";
+      const file = join(taskDir, "task.json");
+      const task = JSON.parse(readWorkflowText(file));
+      if (!task || typeof task !== "object" || Array.isArray(task)) throw new Error(`Invalid task object: ${file}`);
+      if ("workflow" in task && typeof task.workflow !== "string") throw new Error(`Invalid workflow selection: ${file}`);
+      pinned = task.workflow ?? "";
    }
    if (pinned) return selectedSource(pinned);
    let personal = "";
    const developerPath = join(root, ".trellis", ".developer");
-   if (existsSync(developerPath)) {
-      personal = readFileSync(developerPath, "utf-8").match(/^workflow=(.*)$/m)?.[1]?.trim() ?? "";
-   }
+   const choices = [...readWorkflowText(developerPath, true).matchAll(/^workflow=(.*)$/gm)];
+   if (choices.length > 1) throw new Error(`Duplicate workflow selection: ${developerPath}`);
+   personal = choices[0]?.[1]?.trim() ?? "";
    if (personal) return selectedSource(personal);
    const configPath = join(root, ".trellis", "config.yaml");
-   const team = existsSync(configPath)
-      ? readFileSync(configPath, "utf-8").match(/^default_workflow:\s*(['"]?)([A-Za-z0-9_-]+)\1\s*(?:#.*)?$/m)?.[2] ?? ""
-      : "";
+   const lines = readWorkflowText(configPath, true).split(/\r?\n/);
+   const defaults = lines.map((line, index) => ({ line, index })).filter(({ line }) => /^default_workflow[ \t]*:/.test(line));
+   if (defaults.length > 1) throw new Error(`Duplicate default_workflow: ${configPath}`);
+   const entry = defaults[0];
+   const raw = entry ? stripInlineComment(entry.line.slice(entry.line.indexOf(":") + 1)).trim() : "";
+   const team = unquoteYaml(raw);
+   const next = entry ? lines.slice(entry.index + 1).find((line) => line.trim() && !line.trim().startsWith("#")) : undefined;
+   if ((team && !/^[A-Za-z0-9_-]+$/.test(team)) || (entry && !raw && next && /^\s/.test(next))) throw new Error(`Invalid default_workflow scalar: ${configPath}`);
    if (team) return selectedSource(team);
    return join(root, ".trellis", "workflow.md");
 }
@@ -867,15 +890,16 @@ class TurnContextCache {
       let workflowMd = "";
       let sourceNotice = "";
       try {
+         if (status === "task_error" && !taskDir) throw new Error(`Invalid session task pointer in ${join(projectRoot, ".trellis", ".runtime", "sessions")}; inspect task.py current.`);
          workflowPath = resolveWorkflowMd(projectRoot, taskDir);
-         workflowMd = readFileSync(workflowPath, "utf-8");
+         workflowMd = readWorkflowText(workflowPath);
          if (/planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(workflowMd)) {
             throw new Error(`Retired workflow source rejected: ${workflowPath}`);
          }
          sourceNotice = `Guidance source: ${workflowPath}\nGuidance revision (sha256): ${createHash("sha256").update(workflowMd).digest("hex")}\nGuidance may update; accepted task contracts and authorization remain authoritative. Material changes require task.py phase return to the earliest affected phase; wording-only updates do not.`;
       } catch (error) {
          workflowMd = "";
-         sourceNotice = `Workflow source unavailable: ${String(error)}; repair the selected source and inspect task.py phase show <task>.`;
+         sourceNotice = `Workflow source unavailable: ${String(error)}; repair the selected source and inspect task.py phase show <task>. No fallback guidance was loaded.`;
       }
 
       let workflowBody = "";

@@ -83,7 +83,7 @@ const DRIVER = [
   "repo = sys.argv[1]",
   "task = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None",
   "sys.path.insert(0, repo + '/.trellis/scripts')",
-  "from common.workflow_selection import workflow_md_for_task",
+  "from common.workflow_selection import workflow_md_for_task, resolve_workflow_md",
   "p = workflow_md_for_task(Path(repo), Path(task) if task else None)",
   "print(Path(p).relative_to(repo).as_posix())",
 ].join("\n");
@@ -112,6 +112,182 @@ describe.skipIf(!hasPython())("layered workflow default resolution", () => {
     setupRepo(tmp, {});
     expect(resolve(tmp, null)).toBe(".trellis/workflow.md");
   });
+
+  it.each([
+    "missing",
+    "{",
+    "[]",
+    "null",
+    '{"workflow":null}',
+    '{"workflow":false}',
+  ])(
+    "does not treat damaged task metadata as an unset selection: %s",
+    (body) => {
+      const taskDir = setupRepo(tmp, {
+        taskWorkflow: "",
+        config: "default_workflow: native\n",
+      });
+      if (!taskDir) throw new Error("Missing fixture task");
+      const file = path.join(taskDir, "task.json");
+      if (body === "missing") fs.unlinkSync(file);
+      else fs.writeFileSync(file, body);
+      const result = spawnSync("python3", ["-c", DRIVER, tmp, taskDir], {
+        encoding: "utf8",
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("No fallback guidance was loaded");
+      expect(result.stderr).toContain("task.json");
+    },
+  );
+
+  it.each([".developer", "config.yaml"])(
+    "diagnoses unreadable %s instead of loading global guidance",
+    (name) => {
+      setupRepo(tmp, {});
+      fs.mkdirSync(path.join(tmp, ".trellis", name));
+      const result = spawnSync("python3", ["-c", DRIVER, tmp], {
+        encoding: "utf8",
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("No fallback guidance was loaded");
+      expect(result.stderr).toContain(name);
+    },
+  );
+
+  it.each([".developer", "config.yaml", "workflow.md"])(
+    "rejects invalid UTF-8 in %s",
+    (name) => {
+      setupRepo(tmp, {});
+      fs.writeFileSync(path.join(tmp, ".trellis", name), Buffer.from([0xff]));
+      const result = spawnSync("python3", ["-c", DRIVER, tmp], {
+        encoding: "utf8",
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("No fallback guidance was loaded");
+      expect(result.stderr).toContain(name);
+    },
+  );
+
+  it("does not treat a dangling optional source as absent", () => {
+    setupRepo(tmp, {});
+    fs.symlinkSync(
+      path.join(tmp, "missing-config"),
+      path.join(tmp, ".trellis/config.yaml"),
+    );
+    const result = spawnSync("python3", ["-c", DRIVER, tmp], {
+      encoding: "utf8",
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("config.yaml");
+  });
+
+  it.each(["{", '{"current_task":".trellis/tasks/in_progress/missing"}'])(
+    "does not load defaults for a damaged or stale session pointer: %s",
+    (body) => {
+      setupRepo(tmp, {});
+      const sessions = path.join(tmp, ".trellis/.runtime/sessions");
+      fs.mkdirSync(sessions, { recursive: true });
+      fs.writeFileSync(path.join(sessions, "workflow-source.json"), body);
+      const driver = DRIVER.replace(
+        "workflow_md_for_task(Path(repo), Path(task) if task else None)",
+        "resolve_workflow_md(Path(repo))",
+      );
+      const result = spawnSync("python3", ["-c", driver, tmp], {
+        cwd: tmp,
+        encoding: "utf8",
+        env: { ...process.env, TRELLIS_CONTEXT_ID: "workflow-source" },
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("No fallback guidance was loaded");
+      const hook = path.resolve(
+        __dirname,
+        "../../src/templates/shared-hooks/inject-workflow-state.py",
+      );
+      const breadcrumb = spawnSync("python3", [hook], {
+        cwd: tmp,
+        encoding: "utf8",
+        input: JSON.stringify({ cwd: tmp, prompt: "continue" }),
+        env: { ...process.env, TRELLIS_CONTEXT_ID: "workflow-source" },
+      });
+      expect(breadcrumb.status, breadcrumb.stderr).toBe(0);
+      expect(breadcrumb.stdout).toContain("No fallback guidance was loaded");
+      expect(breadcrumb.stdout).not.toContain("Guidance source:");
+    },
+  );
+
+  it.each([
+    "|\n  native",
+    "*default",
+    "[native]",
+    "{id: native}",
+    "\n  id: native",
+    "native\ndefault_workflow: tdd",
+  ])("diagnoses an unsupported or ambiguous default_workflow: %s", (value) => {
+    setupRepo(tmp, { config: `default_workflow: ${value}\n` });
+    const result = spawnSync("python3", ["-c", DRIVER, tmp], {
+      encoding: "utf8",
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("default_workflow");
+    expect(result.stderr).toContain("No fallback guidance was loaded");
+  });
+
+  it.each(["", '""', "''", "# unset"])(
+    "allows an explicitly blank team default: %s",
+    (value) => {
+      setupRepo(tmp, { config: `default_workflow: ${value}\n` });
+      expect(resolve(tmp, null)).toBe(".trellis/workflow.md");
+    },
+  );
+
+  it("does not read a broken lower-precedence source after selecting personal guidance", () => {
+    setupRepo(tmp, { developer: "workflow=native\n" });
+    fs.mkdirSync(path.join(tmp, ".trellis/config.yaml"));
+    expect(resolve(tmp, null)).toBe(".trellis/workflows/native.md");
+  });
+
+  it("retains tolerant handling of unrelated YAML constructs", () => {
+    setupRepo(tmp, {
+      config: "notes: |\n  custom notes\ndefault_workflow: native\n",
+    });
+    expect(resolve(tmp, null)).toBe(".trellis/workflows/native.md");
+  });
+
+  it.each(["{", "[]", "null", '{"workflow":false}', "missing"])(
+    "the real per-turn hook diagnoses damaged task metadata without erasing it: %s",
+    (body) => {
+      const taskDir = setupRepo(tmp, { taskWorkflow: "" });
+      if (!taskDir) throw new Error("Missing fixture task");
+      const file = path.join(taskDir, "task.json");
+      if (body === "missing") fs.unlinkSync(file);
+      else fs.writeFileSync(file, body);
+      const sessions = path.join(tmp, ".trellis/.runtime/sessions");
+      fs.mkdirSync(sessions, { recursive: true });
+      fs.writeFileSync(
+        path.join(sessions, "workflow-source.json"),
+        JSON.stringify({ current_task: taskDir }),
+      );
+      const hook = path.resolve(
+        __dirname,
+        "../../src/templates/shared-hooks/inject-workflow-state.py",
+      );
+      const result = spawnSync("python3", [hook], {
+        cwd: tmp,
+        encoding: "utf8",
+        input: JSON.stringify({ cwd: tmp, prompt: "continue" }),
+        env: { ...process.env, TRELLIS_CONTEXT_ID: "workflow-source" },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("Workflow source unavailable");
+      expect(result.stdout).toContain("task.json");
+      expect(result.stdout).not.toContain("Guidance source:");
+    },
+  );
 
   it("phase context identifies live content changes at the same workflow ID without writing task state", () => {
     const taskDir = setupRepo(tmp, { taskWorkflow: "channel" });
