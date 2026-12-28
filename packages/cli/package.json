@@ -17,7 +17,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "copy-templates": "node scripts/copy-templates.js",
     "dev": "tsc --watch",
-    "start": "node ./dist/cli/index.js",
+    "start": "node ./bin/trellis.js",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
@@ -67,7 +67,7 @@
     "@eslint/js": "^9.18.0",
     "@types/figlet": "^1.7.0",
     "@types/inquirer": "^9.0.7",
-    "@types/node": "^20.17.10",
+    "@types/node": "22.16.0",
     "@vitest/coverage-v8": "^4.0.18",
     "basedpyright": "^1.37.2",
     "eslint": "^9.18.0",
@@ -77,7 +77,7 @@
     "vitest": "^4.0.18"
   },
   "engines": {
-    "node": ">=18.17.0"
+    "node": ">=22.16.0"
   },
   "files": [
     "dist",

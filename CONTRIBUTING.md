@@ -42,7 +42,7 @@ Code contributions are welcome for:
 
 ### Prerequisites
 
-- Node.js 18.0.0+
+- Node.js 22.16.0 or later with built-in `node:sqlite` enabled
 - pnpm
 - Python 3 (for hooks)
 - Bash (for scripts)

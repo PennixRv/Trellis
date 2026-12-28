@@ -14,7 +14,7 @@ Trellis publishes three npm packages from one git tag:
 | `@pennixrv/trellis-core` | Programmatic core APIs used by the CLI and external integrations | GitHub Actions only |
 | `@pennixrv/trellis-paseo-adapter` | Optional same-host public Paseo SDK adapter (Node >=22.16) | GitHub Actions only |
 
-All three packages are version-locked and share the exact version and npm dist-tag. The adapter is not a core/CLI dependency; the base packages retain Node >=18.17 support. Publishing runs on Node 22 and includes the adapter's tests and packed public SDK entry points.
+All three packages are version-locked and share the exact version and npm dist-tag. The adapter is not a core/CLI dependency. All three require Node >=22.16.0; CI checks the minimum and Node 24. The CLI and Core memory reader require built-in `node:sqlite`. Publishing runs on Node 22 and includes the adapter's tests and packed public SDK entry points.
 
 ---
 

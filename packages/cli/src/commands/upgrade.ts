@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import chalk from "chalk";
 import { PACKAGE_NAME, VERSION } from "../constants/version.js";
+import { requireNodeRuntime } from "../utils/node-runtime.js";
 
 export interface UpgradeOptions {
   tag?: string;
@@ -67,7 +68,7 @@ export function buildUpgradeCommand(
 ): UpgradeCommandPlan {
   const tag = resolveUpgradeTag(currentVersion, options.tag);
   const target = `${PACKAGE_NAME}@${tag}`;
-  const npmArgs = ["install", "-g", target];
+  const npmArgs = ["install", "-g", target, "--engine-strict"];
   const displayCommand = `npm ${npmArgs.join(" ")}`;
   const spawnOptions: SpawnOptions = { stdio: "inherit", shell: false };
 
@@ -110,6 +111,7 @@ export async function upgrade(
   options: UpgradeOptions = {},
   runner: SpawnRunner = spawnSync,
 ): Promise<void> {
+  requireNodeRuntime();
   const plan = buildUpgradeCommand(options);
 
   console.log(chalk.cyan(`Upgrading Trellis CLI to ${plan.target}`));

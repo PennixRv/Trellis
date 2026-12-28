@@ -42,7 +42,7 @@
 
 ### 前置要求
 
-- Node.js 18.0.0+
+- Node.js 22.16.0 或更高版本，且启用内置 `node:sqlite`
 - pnpm
 - Python 3（用于 hooks）
 - Bash（用于脚本）

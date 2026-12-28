@@ -48,7 +48,7 @@
 
 ## Prerequisites:
 
-- **Node.js** >= 18
+- **Node.js** >= 22.16.0 with built-in `node:sqlite` enabled
 - **Python** >= 3.9
 
 ## Quick Start

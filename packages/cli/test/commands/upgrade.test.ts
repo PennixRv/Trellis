@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 import {
   buildUpgradeCommand,
   resolveUpgradeTag,
@@ -36,9 +38,9 @@ describe("upgrade command", () => {
       buildUpgradeCommand({ tag: "beta" }, "0.5.12", "darwin"),
     ).toMatchObject({
       command: "npm",
-      args: ["install", "-g", "@pennixrv/trellis@beta"],
+      args: ["install", "-g", "@pennixrv/trellis@beta", "--engine-strict"],
       spawnOptions: { stdio: "inherit", shell: false },
-      displayCommand: "npm install -g @pennixrv/trellis@beta",
+      displayCommand: "npm install -g @pennixrv/trellis@beta --engine-strict",
       target: "@pennixrv/trellis@beta",
       tag: "beta",
       binaryCheckCommand: "which trellis",
@@ -50,9 +52,14 @@ describe("upgrade command", () => {
       buildUpgradeCommand({ tag: "beta" }, "0.5.12", "win32"),
     ).toMatchObject({
       command: "cmd.exe",
-      args: ["/d", "/s", "/c", "npm install -g @pennixrv/trellis@beta"],
+      args: [
+        "/d",
+        "/s",
+        "/c",
+        "npm install -g @pennixrv/trellis@beta --engine-strict",
+      ],
       spawnOptions: { stdio: "inherit", shell: false },
-      displayCommand: "npm install -g @pennixrv/trellis@beta",
+      displayCommand: "npm install -g @pennixrv/trellis@beta --engine-strict",
       target: "@pennixrv/trellis@beta",
       tag: "beta",
       binaryCheckCommand: "where trellis",
@@ -81,7 +88,7 @@ describe("upgrade command", () => {
 
     expect(runner).toHaveBeenCalledWith(
       "npm",
-      ["install", "-g", "@pennixrv/trellis@latest"],
+      ["install", "-g", "@pennixrv/trellis@latest", "--engine-strict"],
       { stdio: "inherit", shell: false },
     );
     expect(log).toHaveBeenCalledWith(
@@ -101,5 +108,29 @@ describe("upgrade command", () => {
     );
 
     log.mockRestore();
+  });
+
+  it("stops before npm when the runtime is below the minimum", async () => {
+    const runner = vi.fn();
+    const version = vi
+      .spyOn(process.versions, "node", "get")
+      .mockReturnValue("22.15.0");
+    try {
+      await expect(upgrade({}, runner)).rejects.toThrow("Node.js >=22.16.0");
+      expect(runner).not.toHaveBeenCalled();
+    } finally {
+      version.mockRestore();
+    }
+  });
+
+  it("diagnoses disabled SQLite before importing the CLI", () => {
+    const result = spawnSync(
+      process.execPath,
+      ["--no-experimental-sqlite", resolve("bin/trellis.js"), "--version"],
+      { encoding: "utf8" },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("node:sqlite enabled");
+    expect(result.stdout).toBe("");
   });
 });
