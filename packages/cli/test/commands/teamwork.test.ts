@@ -257,7 +257,9 @@ describe("Teamwork Session storage and forums", () => {
     await teamworkSessionMessages("shared", { scope: "global", raw: true });
     await createTeamworkSession("local", { by: "main" });
     expect(process.env.TRELLIS_TEAMWORK_PROJECT).toBeUndefined();
-    expect((await readTeamworkEvents("local", projectKey(projectDir)))[0]?.kind).toBe("create");
+    expect(
+      (await readTeamworkEvents("local", projectKey(projectDir)))[0]?.kind,
+    ).toBe("create");
     expect(fs.existsSync(eventsPath("local", "_global"))).toBe(false);
   });
 
@@ -627,10 +629,17 @@ describe("Teamwork Session storage and forums", () => {
     const tracker = new TurnTracker();
     tracker.begin(2);
     await appendEvent("interrupt-turns", {
-      kind: "spawned", by: "main", as: "worker", provider: "claude",
+      kind: "spawned",
+      by: "main",
+      as: "worker",
+      provider: "claude",
     });
     await appendEvent("interrupt-turns", {
-      kind: "turn_started", by: "worker", worker: "worker", inputSeq: 2, turnId: "msg:2",
+      kind: "turn_started",
+      by: "worker",
+      worker: "worker",
+      inputSeq: 2,
+      turnId: "msg:2",
     });
     fs.writeFileSync(
       workerFile("interrupt-turns", "worker", "inbox-cursor"),
@@ -671,6 +680,13 @@ describe("Teamwork Session storage and forums", () => {
     await vi.waitUntil(() => stdinWrite.mock.calls.length > 0, {
       timeout: 1000,
     });
+    expect(stdinWrite.mock.calls).toEqual([
+      [JSON.stringify({ interrupt: "" })],
+    ]);
+    expect(tracker.finish()?.inputSeq).toBe(2);
+    await vi.waitUntil(() => stdinWrite.mock.calls.length === 2, {
+      timeout: 1000,
+    });
     abort.abort();
     await watcher;
 
@@ -699,11 +715,8 @@ describe("Teamwork Session storage and forums", () => {
       },
     ]);
     expect(events.some((event) => event.kind === "turn_finished")).toBe(false);
-    expect(tracker.finish()?.inputSeq).toBe(2);
     expect(tracker.finish()?.inputSeq).toBe(5);
-    expect(stdinWrite).toHaveBeenCalledWith(
-      JSON.stringify({ interrupt: "stop" }),
-    );
+    expect(stdinWrite).toHaveBeenCalledWith(JSON.stringify({ text: "stop" }));
   });
 
   it("never delivers an old-generation control request to the current worker", async () => {
@@ -775,17 +788,30 @@ describe("Teamwork Session storage and forums", () => {
     async (outcome) => {
       await createTeamworkSession("confirmed-interrupt", { by: "main" });
       await appendEvent("confirmed-interrupt", {
-        kind: "spawned", by: "main", as: "worker", provider: "codex",
+        kind: "spawned",
+        by: "main",
+        as: "worker",
+        provider: "codex",
       });
       const input = await appendEvent("confirmed-interrupt", {
-        kind: "message", by: "main", to: "worker", text: "in flight",
+        kind: "message",
+        by: "main",
+        to: "worker",
+        text: "in flight",
       });
       const tracker = new TurnTracker();
       const turn = tracker.begin(input.seq);
       await appendEvent("confirmed-interrupt", {
-        kind: "turn_started", by: "worker", worker: "worker", inputSeq: input.seq, turnId: turn.turnId,
+        kind: "turn_started",
+        by: "worker",
+        worker: "worker",
+        inputSeq: input.seq,
+        turnId: turn.turnId,
       });
-      fs.writeFileSync(workerFile("confirmed-interrupt", "worker", "inbox-cursor"), String(input.seq));
+      fs.writeFileSync(
+        workerFile("confirmed-interrupt", "worker", "inbox-cursor"),
+        String(input.seq),
+      );
       let confirm!: (value: typeof outcome) => void;
       const interrupt = vi.fn(
         () =>
@@ -823,20 +849,25 @@ describe("Teamwork Session storage and forums", () => {
       ).toBe(false);
       expect(deliver).not.toHaveBeenCalled();
       confirm(outcome);
-      await vi.waitUntil(async () => (await readTeamworkEvents("confirmed-interrupt"))
-        .some(event => event.kind === "interrupted"));
+      await vi.waitUntil(async () =>
+        (await readTeamworkEvents("confirmed-interrupt")).some(
+          (event) => event.kind === "interrupted",
+        ),
+      );
       if (outcome === "interrupted")
         await vi.waitUntil(() => deliver.mock.calls.length === 1);
       abort.abort();
       await watcher;
       const events = await readTeamworkEvents("confirmed-interrupt");
       const finished = events.find((event) => event.kind === "turn_finished");
-      if (outcome === "interrupted") expect(finished).toMatchObject({ outcome: "aborted" });
+      if (outcome === "interrupted")
+        expect(finished).toMatchObject({ outcome: "aborted" });
       else expect(finished).toBeUndefined();
       expect(
         events.find((event) => event.kind === "interrupted"),
       ).toMatchObject({ method: "provider", outcome });
-      if (outcome === "interrupted") expect(deliver).toHaveBeenCalledWith("redirect", undefined, false);
+      if (outcome === "interrupted")
+        expect(deliver).toHaveBeenCalledWith("redirect", undefined, false);
       else expect(deliver).not.toHaveBeenCalled();
     },
   );
@@ -1331,23 +1362,71 @@ describe("Teamwork Session storage and forums", () => {
   it("resumes ordinary backlog after an acknowledged control turn without sending a legacy rejection", async () => {
     const sessionId = "restart-control";
     await createTeamworkSession(sessionId, { by: "main" });
-    const rejected = await appendEvent(sessionId, { kind: "message", by: "main", text: "rejected", to: "worker" });
-    await appendEvent(sessionId, { kind: "undeliverable", by: "main", targetWorker: "worker", messageSeq: rejected.seq, reason: "worker-unknown" });
-    const ordinary = await appendEvent(sessionId, { kind: "message", by: "main", text: "kept backlog", to: "worker" });
-    const control = await appendEvent(sessionId, { kind: "interrupt_requested", by: "main", worker: "worker", turnId: "old-turn", message: "replacement" });
-    await appendEvent(sessionId, { kind: "turn_started", by: "worker", worker: "worker", turnId: "control-turn", inputSeq: control.seq });
-    await appendEvent(sessionId, { kind: "turn_finished", by: "worker", worker: "worker", turnId: "control-turn", inputSeq: control.seq, outcome: "done" });
-    fs.writeFileSync(workerFile(sessionId, "worker", "interrupt-cursor"), String(control.seq));
+    const rejected = await appendEvent(sessionId, {
+      kind: "message",
+      by: "main",
+      text: "rejected",
+      to: "worker",
+    });
+    await appendEvent(sessionId, {
+      kind: "undeliverable",
+      by: "main",
+      targetWorker: "worker",
+      messageSeq: rejected.seq,
+      reason: "worker-unknown",
+    });
+    const ordinary = await appendEvent(sessionId, {
+      kind: "message",
+      by: "main",
+      text: "kept backlog",
+      to: "worker",
+    });
+    const control = await appendEvent(sessionId, {
+      kind: "interrupt_requested",
+      by: "main",
+      worker: "worker",
+      turnId: "old-turn",
+      message: "replacement",
+    });
+    await appendEvent(sessionId, {
+      kind: "turn_started",
+      by: "worker",
+      worker: "worker",
+      turnId: "control-turn",
+      inputSeq: control.seq,
+    });
+    await appendEvent(sessionId, {
+      kind: "turn_finished",
+      by: "worker",
+      worker: "worker",
+      turnId: "control-turn",
+      inputSeq: control.seq,
+      outcome: "done",
+    });
+    fs.writeFileSync(
+      workerFile(sessionId, "worker", "interrupt-cursor"),
+      String(control.seq),
+    );
     const stop = new AbortController();
     const deliver = vi.fn();
     const watcher = runInboxWatcher({
-      sessionId, workerName: "worker", signal: stop.signal, ctx: undefined,
+      sessionId,
+      workerName: "worker",
+      signal: stop.signal,
+      ctx: undefined,
       child: { stdin: { write: vi.fn() } } as never,
       adapter: { isReady: () => true, deliverMessage: deliver } as never,
     });
     try {
-      await vi.waitUntil(() => fs.existsSync(workerFile(sessionId, "worker", "inbox-cursor")));
-      expect(fs.readFileSync(workerFile(sessionId, "worker", "inbox-cursor"), "utf8")).toBe(String(ordinary.seq));
+      await vi.waitUntil(() =>
+        fs.existsSync(workerFile(sessionId, "worker", "inbox-cursor")),
+      );
+      expect(
+        fs.readFileSync(
+          workerFile(sessionId, "worker", "inbox-cursor"),
+          "utf8",
+        ),
+      ).toBe(String(ordinary.seq));
       expect(deliver.mock.calls).toEqual([["kept backlog", undefined, false]]);
     } finally {
       stop.abort();
@@ -1756,20 +1835,35 @@ describe("Teamwork teammate stdout pump", () => {
     const stream = new PassThrough();
     const handled: string[] = [];
     let sawLimit!: () => void;
-    const limit = new Promise<void>((resolve) => { sawLimit = resolve; });
-    const drained = pumpStdout(stream, (line) => { handled.push(line); }, (error) => {
-      handled.push(error.message);
-      sawLimit();
+    const limit = new Promise<void>((resolve) => {
+      sawLimit = resolve;
     });
+    const drained = pumpStdout(
+      stream,
+      (line) => {
+        handled.push(line);
+      },
+      (error) => {
+        handled.push(error.message);
+        sawLimit();
+      },
+    );
     stream.write(Buffer.alloc(MAX_STDOUT_RECORD_BYTES, 120));
     stream.write(Buffer.from("over"));
     await limit;
-    expect(handled).toEqual([`stdout record exceeds ${MAX_STDOUT_RECORD_BYTES} bytes`]);
+    expect(handled).toEqual([
+      `stdout record exceeds ${MAX_STDOUT_RECORD_BYTES} bytes`,
+    ]);
     const next = Buffer.from("下条记录");
-    stream.write(Buffer.concat([Buffer.from("discard\n"), next.subarray(0, 1)]));
+    stream.write(
+      Buffer.concat([Buffer.from("discard\n"), next.subarray(0, 1)]),
+    );
     stream.end(next.subarray(1));
     await drained;
-    expect(handled).toEqual([`stdout record exceeds ${MAX_STDOUT_RECORD_BYTES} bytes`, "下条记录"]);
+    expect(handled).toEqual([
+      `stdout record exceeds ${MAX_STDOUT_RECORD_BYTES} bytes`,
+      "下条记录",
+    ]);
   });
 
   it("awaits stdout handler errors before continuing to later lines", async () => {

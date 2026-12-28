@@ -9,7 +9,11 @@ import {
   workerScopeSuffix,
 } from "./process-scope.js";
 
-import { appendEvent } from "./store/events.js";
+import { appendEvent, readTeamworkEvents } from "./store/events.js";
+import {
+  readProviderSessionGuard,
+  retireProviderSessionGuard,
+} from "./provider-session-guard.js";
 import { withLock } from "./store/lock.js";
 import {
   resolveExistingTeamworkSession,
@@ -91,72 +95,24 @@ async function killLocked(
       "Cannot verify supervisor process identity; recovery files preserved",
     );
   }
-  if (!supervisorPid || !alive(supervisorPid)) {
-    await terminateRecordedChild(sessionId, opts.as, project);
-    await finishRecordedScope(scopeFile, workerPidPath);
-    if (fs.lstatSync(unknownExitFile, { throwIfNoEntry: false })) {
-      if (!opts.confirmUnknownProcessExit?.trim())
-        throw new Error(
-          "Provider group exit unverified; preserve capacity or supply a confirmed exit reason",
-        );
-      await appendEvent(
-        sessionId,
-        {
-          kind: "killed",
-          by: "cli:kill",
-          worker: opts.as,
-          reason: "explicit-kill",
-          detail: `Provider group exit explicitly confirmed: ${opts.confirmUnknownProcessExit}`,
-        },
-        project,
-      );
-    }
-    await appendEvent(
-      sessionId,
-      {
-        kind: "error",
-        by: `cli:kill`,
-        message: `supervisor lost (pid ${supervisorPid})`,
-        worker: opts.as,
-      },
-      project,
-    );
-    cleanupFiles(sessionId, opts.as, project);
-    return;
-  }
-
-  if (opts.force) {
+  const lost = !supervisorPid || !alive(supervisorPid);
+  let forced = false;
+  if (!lost && opts.force) {
     // Also kill the teammate process so it doesn't become an orphan.
     await terminateRecordedChild(sessionId, opts.as, project);
     signalSupervisor(supervisorPid, "SIGKILL", sessionId, opts.as);
-    // SIGKILL skips supervisor's onShutdown handler, so the `killed`
-    // event would never make it into events.jsonl. Write it from here
-    // so forensic readers see the kill happened.
-    await appendEvent(
-      sessionId,
-      {
-        kind: "killed",
-        by: "cli:kill",
-        worker: opts.as,
-        reason: "explicit-kill",
-        signal: "SIGKILL",
-      },
-      project,
-    );
-  } else {
+    forced = true;
+  } else if (!lost) {
     signalSupervisor(supervisorPid, "SIGTERM", sessionId, opts.as);
   }
 
   // Wait for supervisor to actually exit
   const deadline = Date.now() + KILL_GRACE_MS;
-  while (alive(supervisorPid) && Date.now() < deadline) {
+  while (!lost && alive(supervisorPid) && Date.now() < deadline) {
     await sleep(POLL_INTERVAL_MS);
   }
 
-  if (alive(supervisorPid)) {
-    // Grace expired — force kill. Supervisor's onShutdown handler never
-    // got to fire (or it deadlocked), so we write the `killed` event from
-    // the CLI side to keep the Teamwork Session log truthful.
+  if (!lost && alive(supervisorPid)) {
     await terminateRecordedChild(sessionId, opts.as, project);
     signalSupervisor(supervisorPid, "SIGKILL", sessionId, opts.as);
     const forcedDeadline = Date.now() + KILL_GRACE_MS;
@@ -164,26 +120,94 @@ async function killLocked(
       await sleep(POLL_INTERVAL_MS);
     if (alive(supervisorPid))
       throw new Error("Supervisor did not exit; recovery files preserved");
-    await appendEvent(
-      sessionId,
-      {
-        kind: "killed",
-        by: "cli:kill",
-        worker: opts.as,
-        reason: "explicit-kill",
-        signal: "SIGKILL",
-        detail: "grace expired, supervisor SIGKILL'd by CLI",
-      },
-      project,
-    );
+    forced = true;
   }
 
   await terminateRecordedChild(sessionId, opts.as, project);
   await finishRecordedScope(scopeFile, workerPidPath);
-  if (fs.lstatSync(unknownExitFile, { throwIfNoEntry: false }))
+  const unknown = fs.lstatSync(unknownExitFile, { throwIfNoEntry: false });
+  if (unknown && (!lost || !opts.confirmUnknownProcessExit?.trim()))
     throw new Error(
       "Provider group exit unverified; confirm the process exit after the supervisor is stopped",
     );
+  const events = await readTeamworkEvents(sessionId, project);
+  const spawned = events
+    .filter((event) => event.kind === "spawned" && event.as === opts.as)
+    .at(-1);
+  const spawnSeq = spawned?.seq;
+  const exited = events.some(
+    (event) =>
+      event.worker === opts.as &&
+      event.spawnSeq === spawnSeq &&
+      event.processExit === true,
+  );
+  if (!exited && (lost || forced)) {
+    if (spawnSeq === undefined)
+      throw new Error("Missing worker generation; recovery files preserved");
+    const exit = {
+      by: "cli:kill",
+      worker: opts.as,
+      spawnSeq,
+      processExit: true,
+    };
+    await appendEvent(
+      sessionId,
+      lost && !unknown
+        ? {
+            ...exit,
+            kind: "error",
+            message: `supervisor lost (pid ${supervisorPid})`,
+          }
+        : {
+            ...exit,
+            kind: "killed",
+            reason: "explicit-kill",
+            detail: unknown
+              ? `Provider group exit explicitly confirmed: ${opts.confirmUnknownProcessExit}`
+              : opts.force
+                ? "forced by CLI"
+                : "grace expired, supervisor SIGKILL'd by CLI",
+            ...(forced ? { signal: "SIGKILL" } : {}),
+          },
+      project,
+    );
+  }
+  if (spawned?.kind === "spawned" && spawned.provider === "codex") {
+    const binding = events
+      .filter(
+        (event) =>
+          event.kind === "session_bound" &&
+          event.worker === opts.as &&
+          event.spawnSeq === spawnSeq,
+      )
+      .at(-1);
+    const create = events.find((event) => event.kind === "create");
+    const token = spawned.meta?.providerGuardToken;
+    if (
+      binding?.kind === "session_bound" &&
+      readProviderSessionGuard(binding.sessionId)
+    ) {
+      if (
+        typeof token !== "string" ||
+        !create?.cwd ||
+        (!exited && !forced && !lost)
+      )
+        throw new Error(
+          "Missing original Codex exit or identity evidence; recovery files preserved",
+        );
+      await retireProviderSessionGuard({
+        threadId: binding.sessionId,
+        token,
+        owner: {
+          kind: "interactive",
+          project: fs.realpathSync(create.cwd),
+          sessionId,
+          workerId: opts.as,
+        },
+        execute: true,
+      });
+    }
+  }
   cleanupFiles(sessionId, opts.as, project);
 }
 

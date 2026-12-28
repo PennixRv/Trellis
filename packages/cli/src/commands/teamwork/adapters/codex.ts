@@ -49,7 +49,10 @@ import type { AdapterEvent, ParseResult } from "./types.js";
 
 export interface CodexCtx {
   /** id → label tracking outgoing requests, so adapter can recognise their responses. */
-  pending: Map<number, "initialize" | "thread/start" | "turn/start" | "other">;
+  pending: Map<
+    number,
+    "initialize" | "thread/start" | "turn/start" | "turn/interrupt" | "other"
+  >;
   /** Codex item id → stream metadata used to classify interleaved deltas. */
   items: Map<string, CodexItemMeta>;
   /** Whether the current turn has emitted a final user-visible answer. */
@@ -205,6 +208,7 @@ function handleResponse(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
   };
 
   if (msg.error) {
+    if (label === "turn/interrupt") return { events, side };
     events.push({
       kind: "error",
       payload: {
@@ -672,7 +676,12 @@ export function encodeCodexRequest(
   ctx: CodexCtx,
   method: string,
   params: unknown,
-  label: "initialize" | "thread/start" | "turn/start" | "other" = "other",
+  label:
+    | "initialize"
+    | "thread/start"
+    | "turn/start"
+    | "turn/interrupt"
+    | "other" = "other",
 ): { id: number; line: string } {
   const id = ctx.nextId++;
   ctx.pending.set(id, label);

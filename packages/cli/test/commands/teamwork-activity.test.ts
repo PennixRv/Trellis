@@ -173,6 +173,15 @@ it("measures only the current attempt, excluding review and queued time", () => 
   ];
   const bucket = projectKey(cwd);
   log(bucket, "live", "thread", [...events, start]);
+  log(bucket, "lost", "thread", [...events, start]);
+  writeBatchReservation(path.join(directory, "teamwork", bucket), {
+    schemaVersion: 1,
+    sessionId: "lost",
+    batchId: "batch",
+    planHash,
+    ownerPid: process.pid,
+    capacity: 1,
+  });
   log(bucket, "review", "thread", [
     ...events,
     start,
@@ -191,6 +200,9 @@ it("measures only the current attempt, excluding review and queued time", () => 
     startedAt,
     elapsedMs: 60_000,
   });
+  const lost = view.rows.find((row) => row.channel === "lost");
+  expect(lost?.state).toBe("needs_reconciliation");
+  expect(lost?.execution).toBeUndefined();
   expect(view.rows.find((row) => row.channel === "review")?.execution).toEqual({
     startedAt,
     elapsedMs: 12_000,

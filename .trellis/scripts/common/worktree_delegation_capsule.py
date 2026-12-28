@@ -238,7 +238,7 @@ def _capsule_snapshot(args, observe):
                             row["stage"] = "integrated"
                         rows.append({**row, "childId": child["id"], "control": previous["control_project_id"],
                                      "binding": binding["binding_revision"], "serverId": None, "reconciling": False})
-                    except (TaskWorkflowError, OSError):
+                    except (TaskWorkflowError, OSError, AttributeError, TypeError, KeyError):
                         coverage = "partial"
                 if more:
                     break

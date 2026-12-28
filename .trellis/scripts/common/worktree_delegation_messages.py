@@ -238,13 +238,29 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
         ready = candidate(record, "ready", current_head=stage == "execute")
         if not ready or ready.get("missing") != []:
             fail("current consumed preparation candidate with no missing requirements required")
+        if stage == "followup" and not any(item["stage"] == "execute" for item in record.get("inputs", [])):
+            fail("followup cannot bypass the first prepared execution input")
+    if record.get("inputs"):
+        refresh_delivery(record, path, rpc=rpc)
+        if record.get("intent") or record.get("cancel_requested") or record.get("quarantined"):
+            fail("input preflight became stale; preserve the pending operation without sending")
+        package_admission(root, child_dir, record, path)
+        if stage == "execute":
+            contract.source_clean(record, path)
+            if git(tree, "rev-parse", "HEAD") != record["binding"]["base_commit"]:
+                fail("first business write requires the exact approved HEAD")
+        if stage == "prepare" and any(item.get("delivery") not in {"queued", "consumed"}
+                                      or item.get("foreign_input") for item in record["inputs"]):
+            fail("preparation delivery is unresolved or contaminated; reconcile before clarifying")
+    if stage != "prepare":
+        ready = candidate(record, "ready", current_head=stage == "execute")
+        if not ready or ready.get("missing") != []:
+            fail("current consumed preparation candidate with no missing requirements required")
         if stage == "execute" and (record.get("independent_foreign_turns") or any(
                 item.get("delivery") != "consumed" or item.get("foreign_input") or not item.get("turn_id")
                 for item in record.get("inputs", []))):
             fail("execution requires uncontaminated native consumption evidence for every preparation input")
         record["ready_evidence"] = ready
-        if stage == "followup" and not any(item["stage"] == "execute" for item in record.get("inputs", [])):
-            fail("followup cannot bypass the first prepared execution input")
     if stage != "prepare":
         record["execution_permission"] = "implementation"
     key = str(uuid.uuid4())
@@ -380,8 +396,8 @@ def _batch_candidate(record: dict, tree: Path, directories: list[Path], items: l
 def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False,
                  verify_only: bool = False, rpc=None):
     rpc = rpc or adapter
-    pending = record.get("safety_intent", {})
     observed = rpc(record, "observe", agent_payload(record)).get("agent") or {}
+    pending = record.get("safety_intent", {})
     if observed.get("id") != record["agent_id"]:
         fail("native writer identity is unknown")
     already_closed = observed.get("status") == "closed" and not observed.get("activeTurn")
@@ -396,6 +412,8 @@ def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False
             record["quarantined"] = True
         save(path, record)
     refresh_delivery(record, path, rpc=rpc)
+    if record.get("safety_intent") and not already_closed:
+        fail("previous stop outcome remains unknown; observe native closure without replaying it")
     queue = record["queue_evidence"]
     controlled = {item["id"]: item for item in record.get("inputs", [])}
     if any(item["id"] not in controlled for item in queue["items"]):
@@ -406,11 +424,14 @@ def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False
         record["interrupt_boundary"] = boundary
         save(path, record)
     for item in queue["items"]:
-        if not cancel or pending:
+        if not cancel or record.get("safety_intent"):
             fail("normal closure requires all queued inputs to finish")
-        record["safety_intent"] = {**boundary, "operation": "withdraw", "input_id": item["id"]}
+        intent = {**boundary, "operation": "withdraw", "input_id": item["id"]}
+        record["safety_intent"] = intent
         save(path, record)
         result = rpc(record, "withdraw", {**agent_payload(record), "client_message_id": item["id"]})
+        if record.get("safety_intent") != intent:
+            fail("withdrawal intent changed; preserve the current stop record")
         record.setdefault("withdrawals", {})[item["id"]] = result
         if result.get("withdrawn") is True:
             controlled[item["id"]]["delivery"] = "withdrawn"
@@ -431,12 +452,15 @@ def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False
         if current.get("id") != record["agent_id"] or (turn and turn != boundary["turn_id"]):
             fail("native turn changed during interruption; preserve the checkout claim")
     for item in work["items"]:
-        if not cancel or pending or item.get("can_stop") is not True or not item.get("stop_token"):
+        if not cancel or record.get("safety_intent") or item.get("can_stop") is not True or not item.get("stop_token"):
             fail("background writer remains; preserve the checkout claim")
-        record["safety_intent"] = {**boundary, "operation": "stop-background", "item_id": item["id"],
-                                   "started_at": item.get("started_at")}
+        intent = {**boundary, "operation": "stop-background", "item_id": item["id"],
+                  "started_at": item.get("started_at")}
+        record["safety_intent"] = intent
         save(path, record)
         rpc(record, "stop-background", {**agent_payload(record), "item_id": item["id"], "stop_token": item["stop_token"]})
+        if record.get("safety_intent") != intent:
+            fail("background stop intent changed; preserve the current stop record")
         record.pop("safety_intent")
         save(path, record)
     if cancel:
@@ -465,6 +489,8 @@ def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False
     evidence.update(observation=final, queue=final_queue)
     if verify_only:
         return evidence
+    if record.get("safety_intent", {}) != pending:
+        fail("stop intent changed during closure; preserve the current stop record")
     record.update(execution_permission="none", native_closure=evidence)
     record.pop("safety_intent", None)
     if record.get("intent") in {"interrupt_pending", "send_pending"}:

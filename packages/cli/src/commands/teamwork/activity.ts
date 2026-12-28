@@ -407,6 +407,8 @@ export function readTeamworkActivity(
                 if (plans.get(reservation.batchId) !== reservation.planHash) {
                   unverified.add(reservation.batchId);
                   coverage = "partial";
+                } else if (batchOwnerState(reservation) !== "alive") {
+                  unverified.add(reservation.batchId);
                 }
               }
               const dispositions = new Map<string, CoordinationTeamworkEvent>();
@@ -468,7 +470,12 @@ export function readTeamworkActivity(
                     event.worker &&
                     /^[a-zA-Z0-9_-]{1,128}$/.test(event.sessionId)
                   ) {
-                    const key = memberKey(event.batchId, event.worker);
+                    const key =
+                      memberKey(event.batchId, event.worker) +
+                      (event.batchId === undefined &&
+                      event.spawnSeq !== undefined
+                        ? `:${event.spawnSeq}`
+                        : "");
                     const prior = sessionBindings.get(key);
                     sessionBindings.set(
                       key,
@@ -650,12 +657,7 @@ export function readTeamworkActivity(
                   const reservation = channelReservations.find(
                     (entry) => entry.batchId === batch.batchId,
                   );
-                  if (
-                    unverified.has(batch.batchId) ||
-                    (reservation &&
-                      !isFinished(state) &&
-                      batchOwnerState(reservation) !== "alive")
-                  )
+                  if (unverified.has(batch.batchId))
                     state = "needs_reconciliation";
                   if (
                     isFinished(state) &&
@@ -698,9 +700,12 @@ export function readTeamworkActivity(
                 const startedAt =
                   worker.activeTurnStartedAt &&
                   Date.parse(worker.activeTurnStartedAt);
+                const bindingKey = memberKey(undefined, worker.workerId);
                 const codexSessionId =
                   worker.provider === "codex" &&
-                  sessionBindings.get(memberKey(undefined, worker.workerId));
+                  (sessionBindings.has(`${bindingKey}:${worker.spawnSeq}`)
+                    ? sessionBindings.get(`${bindingKey}:${worker.spawnSeq}`)
+                    : sessionBindings.get(bindingKey));
                 found.push({
                   ...base,
                   batch: null,

@@ -101,6 +101,10 @@ export function buildInteractiveResult(
     semanticValidation: "not_run",
     disposition: "not_applicable",
   };
+  if (typeof terminal.inputSeq === "number")
+    result.association.inputSeq = terminal.inputSeq;
+  if (typeof terminal.turnId === "string")
+    result.association.turnId = terminal.turnId;
   if (
     terminal.kind !== "turn_finished" ||
     terminal.outcome !== "done" ||
@@ -112,7 +116,9 @@ export function buildInteractiveResult(
         ? terminal.message
         : terminal.kind === "killed"
           ? terminal.reason
-          : "Turn did not finish successfully";
+          : terminal.kind === "done" && terminal.processExit
+            ? "Worker exited before turn completion"
+            : "Turn did not finish successfully";
     if (terminal.kind === "killed")
       result.execution.status =
         terminal.processExit === false ? "uncertain" : "cancelled";

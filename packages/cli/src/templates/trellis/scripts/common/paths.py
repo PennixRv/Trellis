@@ -304,7 +304,7 @@ def normalize_task_ref(task_ref: str) -> str:
     `.trellis/tasks/03-27-my-task`, even on Windows. Absolute paths are preserved
     unless they can later be converted back to repo-relative form by callers.
     """
-    normalized = task_ref.strip()
+    normalized = task_ref
     if not normalized:
         return ""
 

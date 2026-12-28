@@ -268,9 +268,12 @@ Required order:
 7. `release-preflight publish-plan --github`
 8. publish `@pennixrv/trellis-core` if missing
 9. publish `@pennixrv/trellis` if missing
-10. `release-preflight verify-npm --package all`
+10. publish `@pennixrv/trellis-paseo-adapter` if missing
+11. `release-preflight verify-npm --package all`
 
 Core publishes first because the CLI package depends on the exact core version in the packed artifact.
+
+Before publishing, check both languages in the shared changelog groups and the exact target page in Release plus the matching Beta or RC navigation (stable: Release only). Run `release-preflight check-manifest` and `check-manifest-continuity.js --strict` after building. A historical exception in the continuity check never exempts the target version from its own manifest gate.
 
 ---
 

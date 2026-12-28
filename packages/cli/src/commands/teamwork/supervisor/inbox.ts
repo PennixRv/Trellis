@@ -253,6 +253,11 @@ async function runInboxLane(
           writeInboxCursor(sessionId, workerName, cursorName, ev.seq);
           continue;
         }
+        if (!adapter.interrupt && outcome === "queued") {
+          child.stdin.write(adapter.encodeInterruptMessage("", ctx));
+          await waitForActiveTurnToFinish(args.turnTracker, signal);
+          if (signal.aborted) return;
+        }
       }
       turn = args.turnTracker?.begin(ev.seq);
       if (turn) {
@@ -273,17 +278,8 @@ async function runInboxLane(
             : text;
       args.beforeDeliver?.();
       if (adapter.deliverMessage)
-        await adapter.deliverMessage(
-          input,
-          ctx,
-          isInterrupt && !adapter.interrupt,
-        );
-      else
-        child.stdin.write(
-          isInterrupt
-            ? adapter.encodeInterruptMessage(input, ctx)
-            : adapter.encodeUserMessage(input, ctx),
-        );
+        await adapter.deliverMessage(input, ctx, false);
+      else child.stdin.write(adapter.encodeUserMessage(input, ctx));
       contextSent = true;
       cursor = ev.seq;
     } catch (error) {

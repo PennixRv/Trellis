@@ -20,13 +20,18 @@ export async function teamworkWorkers(
     scope: parseTeamworkSessionScope(opts.scope),
     ...(opts.projectKey ? { projectKey: opts.projectKey } : {}),
   });
-  const bindings = (worker: string, batchId?: string): string[] => [
+  const bindings = (
+    worker: string,
+    batchId?: string,
+    spawnSeq?: number,
+  ): string[] => [
     ...new Set(
       events
         .filter(
           (e) =>
             e.kind === "session_bound" &&
             e.worker === worker &&
+            (e.spawnSeq === undefined || e.spawnSeq === spawnSeq) &&
             e.batchId === batchId,
         )
         .map((e) => e.sessionId)
@@ -40,7 +45,7 @@ export async function teamworkWorkers(
     activity: w.activity,
     terminal: w.terminal,
     updatedAt: w.updatedAt,
-    sessionIds: bindings(w.workerId),
+    sessionIds: bindings(w.workerId, undefined, w.spawnSeq),
   }));
   const coordination = reduceCoordinationState(events);
   if (coordination.issues.length)

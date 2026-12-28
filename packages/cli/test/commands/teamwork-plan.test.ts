@@ -217,6 +217,24 @@ describe("configurable professional roles and immutable plans", () => {
     expect(() => validateTeamworkPlan(plan, taskRoot)).toThrow(/reuse_group/);
   });
 
+  it("freezes legacy YAML capacity instead of built-in resource defaults", () => {
+    fs.unlinkSync(path.join(cwd, ".trellis/teamwork.json"));
+    fs.writeFileSync(
+      path.join(cwd, ".trellis/config.yaml"),
+      "teamwork:\n  teammate_guard:\n    max_live_teammates: 4\n    non_batch_reserved: 1\n",
+    );
+    const plan = constructTeamworkPlan({
+      draft: draft(),
+      cwd,
+      taskRoot,
+      output: path.join(taskRoot, "plan.json"),
+      host: CLI_TEAMMATE_HOST,
+    });
+    expect(plan.coordination_snapshot).toMatchObject({
+      resources: { max_live_teammates: 4, non_batch_reserved: 1 },
+    });
+  });
+
   it("rejects a self-consistent schema-3 brief with a different retry contract", () => {
     const raw = constructTeamworkPlan({
       draft: draft(),

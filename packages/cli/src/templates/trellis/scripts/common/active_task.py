@@ -179,7 +179,7 @@ class ActiveTask:
 
 def normalize_task_ref(task_ref: str) -> str:
     """Normalize a task ref for stable storage and comparison."""
-    normalized = task_ref.strip()
+    normalized = task_ref
     if not normalized:
         return ""
 
@@ -681,8 +681,15 @@ def _active_from_ref(
     if not task_ref:
         return None
     resolved = resolve_task_ref(task_ref, repo_root)
-    stale = resolved is None or not resolved.is_dir()
-    return ActiveTask(task_ref, source_type, context_key, stale)
+    if (resolved is None or not resolved.is_dir() or not (resolved / "task.json").is_file()
+            or (resolved / "task.json").is_symlink()):
+        return ActiveTask(None, "session-error", context_key, stale=True, error={
+            "file": str(_runtime_sessions_dir(repo_root) / f"{context_key}.json"),
+            "reason": "stale-task",
+            "task_ref": task_ref,
+            "message": f"Invalid session task pointer or task.json: {task_ref!r}. Preserve the file and rebind an existing task.",
+        })
+    return ActiveTask(resolved.relative_to(repo_root.resolve()).as_posix(), source_type, context_key, False)
 
 
 def _session_record(
@@ -767,7 +774,7 @@ def _read_session_context(context_path: Path) -> tuple[dict | None, dict[str, st
     if reason == JSON_READ_MISSING:
         return None, None
     # Clearing a minimal pointer can leave a valid session with no other fields.
-    if reason == JSON_READ_EMPTY:
+    if reason == JSON_READ_EMPTY and not context_path.stem.startswith("ctx2_"):
         return {}, None
     if context is not None:
         task_ref = context.get("current_task")
@@ -811,7 +818,7 @@ def _active_from_session(
     if error:
         return ActiveTask(None, "session-error", context_key, stale=True, error=error)
     return _active_from_ref(
-        _string_value(context.get("current_task")) if context else None,
+        context.get("current_task") if context else None,
         repo_root, source_type, context_key,
     )
 
@@ -995,7 +1002,7 @@ def compare_and_set_active_task(
                 context["native_identity"] = identity
         elif not context:
             return False
-        current = _string_value(context.get("current_task"))
+        current = context.get("current_task")
         current_ref = _canonical_task_ref(current, repo_root) if current else None
         expected_ref = _canonical_task_ref(expected_task, repo_root) if expected_task else None
         if current_ref != expected_ref:
@@ -1023,7 +1030,7 @@ def clear_active_task_if_matches(repo_root: Path, context_key: str, expected_tas
             return error is None
         if not context:
             return False
-        current = _string_value(context.get("current_task"))
+        current = context.get("current_task")
         current_ref = _canonical_task_ref(current, repo_root) if current else None
         expected_ref = _canonical_task_ref(expected_task, repo_root)
         if current_ref != expected_ref:
@@ -1055,7 +1062,7 @@ def clear_active_task(
         with _session_file_lock(context_path):
             context, _ = read_json_checked(context_path)
             if context is not None:
-                current = _string_value(context.get("current_task"))
+                current = context.get("current_task")
                 if _task_refs_match(current, previous.task_path, repo_root):
                     context.pop("current_task", None)
                     _write_json(context_path, context)
@@ -1078,7 +1085,7 @@ def clear_task_from_sessions(task_path: str, repo_root: Path) -> int:
             context, _ = read_json_checked(session_path)
             if context is None:
                 continue
-            current = _string_value(context.get("current_task"))
+            current = context.get("current_task")
             if not current:
                 continue
             current_ref = _canonical_task_ref(current, repo_root) or normalize_task_ref(current)
@@ -1119,7 +1126,7 @@ def repoint_task_in_sessions(old_path: str, new_path: str, repo_root: Path) -> i
             context = _read_json(session_path)
             if not context:
                 continue
-            current = _string_value(context.get("current_task"))
+            current = context.get("current_task")
             if not current:
                 continue
             current_ref = _canonical_task_ref(current, repo_root) or _relative_task_ref(

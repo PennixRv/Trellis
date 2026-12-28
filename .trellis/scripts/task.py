@@ -253,6 +253,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         return 1
 
     task_json_path = full_path / FILE_TASK_JSON
+    if not task_json_path.is_file() or task_json_path.is_symlink():
+        print(f"Error: task.json not found or unsafe at {full_path}", file=sys.stderr)
+        return 1
     if task_json_path.is_file():
         task_data, _ = read_json_checked(task_json_path)
         if task_data is not None and task_data.get("status") in {"completed", "cancelled"}:
@@ -386,13 +389,14 @@ def cmd_current(args: argparse.Namespace) -> int:
         return 0 if active.task_path else 1
 
     if args.source:
-        print(f"Current task: {active.task_path or '(none)'}")
-        print(f"Source: {active.source}")
+        diagnostic = active.error.get("task_ref") if active.error else None
+        print(f"Current task: {active.task_path or diagnostic or '(none)'}")
+        print(f"Source: {f'session:{active.context_key}' if diagnostic else active.source}")
         if active.stale:
             print("State: stale")
         if active.error:
             print(active.error["message"], file=sys.stderr)
-        return 0 if active.task_path else 1
+        return 0 if active.task_path or diagnostic else 1
 
     if active.error:
         print(active.error["message"], file=sys.stderr)
@@ -448,9 +452,10 @@ def cmd_workflow(args: argparse.Namespace) -> int:
         return 1
 
     if args.clear:
-        if data.pop("workflow", None) is None:
+        if "workflow" not in data:
             print(colored("No workflow selection set on this task", Colors.YELLOW))
         else:
+            data.pop("workflow")
             if not write_json(task_json_path, data):
                 print(colored("Error: failed to update task.json", Colors.RED))
                 return 1
@@ -504,7 +509,7 @@ def _display_status(t, all_statuses: dict) -> str:
     """
     if t.status == "planning" and t.children:
         child_in_flight = any(
-            all_statuses.get(c) not in (None, "planning") for c in t.children
+            all_statuses.get(c) == "in_progress" for c in t.children
         )
         if child_in_flight:
             return "active"

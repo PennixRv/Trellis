@@ -254,6 +254,66 @@ describe("teamworkSessionWait kind union (CLI)", () => {
     });
   });
 
+  it("binds append-only input to its actual consumer and fails on exit before reply", async () => {
+    const session = "wait-reassigned";
+    await createTeamworkSession(session, { by: "main" });
+    const old = await appendEvent(session, {
+      kind: "spawned",
+      by: "main",
+      as: "worker",
+    });
+    const input = await appendEvent(session, {
+      kind: "message",
+      by: "main",
+      to: "worker",
+      text: "queued",
+    });
+    await appendEvent(session, {
+      kind: "killed",
+      by: "worker",
+      worker: "worker",
+      reason: "old",
+      spawnSeq: old.seq,
+      processExit: true,
+    });
+    const current = await appendEvent(session, {
+      kind: "spawned",
+      by: "main",
+      as: "worker",
+    });
+    await appendEvent(session, {
+      kind: "turn_started",
+      by: "worker",
+      worker: "worker",
+      spawnSeq: current.seq,
+      inputSeq: input.seq,
+      turnId: "new",
+    });
+    await appendEvent(session, {
+      kind: "done",
+      by: "worker",
+      worker: "worker",
+      spawnSeq: current.seq,
+      processExit: true,
+    });
+    await teamworkSessionWait(session, {
+      as: "main",
+      from: "worker",
+      json: true,
+      inputSeq: input.seq,
+      timeoutMs: 1000,
+    });
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls.at(-1)?.[0])),
+    ).toMatchObject({
+      association: { inputSeq: input.seq, turnId: "new" },
+      execution: {
+        status: "error",
+        reason: "Worker exited before turn completion",
+      },
+    });
+  });
+
   it("invalid CSV member surfaces the existing invalid-kind error", async () => {
     await createTeamworkSession("wait-bad", { by: "main" });
     await expect(
@@ -298,11 +358,19 @@ describe("teamworkSessionWait kind union (CLI)", () => {
     expect(console.log).toHaveBeenCalledTimes(2);
     const emitted = vi
       .mocked(console.log)
-      .mock.calls.map(([line]) => JSON.parse(String(line)) as { kind: string; seq: number });
-    const durable = (await readTeamworkEvents("wait-all-union"))
-      .filter(event => event.kind === "killed" || event.kind === "done");
-    expect(emitted.map(event => event.seq)).toEqual(durable.map(event => event.seq));
-    expect(emitted.map(event => event.kind).sort()).toEqual(["done", "killed"]);
+      .mock.calls.map(
+        ([line]) => JSON.parse(String(line)) as { kind: string; seq: number },
+      );
+    const durable = (await readTeamworkEvents("wait-all-union")).filter(
+      (event) => event.kind === "killed" || event.kind === "done",
+    );
+    expect(emitted.map((event) => event.seq)).toEqual(
+      durable.map((event) => event.seq),
+    );
+    expect(emitted.map((event) => event.kind).sort()).toEqual([
+      "done",
+      "killed",
+    ]);
   });
 
   it("plain wait (no --kind) does not wake on supervisor_warning", async () => {

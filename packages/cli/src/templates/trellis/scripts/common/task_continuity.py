@@ -202,7 +202,7 @@ def _projection(root: Path, directory: Path, data: dict, task_id: str) -> dict:
         current_phase = state["current_phase_id"]
         for phase_id in state["phase_ids"]:
             record = state["phases"][phase_id]
-            refs = record.get("artifact_refs", [])
+            refs = [] if record["status"] == "not_started" else record.get("artifact_refs", [])
             if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
                 raise ContinuityError("TASK_CONTINUITY_WITHHELD", f"phase artifact references are invalid: {phase_id}")
             try:

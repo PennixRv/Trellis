@@ -263,7 +263,8 @@ export async function applyParseResult(
         by: workerName,
         worker: workerName,
         sessionId: persistSessionId,
-        idempotencyKey: `session:${workerName}:${persistSessionId}`,
+        ...(spawnSeq === undefined ? {} : { spawnSeq }),
+        idempotencyKey: `session:${workerName}:${spawnSeq ?? "legacy"}:${persistSessionId}`,
       });
       fs.writeFileSync(
         workerFile(sessionId, workerName, "session-id"),

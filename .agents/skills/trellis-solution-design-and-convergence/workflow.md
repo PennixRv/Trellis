@@ -6,7 +6,7 @@
 
 新建含整体验收的复杂路线，可在 `phase init` 启用 `--require-design-review`。冻结方案后，将 `phase preflight` 的完整输出作为候选，使用同一任务目录的 `design-review.json` 记录 `candidate`、具体复核发现 `finding` 和未处置的 `blockers`；不将复核文件加入候选产物。仍有阻断时继续查证。接受前核对当前会话绑定、展示的候选及其 `--expected-input-revision`；预检不等于展示、接受或授权。
 
-收到对已展示且仍有效候选的明确正文批准，或用户在该候选的同步表单中自行填写明确批准时，直接以 `--approval-text` 传入该次实际答复。用户同时接受并批准同一实施合同时，使用 `phase accept --includes-implementation-approval --approval-ref <证据>`，一次原生写入登记两项事实，再按正常准入执行 `start`。仅接受就只登记接受；收到拒绝、追问、补充或撤回时不提交批准命令。CLI 核对话轮、候选和答复原文，主控判断授权语义。
+用户明确接受并批准同一实施合同时，按当前路线登记。启用 `--require-design-review` 且独立复核通过时，用 `phase accept --includes-implementation-approval --approval-ref <证据>`，以 `--approval-text` 传入实际答复原文。普通路线先用 `phase accept` 登记接受，再用 `phase authorize` 绑定同一合同和批准证据，无须重复询问。仅接受就只登记接受；收到拒绝、追问、补充或撤回时不提交批准命令。CLI 核对话轮、候选和答复原文，主控判断授权语义。满足准入条件后再执行 `start`。
 
 缺少真实决定且允许同步询问时，只问一次。可执行的实施候选用 `trellis_design_accept`，选项为 `Accept and authorize implementation (Recommended)` 和 `Keep reviewing`；说明完整推进范围、终点及排除项。不例行询问仅接受。分析或不继续的结果仍使用 `Accept this candidate` 和 `Keep reviewing`，不提供实施选项。合同已接受，或合法省略设计进入已复核合同的实施入口时，若只缺实施批准，用 `trellis_implementation_authorize`，选项为 `Authorize implementation (Recommended)` 和 `Keep reviewing`，不再请用户接受方案。
 

@@ -477,7 +477,7 @@ class TaskLayoutTest(unittest.TestCase):
         new = ".trellis/tasks/planning/12-27-revised"
         peer = self.task("planning/12-27-peer", children=[source.name],
                          description=old, meta={"historical": old})
-        done = self.task("completed/2026-01/12-27-done", "completed", children=[source.name])
+        done = self.task("completed/2026-01/12-27-done", "completed", meta={"historical": old})
         terminal_before = (done / "task.json").read_bytes()
         context = {"file": old + "/prd.md", "reason": old + "/do-not-rewrite"}
         (source / "implement.jsonl").write_text(json.dumps(context) + "\n")

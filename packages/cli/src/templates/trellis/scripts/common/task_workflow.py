@@ -173,15 +173,31 @@ def _state(meta: dict) -> dict:
         if (not isinstance(record, dict) or not isinstance(record.get("status"), str)
                 or record["status"] not in {"not_started", "active", "waiting_user", "blocked", "accepted", "skipped"}):
             raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", f"task phase record is invalid: {phase_id}")
-        if phase_id == PHASE_IDS[0] and record.get("status") == "accepted":
-            acceptance = record.get("acceptance")
+        if (not isinstance(record.get("input_revision"), str)
+                or not ROUTE_REVISION.fullmatch(record["input_revision"])
+                or not isinstance(record.get("result_revision"), str)
+                or not re.fullmatch(r"0|[1-9][0-9]*", record["result_revision"])
+                or not isinstance(record.get("artifact_revision"), str)
+                or not re.fullmatch(r"[a-fA-F0-9]{64}", record["artifact_revision"])
+                or any(not isinstance(record.get(key), list) or
+                       any(not isinstance(ref, str) for ref in record[key])
+                       for key in ("artifact_refs", "evidence_refs"))
+                or any(key not in record or (record[key] is not None and not isinstance(record[key], str))
+                       for key in ("result_ref", "outcome_kind", "reason"))):
+            raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", f"invalid task phase fields: {phase_id}")
+        acceptance = record.get("acceptance")
+        if acceptance is not None or record["status"] == "accepted":
             if (
                 not isinstance(acceptance, dict)
                 or acceptance.get("artifact_revision") != record.get("artifact_revision")
+                or any(not isinstance(acceptance.get(key), str) or not ROUTE_REVISION.fullmatch(acceptance[key])
+                       for key in ("input_revision", "result_revision", "task_route_revision"))
+                or acceptance["result_revision"] != record["result_revision"]
                 or not isinstance(acceptance.get("evidence_refs"), list)
                 or not acceptance["evidence_refs"]
+                or any(not isinstance(ref, str) or not ref.strip() for ref in acceptance["evidence_refs"])
             ):
-                raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", "accepted Goal Exploration and Requirements Confirmation Phase must retain confirmation for its current artifact revision")
+                raise TaskWorkflowError("TASK_PHASE_TASK_INVALID", f"accepted {phase_id} must retain confirmation for its current artifact revision")
     return state
 
 
@@ -220,6 +236,7 @@ def implementation_start_ready(data: dict, task_dir: Path) -> bool:
     state = meta.get("task_workflow") if isinstance(meta, dict) else None
     if not isinstance(state, dict) or state.get("current_phase_id") != PHASE_IDS[3]:
         return False
+    state = _state(meta)
     phase_ids = state.get("phase_ids")
     if not isinstance(phase_ids, list) or PHASE_IDS[3] not in phase_ids:
         return False
@@ -519,7 +536,9 @@ def _phase_record(input_revision: str, status: str = "not_started") -> dict:
 
 
 def _init(args: argparse.Namespace, task_dir: Path, data: dict, meta: dict) -> int:
-    if isinstance(meta.get("task_workflow"), dict):
+    if data.get("status") in {"completed", "cancelled"}:
+        raise TaskWorkflowError("TASK_PHASE_TASK_TERMINAL", f"task is already {data['status']}")
+    if "task_workflow" in meta:
         raise TaskWorkflowError("TASK_PHASE_ALREADY_INITIALIZED", "task phase workflow already exists")
     phases = _validate_route(args.phase_ids)
     omitted = [phase for phase in PHASE_IDS if phase not in phases]
@@ -869,6 +888,8 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
     updated_route = _validate_route(args.phase_ids) if action == "route" else []
     withdrawing = (updated_route == [PHASE_IDS[0], PHASE_IDS[4]]
                    and args.target_phase == PHASE_IDS[4] and args.return_kind == "withdrawal")
+    if action == "route" and _is_withdrawal_route(state) and not withdrawing and not rerouting_to_requirements:
+        raise TaskWorkflowError("TASK_PHASE_INVALID_ROUTE", "withdrawal route permits only cancellation; return to requirements to reconsider")
     if current != PHASE_IDS[0] and not (returning_to_requirements or rerouting_to_requirements or withdrawing):
         _require_current_requirements_confirmation(task_dir, state)
     if action not in {"show", "resume", "route", "authorize", "admission"} and record.get("status") != "active" and not (reviewed_delivery or skipped_delivery or accepted_design_return):
@@ -1534,8 +1555,8 @@ def _validate_child_dispositions(
     else:
         choices = {}
         for item in requested or []:
-            child_id, separator, choice = item.partition("=")
-            child_id, choice = child_id.strip(), choice.strip()
+            child_id, separator, choice = item.rpartition("=")
+            choice = choice.strip()
             if not separator or not child_id or not choice or child_id in choices:
                 raise TaskWorkflowError("TASK_PHASE_INVALID_INPUT", "--child-disposition must use unique <task-id>=<choice> values")
             choices[child_id] = choice

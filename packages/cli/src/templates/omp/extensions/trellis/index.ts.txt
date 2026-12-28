@@ -735,7 +735,7 @@ function readJsonlLines(jsonlPath: string, displayPath: string): { lines: string
    }
 }
 
-function buildTaskContext(projectRoot: string, taskDir: string): string {
+function buildTaskContext(projectRoot: string, taskDir: string, omitted: Set<string>): string {
    const parts: string[] = [];
    // Resolved once per call (not per referenced file) — avoids re-parsing
    // config.yaml for every jsonl row.
@@ -747,12 +747,13 @@ function buildTaskContext(projectRoot: string, taskDir: string): string {
    if (limits.max_total_bytes > 0 && limits.max_total_bytes < wrapperBytes) return "";
    const budget = new ContextBudget(limits.max_total_bytes, wrapperBytes);
 
-   const appendCandidate = (primary: string | null, fallback: string | null = null): void => {
+   const appendCandidate = (primary: string | null, fallback: string | null = null, file?: string): void => {
       const separator = parts.length > 0 ? "\n\n" : "";
       const output = budget.emitCandidate(
          primary === null ? null : separator + primary,
          fallback === null ? null : separator + fallback,
       );
+      if (file && output !== separator + primary) omitted.add(file);
       if (output !== null) parts.push(output);
    };
 
@@ -761,13 +762,13 @@ function buildTaskContext(projectRoot: string, taskDir: string): string {
    const relativePrdPath = displayProjectPath(projectRoot, prdPath, taskDir);
    if (existsSync(prdPath)) {
       const artifact = materialize(prdPath, relativePrdPath, "Requirements document", limits.max_artifact_bytes, "artifact");
-      appendCandidate(artifact.block, artifact.notice);
+      appendCandidate(artifact.block, artifact.notice, relativePrdPath);
    }
    const infoPath = join(taskDir, "info.md");
    const relativeInfoPath = displayProjectPath(projectRoot, infoPath, taskDir);
    if (existsSync(infoPath)) {
       const artifact = materialize(infoPath, relativeInfoPath, "Task information", limits.max_artifact_bytes, "artifact");
-      appendCandidate(artifact.block, artifact.notice);
+      appendCandidate(artifact.block, artifact.notice, relativeInfoPath);
    }
 
    // Determine which jsonl files to read based on agent type
@@ -784,7 +785,7 @@ function buildTaskContext(projectRoot: string, taskDir: string): string {
       const relativeJsonlPath = displayProjectPath(projectRoot, jsonlPath, taskDir);
       const manifest = readJsonlLines(jsonlPath, relativeJsonlPath);
       if (manifest.omitted) {
-         appendCandidate(`## ${jsonlName}\n\n${manifest.omitted}`);
+         appendCandidate(`## ${jsonlName}\n\n${manifest.omitted}`, null, relativeJsonlPath);
          continue;
       }
 
@@ -809,6 +810,7 @@ function buildTaskContext(projectRoot: string, taskDir: string): string {
                materialized.block === null ? null : `${sectionPrefix}${materialized.block}`,
                `${sectionPrefix}${materialized.notice}`,
             );
+            if (output !== sectionPrefix + materialized.block) omitted.add(file);
             if (output !== null) {
                fileChunks.push(output);
                sectionHeaderEmitted = true;
@@ -1072,8 +1074,9 @@ export default function(pi: ExtensionAPI): void {
       if (taskContextCache?.projectRoot === root && taskContextCache.taskDir === taskDir && taskContextCache.signature === signature) {
          return taskContextCache.content;
       }
-      const content = buildTaskContext(root, taskDir);
-      const notice = content ? "" : `Task context was not projected (max_total_bytes=${readContextInjectionLimits(root).max_total_bytes}); required_read: ${displayProjectPath(root, taskDir)}/task.json, prd.md, info.md and context JSONL files. Read the authoritative files before continuing, or increase context_injection.max_total_bytes in .trellis/config.yaml. This diagnostic is outside the bounded task-content payload.`;
+      const omitted = new Set<string>();
+      const content = buildTaskContext(root, taskDir, omitted);
+      const notice = content ? (omitted.size ? `Task context is incomplete. required_read: ${[...omitted].join(", ")}` : "") : `Task context was not projected (max_total_bytes=${readContextInjectionLimits(root).max_total_bytes}); required_read: ${displayProjectPath(root, taskDir)}/task.json, prd.md, info.md and context JSONL files. Read the authoritative files before continuing, or increase context_injection.max_total_bytes in .trellis/config.yaml. This diagnostic is outside the bounded task-content payload.`;
       taskContextCache = { projectRoot: root, taskDir, signature, content, notice };
       return content;
    };
@@ -1112,9 +1115,8 @@ export default function(pi: ExtensionAPI): void {
                   content: taskContext,
                   display: false,
                });
-            } else {
-               ctx.ui.notify(taskContextCache?.notice ?? "Task context unavailable; read the active task files.", "warning");
             }
+            if (taskContextCache?.notice) ctx.ui.notify(taskContextCache.notice, "warning");
          }
 
          ctx.ui.notify("Trellis workflow system available", "info");

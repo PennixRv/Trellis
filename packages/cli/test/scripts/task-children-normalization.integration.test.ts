@@ -198,7 +198,7 @@ describe.skipIf(!hasPython())(
       expect(readChildren(tmp, PARENT)).toEqual([child]);
     });
 
-    it("`remove-subtask` leaves a valid empty list when the field was null", () => {
+    it("`remove-subtask` refuses a one-sided relationship when the field was null", () => {
       const child = "08-19-standalone";
       makeTask(tmp, child, { parent: PARENT });
       setChildren(tmp, PARENT, null);
@@ -210,8 +210,8 @@ describe.skipIf(!hasPython())(
         fixtureDirectory(tmp, child),
       );
       expect(r.stderr).not.toContain("TypeError");
-      expect(r.status).toBe(0);
-      expect(readChildren(tmp, PARENT)).toEqual([]);
+      expect(r.status).toBe(1);
+      expect(readChildren(tmp, PARENT)).toBeNull();
     });
 
     it("allows a cancelled parent to unlink a child recorded as independently continuing", () => {

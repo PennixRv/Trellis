@@ -2150,6 +2150,8 @@ assert _progression_steps(task, "contract.md") == {}
       { ...state, route_dependency_admission: { ...admission, admission_state: ["ready"] } },
       { ...state, phases: { ...state.phases,
         [GOAL_EXPLORATION_AND_REQUIREMENTS]: { ...state.phases[GOAL_EXPLORATION_AND_REQUIREMENTS], status: ["active"] } } },
+      { ...state, phases: { ...state.phases,
+        [GOAL_EXPLORATION_AND_REQUIREMENTS]: { ...state.phases[GOAL_EXPLORATION_AND_REQUIREMENTS], input_revision: 1 } } },
     ];
     for (const variant of variants) {
       expect(() => parseTaskWorkflowState(variant)).toThrow();
@@ -2994,6 +2996,12 @@ assert _progression_steps(task, "contract.md") == {}
     fs.writeFileSync(review, "# Cancellation review\n");
     accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "cancelled", ["--closeout-disposition", "cancelled"], "review.md");
     const withdrawal = readState(root).return_record;
+    const ordinary = runTask(root, "phase", "route", TASK, "--expected-route-revision", readState(root).task_route_revision,
+      "--phase-ids", [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--reason", "Revisit", "--task-kind", "analysis",
+      "--evidence-ref", "review.md");
+    expect(ordinary.status).toBe(1);
+    expect(readState(root).return_record).toEqual(withdrawal);
     fs.writeFileSync(review, "# Corrected cancellation review\n");
     runOk(root, "phase", "return", TASK, "--expected-route-revision", readState(root).task_route_revision,
       "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--reason", "Review the changed cancellation evidence",

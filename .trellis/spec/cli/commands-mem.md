@@ -51,7 +51,7 @@ invoked from the `tl` Commander wire.
 
 ## Package boundary
 
-`mem` is split between `@mindfoldhq/trellis-core` and the CLI. See
+`mem` is split between `@pennixrv/trellis-core` and the CLI. See
 `trellis-core-sdk.md` for the general rule; the `mem`-specific split:
 
 **Core owns** (`packages/core/src/mem/`, public surface at the
@@ -160,8 +160,8 @@ merges results sorted by `updated ?? created` descending; the same module's
 ### Claude Code
 
 - **Layout**: `~/.claude/projects/<sanitized-cwd>/<sessionId>.jsonl`. The cwd is
-  sanitized as `cwd.replace(/[/_]/g, "-")`. When `--cwd` is set, `mem` resolves
-  the single project directory directly; otherwise it walks every project dir.
+  sanitized as `cwd.replace(/[/_]/g, "-")`. This is not a unique project key.
+  Scan project directories and match the recorded cwd when `--cwd` is set.
 - **Index**: when present, `<projectDir>/sessions-index.json` provides
   `cwd / created / title` per session id, saving a JSONL scan. Missing fields
   fall back to scanning the first 100 events (`findInJsonl`) for a `cwd`, then
@@ -174,8 +174,7 @@ merges results sorted by `updated ?? created` descending; the same module's
     AND `content` is array of blocks; only `block.type === "text"` blocks kept.
     `thinking` and `tool_use` blocks dropped wholesale.
   - **Compaction**: when a `user` event has `isCompactSummary === true`, all
-    pre-compact turns are discarded and replaced with a single synthetic
-    `[compact summary]\n<text>` user turn.
+    preserve the original turns and add a non-searchable compaction marker.
 
 ### Codex
 
@@ -193,9 +192,8 @@ merges results sorted by `updated ?? created` descending; the same module's
   - Each `payload.content[]` part is kept iff `type` is `input_text` or
     `output_text`. Other types ignored.
   - **Compaction**: a top-level `type: "compacted"` event carries
-    `payload.replacement_history[]` — each item with `type === "message"`
-    becomes a synthetic `[compact]\n<text>` turn, and prior turns are
-    discarded.
+    `payload.replacement_history[]`. Merge previously unseen dialogue without
+    duplicating retained turns, and keep the boundary as a marker.
 
 ### Pi Agent
 
@@ -445,8 +443,7 @@ Before any search or display, raw turn text passes through:
      insensitive). The size threshold avoids false-dropping a tiny user reply
      that happens to start with `<INSTRUCTIONS>`.
 3. **Compaction handling** — Claude `isCompactSummary` and Codex `compacted`
-   events both reset accumulated turns and replace them with synthetic
-   `[compact …]` markers (see platform sections above).
+   events preserve accumulated dialogue and add non-searchable markers.
 
 ### Why the pipeline matters for search
 
@@ -566,8 +563,7 @@ never absorb children.
 - **No write path**: `mem` never modifies session contents or indexes.
   SQLite can access WAL side files during read-only transactions.
 - **No remote/cloud sync**: OpenCode's optional cloud sync is invisible here.
-  Local OpenCode reading is also unavailable in 0.6.0-beta.4 (reverted — see
-  the OpenCode section above).
+  Local OpenCode reading uses the built-in SQLite reader.
 - **No transitive dependency on Trellis runtime**: `core/mem/` does not import
   from `configurators/`, `migrations/`, `templates/`, or `.trellis/scripts`,
   and does not depend on the CLI package. It uses only
@@ -810,7 +806,7 @@ machine-readable stdout used by `--json` consumers.
 | Pi       | Native — boundary detection on assistant `toolCall` blocks named `bash` / `shell` and `bashExecution.command` messages on the active branch |
 | ZCode    | Native — boundary detection on `part.data` Bash tool records after compaction has selected the effective dialogue                         |
 | Devin    | Native — `exec` tool_calls' `arguments.command`                                                                                            |
-| OpenCode | Reader unavailable in 0.6.0-beta.4+ (returns empty + warning)                                                                               |
+| OpenCode | Local SQLite dialogue and tool events, with source warnings on read failures |
 
 `core/mem/adapters/codex.ts:collectCodexTurnsAndEvents` is the Codex twin of
 `collectClaudeTurnsAndEvents`. Same single-pass shape: it produces both the
@@ -822,9 +818,6 @@ and whose argument payload contains `task.py create|start`. The dispatcher in
 (`buildBrainstormWindows`), labeling (`slugFromTaskDir`), and the fallback
 matrix above are shared across Claude, Codex, and Pi — only the raw-event
 parser differs.
-
-OpenCode is the only outstanding gap and is gated on the OpenCode reader
-itself; see "OpenCode reader status" below.
 
 ### Combining with `--grep`
 
@@ -846,22 +839,12 @@ tracks shell-call events together. When adding a new boundary signal (e.g., for
 OpenCode once the reader returns), follow this pattern: read raw events in a
 single pass, do not consume the cleaned `DialogueTurn[]`.
 
-### Compaction resets task.py event list, not just turns
+### Keep task.py event positions aligned with dialogue
 
-Every per-platform collector must discard BOTH `turns` AND stale `events` when
-compaction changes the effective dialogue — `collectClaudeTurnsAndEvents` on
-Claude `isCompactSummary` events, `collectCodexTurnsAndEvents` on Codex
-top-level `type === "compacted"` events, and `collectPiTurnsAndEvents` when the
-latest active-path `compaction` drops entries before `firstKeptEntryId`.
-Pre-compact `task.py` events anchor to
-`turnIndex` values that index into the now-collapsed dialogue (replaced by
-a single `[compact summary]` / `[compact]` synthetic turn). Carrying them
-forward and pairing with post-compact `start` events would emit a window
-referencing dialogue that no longer exists. Symptom (if forgotten): a
-window with `startTurn` deep inside the post-compact region but labeled
-with a stale slug from the pre-compact task. Fix: any new boundary
-detector that mutates or rebuilds a `turns` accumulator on compaction must also
-reset or rebuild its event accumulator from the same effective entries.
+Claude and Codex retain pre-compaction dialogue. Preserve event positions when
+adding a marker, and shift them when recovered entries are inserted before the
+existing dialogue. Rebuild both from the same active branch for Pi. Markers
+remain identifiable even when clipped, and never count as search hits.
 
 ---
 
@@ -892,8 +875,7 @@ threshold is computed against the raw input.
 
 ### Mishandling compaction
 
-Claude and Codex compaction events reset the `turns` array; Pi compaction first
-rebuilds the effective active branch from the latest `compaction` entry. A
+Claude and Codex retain the `turns` array; Pi reconstructs the active branch. A
 linear Pi scan is wrong because old entries remain on disk. The synthetic
 markers (`[compact summary]` / `[compact]`) are intentional — they make
 compaction visible to readers and surface correctly in `extract` output.
@@ -980,7 +962,7 @@ discriminated union, which they do; trust the compiler here.
 
 ## Runtime validation (no zod)
 
-`core/mem/` does **not** use `zod` — `@mindfoldhq/trellis-core` keeps a
+`core/mem/` does **not** use `zod` — `@pennixrv/trellis-core` keeps a
 zero-dependency surface (see `trellis-core-sdk.md`). External platform shapes
 are modeled as loose TypeScript `interface`s with every field optional, and
 the adapters guard fields at the point of use with plain `typeof` / `Array.isArray`
@@ -1062,7 +1044,7 @@ CLI tests (`packages/cli/test/commands/`):
 | File                      | What it covers                                                                                                        |
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | `mem-helpers.test.ts`     | CLI-only helpers: `parseArgv`, CLI flag → `MemFilter` translation, `shortDate`, `shortPath`                           |
-| `mem-integration.test.ts` | end-to-end `runMem` with stdout capture, `--json` output shape, exit behavior, the OpenCode-unavailable stderr notice |
+| `mem-integration.test.ts` | end-to-end `runMem` with stdout capture, `--json` output shape, exit behavior and source diagnostics |
 
 ### Fixture pattern (core adapter tests)
 
@@ -1077,8 +1059,8 @@ Mandatory for any new platform-parser test in `packages/core/test/mem/`:
 3. **`await import("../../src/mem/adapters/...")`** _after_ the mock is set up.
 4. **Per-test fixture seeding**: write minimal JSONL / JSON files into
    `<fakeHome>/.claude/projects/...` or `<fakeHome>/.codex/sessions/...`.
-   OpenCode fixture seeding is not applicable in 0.6.0-beta.4 — the reader
-   is a degraded no-op and tests assert "returns empty".
+   Use an isolated SQLite fixture for OpenCode; distinguish an absent source
+   from a discovered source that failed to open.
 5. **`utimesSync`** is the canonical way to anchor `mtime` for `updated`
    assertions — `fs.statSync(file).mtime` is what the adapters read.
 6. **`afterEach`** cleans up its own fixture files; tests must be isolated

@@ -173,8 +173,8 @@ const claudeAdapter: WorkerAdapter<undefined> = {
   encodeUserMessage(text) {
     return encodeClaudeUserMessage(text);
   },
-  encodeInterruptMessage(text) {
-    return encodeClaudeInterruptMessage(text);
+  encodeInterruptMessage() {
+    return encodeClaudeInterruptMessage();
   },
 };
 
@@ -211,7 +211,11 @@ async function codexRequest(
     ctx,
     method,
     params,
-    method === "initialize" || method === "thread/start" ? method : "other",
+    method === "initialize" ||
+      method === "thread/start" ||
+      method === "turn/interrupt"
+      ? method
+      : "other",
   );
   return waitCodexFrame(child, ctx, frame, method);
 }

@@ -291,18 +291,23 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
     teardown(env);
   });
 
-  it.skipIf(process.platform !== "linux")("makes first admission visible before it obtains the shared lock", async () => {
-    await createTeamworkSession("first", { by: "main" });
-    const bucket = path.join(env.teamworkRoot, env.projectKey);
-    expect(hasWaitingFirstAdmission(bucket)).toBe(false);
-    let allow!: () => void;
-    const wait = new Promise<void>(resolve => { allow = resolve; });
-    const admission = withFirstAdmission(bucket, () => wait);
-    expect(hasWaitingFirstAdmission(bucket)).toBe(true);
-    allow();
-    await admission;
-    expect(hasWaitingFirstAdmission(bucket)).toBe(false);
-  });
+  it.skipIf(process.platform !== "linux")(
+    "makes first admission visible before it obtains the shared lock",
+    async () => {
+      await createTeamworkSession("first", { by: "main" });
+      const bucket = path.join(env.teamworkRoot, env.projectKey);
+      expect(hasWaitingFirstAdmission(bucket)).toBe(false);
+      let allow!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        allow = resolve;
+      });
+      const admission = withFirstAdmission(bucket, () => wait);
+      expect(hasWaitingFirstAdmission(bucket)).toBe(true);
+      allow();
+      await admission;
+      expect(hasWaitingFirstAdmission(bucket)).toBe(false);
+    },
+  );
 
   it("scans live workers that have a non-terminal projection + alive pid", async () => {
     await createTeamworkSession("c1", { by: "main" });
@@ -412,15 +417,43 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
 
   it("still charges a scoped interactive worker after both direct PIDs disappear", async () => {
     await createTeamworkSession("scope-held", { by: "main" });
-    await appendEvent("scope-held", { kind: "spawned", by: "main", as: "worker" }, env.projectKey);
-    await appendEvent("scope-held", { kind: "killed", by: "main", worker: "worker" }, env.projectKey);
-    const record = workerFile("scope-held", "worker", workerScopeSuffix, env.projectKey);
-    fs.writeFileSync(record, JSON.stringify({
-      unit: "trellis-provider-00000000-0000-4000-8000-000000000000.scope",
-      boot: "00000000-0000-4000-8000-000000000000",
-    }));
+    await appendEvent(
+      "scope-held",
+      { kind: "spawned", by: "main", as: "worker" },
+      env.projectKey,
+    );
+    await appendEvent(
+      "scope-held",
+      { kind: "killed", by: "main", worker: "worker" },
+      env.projectKey,
+    );
+    const record = workerFile(
+      "scope-held",
+      "worker",
+      workerScopeSuffix,
+      env.projectKey,
+    );
+    fs.writeFileSync(
+      record,
+      JSON.stringify({
+        unit: "trellis-provider-00000000-0000-4000-8000-000000000000.scope",
+        boot: "00000000-0000-4000-8000-000000000000",
+      }),
+    );
     expect(scanLiveWorkers({ projectKey: env.projectKey })).toMatchObject([
-      { sessionId: "scope-held", workerId: "worker", supervisorVerified: false },
+      {
+        sessionId: "scope-held",
+        workerId: "worker",
+        supervisorVerified: false,
+      },
+    ]);
+    fs.unlinkSync(path.join(path.dirname(record), "events.jsonl"));
+    expect(scanLiveWorkers({ projectKey: env.projectKey })).toMatchObject([
+      {
+        sessionId: "scope-held",
+        workerId: "worker",
+        supervisorVerified: false,
+      },
     ]);
     fs.unlinkSync(record);
     expect(scanLiveWorkers({ projectKey: env.projectKey })).toEqual([]);

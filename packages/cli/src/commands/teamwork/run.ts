@@ -282,7 +282,12 @@ async function waitForDone(
           throw new Error(
             `teammate ${workerName} process exited before request completion`,
           );
-        if (ev.seq > input.seq && ev.inputSeq === undefined) return ev;
+        if (
+          spawnSeq === undefined &&
+          ev.seq > input.seq &&
+          ev.inputSeq === undefined
+        )
+          return ev;
         continue;
       }
       if (ev.kind === "error") {

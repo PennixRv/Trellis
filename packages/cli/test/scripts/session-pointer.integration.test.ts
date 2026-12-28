@@ -514,6 +514,18 @@ describe("session pointer diagnostics", () => {
     },
   );
 
+  it("never resolves a non-task pointer for current or workflow writes", () => {
+    const file = path.join(root, "notes/task.json");
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, '{"workflow":"preserve"}');
+    fs.writeFileSync(pointer, JSON.stringify({ current_task: "notes" }));
+    const current = run("task.py", "current", "--json");
+    expect(current.status).toBe(1);
+    expect(JSON.parse(current.stdout)).toMatchObject({ current_task: null, stale: true });
+    expect(run("task.py", "workflow", "--clear").status).toBe(1);
+    expect(fs.readFileSync(file, "utf8")).toBe('{"workflow":"preserve"}');
+  });
+
   it("still resolves a valid direct task", () => {
     const task = ".trellis/tasks/planning/valid";
     fs.mkdirSync(path.join(root, task), { recursive: true });

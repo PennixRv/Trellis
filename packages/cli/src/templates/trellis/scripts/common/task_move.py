@@ -163,7 +163,8 @@ def _assert_teamwork_relocation_clear(root: Path, sources) -> None:
 
 def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict], *,
           reopen: tuple[Path, Path] | None = None) -> dict:
-    from .active_task import is_empty_session_projection, resolve_active_task, resolve_context_key
+    from .active_task import is_empty_session_projection, resolve_active_task, resolve_context_key, _read_session_context
+    from .paths import normalize_task_ref
     from .task_continuity import _load_owner, _ownership_path
     from .task_turn import TurnError, _turn
 
@@ -255,9 +256,19 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
     for folder in ("sessions", "continuity", "task-ownership", "task-ownership-fences"):
         for path in sorted((runtime / folder).glob("*.json")):
             record = _read(path)
+            if folder == "sessions":
+                _, error = _read_session_context(path)
+                if error:
+                    raise ValueError(error["message"])
+                if isinstance(record.get("current_task"), str):
+                    record["current_task"] = normalize_task_ref(record["current_task"])
+                if isinstance(record.get("turn"), dict) and isinstance(record["turn"].get("observed_task"), str):
+                    record["turn"]["observed_task"] = normalize_task_ref(record["turn"]["observed_task"])
             if folder == "sessions" and record.get("current_task") in terminal_refs:
                 updated = {key: value for key, value in record.items() if key != "current_task"}
                 binding = record["current_task"]
+                if isinstance(updated.get("turn"), dict) and updated["turn"].get("observed_task") in terminal_refs:
+                    updated["turn"] = {**updated["turn"], "observed_task": _rewrite(binding, rewrites)}
                 if path.stem == finishing_session and binding in finishing_refs:
                     try:
                         turn = _turn(record)

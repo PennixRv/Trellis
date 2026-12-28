@@ -35,6 +35,7 @@ import {
   readSettledTeamworkReceipt,
 } from "./coordinator.js";
 import { assertFrozenCoordination } from "./coordination.js";
+import { resolveTeammateRuntimeConfig } from "./teammate-config.js";
 import { writeFileAtomic } from "../../utils/atomic-write.js";
 import { withLock } from "./store/lock.js";
 import {
@@ -161,6 +162,28 @@ export function constructTeamworkPlan(input: {
   )
     throw new Error("plan output must be inside its task root");
   const coordination = resolveCoordination(input.cwd, draft.coordination_mode);
+  const effective = resolveTeammateRuntimeConfig(
+    input.cwd,
+    process.env,
+    coordination.mode,
+  );
+  const snapshot = structuredClone(coordination.snapshot);
+  snapshot.modes[coordination.mode].max_concurrency =
+    effective.teammate.maxConcurrency;
+  snapshot.resources = {
+    max_live_teammates: effective.guard.maxLiveTeammates,
+    non_batch_reserved: effective.guard.nonBatchReserved,
+  };
+  assertFrozenCoordination(
+    input.cwd,
+    coordination.configDigest,
+    coordination.snapshot,
+    {
+      mode: coordination.mode,
+      maxConcurrency: effective.teammate.maxConcurrency,
+      guard: effective.guard,
+    },
+  );
   assertCoordinationMembers(coordination.mode, draft.assignments);
   if (
     new Set(draft.assignments.map((entry) => entry.assignment_id)).size !==
@@ -256,7 +279,7 @@ export function constructTeamworkPlan(input: {
     ...(ownerGeneration ? { owner_generation: ownerGeneration } : {}),
     coordination_mode: coordination.mode,
     coordination_digest: coordination.configDigest,
-    coordination_snapshot: coordination.snapshot,
+    coordination_snapshot: snapshot,
     assignments,
   };
   plan.plan_hash = computeTeamworkPlanHash(plan);

@@ -223,8 +223,8 @@ def _snapshot(root: Path, context: dict, turn: dict) -> dict | None:
         return None
     if not isinstance(ref, str):
         raise TurnError("TASK_TURN_WITHHELD: invalid task pointer")
-    # Native basename resolution also handles a task moved by complete/cancel.
-    directory = resolve_task_dir(ref if (root / ref).exists() else Path(ref).name, root)
+    from .paths import resolve_task_ref
+    directory = resolve_task_ref(ref, root)
     if directory is None:
         raise TurnError("TASK_TURN_WITHHELD: task is missing or ambiguous")
     task = _read(directory / "task.json")
@@ -235,7 +235,8 @@ def _snapshot(root: Path, context: dict, turn: dict) -> dict | None:
     artifacts = {}
     if state:
         for phase, record in state["phases"].items():
-            artifacts[phase] = _artifact_digest(directory, record["artifact_refs"])
+            if record["status"] != "not_started":
+                artifacts[phase] = _artifact_digest(directory, record["artifact_refs"])
     phase_id = state["current_phase_id"] if state else None
     phase = state["phases"][phase_id] if state and phase_id else {}
     accepted_contract = (phase_id == PHASE_IDS[2] and phase.get("status") == "accepted"

@@ -319,10 +319,11 @@ export function scanLiveWorkers(
       continue;
     }
     const events = path.join(dir, "events.jsonl");
-    if (!fs.existsSync(events)) continue;
-    const workers = reduceWorkerRegistry(
-      parseTeamworkEvents(fs.readFileSync(events), events),
-    ).workers;
+    const workers = fs.lstatSync(events, { throwIfNoEntry: false })
+      ? reduceWorkerRegistry(
+          parseTeamworkEvents(fs.readFileSync(events), events),
+        ).workers
+      : [];
     for (const state of workers) {
       const supervisorPid = readPid(
         workerFile(entry, state.workerId, "pid", project),
@@ -398,12 +399,7 @@ function readReservationWorkers(
   project: string,
 ): WorkerState[] {
   const dir = sessionDir(sessionId, project);
-  let files: string[];
-  try {
-    files = fs.readdirSync(dir);
-  } catch {
-    return [];
-  }
+  const files = fs.readdirSync(dir);
   const held = new Set<string>();
   for (const file of files) {
     const suffix = [

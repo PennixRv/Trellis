@@ -210,22 +210,18 @@ export function encodeClaudeUserMessage(text: string): string {
 }
 
 /**
- * Send Claude's provider-level interrupt control request before the
- * replacement prompt. Current SDK behavior is best-effort, but keeping it
- * separate from Teamwork Session message metadata makes interrupt an explicit command path.
+ * A control acknowledgement does not prove the old turn ended.
  */
-export function encodeClaudeInterruptMessage(text: string): string {
-  const lines = [
+export function encodeClaudeInterruptMessage(): string {
+  return (
     JSON.stringify({
       type: "control_request",
       request_id: `trellis-int-${Date.now()}-${Math.random()
         .toString(36)
         .slice(2, 8)}`,
       request: { subtype: "interrupt" },
-    }),
-    encodeClaudeUserMessage(text).trimEnd(),
-  ];
-  return lines.join("\n") + "\n";
+    }) + "\n"
+  );
 }
 
 /**

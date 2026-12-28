@@ -344,7 +344,7 @@ def cmd_create(args: argparse.Namespace) -> int:
             print(
                 colored(
                     f"Warning: {DIR_WORKFLOW}/{DIR_WORKFLOWS}/{workflow_id}.md does not exist yet; "
-                    "default workflow resolution is used until it is saved "
+                    "the explicit pin blocks workflow selection until it is saved "
                     "(trellis workflow --save).",
                     Colors.YELLOW,
                 ),
@@ -477,6 +477,10 @@ def cmd_create(args: argparse.Namespace) -> int:
                 _report_read_failure(task_json_path, existing_reason)
                 return 1
             if not _task_mutation_allowed(repo_root, task_dir, existing_data):
+                return 1
+            if (existing_data.get("parent") or existing_data.get("children")
+                    or existing_data.get("meta", {}).get("task_workflow")):
+                print("Error: --force cannot replace a linked task or its phase history.", file=sys.stderr)
                 return 1
         created_dir = False
     else:
@@ -812,6 +816,8 @@ def _plan_backrefs(
             unreadable.append(json_path)
             continue
         if data.get("status") in {"completed", "cancelled"}:
+            if data.get("parent") == old_name or old_name in (data.get("children") or []):
+                unreadable.append(json_path)
             continue
 
         labels: list[str] = []
@@ -828,6 +834,11 @@ def _plan_backrefs(
                     labels.append(f"{list_field}[{index}]")
 
         if labels:
+            workflow = data.get("meta", {}).get("task_workflow", {})
+            closeout = workflow.get("phases", {}).get("delivery_review_and_closeout", {})
+            if closeout.get("status") == "accepted":
+                unreadable.append(json_path)
+                continue
             changes.append((json_path, data, labels))
 
     return changes, unreadable
@@ -996,6 +1007,9 @@ def cmd_rename(args: argparse.Namespace) -> int:
         print("Nothing was renamed.", file=sys.stderr)
         return 1
 
+    if task_data.get("status") in {"completed", "cancelled"}:
+        print("Error: Reopen a terminal task before renaming it.", file=sys.stderr)
+        return 1
     plan = _RenamePlan(
         task_dir=task_dir,
         new_dir=new_dir,
@@ -1016,7 +1030,6 @@ def cmd_rename(args: argparse.Namespace) -> int:
     )
     rewritten = {path for path, _linenos, _text in plan.jsonl}
     rewritten.update(path for path, _data, _labels in plan.backrefs)
-    plan.reported = _plan_reported_refs(repo_root, task_dir, rewritten, old_name)
 
     for json_path in plan.unreadable:
         print(
@@ -1046,6 +1059,8 @@ def cmd_rename(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as error:
         print(f"Error: rename withheld: {error}", file=sys.stderr)
         return 1
+    rewritten.update(repo_root / relative for relative in plan.transaction["after"])
+    plan.reported = _plan_reported_refs(repo_root, task_dir, rewritten, old_name)
     for line in _render_rename_plan(plan, repo_root):
         print(line)
 
@@ -1112,6 +1127,25 @@ def cmd_add_subtask(args: argparse.Namespace) -> int:
         return 1
     if not _parent_accepts_child(parent_data):
         return 1
+    if child_data.get("status") in {"completed", "cancelled"}:
+        print("Error: A terminal task cannot be linked.", file=sys.stderr)
+        return 1
+    ancestor, data = parent_dir, parent_data
+    seen = {child_dir.name}
+    while True:
+        if ancestor.name in seen:
+            print("Error: Task relationship would form a cycle.", file=sys.stderr)
+            return 1
+        seen.add(ancestor.name)
+        if not data.get("parent"):
+            break
+        previous = ancestor.name
+        ancestor = resolve_task_dir(data["parent"], repo_root)
+        if not ancestor or ancestor.name != data["parent"]:
+            return 1
+        data, _ = read_json_checked(ancestor / FILE_TASK_JSON)
+        if not data or not isinstance(data.get("children"), list) or data["children"].count(previous) != 1:
+            return 1
 
     # Check if child already has a parent
     existing_parent = child_data.get("parent")
@@ -1178,7 +1212,10 @@ def cmd_remove_subtask(args: argparse.Namespace) -> int:
         return 1
     if not _task_mutation_allowed(repo_root, parent_dir, parent_data) or not _task_mutation_allowed(repo_root, child_dir, child_data):
         return 1
-    if child_data.get("parent") != parent_dir.name:
+    if child_data.get("status") in {"completed", "cancelled"}:
+        print("Error: A terminal child cannot be unlinked.", file=sys.stderr)
+        return 1
+    if child_data.get("parent") != parent_dir.name or child_dir.name not in _ensure_children_list(parent_data):
         print(f"Error: The supplied task is not the child's actual parent: {child_data.get('parent')!r}.", file=sys.stderr)
         return 1
     if parent_data.get("status") == "completed":

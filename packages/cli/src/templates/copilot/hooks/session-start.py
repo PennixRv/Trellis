@@ -228,6 +228,8 @@ def _resolve_task_dir(trellis_dir: Path, task_ref: str) -> Path:
 
 def _get_task_status(trellis_dir: Path, hook_input: dict) -> str:
     active = _resolve_active_task(trellis_dir, hook_input)
+    if active.error:
+        return f"Status: TASK_ERROR\n{active.error['message']}"
     if not active.task_path:
         return (
             "Status: NO ACTIVE TASK\n"
@@ -355,7 +357,9 @@ def _build_compact_current_state(
     lines.append(_format_git_state(repo_root))
 
     active = _resolve_active_task(trellis_dir, hook_input)
-    if active.task_path:
+    if active.error:
+        lines.append("Current task: unavailable; status=task_error.")
+    elif active.task_path:
         task_dir = _resolve_task_dir(trellis_dir, active.task_path)
         status = "task_error"
         task_json = task_dir / "task.json"
@@ -508,7 +512,7 @@ def main() -> None:
     configure_project_encoding(project_dir)
 
     trellis_dir = project_dir / ".trellis"
-    spec_index_paths = _collect_spec_index_paths(trellis_dir, hook_input)
+    spec_index_paths = [] if _resolve_active_task(trellis_dir, hook_input).error else _collect_spec_index_paths(trellis_dir, hook_input)
 
     output = StringIO()
 

@@ -1138,6 +1138,21 @@ class Delegation(unittest.TestCase):
         self.assertFalse({"interrupt", "close-agent", "stop-background"}.intersection(calls))
         self.assertNotIn("native_closure", saved)
 
+    def test_concurrent_withdrawal_during_observation_cannot_be_replayed(self):
+        record = self.modern_record()
+        path = d.runtime_path(self.root, self.child.name)
+        intent = {"operation": "withdraw", "input_id": "queued"}
+
+        def native(current, operation, payload):
+            self.assertEqual(operation, "observe")
+            current["safety_intent"] = intent
+            d.save(path, current)
+            return {"agent": {"id": current["agent_id"], "status": "running"}}
+
+        with self.assertRaisesRegex(TaskWorkflowError, "without replaying"):
+            d.close_native(record, path, cancel=True, rpc=native)
+        self.assertEqual(d.read(path)["safety_intent"], intent)
+
     def test_turn_replacement_during_background_inventory_blocks_stop(self):
         record = self.modern_record()
         path = d.runtime_path(self.root, self.child.name)
@@ -1472,6 +1487,15 @@ print('second safety finished before first RPC returned')
         sent = []
 
         def native(_record, _operation, payload):
+            if _operation in {"timeline", "queue"}:
+                queued = [item["id"] for item in _record["inputs"] if item["delivery"] != "consumed"]
+                observation = self.native_delivery(_record, queued=queued)(_record, _operation, payload)
+                for entry in observation.get("entries", []):
+                    item = next(item for item in _record["inputs"] if item["id"] == entry["message_ids"][0])
+                    entry["turn_id"] = item["turn_id"]
+                    if item.get("foreign_input"):
+                        entry["message_ids"].append("external")
+                return observation
             sent.append(payload["client_message_id"])
             return {"receipt": {"messageId": payload["client_message_id"], "activeTurnBehavior": "queue"}}
 
@@ -1511,6 +1535,8 @@ print('second safety finished before first RPC returned')
                                  "thinkingOptionId": "high"}}
 
         def native(_record, _operation, payload):
+            if _operation in {"timeline", "queue"}:
+                return self.native_delivery(_record, queued=["first"])(_record, _operation, payload)
             return {"receipt": {"messageId": payload["client_message_id"], "activeTurnBehavior": "queue"}}
 
         with patch.object(messages, "package_admission"), \

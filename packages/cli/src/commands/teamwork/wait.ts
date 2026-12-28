@@ -61,6 +61,7 @@ export async function teamworkSessionWait(
     throw new Error("--all requires --from <a,b,...>");
   }
   let expectedSpawnSeq: number | undefined;
+  let expectedTurn: string | undefined;
   if (opts.inputSeq !== undefined) {
     const initial = await readTeamworkEvents(sessionId, ref.project);
     const input = initial.find((event) => event.seq === opts.inputSeq);
@@ -76,21 +77,19 @@ export async function teamworkSessionWait(
         : input.worker === resultWorker
           ? input.spawnSeq
           : undefined;
-    expectedSpawnSeq ??= initial
-      .filter(
-        (event) =>
-          event.kind === "spawned" &&
-          event.as === resultWorker &&
-          event.seq < input.seq,
-      )
-      .at(-1)?.seq;
+    if (
+      input.kind === "message" &&
+      input.workerGenerations &&
+      expectedSpawnSeq === undefined
+    )
+      throw new Error("--input-seq does not target this worker generation");
   }
 
   const filter: WatchFilter = {
     self: opts.as,
     from: opts.json ? undefined : fromList,
     kind: opts.json
-      ? ["turn_finished", "error", "killed"]
+      ? ["turn_started", "turn_finished", "done", "error", "killed"]
       : parseTeamworkEventKinds(opts.kind),
     to: opts.to ?? opts.as, // default: broadcasts to me + explicit-to-me
     thread: opts.thread ? normalizeThreadKey(opts.thread) : undefined,
@@ -122,6 +121,21 @@ export async function teamworkSessionWait(
           ev.worker !== worker
         )
           continue;
+        if (ev.kind === "turn_started") {
+          if (
+            ev.inputSeq === opts.inputSeq &&
+            (expectedSpawnSeq === undefined || expectedSpawnSeq === ev.spawnSeq)
+          ) {
+            expectedSpawnSeq ??= ev.spawnSeq;
+            expectedTurn = ev.turnId;
+          }
+          continue;
+        }
+        if (
+          ev.kind === "done" &&
+          (opts.inputSeq === undefined || ev.processExit !== true)
+        )
+          continue;
         if (
           opts.inputSeq !== undefined &&
           ((ev.spawnSeq !== undefined &&
@@ -142,6 +156,9 @@ export async function teamworkSessionWait(
           ev,
           await readTeamworkEvents(sessionId, ref.project),
         );
+        if (opts.inputSeq !== undefined)
+          result.association.inputSeq = opts.inputSeq;
+        if (expectedTurn) result.association.turnId = expectedTurn;
         console.log(JSON.stringify(result));
         if (
           result.execution.status !== "completed" ||

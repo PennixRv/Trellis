@@ -48,6 +48,7 @@ import {
 } from "./supervisor/shutdown.js";
 import {
   createStdoutDrainControl,
+  applyParseResult,
   startStdoutPump,
 } from "./supervisor/stdout.js";
 import { TurnTracker } from "./supervisor/turns.js";
@@ -748,6 +749,25 @@ export async function runSupervisor(
           identity,
           sessionOwner,
           providerGuardToken,
+        );
+      }
+      if (adapter.provider === "codex" && view.resume) {
+        const identity = adapter.sessionIdentity?.(adapterCtx);
+        if (!identity || identity !== view.resume || !workerSpawnSeq)
+          throw new Error(
+            "Cannot bind the resumed Codex thread to this generation",
+          );
+        await applyParseResult(
+          sessionId,
+          workerName,
+          {
+            events: [],
+            side: { persistSessionId: identity, persistThreadId: identity },
+          },
+          child,
+          shutdown,
+          turnTracker,
+          workerSpawnSeq,
         );
       }
       nativeAdmissionReady = true;

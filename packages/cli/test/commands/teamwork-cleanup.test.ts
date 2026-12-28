@@ -12,7 +12,7 @@ import {
   teamworkSessionPrune,
   teamworkSessionRm,
 } from "../../src/commands/teamwork/rm.js";
-import { readTeamworkEvents } from "../../src/commands/teamwork/store/events.js";
+import { appendEvent, readTeamworkEvents } from "../../src/commands/teamwork/store/events.js";
 import {
   acquireLock,
   releaseLock,
@@ -154,6 +154,7 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
     "terminates a verified orphan before deleting its runtime evidence",
     async () => {
       const pid = await orphan();
+      const spawned = await appendEvent("cleanup", { kind: "spawned", by: "main", as: "teammate", pid });
       const identity = readProcessIdentity(pid);
       if (!identity) throw new Error("test child birth identity unavailable");
       fs.writeFileSync(
@@ -168,6 +169,8 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
       expect((await readTeamworkEvents("cleanup")).at(-1)).toMatchObject({
         kind: "error",
         worker: "teammate",
+        processExit: true,
+        spawnSeq: spawned.seq,
       });
     },
   );

@@ -52,7 +52,12 @@ jobs:
       - name: Verify release changelog assets
         run: |
           node docs-site/scripts/check-shared-groups.mjs
-          node packages/cli/scripts/check-docs-changelog.js --type beta --version "${GITHUB_REF_NAME#v}"
+          case "${GITHUB_REF_NAME#v}" in
+            *-beta.*) type=beta ;;
+            *-rc.*) type=rc ;;
+            *) type=promote ;;
+          esac
+          node packages/cli/scripts/check-docs-changelog.js --type "$type" --version "${GITHUB_REF_NAME#v}"
 
       - name: Typecheck (core + cli)
         run: pnpm typecheck
