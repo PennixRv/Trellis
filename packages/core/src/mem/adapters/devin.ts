@@ -21,15 +21,10 @@
  * `system` node whose `metadata.extensions["devin-rs/summary"]` is set.
  * `exec` tool_calls feed `task.py` phase slicing.
  *
- * SQLite access is via the zero-dependency parser in
- * `internal/sqlite-readonly.ts`. A live store is hundreds of MB of TEXT;
+ * The shared node:sqlite reader uses a short read-only transaction.
+ * A live store is hundreds of MB of TEXT;
  * `scanTable`'s predicate is used as a visitor that keeps only slim records
- * and always returns false, so the raw JSON is never retained. No native
- * module, WASM blob, system `sqlite3`, or `better-sqlite3` may come back
- * with this adapter.
- *
- * Everything here is read-only: the database is snapshotted and parsed,
- * never opened for write, locked, checkpointed, or copied over.
+ * and always returns false, so the raw JSON is never retained.
  */
 
 import {
@@ -289,6 +284,7 @@ function loadStore(
       attachMainChainIds(db, store);
       return store;
     },
+    true,
   );
 }
 

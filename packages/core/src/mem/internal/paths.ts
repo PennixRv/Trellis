@@ -9,6 +9,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { MemWarning } from "../types.js";
 
 export const HOME = os.homedir();
 export const CLAUDE_PROJECTS = path.join(HOME, ".claude", "projects");
@@ -100,7 +101,9 @@ export function devinCliDbPath(): string | undefined {
  *      The channel is baked into the user's binary and is not discoverable
  *      from here, so the most recently written one wins.
  */
-export function opencodeDbPath(): string | undefined {
+export function opencodeDbPath(
+  warnings: MemWarning[] = [],
+): string | undefined {
   const dir = opencodeDataDir();
   const override = process.env.OPENCODE_DB?.trim();
   if (override) {
@@ -110,12 +113,24 @@ export function opencodeDbPath(): string | undefined {
   }
 
   const primary = path.join(dir, "opencode.db");
-  if (fs.existsSync(primary)) return primary;
+  const report = (file: string, error: unknown): void => {
+    warnings.push({
+      code: "opencode-db-unreadable",
+      message: `cannot inspect ${file}: ${String(error)}`,
+    });
+  };
+  try {
+    if (fs.lstatSync(primary, { throwIfNoEntry: false })) return primary;
+  } catch (error) {
+    report(primary, error);
+    return undefined;
+  }
 
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") report(dir, error);
     return undefined;
   }
   let newest: { file: string; mtimeMs: number } | undefined;
@@ -125,8 +140,8 @@ export function opencodeDbPath(): string | undefined {
     try {
       const { mtimeMs } = fs.statSync(file);
       if (!newest || mtimeMs > newest.mtimeMs) newest = { file, mtimeMs };
-    } catch {
-      /* raced away between readdir and stat — skip it */
+    } catch (error) {
+      report(file, error);
     }
   }
   return newest?.file;

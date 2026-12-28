@@ -24,9 +24,10 @@ import type { MemFilter, MemSessionInfo } from "../../src/mem/types.js";
 import {
   findPythonForSqlite,
   runPythonScript,
+  withExclusiveDatabase,
 } from "./sqlite-fixture.js";
 
-const { fakeHome, snapshotTestState } = vi.hoisted(() => {
+const { fakeHome } = vi.hoisted(() => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const f = require("node:fs") as typeof import("node:fs");
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -34,37 +35,12 @@ const { fakeHome, snapshotTestState } = vi.hoisted(() => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const p = require("node:path") as typeof import("node:path");
   const fakeHome = f.mkdtempSync(p.join(o.tmpdir(), "trellis-mem-devin-home-"));
-  return {
-    fakeHome,
-    snapshotTestState: {
-      unstablePath: null as string | null,
-      mainDbStatReads: 0,
-    },
-  };
+  return { fakeHome };
 });
 
 vi.mock("node:os", async () => {
   const actual = await vi.importActual<typeof import("node:os")>("node:os");
   return { ...actual, homedir: () => fakeHome };
-});
-
-vi.mock("node:fs", async () => {
-  const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
-  return {
-    ...actual,
-    statSync: (...args: Parameters<typeof actual.statSync>) => {
-      const stat = actual.statSync(...args);
-      if (String(args[0]) !== snapshotTestState.unstablePath) return stat;
-      snapshotTestState.mainDbStatReads += 1;
-      if (snapshotTestState.mainDbStatReads % 2 !== 0) return stat;
-
-      const changed = Object.create(stat) as typeof stat;
-      Object.defineProperty(changed, "mtimeMs", {
-        value: stat.mtimeMs + snapshotTestState.mainDbStatReads,
-      });
-      return changed;
-    },
-  };
 });
 
 const { HOME, devinCliDataDir, devinCliDbPath } =
@@ -759,22 +735,17 @@ describe.skipIf(!DEVIN_PY)("devin adapter", () => {
     expect(warnings[0]?.message).toContain("sessions");
   });
 
-  it("fails closed with a retry warning when the snapshot stays unstable", () => {
+  it("reports a retry warning when a writer holds the database exclusively", () => {
     const dbPath = devinCliDbPath();
     if (!dbPath) throw new Error("devin db path unresolved");
     buildDevinDb({ sessions: [{ id: "s1", working_directory: "/p" }] });
-    try {
-      snapshotTestState.unstablePath = dbPath;
-      snapshotTestState.mainDbStatReads = 0;
+    withExclusiveDatabase(dbPath, () => {
       const warnings: { code: string; message: string }[] = [];
-      expect(
-        devinListSessions(mkFilter({ cwd: undefined }), warnings),
-      ).toEqual([]);
+      expect(devinListSessions(mkFilter({ cwd: undefined }), warnings)).toEqual(
+        [],
+      );
       expect(warnings[0]?.code).toBe("devin-db-snapshot-unstable");
-    } finally {
-      snapshotTestState.unstablePath = null;
-      snapshotTestState.mainDbStatReads = 0;
-    }
+    });
   });
 
   it("search hits user/assistant turns via the prepared store", () => {

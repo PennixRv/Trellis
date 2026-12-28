@@ -11,18 +11,9 @@
  *   - `part`     — message_id / session_id / time_created /
  *                  data (JSON: {type: "text"|"tool"|"reasoning"|..., ...})
  *
- * SQLite access is via the zero-dependency parser in
- * `internal/sqlite-readonly.ts`. A `better-sqlite3`-backed reader shipped in
- * 0.6.0-beta.3 and was reverted one release later because its prebuild
- * download + node-gyp fallback broke `npm install` on Windows and restricted
- * networks; no native module, WASM blob, system `sqlite3`, or install-time
- * build step may come back with this adapter.
- *
- * Everything here is read-only: the database is snapshotted and parsed, never
- * opened for write, locked, checkpointed, or copied over.
+ * The shared node:sqlite reader uses one read-only transaction per load.
+ * Listing and later dialogue reads may observe different commits.
  */
-
-import * as fs from "node:fs";
 
 import {
   compactionBoundaryTurn,
@@ -38,6 +29,7 @@ import {
   requireColumns,
   requireOneOfColumns,
   requireRowColumns,
+  SqliteSchemaError,
   withSqliteDb,
   type SqliteWarningCopy,
 } from "../internal/sqlite-adapter.js";
@@ -217,25 +209,28 @@ function scanMessagesAndParts(
       : db.scanTable(MESSAGE_TABLE, (row) => row.session_id === sessionId);
   requireRowColumns(messages, MESSAGE_TABLE, ["id", "session_id", "data"]);
 
-  let parts: SqliteRow[];
-  if (sessionId === undefined) {
-    parts = db.scanTable(PART_TABLE);
-  } else if (declaresColumn(partTable, "session_id")) {
-    // Current OpenCode denormalizes `session_id` onto `part`, so one session's
-    // parts can be selected without first materializing its message ids.
-    parts = db.scanTable(PART_TABLE, (row) => row.session_id === sessionId);
-  } else {
-    const messageIds = new Set(
-      messages
-        .map((row) => row.id)
-        .filter((id): id is string => typeof id === "string"),
-    );
-    parts = db.scanTable(
-      PART_TABLE,
-      (row) =>
-        typeof row.message_id === "string" && messageIds.has(row.message_id),
-    );
+  const owners = new Map<unknown, unknown>();
+  for (const message of messages) {
+    if (owners.has(message.id))
+      throw new SqliteSchemaError("duplicate OpenCode message id");
+    owners.set(message.id, message.session_id);
   }
+  const hasSession = declaresColumn(partTable, "session_id");
+  const parts = db.scanTable(PART_TABLE, (row) => {
+    const owner = owners.get(row.message_id);
+    if (
+      hasSession &&
+      (owner !== undefined ||
+        sessionId === undefined ||
+        row.session_id === sessionId) &&
+      (owner === undefined || row.session_id !== owner)
+    ) {
+      throw new SqliteSchemaError(
+        "OpenCode part does not match its message session",
+      );
+    }
+    return owner !== undefined;
+  });
   requireRowColumns(parts, PART_TABLE, ["message_id", "data"]);
 
   return buildSessionStore(messages, parts);
@@ -256,6 +251,7 @@ function loadSessionStore(
     SQLITE_WARNINGS,
     emptySessionStore(),
     (db) => scanMessagesAndParts(db, sessionId),
+    true,
   );
 }
 
@@ -403,8 +399,8 @@ export function opencodeListSessions(
   f: MemFilter,
   warnings: MemWarning[] = [],
 ): MemSessionInfo[] {
-  const dbPath = opencodeDbPath();
-  if (dbPath === undefined || !fs.existsSync(dbPath)) return [];
+  const dbPath = opencodeDbPath(warnings);
+  if (dbPath === undefined) return [];
 
   const listed = withSqliteDb(
     dbPath,

@@ -16,9 +16,7 @@
  * gets cleaned up periodically — neither is read here. SQLite is the single
  * complete source of truth (see `docs-hlaia/06-...` for the investigation).
  *
- * SQLite access is via the zero-dependency parser in `internal/sqlite-readonly.ts`
- * — `better-sqlite3` was rejected because its native build chain broke npm
- * install on Windows for the OpenCode adapter.
+ * The shared node:sqlite reader uses one read-only transaction per load.
  */
 
 import {
@@ -220,6 +218,7 @@ function loadSessionStore(
     SQLITE_WARNINGS,
     emptySessionStore(),
     (db) => scanMessagesAndParts(db, sessionId),
+    true,
   );
 }
 

@@ -5,6 +5,18 @@
 
 import * as nodeFs from "node:fs";
 import * as nodePath from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+/** Hold an actual conflicting transaction on the isolated fixture. */
+export function withExclusiveDatabase(path: string, run: () => void): void {
+  const writer = new DatabaseSync(path);
+  try {
+    writer.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+    run();
+  } finally {
+    writer.close();
+  }
+}
 
 /** Detect a python launcher with the sqlite3 stdlib module. */
 export function findPythonForSqlite(): string[] | null {

@@ -9,7 +9,7 @@ paths:
 How Trellis indexes, searches, and extracts dialogue from on-disk session files
 written by Claude Code, Codex, Devin CLI, OpenCode, Pi Agent, and ZCode.
 
-The retrieval engine lives in `@mindfoldhq/trellis-core/mem` (`packages/core/src/mem/`);
+The retrieval engine lives in `@pennixrv/trellis-core/mem` (`packages/core/src/mem/`);
 `packages/cli/src/commands/mem.ts` is a thin CLI wrapper over it. See "Package
 boundary" below before "Subcommand surface".
 
@@ -26,7 +26,7 @@ CLIs already drop on disk:
 | Claude Code | `~/.claude/projects/<sanitized-cwd>/<id>.jsonl`                                                    |
 | Codex       | `~/.codex/sessions/**/rollout-<ts>-<id>.jsonl`                                                     |
 | Devin CLI   | `~/.local/share/devin/cli/sessions.db` (Cognition terminal agent; `$XDG_DATA_HOME` / `%APPDATA%\devin\cli`; `DEVIN_DB_PATH` override). Not `trellis init --devin` (Desktop / Cascade) and not Factory Droid. |
-| OpenCode    | `~/.local/share/opencode/opencode.db` (SQLite, zero-dependency reader)                             |
+| OpenCode    | `~/.local/share/opencode/opencode.db` (SQLite, built-in Node reader)                              |
 | Pi Agent    | `~/.pi/agent/sessions/--<encoded-cwd>--/<timestamp>_<id>.jsonl` or env/settings custom session dir |
 | ZCode       | `~/.zcode/cli/db/db.sqlite` plus active `db.sqlite-wal` / `db.sqlite-shm` files                    |
 
@@ -38,7 +38,7 @@ session-start preamble.
 
 The retrieval domain does **not** depend on the rest of the Trellis runtime (no
 `configurators/`, no Python scripts) and does **not** depend on the CLI: it uses
-only `node:fs / node:path / node:os` and is free of `zod`, `console.*`, and
+only Node built-ins including `node:sqlite` and is free of `zod`, `console.*`, and
 `process.exit`. The CLI exposes it through a single `runMem(args)` entry point
 invoked from the `tl` Commander wire.
 
@@ -55,7 +55,7 @@ invoked from the `tl` Commander wire.
 `trellis-core-sdk.md` for the general rule; the `mem`-specific split:
 
 **Core owns** (`packages/core/src/mem/`, public surface at the
-`@mindfoldhq/trellis-core/mem` subpath — **not** the root barrel):
+`@pennixrv/trellis-core/mem` subpath — **not** the root barrel):
 
 - persisted-session readers / adapters for Claude Code, Codex, Devin CLI, OpenCode, Pi,
   and ZCode (`adapters/{claude,codex,devin,opencode,pi,zcode}.ts`)
@@ -74,13 +74,13 @@ invoked from the `tl` Commander wire.
 - `runMem`, argv parsing (`parseArgv`), and CLI flag → `MemFilter` translation
 - terminal rendering: `printSessions`, `shortDate`, `shortPath`, row formatting
 - `--json` output shaping (preserving the stable JSON field names)
-- the OpenCode-unavailable stderr notice (`warnOpencodeUnavailable`)
+- source-specific diagnostics on stderr, separate from JSON output
 - `process.exit` codes and `die`
 
 The CLI imports core through the public subpath only:
 
 ```ts
-import { searchMemSessions } from "@mindfoldhq/trellis-core/mem";
+import { searchMemSessions } from "@pennixrv/trellis-core/mem";
 ```
 
 Core search/context/extract results carry a `warnings` array. List/projects
@@ -292,20 +292,30 @@ const effective = applyLatestPiCompaction(path);
 for (const entry of effective) addCleanTurnAndTaskEvents(entry);
 ```
 
+### SQLite sources
+
+OpenCode, ZCode and Devin CLI use built-in `node:sqlite` on Node >=22.16.0.
+Each load uses a read-only connection and one short transaction for schema and
+related tables. SQLite manages WAL visibility and may access side files. The
+reader does not checkpoint, migrate, enable extensions or mark live files immutable.
+Listing, preparing a search and extracting dialogue are separate reads; the
+command does not promise a single snapshot across them or across platforms.
+Use SQLite column metadata and explicit rowid or primary-key order. Iterate rows,
+reject unsafe integers before conversion and close the transaction on every exit.
+An absent optional store is quiet; an unreadable or vanished selected source,
+busy database or unsupported schema produces a warning for that source.
+
 ### ZCode
 
 - **Layout**: one shared SQLite database at `~/.zcode/cli/db/db.sqlite` with
   `session`, `message`, and `part` tables. Recent commits may exist only in the
   sibling WAL.
-- **Snapshot safety**: the zero-dependency reader double-reads the WAL-index
-  header, fixes the committed end mark at `mxFrame`, validates WAL header/frame
-  cumulative checksums, and retries when main/WAL/shm changes during capture.
 - **Single-session memory**: extract/context traverse `message` and `part` with
   predicates and retain only rows belonging to the requested session. Search
   prepares one whole-db store for the command and releases it in `finally`.
 - **Degradation**: missing storage means no sessions. Corrupt files, unstable
   WAL snapshots, or missing required tables/columns produce empty ZCode output
-  plus one structured `zcode-db-unreadable` warning; core never prints it.
+  plus a structured `zcode-db-unreadable` or `zcode-db-snapshot-unstable` warning.
 - **Cleaning/phase**: text parts become user/assistant turns; compaction starts
   the effective dialogue at the latest summary; Bash tool parts provide
   `task.py create|start` boundaries.
@@ -314,7 +324,7 @@ for (const entry of effective) addCleanTurnAndTaskEvents(entry);
 
 Reads `~/.local/share/devin/cli/sessions.db` (WAL SQLite; Windows
 `%APPDATA%\devin\cli\sessions.db`; `DEVIN_DB_PATH` override) through the same
-zero-dependency parser as ZCode / OpenCode. This is **not** `trellis init
+read-only SQLite connection policy as ZCode / OpenCode. This is **not** `trellis init
 --devin` (Devin Desktop / former Windsurf Cascade) and **not** Factory Droid.
 
 - **Sessions**: `sessions` table; skip `hidden != 0`. cwd is
@@ -339,41 +349,13 @@ zero-dependency parser as ZCode / OpenCode. This is **not** `trellis init
 - **Out of v1**: Devin Cloud, Desktop Cascade, `transcripts/*.json`,
   `--include-children` (local `subagent_heads` is unused).
 
-### OpenCode (reader unavailable as of 0.6.0-beta.4+)
+### OpenCode
 
-In 0.6.0-beta.3 a SQLite-backed reader was added for OpenCode 1.2+
-(which migrated from JSON tree to `~/.local/share/opencode/opencode.db`).
-That release relied on a `better-sqlite3` native dependency that broke
-installation on Windows + restricted networks (China, corporate
-firewalls): `prebuild-install` timed out fetching binaries, the fallback
-`node-gyp` rebuild required VS2017+ build tools, and `trellis` failed to
-install at all on machines that did not have a C toolchain. 0.6.0-beta.4
-reverted the dependency. See `quality-guidelines.md` "Native dependency
-policy" for the broader rule.
-
-Current behavior:
-
-- `opencodeListSessions` returns `[]`.
-- `opencodeExtractDialogue` returns `[]`.
-- `opencodeSearch` returns an empty hit.
-- All three call `warnOpencodeUnavailable()` which writes one stderr line
-  per process (cached via module-level flag).
-
-Re-enabling OpenCode requires an install-resilient backend. Acceptable
-options, ordered by preference:
-
-1. **Pure-JS / WASM** — `sql.js` bundled WASM. No native build, identical
-   bytes on every platform, slightly higher memory cost.
-2. **Shell-out** — invoke the user's system `sqlite3` CLI when present;
-   skip OpenCode with a clear message when absent. No native build, zero
-   bundle cost, depends on host.
-3. **`node:sqlite`** — once it graduates from experimental in Node LTS.
-   Native but ships with the runtime, no install-time compile.
-4. **`optionalDependencies` + soft-degrade** — only as a last resort, and
-   only if the soft-degrade path matches today's "empty list + one-shot
-   warning" UX exactly so a missing dep does not regress install reliability.
-
-See follow-up task notes.
+Use `OPENCODE_DB` when set, otherwise the primary `opencode.db` or the
+newest channel database. List from `session`; read `message` and `part`
+for dialogue. Both prepared and local reads check the message/session
+association. Older schemas without `part.session_id` use the message ID.
+The reader uses the Node runtime, not the reverted `better-sqlite3` dependency.
 
 ### `SessionInfo` contract
 
@@ -571,15 +553,15 @@ never absorb children.
 - **No global cross-cwd implicit search**: by default everything is cwd-scoped
   to `process.cwd()`. Cross-project queries require explicit `--global` or the
   `projects` subcommand to discover other cwds first.
-- **No write path**: `mem` never modifies session files, indexes, or any other
-  state. It is a strict reader.
+- **No write path**: `mem` never modifies session contents or indexes.
+  SQLite can access WAL side files during read-only transactions.
 - **No remote/cloud sync**: OpenCode's optional cloud sync is invisible here.
   Local OpenCode reading is also unavailable in 0.6.0-beta.4 (reverted — see
   the OpenCode section above).
 - **No transitive dependency on Trellis runtime**: `core/mem/` does not import
   from `configurators/`, `migrations/`, `templates/`, or `.trellis/scripts`,
   and does not depend on the CLI package. It uses only
-  `node:fs / node:path / node:os` — no `zod`, no `console.*`, no
+  Node built-ins — no `zod`, no `console.*`, no
   `process.exit`. The OpenCode native-dep path (`better-sqlite3`) was removed
   in 0.6.0-beta.4.
 - **No OpenCode-style sub-agent linkage outside OpenCode**: even if a future

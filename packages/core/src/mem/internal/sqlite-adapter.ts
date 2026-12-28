@@ -16,7 +16,7 @@ import {
   openSqliteReadOnly,
   SqliteParseError,
   SqliteSnapshotUnstableError,
-  stripSqlLineComments,
+  sqliteError,
   type SqliteReadOnly,
   type SqliteRow,
   type SqliteTableInfo,
@@ -40,7 +40,7 @@ export interface SqliteWarningCopy {
   unsupportedMessage?: (dbPath: string, error: SqliteParseError) => string;
 }
 
-/** Record one degradation per condition per command. */
+/** Keep the diagnostic for each affected source, not just the first code. */
 export function pushSqliteWarning(
   warnings: MemWarning[],
   dbPath: string,
@@ -53,8 +53,6 @@ export function pushSqliteWarning(
       : error instanceof SqliteSchemaError && copy.schemaUnsupportedCode
         ? copy.schemaUnsupportedCode
         : copy.unreadableCode;
-  if (warnings.some((warning) => warning.code === code)) return;
-
   const message =
     code === copy.snapshotUnstableCode
       ? copy.writingMessage(dbPath)
@@ -62,7 +60,13 @@ export function pushSqliteWarning(
         ? (copy.unsupportedMessage?.(dbPath, error) ??
           copy.unreadableMessage(dbPath, error))
         : copy.unreadableMessage(dbPath, error);
-  warnings.push({ code, message });
+  if (
+    !warnings.some(
+      (warning) => warning.code === code && warning.message === message,
+    )
+  ) {
+    warnings.push({ code, message });
+  }
 }
 
 export function findTable(db: SqliteReadOnly, name: string): SqliteTableInfo {
@@ -73,16 +77,8 @@ export function findTable(db: SqliteReadOnly, name: string): SqliteTableInfo {
   return table;
 }
 
-/** True when `CREATE TABLE` sql declares a column of this exact name.
- * Line comments (`-- ...`) sit between columns in some live schemas (Devin
- * CLI) and must not hide the next name. */
 export function declaresColumn(table: SqliteTableInfo, name: string): boolean {
-  const sql = stripSqlLineComments(table.sql);
-  const pattern = new RegExp(
-    `(?:\\(|,)\\s*["\`\\[]?${name}(?:["\`\\]]|\\b)`,
-    "i",
-  );
-  return pattern.test(sql);
+  return table.columns.includes(name);
 }
 
 export function requireColumns(
@@ -110,7 +106,7 @@ export function requireOneOfColumns(
   return found;
 }
 
-/** Re-check the first decoded row; CREATE TABLE parse and rows can disagree. */
+/** Re-check the first returned row against the required metadata. */
 export function requireRowColumns(
   rows: readonly SqliteRow[] | SqliteRow,
   tableName: string,
@@ -138,15 +134,49 @@ export function scanAndDiscard(
   });
 }
 
+// One warnings array belongs to one command. File changes are diagnostic only:
+// SQLite, not these observations, defines the snapshot for each transaction.
+const sourceVersions = new WeakMap<MemWarning[], Map<string, string>>();
+
+function noteSourceVersion(dbPath: string, warnings: MemWarning[]): void {
+  const version = [dbPath, `${dbPath}-wal`]
+    .map((file) => {
+      const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+      return stat
+        ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`
+        : "absent";
+    })
+    .join("/");
+  const seen = sourceVersions.get(warnings) ?? new Map<string, string>();
+  const previous = seen.get(dbPath);
+  if (previous !== undefined && previous !== version) {
+    warnings.push({
+      code: "sqlite-source-changed",
+      message: `Database changed between reads; results may reflect different commits (${dbPath})`,
+    });
+  }
+  seen.set(dbPath, version);
+  sourceVersions.set(warnings, seen);
+}
+
 export function withSqliteDb<T>(
   dbPath: string,
   warnings: MemWarning[],
   copy: SqliteWarningCopy,
   fallback: T,
   run: (db: SqliteReadOnly) => T,
+  expected = false,
 ): T {
-  if (!fs.existsSync(dbPath)) return fallback;
   try {
+    if (!expected && !fs.lstatSync(dbPath, { throwIfNoEntry: false }))
+      return fallback;
+    const source = fs.statSync(dbPath);
+    if (!source.isFile() || source.size === 0) {
+      throw new SqliteParseError(
+        "database is missing, not a regular file, or empty",
+      );
+    }
+    noteSourceVersion(dbPath, warnings);
     const db = openSqliteReadOnly(dbPath);
     try {
       return run(db);
@@ -154,8 +184,7 @@ export function withSqliteDb<T>(
       db.close();
     }
   } catch (error) {
-    if (!(error instanceof SqliteParseError)) throw error;
-    pushSqliteWarning(warnings, dbPath, error, copy);
+    pushSqliteWarning(warnings, dbPath, sqliteError(error), copy);
     return fallback;
   }
 }

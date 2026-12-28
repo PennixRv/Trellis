@@ -21,7 +21,9 @@ import {
 import * as nodeFs from "node:fs";
 import * as nodePath from "node:path";
 
-const { fakeHome, snapshotTestState } = vi.hoisted(() => {
+import { withExclusiveDatabase } from "./sqlite-fixture.js";
+
+const { fakeHome } = vi.hoisted(() => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const f = require("node:fs") as typeof import("node:fs");
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -29,37 +31,12 @@ const { fakeHome, snapshotTestState } = vi.hoisted(() => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const p = require("node:path") as typeof import("node:path");
   const fakeHome = f.mkdtempSync(p.join(o.tmpdir(), "trellis-mem-home-"));
-  return {
-    fakeHome,
-    snapshotTestState: {
-      unstablePath: null as string | null,
-      mainDbStatReads: 0,
-    },
-  };
+  return { fakeHome };
 });
 
 vi.mock("node:os", async () => {
   const actual = await vi.importActual<typeof import("node:os")>("node:os");
   return { ...actual, homedir: () => fakeHome };
-});
-
-vi.mock("node:fs", async () => {
-  const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
-  return {
-    ...actual,
-    statSync: (...args: Parameters<typeof actual.statSync>) => {
-      const stat = actual.statSync(...args);
-      if (String(args[0]) !== snapshotTestState.unstablePath) return stat;
-      snapshotTestState.mainDbStatReads += 1;
-      if (snapshotTestState.mainDbStatReads % 2 !== 0) return stat;
-
-      const changed = Object.create(stat) as typeof stat;
-      Object.defineProperty(changed, "mtimeMs", {
-        value: stat.mtimeMs + snapshotTestState.mainDbStatReads,
-      });
-      return changed;
-    },
-  };
 });
 
 const { claudeListSessions, claudeExtractDialogue, claudeSearch } =
@@ -1709,7 +1686,10 @@ describe.skipIf(!SQLITE_PY)("opencode adapter", () => {
 
   it("returns only the requested session's turns", () => {
     buildOpencodeDb({
-      sessions: [{ id: "s1", directory: "/p" }, { id: "s2", directory: "/p" }],
+      sessions: [
+        { id: "s1", directory: "/p" },
+        { id: "s2", directory: "/p" },
+      ],
       messages: [
         { id: "m1", session_id: "s1", time_created: 10, role: "user" },
         { id: "m2", session_id: "s2", time_created: 20, role: "user" },
@@ -1733,6 +1713,34 @@ describe.skipIf(!SQLITE_PY)("opencode adapter", () => {
     expect(opencodeExtractDialogue(ocSession("s2")).map((t) => t.text)).toEqual(
       ["belongs to two"],
     );
+  });
+
+  it("rejects a part assigned to a different session in both local and prepared reads", () => {
+    buildOpencodeDb({
+      sessions: [{ id: "s1", directory: "/p" }, { id: "s2", directory: "/p" }],
+      messages: [
+        { id: "m1", session_id: "s1", time_created: 10, role: "user" },
+      ],
+      parts: [
+        {
+          message_id: "m1",
+          session_id: "s2",
+          time_created: 10,
+          data: { type: "text", text: "wrong session" },
+        },
+      ],
+    });
+    const warnings: { code: string; message: string }[] = [];
+    expect(opencodeExtractDialogue(ocSession("s1"), warnings)).toEqual([]);
+    expect(warnings[0]?.code).toBe("opencode-db-schema-unsupported");
+    warnings.length = 0;
+    prepareOpencodeSessionStore(OPENCODE_DB, warnings);
+    try {
+      expect(opencodeExtractDialogue(ocSession("s1"), warnings)).toEqual([]);
+      expect(warnings[0]?.code).toBe("opencode-db-schema-unsupported");
+    } finally {
+      releaseOpencodeSessionStore();
+    }
   });
 
   it("selects one session's parts when `part.session_id` is absent", () => {
@@ -1979,23 +1987,19 @@ describe.skipIf(!SQLITE_PY)("opencode adapter", () => {
     expect(warnings[0]?.message).toContain("directory / cwd");
   });
 
-  it("fails closed with a retry warning when the snapshot stays unstable", () => {
+  it("reports a retry warning when a writer holds the database exclusively", () => {
     buildOpencodeDb({ sessions: [{ id: "s1", directory: "/p" }] });
-    try {
-      snapshotTestState.unstablePath = OPENCODE_DB;
-      snapshotTestState.mainDbStatReads = 0;
+    withExclusiveDatabase(OPENCODE_DB, () => {
       const warnings: { code: string; message: string }[] = [];
       expect(
         opencodeListSessions(mkFilter({ cwd: undefined }), warnings),
       ).toEqual([]);
       expect(warnings).toHaveLength(1);
       expect(warnings[0]?.code).toBe("opencode-db-snapshot-unstable");
-    } finally {
-      snapshotTestState.unstablePath = null;
-    }
+    });
   });
 
-  it("returns nothing when the session's db path has been replaced", () => {
+  it("warns when the database selected for a session is no longer present", () => {
     buildOpencodeDb({
       sessions: [{ id: "s1", directory: "/p" }],
       messages: [
@@ -2014,13 +2018,14 @@ describe.skipIf(!SQLITE_PY)("opencode adapter", () => {
     });
     const warnings: { code: string; message: string }[] = [];
     expect(opencodeExtractDialogue(stale, warnings)).toEqual([]);
-    expect(warnings).toEqual([]);
+    expect(warnings[0]?.code).toBe("opencode-db-unreadable");
+    expect(warnings[0]?.message).toContain(stale.filePath);
   });
 });
 
 // =============================================================================
-// ZCode adapter — reads from `~/.zcode/cli/db/db.sqlite` via the zero-dependency
-// SQLite parser. Fixtures are built with the system python sqlite3 module; the
+// ZCode adapter — reads from `~/.zcode/cli/db/db.sqlite` via node:sqlite.
+// Fixtures are built with the system python sqlite3 module; the
 // whole block is skipped when no python interpreter is available so CI without
 // python does not regress.
 // =============================================================================
@@ -2491,7 +2496,7 @@ describe.skipIf(!ZCODE_PY)("zcodeListSessions / zcodeExtractDialogue", () => {
     expect(warnings[0]?.code).toBe("zcode-db-unreadable");
   });
 
-  it("fails closed with a retry warning when the snapshot stays unstable", () => {
+  it("reports a retry warning when a writer holds the database exclusively", () => {
     buildZcodeDb({
       sessions: [
         {
@@ -2503,9 +2508,7 @@ describe.skipIf(!ZCODE_PY)("zcodeListSessions / zcodeExtractDialogue", () => {
         },
       ],
     });
-    try {
-      snapshotTestState.unstablePath = ZCODE_DB;
-      snapshotTestState.mainDbStatReads = 0;
+    withExclusiveDatabase(ZCODE_DB, () => {
       const warnings: { code: string; message: string }[] = [];
       expect(zcodeListSessions(mkFilter({ cwd: undefined }), warnings)).toEqual(
         [],
@@ -2516,9 +2519,7 @@ describe.skipIf(!ZCODE_PY)("zcodeListSessions / zcodeExtractDialogue", () => {
           message: `ZCode 正在写入，请重试。 (${ZCODE_DB})`,
         },
       ]);
-    } finally {
-      snapshotTestState.unstablePath = null;
-    }
+    });
   });
 
   it("warns when the ZCode schema drops a required column", () => {
