@@ -170,6 +170,10 @@ program
 program
   .command("update")
   .description("Update trellis configuration and commands to latest version")
+  .addHelpText(
+    "after",
+    "\nNo automatic backup. To save managed assets before updating, run trellis backup create first.",
+  )
   .option("--dry-run", "Preview changes without applying them")
   .option("-f, --force", "Overwrite all changed files without asking")
   .option("-s, --skip-all", "Skip all changed files without asking")

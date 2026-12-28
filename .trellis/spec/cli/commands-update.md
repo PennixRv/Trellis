@@ -18,7 +18,7 @@ User-facing contract:
 
 - Input: a project directory containing `.trellis/`, the CLI binary on `PATH`.
 - Output: bundled templates on disk match the CLI version; `.trellis/.version` advanced; modified files preserved or backed up; renamed/deleted files migrated when `--migrate`; legacy deprecated files cleaned up via hash-verified `safe-file-delete`; a follow-up migration task created when the upgrade crosses a breaking release with a `migrationGuide`.
-- Side effects: snapshot backup at `.trellis/.backup-<timestamp>/`, `.trellis/.template-hashes.json` rewritten, optional `.trellis/tasks/planning/<MM-DD>-migrate-to-<version>/` task tree.
+- Side effects: a temporary update record under `.trellis/.runtime/update-pending/`, ownership and version changes, and an optional migration task. No automatic snapshot. Run `trellis backup create` separately to preserve registered assets before updating.
 
 Two big invariants:
 
@@ -132,7 +132,7 @@ Runs the full pipeline up to and including the printed plan and breaking-change 
 Three meanings, all in this single flag:
 
 1. **Conflict resolution** (`commands/update.ts:promptConflictResolution`): for every entry in `changedFiles`, choose `overwrite` without asking.
-2. **Migration mode** (`commands/update.ts:executeMigrations`): for every `confirm`-bucket migration, treat as `rename`/`delete` (no inline `.backup`). The full snapshot under `.trellis/.backup-<timestamp>/` is the only safety net in this mode — see `update.integration.test.ts > #26 rename-anyway does NOT leave an inline .backup`.
+2. **Migration mode** (`commands/update.ts:executeMigrations`): for every `confirm`-bucket migration, treat as `rename`/`delete` without a backup. A newly exposed template conflict still requires a fresh decision.
 3. **Final confirm** (`commands/update.ts:update`): skip the global `Proceed?` prompt. This is what makes `trellis update --force --migrate` viable for CI / scripted upgrades.
 
 ### `--skip-all` / `-s`
@@ -183,7 +183,7 @@ Sorting before execution is by `commands/update.ts:sortMigrationsForExecution`: 
 
 文件rename／delete在分类时绑定实际两侧对象的快照，执行前复核；原`--force`不能覆盖确认后新出现的用户文件或源漂移，链接／非普通文件不视为可改文件。保留原直接调用的分类结果入口，不靠重新读取当前内容扩大原确认。
 
-成功迁移后，只对本次实际移动到的模板路径重新分类，其余模板继续使用原预览快照。迁移带入用户正文时，新`changedFiles`按实际冲突进入skip／create-new／overwrite选择；首次备份包括可能新出现的`.new`路径。新冲突先展示修订范围，默认拒绝继续，不能沿用原`--force`自动确认；`--skip-all`直接保留正文。
+成功迁移后，只对本次实际移动到的模板路径重新分类，其余模板继续使用原预览结果。迁移带入用户正文时，按实际冲突选择跳过、另存为 `.new` 或覆盖。新冲突先展示修订范围，默认拒绝继续，不能沿用原 `--force` 自动确认；`--skip-all` 直接保留正文。
 
 ### The breaking-change gate
 
@@ -224,11 +224,11 @@ Rationale: honoring `update.skip` during a breaking upgrade leaves the project p
 
 Order of operations in `commands/update.ts:update` (after the `Proceed?` confirm, when not dry-run):
 
-1. **Backup** — `commands/update.ts:createFullBackup` snapshots every `BACKUP_DIRS` (= `configurators/index.ts:ALL_MANAGED_DIRS`) entry plus `BACKUP_FILES` (= `AGENTS.md`) into `.trellis/.backup-<ISO-timestamp>/`. `commands/update.ts:shouldExcludeFromBackup` filters out previous backups, `node_modules/`, user-data dirs (`workspace/`, `tasks/`, `spec/`, `backlog/`, `agent-traces/`), and platform-native worktree dirs (`/worktrees/`, `/worktree/`). Symlinks (and Windows directory junctions) are never followed in `commands/update.ts:collectAllFiles` — a junction to an ancestor would loop forever.
+1. **Update record** — `utils/asset-backup.ts` stores pending work under `.trellis/.runtime/update-pending/` and verifies it under the project maintenance lock. It never copies the old asset tree. A manual snapshot is distinct from this record; neither an update nor a migration creates one.
 
-2. **Migrations** (only if `--migrate`) — `commands/update.ts:executeMigrations` runs `auto` items first (sorted by depth), then `confirm` items via `commands/update.ts:promptMigrationAction` (or `--force` / `--skip-all` short-circuits). Default action for prompts is `backup-rename`: leaves `<new-path>.backup` of the user's modified content alongside the rename, so users can diff inline without digging through the snapshot. Hash tracking is updated via `utils/template-hash.ts:renameHash` / `removeHash`. Empty source dirs are pruned by `commands/update.ts:cleanupEmptyDirs` (gated by `configurators/index.ts:isManagedPath` + `isManagedRootDir` — never deletes managed roots themselves, never crosses into unmanaged paths). After regular migrations, the hardcoded `traces-*.md → journal-*.md` workspace walk (`commands/update.ts:renameTracesToJournal`) runs; files whose journal target already exists are skipped (not overwritten) and printed as a yellow "Kept ... its journal target already exists" warning.
+2. **Migrations** (only with `--migrate`) — `executeMigrations` runs automatic items first and prompts for modified files. The default is `skip`. Only an explicit `backup-rename` choice creates a `.backup` file. Record each move before publication and verify its object identity afterwards. Apply the resulting hash changes to the final receipt, not to a separate intermediate receipt. Workspace log renames use the same frozen plan as other publications and never overwrite an existing journal.
 
-3. **`safe-file-delete`** — `commands/update.ts:executeSafeFileDeletes` deletes files in the `delete` action bucket (hash matched, not protected, not in `update.skip` unless bypassed), removes their hash entries, and prunes empty parent directories. `commands/update.ts:collectSafeFileDeletes` first excludes paths owned by the current template snapshot so historical cleanup cannot conflict with a reintroduced template. `migrations.md` covers the full classification matrix.
+3. **`safe-file-delete`** — `collectSafeFileDeletes` excludes protected paths and current templates. `prepareTemplateUpdate` checks the original hash and any cache source before adding a deletion to the plan. The publication step rechecks the actual object before removal.
 
 4. **New file writes** — safe physical parent checks, exact absent snapshot and atomic exclusive creation. A user file created after preview is a conflict, not permission to overwrite it. `.sh` and `.py` get `chmod 755`.
 
@@ -238,11 +238,11 @@ Order of operations in `commands/update.ts:update` (after the `Proceed?` confirm
 
 7. **`configSectionsAdded`** — only on real upgrades (`cliVsProject > 0`, `projectVersion !== "unknown"`). `commands/update.ts:applyConfigSectionsAdded` walks entries from `migrations/index.ts:getConfigSectionsAddedBetween`, dedupes by `file::sentinel`, skips any whose sentinel is already present in the user's file (idempotent), and appends the named section extracted via `commands/update.ts:extractConfigSection`. This is the only path that can grow `.trellis/config.yaml` without going through the conflict prompt — by design, since users routinely edit other parts of `config.yaml` (`session_commit_message`, `packages`, etc.) and a hash-mismatch overwrite would either lose those edits (`y`) or starve the project of new sections (`n`). See `migrations.md` § `configSectionsAdded` for the schema.
 
-8. **Hash refresh** — successful writes and proved receipt repairs are saved through `utils/template-hash.ts:updateHashes`. `.new` copies and skipped files do not claim the original's new content. Mixed YAML and Markdown are not re-attributed wholesale as native content.
+8. **Hash refresh** — the plan publishes the serialized receipt after asset writes. `.new` copies and skipped files do not claim the original's new content. Mixed YAML and Markdown are not re-attributed wholesale as native content.
 
 9. **Migration task creation** — only when the upgrade crosses a manifest with `breaking: true` AND a non-empty `migrationGuide` (collected via `migrations/index.ts:getMigrationMetadata`). Before asset writes, `utils/migration-task.ts:prepareMigrationTask` freezes the native `migrate-to-<cliVersion>` identifier, original date, assignee and both complete payloads. It finds that identity independently of the date prefix in lifecycle directories, the flat legacy layout and bounded `archive/YYYY-MM` history. An existing task must have matching `id` and `name`, a canonical status and a nonempty regular UTF-8 PRD; ambiguous identities and active layout recovery block creation. `applyMigrationTask` rechecks this decision and uses the bootstrap's shared skeleton publisher to stage, verify and rename the complete pair without replacing an existing task. An unrelated task appearing after preview is preserved and reported as a conflict. Assignee is read from `.trellis/.developer` via the strict `name=<value>` regex — DO NOT change this to a raw `.trim()` (see Common Pitfalls).
 
-10. **Version and settlement** — only after asset, receipt and migration-task writes, `updateVersionFile` atomically writes and verifies `.trellis/.version`, then `bindAssetUpdate` records verified after-state. The success message follows settlement; an I/O failure must not produce a success banner. Failed updates retain their pending backup and do not gain restore permission across an incompatible runtime.
+10. **Version and settlement** — the plan verifies `.trellis/.version` after asset, receipt and migration-task writes. Settlement retires only the current update record. A failure during cleanup resumes cleanup, not the writes. A failed update does not grant restore permission across an incompatible runtime.
 
 11. **End-of-run banners** — breaking-change banner and `--migrate` recommendation remain last.
 
@@ -289,7 +289,7 @@ What's unique to update:
 
 - Whole-file hash-gated update for bundled native `workflow.md`; non-native workflows are user-managed by removing the workflow hash entry.
 - Conflict review of managed-block updates for `AGENTS.md`; init uses the same strict parser and block boundary, with safe append and default preservation of existing legal blocks.
-- Snapshot backup at `.trellis/.backup-<timestamp>/`.
+- No automatic backup. An interrupted update retains its private progress record.
 - Migration plan + execution.
 - `configSectionsAdded` append path.
 - npm-version advisory check (init has no remote check today).
@@ -325,13 +325,13 @@ This document does NOT restate any of that. When extending update behavior, deci
 
 If `.trellis/.version` says you're already on the latest CLI but a stale `from` path still exists on disk and the new `to` doesn't, that's an orphan. `update()` always scans `getAllMigrations()` for orphans regardless of version range and adds them to `pendingMigrations`. They show up under "⚠️ Detected incomplete migrations from previous updates" in the printed plan. Causes: a previous run was interrupted between `migrations` execution and `updateVersionFile`; a previous run skipped the migration via `[s]` and the user expected it to apply later; manifest authoring error (a v0.4 entry referencing a path that was already moved before v0.4 ever shipped). All three resolve the same way: `trellis update --migrate`.
 
-### Backup bloat
+### Recovery without a backup
 
-Every non-trivial run creates `.trellis/.backup-<timestamp>/`. `BACKUP_EXCLUDE_PATTERNS` keeps user-data trees and platform worktrees out, but the snapshot still includes every managed config file in every platform directory. Power users with 8+ platforms configured can accumulate hundreds of MB of backups over a few months. There is no automatic pruning today — Trellis treats backups as user data ("cleanup is your call"). If you add automatic pruning, it must be opt-in and must not delete backups newer than the last successful version transition (otherwise a debug rollback path disappears).
+Rerun `trellis update` with the original CLI to finish a verified pending operation. The record is not a rollback source. Updating never prunes existing snapshots. Manual snapshots cover registered assets only and remain subject to restore scope and runtime checks.
 
 ### `node_modules/` under managed dirs
 
-OpenCode's plugin pattern installs npm dependencies under `.opencode/`. Without `/node_modules/` in `BACKUP_EXCLUDE_PATTERNS`, every backup would snapshot the entire dependency tree (`update.integration.test.ts > #27 backup skips managed node_modules dependency trees` regression-tests this). When adding a new platform that ships dependencies, verify the pattern still catches them; if the platform uses a non-standard path, extend `BACKUP_EXCLUDE_PATTERNS`.
+Keep dependency trees out of manual snapshots and migration deletion scopes. An excluded subtree is not proof of an empty directory. See `update.integration.test.ts > #27`.
 
 ### `.developer` raw-trim foot-gun
 
@@ -378,17 +378,17 @@ platform detections and unsafe update/uninstall plans.
 
 ---
 
-## 同一普通资产计划的中断续接
+## 更新中断后的续跑
 
-不执行`--migrate`的更新，先解决本轮冲突选择，再在原资产备份中保存不变的`update-plan.json`。计划包括准确候选、顺序写入／删除、混合配置、`.new`、所有新父目录、原生迁移Task骨架、最终receipt和版本；动态manifest只记录原计划的完整性依赖及进度。Codex只保存受管prefix，不复制私有suffix。目录和Task暂存仍由原生发布接口创建；不在资产快照中复制Task、spec或workspace。
+普通更新和迁移共用 `.trellis/.runtime/update-pending/` 下的记录。确定冲突处理方式后，冻结 `update-plan.json`，包括候选内容、顺序写入和删除、混合配置、`.new`、新父目录、迁移任务、最终清单和版本。动态清单记录计划的完整性及进度。Codex 只保存受管前缀，不复制私有后缀。
 
-原生`update`在同项目维护锁内先识别唯一同项目／同源码候选pending，再作普通维护拒绝。同一候选直接读取原计划，不重新收集远端候选、不重建旧前态；`--dry-run`展示原步骤并核当前冲突，不写入进度。无原计划、候选不同、备份或计划损坏及用户漂移均保留并报告准确阻断。其他维护入口不能借此续接权限绕过pending，原runtime兼容性回滚保护保留。
+`update` 在项目维护锁内先识别唯一待完成记录。计划已冻结时直接读取，不重新下载候选或重建旧前态；`--dry-run` 只读。候选不同、记录损坏或用户修改时保留现场并报告原因。旧备份内的待完成计划仍按原规则校验，其他维护入口不能绕过未完成的更新。
 
 每步发布前记录准确暂存路径、dev／ino及预期前后态，发布后核实再持久完成事实。删除先移动原对象、保存完成事实，再删除准确暂存；仅缺失不算完成。新父目录绑定准备好的物理对象，Task完整骨架沿原publisher发布。相同字节的独立替换、同貌新目录和暂存链接均不能获得原操作归属。恢复先核完整边界，最终结算前再核所有发布对象；版本不早于运行树核验和迁移Task结算。
 
 远端spec只冻结已选候选正文和原前态指纹，不复制用户旧正文；未写spec的观察也绑定原指纹。续接不重新下载远端候选，单独结算实际写入的spec基线；资产restore不回滚spec正文及其当前基线。
 
-当前`--migrate`仍走独立旧路径，不能把普通资产续接覆盖扩大为完整迁移已支持前向恢复；继续实施完整迁移计划时须同步本节和实际入口回归。
+迁移先记录原选择、源和目标指纹以及物理对象身份。中断后核对已完成的移动及剩余输入；迁移后出现的新冲突须重新确认。尚未冻结最终计划时，重新收集的模板必须与原候选一致。无法证明原操作时停止，不创建替代备份。
 
 ## Test Conventions
 

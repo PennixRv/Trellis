@@ -25,6 +25,7 @@ import {
 import {
   TRELLIS_BLOCK_START,
   TRELLIS_BLOCK_END,
+  cleanupEmptyDirs,
 } from "../../src/utils/managed-paths.js";
 import {
   computeHash,
@@ -447,6 +448,20 @@ describe("asset snapshots", () => {
       executeAssetUpdate(root, prepared, "fixture-candidate", vi.fn()),
     ).toThrow(relative);
     expect(loadAssetBackup(root, backup.id).update).toBe("pending");
+  });
+
+  it("keeps a settled snapshot readable after native empty-parent retirement", () => {
+    const backup = freeze([[added, "new skill"]]);
+    executeAssetUpdate(root, backup, "fixture-candidate", vi.fn());
+    const restore = planAssetRestore(root, backup.id);
+    restoreAssetBackup(root, backup.id, { yes: true, review: restore.review });
+    expect(fs.existsSync(path.join(root, added))).toBe(false);
+    cleanupEmptyDirs(root, path.posix.dirname(added));
+    expect(fs.existsSync(path.dirname(path.join(root, added)))).toBe(false);
+    expect(loadAssetBackup(root, backup.id).restore?.status).toBe("complete");
+    expect(
+      listAssetBackups(root).find((entry) => entry.id === backup.id)?.kind,
+    ).toBe("complete");
   });
 
   it.each(["before", "after"])(

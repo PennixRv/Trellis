@@ -64,9 +64,9 @@ import { DIR_NAMES, FILE_NAMES, PATHS } from "../../src/constants/paths.js";
 import { computeHash } from "../../src/utils/template-hash.js";
 import { fingerprintPath } from "../../src/utils/ablation-store.js";
 import {
+  createAssetBackup,
   loadAssetBackup,
   planAssetRestore,
-  restoreAssetBackup,
 } from "../../src/utils/asset-backup.js";
 import { workflowMdTemplate } from "../../src/templates/trellis/index.js";
 import {
@@ -130,6 +130,31 @@ describe("update() integration", () => {
 
   function projectFile(relativePath: string): string {
     return path.join(tmpDir, relativePath);
+  }
+
+  const pendingPath = ".trellis/.runtime/update-pending";
+  function expectNoSnapshots() {
+    expect(
+      fs
+        .readdirSync(projectFile(".trellis"))
+        .filter((name) => name.startsWith(".backup-")),
+    ).toEqual([]);
+  }
+  function pendingUpdate() {
+    expectNoSnapshots();
+    const record = JSON.parse(
+      readProjectFile(`${pendingPath}/manifest.json`),
+    ) as ReturnType<typeof loadAssetBackup>;
+    expect(fs.readdirSync(projectFile(pendingPath)).sort()).toEqual(
+      record.migration
+        ? ["manifest.json"]
+        : ["manifest.json", "update-plan.json"],
+    );
+    return record;
+  }
+  function expectSettledWithoutBackup() {
+    expect(fs.existsSync(projectFile(pendingPath))).toBe(false);
+    expectNoSnapshots();
   }
 
   function hashFilePath(): string {
@@ -1005,20 +1030,9 @@ describe("update() integration", () => {
       expect(fs.existsSync(projectFile(legacy))).toBe(false);
       expect(readProjectFile(shared)).toBe(userContent);
       expect(readProjectFile(".trellis/.version")).toBe(VERSION);
-      const copies = fs
-        .readdirSync(projectFile(".trellis"))
-        .filter((name) => name.startsWith(".backup-"));
-      expect(copies).toHaveLength(1);
-      const backup = loadAssetBackup(tmpDir, copies[0]);
-      expect(backup.update).toBe("succeeded");
+      expectSettledWithoutBackup();
       if (decision === "create-new") {
         expect(readProjectFile(`${shared}.new`)).toBe(originalTemplate);
-        expect(
-          backup.entries.find((entry) => entry.path === `${shared}.new`),
-        ).toMatchObject({
-          before: { kind: "absent" },
-          after: { kind: "file" },
-        });
       } else {
         expect(fs.existsSync(projectFile(`${shared}.new`))).toBe(false);
       }
@@ -1051,15 +1065,63 @@ describe("update() integration", () => {
         expect.objectContaining({ name: "proceed", default: false }),
       ]),
     );
-    const id = fs
-      .readdirSync(projectFile(".trellis"))
-      .find((name) => name.startsWith(".backup-"));
-    expect(id).toBeDefined();
-    const backup = loadAssetBackup(tmpDir, id ?? "");
-    expect(backup.update).toBe("pending");
-    expect(backup.entries.some((entry) => entry.path === `${shared}.new`)).toBe(
-      true,
+    expect(pendingUpdate().update).toBe("pending");
+    expect(fs.existsSync(projectFile(`${shared}.new`))).toBe(false);
+    vi.mocked(inquirer.prompt).mockResolvedValueOnce({ proceed: false });
+    await expect(update({ force: true })).rejects.toThrow(
+      "Migration changed the update plan",
     );
+    expect(readProjectFile(shared)).toBe(original);
+    vi.mocked(inquirer.prompt).mockResolvedValueOnce({ proceed: true });
+    await update({});
+    expectSettledWithoutBackup();
+    expect(readProjectFile(".trellis/.version")).toBe(VERSION);
+  });
+
+  it("resumes publication of the original plan before writing any assets", async () => {
+    await setupProject();
+    writeProjectFile(".trellis/.version", "0.7.2-beta.72");
+    const link = fs.linkSync;
+    const failure = vi.spyOn(fs, "linkSync").mockImplementation((from, to) => {
+      if (String(to) === projectFile(`${pendingPath}/update-plan.json`))
+        throw new Error("plan publication interrupted");
+      link(from, to);
+    });
+    await expect(update({ force: true })).rejects.toThrow(
+      "plan publication interrupted",
+    );
+    failure.mockRestore();
+    expectNoSnapshots();
+    expect(readProjectFile(".trellis/.version")).toBe("0.7.2-beta.72");
+    const original = fingerprintPath(tmpDir);
+    await update({ dryRun: true });
+    expect(fingerprintPath(tmpDir)).toEqual(original);
+    await update({});
+    expect(readProjectFile(".trellis/.version")).toBe(VERSION);
+    expectSettledWithoutBackup();
+  });
+
+  it("finishes record cleanup without replaying settled writes", async () => {
+    await setupProject();
+    writeProjectFile(".trellis/.version", "0.7.2-beta.72");
+    const unlink = fs.unlinkSync;
+    const fault = vi.spyOn(fs, "unlinkSync").mockImplementation((file) => {
+      if (String(file) === projectFile(`${pendingPath}/manifest.json`))
+        throw new Error("cleanup interrupted");
+      unlink(file);
+    });
+    await expect(update({ force: true })).rejects.toThrow(
+      "cleanup interrupted",
+    );
+    fault.mockRestore();
+    expect(readProjectFile(".trellis/.version")).toBe(VERSION);
+    const settled = fingerprintPath(tmpDir);
+    await update({ dryRun: true });
+    expect(fingerprintPath(tmpDir)).toEqual(settled);
+    writeProjectFile(MANAGED_FILE, "edited after settlement");
+    await update({ force: true });
+    expect(readProjectFile(MANAGED_FILE)).toBe("edited after settlement");
+    expectSettledWithoutBackup();
   });
 
   it("finishes the same pending update after runtime writes make rollback incompatible", async () => {
@@ -1083,44 +1145,29 @@ describe("update() integration", () => {
       "simulated receipt publication failure",
     );
     failure.mockRestore();
-    const backups = fs
-      .readdirSync(projectFile(".trellis"))
-      .filter((name) => name.startsWith(".backup-"));
-    expect(backups).toHaveLength(1);
-    const id = backups[0];
-    expect(loadAssetBackup(tmpDir, id).update).toBe("pending");
+    const pending = pendingUpdate();
+    expect(pending.update).toBe("pending");
     expect(readProjectFile(runtime)).toBe(packaged);
     expect(readProjectFile(".trellis/.version")).toBe("0.7.2-beta.72");
-    expect(() => planAssetRestore(tmpDir, id, true)).toThrow(
-      "runtime compatibility",
+    expect(() => loadAssetBackup(tmpDir, pending.id)).toThrow(
+      "Invalid asset backup id",
+    );
+    expect(() => planAssetRestore(tmpDir, pending.id, true)).toThrow(
+      "Unresolved asset recovery",
     );
 
     await expect(update({ force: true })).resolves.toBeUndefined();
-    expect(loadAssetBackup(tmpDir, id).update).toBe("succeeded");
+    expectSettledWithoutBackup();
     expect(readProjectFile(runtime)).toBe(packaged);
     expect(readProjectFile(".trellis/.version")).toBe(VERSION);
     expect(
-      fs
-        .readdirSync(projectFile(".trellis"))
-        .filter((name) => name.startsWith(".backup-")),
-    ).toEqual([id]);
-    expect(
-      loadAssetBackup(tmpDir, id).entries.find(
-        (entry) => entry.path === runtime,
-      )?.before,
+      pending.updatePlan?.steps.find((step) => step.path === runtime)?.before,
     ).toMatchObject({
       kind: "file",
       sha256: computeHash(before),
     });
-    const snapshot = fs.readFileSync(
-      projectFile(`.trellis/${id}/files/${runtime}`),
-      "utf8",
-    );
-    expect(snapshot).toBe(before);
     await update({ force: true });
-    expect(
-      fs.readFileSync(projectFile(`.trellis/${id}/files/${runtime}`), "utf8"),
-    ).toBe(snapshot);
+    expectSettledWithoutBackup();
   });
 
   it("resumes its published native migration task instead of treating its directory as a new task", async () => {
@@ -1141,17 +1188,13 @@ describe("update() integration", () => {
     );
     fault.mockRestore();
     expect(readProjectFile(".trellis/.version")).toBe("0.7.1-beta.5");
-    const backups = fs
-      .readdirSync(projectFile(".trellis"))
-      .filter((name) => name.startsWith(".backup-"));
-    expect(backups).toHaveLength(1);
-    const backup = loadAssetBackup(tmpDir, backups[0]);
+    const backup = pendingUpdate();
     const task = backup.updatePlan?.task;
     if (task?.kind !== "new")
       throw new Error("Expected the original frozen task");
     expect(backup.updatePlan?.taskComplete).toBeUndefined();
     await update({ force: true });
-    expect(loadAssetBackup(tmpDir, backup.id).update).toBe("succeeded");
+    expectSettledWithoutBackup();
     expect(readProjectFile(".trellis/.version")).toBe(VERSION);
     expect(readProjectFile(`${task.relativePath}/prd.md`)).toBe(task.prd);
     expect(
@@ -1159,11 +1202,145 @@ describe("update() integration", () => {
         .readdirSync(projectFile(".trellis/tasks/planning"))
         .filter((name) => name.includes(`migrate-to-${VERSION}`)),
     ).toEqual([path.basename(task.relativePath)]);
-    expect(
-      fs
-        .readdirSync(projectFile(".trellis"))
-        .filter((name) => name.startsWith(".backup-")),
-    ).toEqual(backups);
+  });
+
+  it.each(["before", "after", "after-unlink"])(
+    "resumes the original workspace log rename after failure %s publication without copying history",
+    async (when) => {
+      await setupProject();
+      const source = ".trellis/workspace/alice/traces-1.md";
+      const target = ".trellis/workspace/alice/journal-1.md";
+      const history = "original private developer history\n";
+      writeProjectFile(source, history);
+      await update({ migrate: true, dryRun: true });
+      expect(readProjectFile(source)).toBe(history);
+      expect(fs.existsSync(projectFile(target))).toBe(false);
+      const link = fs.linkSync.bind(fs);
+      const fault = vi.spyOn(fs, "linkSync").mockImplementation((from, to) => {
+        if (to === projectFile(target) && when === "before")
+          throw new Error("workspace rename publication interrupted");
+        const result = link(from, to);
+        if (to === projectFile(target) && when === "after")
+          throw new Error("workspace rename publication interrupted");
+        return result;
+      });
+      const unlink = fs.unlinkSync.bind(fs);
+      const unlinkFault = vi
+        .spyOn(fs, "unlinkSync")
+        .mockImplementation((file) => {
+          const result = unlink(file);
+          if (when === "after-unlink" && file === projectFile(source))
+            throw new Error("workspace rename publication interrupted");
+          return result;
+        });
+      await expect(update({ migrate: true, force: true })).rejects.toThrow(
+        "workspace rename publication interrupted",
+      );
+      fault.mockRestore();
+      unlinkFault.mockRestore();
+      const backup = pendingUpdate();
+      expect(backup.updatePlan?.journalRenames).toHaveLength(1);
+      expect(
+        backup.entries.some((entry) =>
+          entry.path.startsWith(".trellis/workspace/"),
+        ),
+      ).toBe(false);
+      expect(
+        readProjectFile(`.trellis/${backup.id}/update-plan.json`),
+      ).not.toContain(history.trim());
+      await update({ migrate: true, force: true });
+      expectSettledWithoutBackup();
+      expect(fs.existsSync(projectFile(source))).toBe(false);
+      expect(readProjectFile(target)).toBe(history);
+    },
+  );
+
+  it("does not claim an independently replaced workspace journal after interruption", async () => {
+    await setupProject();
+    const source = ".trellis/workspace/alice/traces-1.md";
+    const target = ".trellis/workspace/alice/journal-1.md";
+    writeProjectFile(source, "private history");
+    const link = fs.linkSync.bind(fs);
+    const fault = vi.spyOn(fs, "linkSync").mockImplementation((from, to) => {
+      const result = link(from, to);
+      if (to === projectFile(target))
+        throw new Error("crash after journal rename");
+      return result;
+    });
+    await expect(update({ migrate: true, force: true })).rejects.toThrow(
+      "crash after journal rename",
+    );
+    fault.mockRestore();
+    const replacement = projectFile(".trellis/workspace/alice/independent.md");
+    fs.copyFileSync(projectFile(target), replacement);
+    fs.chmodSync(replacement, fs.statSync(projectFile(target)).mode);
+    fs.renameSync(replacement, projectFile(target));
+    await expect(update({ migrate: true, force: true })).rejects.toThrow(
+      "publication is unproven",
+    );
+    expect(readProjectFile(target)).toBe("private history");
+  });
+
+  it.each([false, true])(
+    "settles completed workspace renames before retrying the remainder (writer changed=%s)",
+    async (changed) => {
+      await setupProject();
+      const first = ".trellis/workspace/alice/traces-1.md";
+      const second = ".trellis/workspace/alice/traces-2.md";
+      const firstTarget = first.replace("traces-", "journal-");
+      const secondTarget = second.replace("traces-", "journal-");
+      writeProjectFile(first, "first private history");
+      writeProjectFile(second, "second private history");
+      const link = fs.linkSync.bind(fs);
+      const fault = vi.spyOn(fs, "linkSync").mockImplementation((from, to) => {
+        if (to === projectFile(secondTarget))
+          throw new Error("second journal rename interrupted");
+        return link(from, to);
+      });
+      await expect(update({ migrate: true, force: true })).rejects.toThrow(
+        "second journal rename interrupted",
+      );
+      fault.mockRestore();
+      expect(readProjectFile(firstTarget)).toBe("first private history");
+      if (changed)
+        writeProjectFile(
+          firstTarget,
+          "first private history\nnew native journal entry",
+        );
+      if (changed) {
+        await expect(update({ migrate: true, force: true })).rejects.toThrow(
+          "publication is unproven",
+        );
+        expect(readProjectFile(second)).toBe("second private history");
+        expect(fs.existsSync(projectFile(secondTarget))).toBe(false);
+        expect(readProjectFile(firstTarget)).toContain(
+          "new native journal entry",
+        );
+      } else {
+        await update({ migrate: true, force: true });
+        expect(readProjectFile(firstTarget)).toBe("first private history");
+        expect(readProjectFile(secondTarget)).toBe("second private history");
+        expect(fs.existsSync(projectFile(first))).toBe(false);
+        expect(fs.existsSync(projectFile(second))).toBe(false);
+      }
+    },
+  );
+
+  it("preserves a journal created by its native writer at the publication boundary", async () => {
+    await setupProject();
+    const source = ".trellis/workspace/alice/traces-1.md";
+    const target = ".trellis/workspace/alice/journal-1.md";
+    writeProjectFile(source, "original trace");
+    const link = fs.linkSync.bind(fs);
+    const writer = vi.spyOn(fs, "linkSync").mockImplementation((from, to) => {
+      if (to === projectFile(target))
+        writeProjectFile(target, "new active journal history");
+      return link(from, to);
+    });
+    await expect(update({ migrate: true, force: true })).rejects.toThrow();
+    writer.mockRestore();
+    expect(readProjectFile(source)).toBe("original trace");
+    expect(readProjectFile(target)).toBe("new active journal history");
   });
 
   it("#2 dry run makes no file changes even when changes exist", async () => {
@@ -1215,13 +1392,12 @@ describe("update() integration", () => {
     },
   );
 
-  it("reviews receipt-only repairs and backs up the unpruned manifest before writing", async () => {
+  it("reviews receipt-only repairs without backing up the manifest", async () => {
     await setupProject();
     await update({ force: true });
     const hashes = readHashesV2(hashFilePath());
     hashes[".claude/projects/private.jsonl"] = computeHash("private");
     writeHashesV2(hashFilePath(), hashes);
-    const original = readProjectFile(".trellis/.template-hashes.json");
     const before = fingerprintPath(tmpDir);
     vi.mocked(inquirer.prompt).mockImplementationOnce(async () => {
       expect(fingerprintPath(tmpDir)).toEqual(before);
@@ -1234,17 +1410,7 @@ describe("update() integration", () => {
     expect(readHashesV2(hashFilePath())).not.toHaveProperty(
       ".claude/projects/private.jsonl",
     );
-    const backupDirs = fs
-      .readdirSync(projectFile(".trellis"))
-      .filter((entry) => entry.startsWith(".backup-"));
-    expect(
-      backupDirs.some(
-        (entry) =>
-          readProjectFile(
-            `.trellis/${entry}/files/.trellis/.template-hashes.json`,
-          ) === original,
-      ),
-    ).toBe(true);
+    expectSettledWithoutBackup();
   });
 
   it("refuses a newly created user file after preview instead of overwriting it", async () => {
@@ -1353,13 +1519,7 @@ describe("update() integration", () => {
     expect(readProjectFile(".gitattributes")).toContain(
       "journal-*.md merge=union",
     );
-    const backups = fs
-      .readdirSync(projectFile(".trellis"))
-      .filter((entry) => entry.startsWith(".backup-"));
-    expect(backups).toHaveLength(1);
-    expect(readProjectFile(`.trellis/${backups[0]}/files/.gitattributes`)).toBe(
-      "# before prompt\n*.png binary\n",
-    );
+    expectSettledWithoutBackup();
   });
 
   it("#3 user-deleted file (with stored hash) is not re-added on update", async () => {
@@ -1674,7 +1834,7 @@ describe("update() integration", () => {
     expect(fs.readFileSync(versionPath, "utf-8")).toBe(VERSION);
   });
 
-  it("#9 creates backup directory before applying changes", async () => {
+  it("#9 updates a tracked template without ever creating a backup directory", async () => {
     await setupProject();
 
     // Simulate "old template version": change file + update hash to match
@@ -1691,11 +1851,13 @@ describe("update() integration", () => {
     hashes[MANAGED_FILE] = computeHash(oldContent);
     writeHashesV2(hashFile, hashes);
 
+    const mkdir = vi.spyOn(fs, "mkdirSync");
     await update({ force: true });
-
-    const entries = fs.readdirSync(path.join(tmpDir, DIR_NAMES.WORKFLOW));
-    const backupDirs = entries.filter((e) => e.startsWith(".backup-"));
-    expect(backupDirs.length).toBeGreaterThanOrEqual(1);
+    expect(readProjectFile(MANAGED_FILE)).not.toBe(oldContent);
+    expect(
+      mkdir.mock.calls.some(([file]) => String(file).includes(".backup-")),
+    ).toBe(false);
+    expectSettledWithoutBackup();
   });
 
   it("#10 downgrade protection prevents update when CLI is older", async () => {
@@ -1952,11 +2114,7 @@ describe("update() integration", () => {
       "spec receipt unavailable",
     );
     fault.mockRestore();
-    const backups = fs
-      .readdirSync(projectFile(".trellis"))
-      .filter((name) => name.startsWith(".backup-"));
-    expect(backups).toHaveLength(1);
-    const backup = loadAssetBackup(tmpDir, backups[0]);
+    const backup = pendingUpdate();
     expect(
       backup.updatePlan?.steps.some((step) => step.path === specFile),
     ).toBe(true);
@@ -1977,14 +2135,7 @@ describe("update() integration", () => {
     expect(network).not.toHaveBeenCalled();
     expect(readProjectFile(specFile)).toBe(next);
     expect(readHashesV2(hashFilePath())[specFile]).toBe(computeHash(next));
-    expect(loadAssetBackup(tmpDir, backup.id).update).toBe("succeeded");
-    const restore = planAssetRestore(tmpDir, backup.id);
-    restoreAssetBackup(tmpDir, backup.id, {
-      yes: true,
-      review: restore.review,
-    });
-    expect(readProjectFile(specFile)).toBe(next);
-    expect(readHashesV2(hashFilePath())[specFile]).toBe(computeHash(next));
+    expectSettledWithoutBackup();
   });
 
   it("#14d registry-backed marketplace template spec is refreshed by update", async () => {
@@ -2397,10 +2548,84 @@ describe("update() integration", () => {
     expect(fs.readFileSync(versionPath, "utf-8")).toBe(VERSION);
   });
 
-  // The [b] Backup-rename path in the confirm prompt promises "keeps a .backup
-  // copy". Previously it was identical to [r] (both relied on the full project
-  // snapshot). We now write an INLINE .backup next to the new path so users can
-  // diff/merge their customizations without digging through .trellis/.backup-*/.
+  it("keeps a modified source without a backup on the default migration choice", async () => {
+    await setupProject();
+    stageLegacy040Project();
+    clearMigrationTarget();
+    const source = ".claude/commands/trellis/before-dev.md";
+    writeProjectFile(source, "local content");
+    await installChoiceMock("skip");
+    await update({ migrate: true });
+    expect(vi.mocked(inquirer.prompt)).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "choice", default: "skip" }),
+      ]),
+    );
+    expect(readProjectFile(source)).toBe("local content");
+    expect(fs.existsSync(projectFile(`${source}.backup`))).toBe(false);
+    expectSettledWithoutBackup();
+  });
+
+  it.each(["original", "replacement", "changed record"])(
+    "checks the %s object after an interrupted move",
+    async (object) => {
+      await setupProject();
+      stageLegacy040Project();
+      clearMigrationTarget();
+      const source = ".claude/commands/trellis/before-dev.md";
+      const target = ".claude/skills/trellis-before-dev/SKILL.md";
+      writeProjectFile(source, "local content");
+      const rename = fs.renameSync;
+      const fault = vi
+        .spyOn(fs, "renameSync")
+        .mockImplementation((from, to) => {
+          rename(from, to);
+          if (String(from) === projectFile(source))
+            throw new Error("after move");
+        });
+      await expect(update({ migrate: true, force: true })).rejects.toThrow(
+        "after move",
+      );
+      fault.mockRestore();
+      expect(
+        pendingUpdate().migration?.moves.some(
+          (move) => move.from === source && !move.complete,
+        ),
+      ).toBe(true);
+      expect(readProjectFile(target)).toBe("local content");
+      if (object === "changed record") {
+        const record = pendingUpdate();
+        if (!record.migration)
+          throw new Error("Expected the original migration");
+        record.migration.options.force = false;
+        writeProjectFile(
+          `${pendingPath}/manifest.json`,
+          JSON.stringify(record),
+        );
+        await expect(update({ force: true })).rejects.toThrow(
+          "Migration record integrity failure",
+        );
+        expect(readProjectFile(target)).toBe("local content");
+        expect(readProjectFile(".trellis/.version")).toBe("0.4.0");
+        return;
+      }
+      if (object === "replacement") {
+        fs.renameSync(projectFile(target), projectFile(`${target}.original`));
+        writeProjectFile(target, "local content");
+        await expect(update({ force: true })).rejects.toThrow(
+          "Migration changed",
+        );
+        expect(readProjectFile(target)).toBe("local content");
+        expect(readProjectFile(".trellis/.version")).toBe("0.4.0");
+        return;
+      }
+      vi.mocked(inquirer.prompt).mockResolvedValueOnce({ proceed: true });
+      await update({});
+      expectSettledWithoutBackup();
+      expect(readProjectFile(".trellis/.version")).toBe(VERSION);
+    },
+  );
+
   /** Install a mock that returns a specific migration choice for the per-file prompt
    *  and {proceed: true} for the top-level confirm. Resolves the flakiness of
    *  matching on `name` field in the dynamic import path. */
@@ -2416,10 +2641,6 @@ describe("update() integration", () => {
     }) as never);
   }
 
-  // The [b] Backup-rename path in the confirm prompt promises "keeps a .backup
-  // copy". Previously it was identical to [r] (both relied on the full project
-  // snapshot). We now write an INLINE .backup next to the new path so users can
-  // diff/merge their customizations without digging through .trellis/.backup-*/.
   it("#25 backup-rename leaves inline <new-path>.backup with original content", async () => {
     await setupProject();
     stageLegacy040Project();
@@ -2448,6 +2669,7 @@ describe("update() integration", () => {
     expect(fs.existsSync(newPath)).toBe(true);
     expect(fs.existsSync(newPath + ".backup")).toBe(true);
     expect(fs.readFileSync(newPath + ".backup", "utf-8")).toBe(userContent);
+    expectSettledWithoutBackup();
     expect(fs.existsSync(legacyPath)).toBe(false);
   });
 
@@ -2481,7 +2703,7 @@ describe("update() integration", () => {
     expect(fs.existsSync(path.join(tmpDir, to))).toBe(false);
   });
 
-  it("#26 rename-anyway does NOT leave an inline .backup (relies on project snapshot)", async () => {
+  it("#26 rename-anyway does NOT leave an inline .backup or a snapshot", async () => {
     await setupProject();
     stageLegacy040Project();
     clearMigrationTarget();
@@ -2501,9 +2723,8 @@ describe("update() integration", () => {
       ".claude/skills/trellis-before-dev/SKILL.md",
     );
     expect(fs.existsSync(newPath)).toBe(true);
-    // No inline .backup — the full-project snapshot under .trellis/.backup-*
-    // is the single source of recovery for this mode.
     expect(fs.existsSync(newPath + ".backup")).toBe(false);
+    expectSettledWithoutBackup();
   });
 
   it("#27 backup skips managed node_modules dependency trees", async () => {
@@ -2519,10 +2740,10 @@ describe("update() integration", () => {
       "module.exports = {};\n",
     );
 
-    // Trigger an update that creates a backup.
     const targetFull = path.join(tmpDir, MANAGED_FILE);
     fs.writeFileSync(targetFull, "user customized content");
-
+    const manual = createAssetBackup(tmpDir);
+    const original = fingerprintPath(projectFile(`.trellis/${manual.id}`));
     await update({ force: true });
 
     const entries = fs.readdirSync(path.join(tmpDir, DIR_NAMES.WORKFLOW));
@@ -2541,13 +2762,12 @@ describe("update() integration", () => {
       fs.existsSync(path.join(backupDir, "files", ".opencode", "node_modules")),
     ).toBe(false);
     const backup = loadAssetBackup(tmpDir, backupDirs[0] as string);
-    expect(backup.update).toBe("succeeded");
+    expect(backup.update).toBe("not-applicable");
+    expect(fingerprintPath(backupDir)).toEqual(original);
     expect(
       backup.entries.some((entry) => entry.path.includes("node_modules")),
     ).toBe(false);
-    const plan = planAssetRestore(tmpDir, backup.id);
-    restoreAssetBackup(tmpDir, backup.id, { yes: true, review: plan.review });
-    expect(fs.readFileSync(targetFull, "utf-8")).toBe(
+    expect(readProjectFile(`.trellis/${manual.id}/files/${MANAGED_FILE}`)).toBe(
       "user customized content",
     );
   });

@@ -332,6 +332,7 @@ describe("shouldExcludeFromBackup", () => {
 
   it.each([
     ".trellis/workspace/developer/journal-1.md",
+    ".trellis/.runtime/update-pending/update-plan.json",
     ".trellis/tasks/04-17-foo/prd.md",
     ".trellis/spec/cli/backend/index.md",
     ".trellis/backlog/idea.md",

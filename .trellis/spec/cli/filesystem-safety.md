@@ -185,8 +185,8 @@ is the defense from the 2026-07-10 audit (#409 family).
 ## Asset snapshots and shared maintenance
 
 `utils/asset-backup.ts` owns project-local `backup` snapshots; it is separate
-from the external ablation transaction. Use the positive template baseline
-plus actual planned file changes, never recursive project backup. Exclude
+from the external ablation transaction. Manual snapshots use the positive
+template baseline. Updates do not create snapshots. Exclude
 tasks, specs, workspace, session/handoff history, runtime, credentials, caches,
 dependencies, and worktrees. Resolve canonical project identity and reject
 paths that resolve outside the project. Mixed-owner `AGENTS.md` must be a
@@ -231,8 +231,8 @@ file replacement uses exclusive unique sibling temporaries with final modes
 set before rename. See asset-backup, maintenance-lock, atomic-write, and real
 update integration tests for failure and recovery contracts.
 
-普通资产前向更新在原备份中绑定不可变候选文件，manifest仅保存原步骤的进度和发布意图。现有`writeFileAtomic`可由该owner提供同步`beforePublish(stagedPath)`回调：暂存内容和最终mode就绪后、目标发布前持久意图，失败保留原目标。新调用方用原生dev／ino和预期指纹确认物理发布，不用相同字节推断本次写入。暂存路径逐段拒绝链接，不能沿alias删除别人的对象；普通资产原有合法项目内链接合同不由此改变。
+更新在 `.trellis/.runtime/update-pending/` 保存本次候选及发布意图，不复制旧资产树。`writeFileAtomic` 的 `beforePublish(stagedPath)` 回调在暂存内容和权限就绪后、目标发布前记录意图，失败保留原目标。以设备号、inode 和预期指纹确认发布，不用相同字节推断本次写入。暂存路径逐段拒绝链接；普通资产原有合法项目内链接规则不变。
 
 恢复调用方在原计划中固定文件／Task暂存名称；回调可能已持久意图时，底层异常清理不得删除该对象。回执已发布但返回失败，沿原对象核实后继续；回执未发布的同名对象保持unknown，不能仅凭相同正文重建意图。已发布新文件又被用户删除时，同样不得把缺失当作尚未写入而重建。续接与首次新建共用原生独占发布，已有暂存对象的`EEXIST`失败不得清理不属于本次调用的对象。
 
-新目录和迁移Task同样绑定原生准备对象；Task依然通过完整骨架publisher发布，不由资产恢复器手写Task治理状态。暂存尚存时，清理不得先删除承载其证明的备份。普通资产恢复、完整迁移和spec独立结算的覆盖以`commands-update.md`及真实入口回归为准，不以存储接口存在宣称全部路径可恢复。
+新目录和迁移任务同样绑定原生准备对象。任务由原生完整骨架发布接口创建。暂存对象仍存在时，不得先删除承载其证明的记录。更新续跑和备份恢复分别校验，详见 `commands-update.md`。

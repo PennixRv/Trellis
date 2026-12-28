@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import chalk from "chalk";
 import inquirer from "inquirer";
@@ -10,7 +10,7 @@ import {
   mergeManagedMarkdown,
   readManagedMarkdown,
 } from "../utils/managed-markdown.js";
-import { writeFileAtomic } from "../utils/atomic-write.js";
+import { writeFileAtomic, publishPreparedFile } from "../utils/atomic-write.js";
 import {
   fingerprintPath,
   fingerprintsEqual,
@@ -54,10 +54,7 @@ import type {
 import {
   loadHashes,
   saveHashes,
-  updateHashes,
   isTemplateModified,
-  removeHash,
-  renameHash,
   computeHash,
   serializeHashes,
   shouldExcludeFromHash,
@@ -65,18 +62,19 @@ import {
 import { compareVersions } from "../utils/compare-versions.js";
 import { toPosix } from "../utils/posix.js";
 import { setupProxy } from "../utils/proxy.js";
+import { prepareMigrationTask } from "../utils/migration-task.js";
 import {
-  applyMigrationTask,
-  prepareMigrationTask,
-} from "../utils/migration-task.js";
-import {
-  assetBackupScope,
-  bindAssetUpdate,
-  createAssetBackup,
+  beginMigration,
+  recordMigration,
+  objectIdentity,
+  sameObject,
+  type AssetBackup,
+  type MigrationMove,
   withAssetMaintenance,
   prepareAssetUpdate,
   executeAssetUpdate,
   type AssetUpdateStep,
+  type AssetJournalRename,
 } from "../utils/asset-backup.js";
 
 // Import templates for comparison
@@ -104,14 +102,12 @@ import {
 import { replacePythonCommandLiterals } from "../configurators/shared.js";
 import { printZcodeSetupHint } from "../configurators/zcode.js";
 import {
-  ensureGitattributes,
   planGitattributes,
   withMarkdownFormatGate,
 } from "../configurators/workflow.js";
 import { pruneOrphanManifestKeys } from "../utils/manifest-prune.js";
 import {
   planNativeRetirement,
-  executeNativeRetirement,
   assertCurrentExecutionTree,
   assertNativeRetirementWrites,
   mixedNativeAssets,
@@ -159,45 +155,6 @@ interface UpdateDeletion {
   path: string;
   before: PathFingerprint;
   cacheSource?: AssetUpdateStep["cacheSource"];
-}
-
-function writeUpdateFile(cwd: string, file: FileChange): boolean {
-  assertSafeManagedPath(cwd, file.relativePath);
-  if (file.relativePath === CODEX_CONFIG_PATH) {
-    if (readCodexConfig(file.path) === file.previousContent) {
-      try {
-        writeFileAtomic(
-          file.path,
-          file.newContent,
-          file.previousContent === null
-            ? undefined
-            : fs.statSync(file.path).mode,
-          file.previousContent === null,
-        );
-        return true;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-    }
-    console.log(
-      chalk.yellow(
-        "  ○ Preserved shared Codex configuration: changed after preview",
-      ),
-    );
-    return false;
-  }
-  if (file.previousContent === undefined)
-    throw new Error(`Missing update snapshot: ${file.relativePath}`);
-  if (readManagedMarkdown(file.path) !== file.previousContent) {
-    throw new Error(`Managed asset changed before write: ${file.relativePath}`);
-  }
-  writeFileAtomic(
-    file.path,
-    file.newContent,
-    file.previousContent === null ? undefined : fs.statSync(file.path).mode,
-    file.previousContent === null,
-  );
-  return true;
 }
 
 interface ChangeAnalysis {
@@ -597,57 +554,6 @@ function printSafeFileDeleteSummary(
 }
 
 /**
- * Execute safe-file-delete items (delete files + clean up empty dirs)
- */
-function executeSafeFileDeletes(
-  classified: SafeFileDeleteClassified[],
-  cwd: string,
-): number {
-  const toDelete = classified.filter((c) => c.action === "delete");
-  let deleted = 0;
-  const removed = new Set<string>();
-
-  for (const c of toDelete) {
-    const fullPath = assertSafeManagedPath(cwd, c.item.from);
-    const actual = fingerprintPath(fullPath);
-    if (actual.kind === "absent") continue;
-    if (c.cacheSource) {
-      const source = fingerprintPath(
-        assertSafeManagedPath(cwd, c.cacheSource.path),
-      );
-      if (
-        removed.has(c.cacheSource.path)
-          ? source.kind !== "absent"
-          : !fingerprintsEqual(source, c.cacheSource.before)
-      ) {
-        throw new Error(
-          `Retired script changed before cache deletion: ${c.cacheSource.path}`,
-        );
-      }
-    }
-    if (
-      c.before?.kind !== "file" ||
-      !fingerprintsEqual(actual, c.before) ||
-      (c.item.allowed_hashes &&
-        !c.item.allowed_hashes.includes(
-          computeHash(readManagedMarkdown(fullPath) ?? ""),
-        ))
-    ) {
-      throw new Error(
-        `Deprecated asset changed before deletion: ${c.item.from}`,
-      );
-    }
-    fs.unlinkSync(fullPath);
-    removed.add(c.item.from);
-    removeHash(cwd, c.item.from);
-    cleanupEmptyDirs(cwd, path.dirname(c.item.from));
-    deleted++;
-  }
-
-  return deleted;
-}
-
-/**
  * Load update.skip paths from .trellis/config.yaml
  *
  * Parses simple YAML structure:
@@ -844,7 +750,7 @@ export function applyConfigSectionsAdded(
  * have `.agents/skills/` from other tools (Kimi CLI, Amp, etc.).
  *
  * Returns true if upgrade is needed. Does NOT perform the upgrade —
- * caller should run configurePlatform("codex") after backup/confirm.
+ * caller should run configurePlatform("codex") after confirmation.
  */
 function needsCodexUpgrade(cwd: string): boolean {
   if (fs.existsSync(path.join(cwd, ".codex"))) {
@@ -928,6 +834,7 @@ function nativeProjectConfigTemplate(cwd: string): string {
 }
 
 const RUNTIME_IGNORE_RULES = [
+  ".runtime/",
   "session-handoffs/",
   "tasks/**/provider-stderr.log",
 ];
@@ -1487,6 +1394,7 @@ async function promptConflictResolution(
  */
 const BACKUP_EXCLUDE_PATTERNS = [
   ".backup-", // Previous backups
+  "/.runtime/",
   "/node_modules", // Installed dependencies; restore via package manager
   "/workspace/", // Developer workspace (user data)
   "/tasks/", // Task data (user data)
@@ -1525,31 +1433,6 @@ export function shouldExcludeFromBackup(relativePath: string): boolean {
     }
   }
   return false;
-}
-
-/**
- * Snapshot only positively owned assets and the current update scope.
- */
-function createFullBackup(cwd: string, scope: Iterable<string>): string {
-  const backup = createAssetBackup(cwd, "update", assetBackupScope(cwd, scope));
-  return path.join(cwd, DIR_NAMES.WORKFLOW, backup.id);
-}
-
-/**
- * Update version file
- */
-function updateVersionFile(cwd: string): void {
-  const versionPath = assertSafeManagedPath(cwd, ".trellis/.version");
-  const previous = readManagedMarkdown(versionPath);
-  writeFileAtomic(
-    versionPath,
-    VERSION,
-    previous === null ? undefined : fs.statSync(versionPath).mode,
-    previous === null,
-  );
-  if (readManagedMarkdown(versionPath) !== VERSION) {
-    throw new Error("Update version stamp failed verification");
-  }
 }
 
 /**
@@ -1908,6 +1791,12 @@ export function classifyMigrations(
         result.auto.push(item);
       }
     }
+    if (item.type === "rename-dir" && item.to) {
+      fileSnapshots.set(item, {
+        source: fingerprintPath(assertSafeManagedPath(cwd, item.from)),
+        target: fingerprintPath(assertSafeManagedPath(cwd, item.to)),
+      });
+    }
     if (snapshot) {
       if (
         !fingerprintsEqual(fingerprintPath(oldPath), snapshot.source) ||
@@ -1934,7 +1823,7 @@ function assertMigrationFileSnapshot(
   item: MigrationItem,
   snapshots: ClassifiedMigrationPlan["fileSnapshots"],
 ): void {
-  if (!snapshots || item.type === "rename-dir") return;
+  if (!snapshots) return;
   const expected = snapshots.get(item);
   if (
     !expected ||
@@ -2064,9 +1953,7 @@ function printMigrationSummary(classified: ClassifiedMigrations): void {
  * Prompt user for migration action on a single item.
  *
  * Design notes:
- * - Default is `backup-rename`: safest — preserves user's content as a .backup
- *   alongside the rename, so Enter-to-continue never destroys work or leaves
- *   stale paths behind.
+ * - Default is `skip`: leave the original in place without creating a backup.
  * - "Skip" leaves a stale old path that won't be cleaned by later updates —
  *   warn explicitly so users understand the consequence.
  * - Show manifest description + why-flagged so users can make an informed
@@ -2109,7 +1996,7 @@ async function promptMigrationAction(
       )
     : chalk.gray(
         `  Why prompted: file content doesn't match the Trellis template hash\n` +
-          `  for this path — usually local customization. If unsure, pick [b].`,
+          `  for this path — usually local customization. If unsure, pick [s].`,
       );
 
   const message = [
@@ -2131,7 +2018,7 @@ async function promptMigrationAction(
         { name: renameLabel, value: "rename" as MigrationAction },
         { name: skipLabel, value: "skip" as MigrationAction },
       ],
-      default: "backup-rename",
+      default: "skip",
     },
   ]);
 
@@ -2161,6 +2048,137 @@ export function sortMigrationsForExecution(
   });
 }
 
+function migrationInput(
+  cwd: string,
+  item: MigrationItem,
+): Pick<MigrationMove, "from" | "to" | "source" | "target"> {
+  const source = fingerprintPath(assertSafeManagedPath(cwd, item.from));
+  const target = item.to
+    ? fingerprintPath(assertSafeManagedPath(cwd, item.to))
+    : undefined;
+  if (
+    (source.kind !== "file" && source.kind !== "directory") ||
+    (target && target.kind !== "absent" && target.kind !== source.kind)
+  )
+    throw new Error(`Unsafe migration: ${item.from}`);
+  return { from: item.from, to: item.to, source, target };
+}
+
+function migrationAfter(move: MigrationMove): MigrationMove["source"] {
+  return move.source.kind === "file" &&
+    move.to &&
+    /\.(?:py|sh)$/.test(move.to) &&
+    process.platform !== "win32"
+    ? { ...move.source, mode: 0o755 }
+    : move.source;
+}
+
+function applyMigrationMove(
+  cwd: string,
+  move: MigrationMove,
+  persist: () => void,
+): void {
+  const from = assertSafeManagedPath(cwd, move.from);
+  const directory = move.source.kind === "directory";
+  const to = move.to && assertSafeManagedPath(cwd, move.to);
+  const destination = move.retire
+    ? move.staged && assertSafeManagedPath(cwd, move.staged)
+    : to;
+  const changed = (): never => {
+    throw new Error(`Migration changed or cannot be verified: ${move.from}`);
+  };
+  if (
+    !destination ||
+    (move.retire &&
+      (!move.staged ||
+        path.dirname(destination) !== path.dirname(from) ||
+        !path
+          .basename(destination)
+          .startsWith(`.${path.basename(from)}.retiring-`)))
+  )
+    return changed();
+  const matches = (file: string, expected: PathFingerprint): boolean =>
+    fingerprintsEqual(fingerprintPath(file), expected) &&
+    sameObject(objectIdentity(file, directory), move.object);
+  if (move.sidecar) {
+    if (directory || move.sidecar !== `${move.to ?? move.from}.backup`)
+      return changed();
+    const sidecar = assertSafeManagedPath(cwd, move.sidecar);
+    if (!move.sidecarObject) {
+      if (!matches(from, move.source) || lstatIfPresent(sidecar))
+        return changed();
+      fs.mkdirSync(path.dirname(sidecar), { recursive: true });
+      fs.copyFileSync(from, sidecar, fs.constants.COPYFILE_EXCL);
+      move.sidecarObject = objectIdentity(sidecar);
+      persist();
+    }
+    if (
+      !sameObject(objectIdentity(sidecar), move.sidecarObject) ||
+      !fingerprintsEqual(fingerprintPath(sidecar), move.source)
+    )
+      return changed();
+  }
+  if (!move.moved) {
+    if (matches(from, move.source)) {
+      if (move.retire && lstatIfPresent(destination)) return changed();
+      if (
+        to &&
+        (!move.target || !fingerprintsEqual(fingerprintPath(to), move.target))
+      )
+        return changed();
+      if (directory && !move.retire && lstatIfPresent(destination))
+        removeDirectoryRecursive(destination);
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.renameSync(from, destination);
+    }
+    if (lstatIfPresent(from) || !matches(destination, move.source))
+      return changed();
+    move.moved = true;
+    persist();
+  }
+  if (lstatIfPresent(from)) return changed();
+  if (move.retire) {
+    if (
+      to &&
+      (!move.target || !fingerprintsEqual(fingerprintPath(to), move.target))
+    )
+      return changed();
+    if (lstatIfPresent(destination)) {
+      if (!matches(destination, move.source)) return changed();
+      if (directory) removeDirectoryRecursive(destination);
+      else fs.unlinkSync(destination);
+    }
+  } else {
+    const after = migrationAfter(move);
+    if (!matches(destination, after)) {
+      if (!matches(destination, move.source) || after.mode === move.source.mode)
+        return changed();
+      fs.chmodSync(destination, after.mode);
+      if (!matches(destination, after)) return changed();
+    }
+  }
+  cleanupEmptyDirs(cwd, path.dirname(move.from));
+  move.complete = true;
+  persist();
+}
+
+function migrateHashes(
+  hashes: TemplateHashes,
+  move: MigrationMove,
+): TemplateHashes {
+  const directory = move.source.kind === "directory";
+  const from = directory ? `${move.from}/` : move.from;
+  const to = directory ? `${move.to}/` : move.to;
+  const next: TemplateHashes = {};
+  for (const [key, value] of Object.entries(hashes)) {
+    if (directory ? key.startsWith(from) : key === from) {
+      if (!move.retire && to) next[to + key.slice(from.length)] = value;
+    } else if (!(directory && !move.retire && to && key.startsWith(to)))
+      next[key] = value;
+  }
+  return next;
+}
+
 /**
  * Execute classified migrations
  *
@@ -2173,6 +2191,8 @@ export async function executeMigrations(
   cwd: string,
   options: { force?: boolean; skipAll?: boolean },
   templates: Map<string, string>,
+  record?: AssetBackup,
+  hashes = loadHashes(cwd),
 ): Promise<MigrationResult> {
   const result: MigrationResult = {
     renamed: 0,
@@ -2203,236 +2223,78 @@ export async function executeMigrations(
     assertMigrationFileSnapshot(cwd, item, classified.fileSnapshots);
   }
 
-  // Sort migrations for safe execution order
-  const sortedAuto = sortMigrationsForExecution(classified.auto);
   const produced = new Map<string, PathFingerprint>();
-
-  // 1. Execute auto migrations (unmodified files and directories)
-  for (const item of sortedAuto) {
-    assertMigrationFileSnapshot(cwd, item, classified.fileSnapshots);
-    if (item.type === "rename" && item.to) {
-      const oldPath = path.join(cwd, item.from);
-      const newPath = path.join(cwd, item.to);
-      const before = fingerprintPath(oldPath);
-
-      // Ensure target directory exists
-      fs.mkdirSync(path.dirname(newPath), { recursive: true });
-      fs.renameSync(oldPath, newPath);
-
-      // Update hash tracking
-      renameHash(cwd, item.from, item.to);
-
-      // Make executable if it's a script
-      if (item.to.endsWith(".sh") || item.to.endsWith(".py")) {
-        fs.chmodSync(newPath, "755");
-      }
-      const expected =
-        before.kind === "file" &&
-        process.platform !== "win32" &&
-        (item.to.endsWith(".sh") || item.to.endsWith(".py"))
-          ? { ...before, mode: 0o755 }
-          : before;
-      if (!fingerprintsEqual(fingerprintPath(newPath), expected))
-        throw new Error(`Migration failed verification: ${item.to}`);
-      produced.set(item.to, expected);
-
-      // Clean up empty source directory
-      cleanupEmptyDirs(cwd, path.dirname(item.from));
-
-      result.renamed++;
-      result.renamedPaths.push({
-        from: item.from,
-        to: item.to,
-        directory: false,
-      });
-    } else if (item.type === "rename-dir" && item.to) {
-      const oldPath = path.join(cwd, item.from);
-      const newPath = path.join(cwd, item.to);
-      const before = fingerprintPath(oldPath);
-      const oldPrefix = item.from.endsWith("/") ? item.from : item.from + "/";
-      const newPrefix = item.to.endsWith("/") ? item.to : item.to + "/";
-      const hashes = loadHashes(cwd);
-
-      // Classification may predate a prompt; prove the actual deletion side again.
-      if (
-        fs.existsSync(newPath) &&
-        !isDirectorySafeToReplace(cwd, item.to, hashes, templates)
-      ) {
-        throw new Error(
-          `Migration target changed: ${item.to}; preserving both directories`,
-        );
-      }
-
-      // Target already exists and already holds canonical, current-version
-      // content (e.g. Codex/Gemini already wrote the shared `.agents/skills/`
-      // root before Pi's legacy `.pi/skills/` copy gets retired). Renaming
-      // the source in would clobber good content with older/differently-
-      // flavored bytes, so just drop the now-redundant source instead (#447).
-      if (
-        fs.existsSync(newPath) &&
-        dirMatchesCurrentTemplates(cwd, item.to, templates)
-      ) {
-        if (!isDirectorySafeToReplace(cwd, item.from, hashes, templates)) {
-          throw new Error(
-            `Migration source changed: ${item.from}; preserving both directories`,
-          );
-        }
-        removeDirectoryRecursive(oldPath);
-
-        const updatedHashes: TemplateHashes = {};
-        for (const [hashPath, hashValue] of Object.entries(hashes)) {
-          if (hashPath.startsWith(oldPrefix)) continue; // source retired
-          updatedHashes[hashPath] = hashValue;
-        }
-        saveHashes(cwd, updatedHashes);
-
-        result.deleted++;
-        continue;
-      }
-
-      // The target was rechecked above, not merely during classification.
-      // delete it first before renaming
-      if (fs.existsSync(newPath)) {
-        removeDirectoryRecursive(newPath);
-      }
-
-      // Ensure parent directory exists
-      fs.mkdirSync(path.dirname(newPath), { recursive: true });
-
-      // Rename the entire directory (includes all user files)
-      fs.renameSync(oldPath, newPath);
-      if (!fingerprintsEqual(fingerprintPath(newPath), before))
-        throw new Error(`Migration failed verification: ${item.to}`);
-      produced.set(item.to, before);
-
-      // Batch update hash tracking for all files in the directory
-      const updatedHashes: TemplateHashes = {};
-      for (const [hashPath, hashValue] of Object.entries(hashes)) {
-        if (hashPath.startsWith(oldPrefix)) {
-          // Rename path: old prefix -> new prefix
-          const newHashPath = newPrefix + hashPath.slice(oldPrefix.length);
-          updatedHashes[newHashPath] = hashValue;
-        } else if (hashPath.startsWith(newPrefix)) {
-          // Skip old hashes from deleted target directory
-          // (they will be replaced by renamed source files)
-          continue;
-        } else {
-          // Keep unchanged
-          updatedHashes[hashPath] = hashValue;
-        }
-      }
-      saveHashes(cwd, updatedHashes);
-
-      result.renamed++;
-      result.renamedPaths.push({
-        from: item.from,
-        to: item.to,
-        directory: true,
-      });
-    } else if (item.type === "delete") {
-      const filePath = path.join(cwd, item.from);
-      fs.unlinkSync(filePath);
-
-      // Remove from hash tracking
-      removeHash(cwd, item.from);
-
-      // Clean up empty directory
-      cleanupEmptyDirs(cwd, path.dirname(item.from));
-
-      result.deleted++;
-    }
-  }
-
-  // 2. Handle confirm items (modified files)
-  // Note: All files are already backed up by createMigrationBackup before execution
-  for (const item of classified.confirm) {
-    let action: MigrationAction;
-
-    if (options.force) {
-      // Force mode: proceed (already backed up)
-      action = "rename";
-    } else if (options.skipAll) {
-      // Skip mode: skip all modified files
-      action = "skip";
-    } else {
-      // Default: interactive prompt
-      action = await promptMigrationAction(item);
-    }
-
+  const persist = (): void => {
+    if (record) recordMigration(cwd, record);
+  };
+  for (const item of [
+    ...sortMigrationsForExecution(classified.auto),
+    ...classified.confirm,
+  ]) {
+    const action =
+      classified.auto.includes(item) || options.force
+        ? "rename"
+        : options.skipAll
+          ? "skip"
+          : await promptMigrationAction(item);
     if (action === "skip") {
+      record?.migration?.skipped.push(item.from);
+      persist();
       result.skipped++;
       continue;
     }
     assertMigrationFileSnapshot(cwd, item, classified.fileSnapshots);
-
-    // For `backup-rename`, leave an inline .backup copy of the user's modified
-    // original next to the new location (for rename) or in place (for delete).
-    // This is in addition to the full project snapshot at .trellis/.backup-*/;
-    // the inline copy is more discoverable when the user wants to diff or merge
-    // their customizations against the new template.
-    if (item.type === "rename" && item.to) {
-      const oldPath = path.join(cwd, item.from);
-      const newPath = path.join(cwd, item.to);
-      const before = fingerprintPath(oldPath);
-
-      fs.mkdirSync(path.dirname(newPath), { recursive: true });
-
-      if (action === "backup-rename") {
-        // Copy original alongside the new path before the rename overwrites nothing
-        // (target dir is guaranteed fresh since `conflict` is handled elsewhere).
-        fs.copyFileSync(
-          oldPath,
-          newPath + ".backup",
-          fs.constants.COPYFILE_EXCL,
+    const input = migrationInput(cwd, item);
+    const directory = item.type === "rename-dir";
+    let retire = item.type === "delete";
+    if (directory && item.to && input.target?.kind !== "absent") {
+      retire = dirMatchesCurrentTemplates(cwd, item.to, templates);
+      if (
+        !isDirectorySafeToReplace(cwd, item.to, hashes, templates) ||
+        (retire && !isDirectorySafeToReplace(cwd, item.from, hashes, templates))
+      )
+        throw new Error(
+          `Migration changed: ${item.from}; preserving both directories`,
         );
-      }
-
-      fs.renameSync(oldPath, newPath);
-      renameHash(cwd, item.from, item.to);
-
-      if (item.to.endsWith(".sh") || item.to.endsWith(".py")) {
-        fs.chmodSync(newPath, "755");
-      }
-      const expected =
-        before.kind === "file" &&
-        process.platform !== "win32" &&
-        (item.to.endsWith(".sh") || item.to.endsWith(".py"))
-          ? { ...before, mode: 0o755 }
-          : before;
-      if (!fingerprintsEqual(fingerprintPath(newPath), expected))
-        throw new Error(`Migration failed verification: ${item.to}`);
-      produced.set(item.to, expected);
-
-      // Clean up empty source directory
-      cleanupEmptyDirs(cwd, path.dirname(item.from));
-
+    }
+    const object = objectIdentity(
+      assertSafeManagedPath(cwd, item.from),
+      directory,
+    );
+    if (!object) throw new Error(`Migration source disappeared: ${item.from}`);
+    const move: MigrationMove = {
+      ...input,
+      object,
+      retire,
+      ...(retire && {
+        staged: path.posix.join(
+          path.posix.dirname(item.from),
+          `.${path.posix.basename(item.from)}.retiring-${randomUUID()}`,
+        ),
+      }),
+      ...(action === "backup-rename" && {
+        sidecar: `${item.to ?? item.from}.backup`,
+      }),
+    };
+    if (
+      move.sidecar &&
+      lstatIfPresent(assertSafeManagedPath(cwd, move.sidecar))
+    )
+      throw new Error(`Migration sidecar already exists: ${move.sidecar}`);
+    record?.migration?.moves.push(move);
+    persist();
+    applyMigrationMove(cwd, move, persist);
+    hashes = migrateHashes(hashes, move);
+    if (!record) saveHashes(cwd, hashes);
+    if (!retire && item.to) {
+      produced.set(item.to, migrationAfter(move));
       result.renamed++;
       result.renamedPaths.push({
         from: item.from,
         to: item.to,
-        directory: false,
+        directory,
       });
-    } else if (item.type === "delete") {
-      const filePath = path.join(cwd, item.from);
-
-      if (action === "backup-rename") {
-        // Keep a .backup copy in place before deletion so the user can recover
-        // inline without digging through .trellis/.backup-*/.
-        fs.copyFileSync(
-          filePath,
-          filePath + ".backup",
-          fs.constants.COPYFILE_EXCL,
-        );
-      }
-
-      fs.unlinkSync(filePath);
-      removeHash(cwd, item.from);
-
-      // Clean up empty directory
-      cleanupEmptyDirs(cwd, path.dirname(item.from));
-
-      result.deleted++;
-    }
+    } else result.deleted++;
   }
 
   // Only our verified moves may expose an initially absent source.
@@ -2468,10 +2330,12 @@ export async function executeMigrations(
   }
   if (following.length > 0) {
     const next = await executeMigrations(
-      classifyMigrations(following, cwd, loadHashes(cwd), templates),
+      classifyMigrations(following, cwd, hashes, templates),
       cwd,
       options,
       templates,
+      record,
+      hashes,
     );
     result.renamed += next.renamed;
     result.deleted += next.deleted;
@@ -2520,14 +2384,14 @@ function printMigrationResult(result: MigrationResult): void {
  * unrecoverable data loss. Conflicting `traces-N.md` files are left in place
  * and reported instead.
  */
-export function renameTracesToJournal(workspaceDir: string): {
-  renamed: number;
+function collectTraceRenames(workspaceDir: string): {
+  moves: AssetJournalRename[];
   skipped: string[];
 } {
   const skipped: string[] = [];
-  let renamed = 0;
+  const moves: AssetJournalRename[] = [];
   const workspace = lstatIfPresent(workspaceDir);
-  if (!workspace) return { renamed, skipped };
+  if (!workspace) return { moves, skipped };
   if (!workspace.isDirectory())
     throw new Error(
       `Workspace log migration requires a literal directory: ${workspaceDir}`,
@@ -2554,11 +2418,56 @@ export function renameTracesToJournal(workspaceDir: string): {
         skipped.push(oldPath);
         continue;
       }
-      fs.renameSync(oldPath, newPath);
-      renamed++;
+      const before = fingerprintPath(oldPath);
+      const source = fs.lstatSync(oldPath, { bigint: true });
+      if (before.kind !== "file" || !source.isFile())
+        throw new Error(`Trace changed during inspection: ${oldPath}`);
+      moves.push({
+        from: oldPath,
+        to: newPath,
+        before,
+        object: { dev: source.dev.toString(), ino: source.ino.toString() },
+      });
     }
   }
-  return { renamed, skipped };
+  return { moves, skipped };
+}
+
+export function renameTracesToJournal(workspaceDir: string): {
+  renamed: number;
+  skipped: string[];
+} {
+  const plan = collectTraceRenames(workspaceDir);
+  let renamed = 0;
+  for (const move of plan.moves) {
+    const source = fs.lstatSync(move.from, { bigint: true });
+    if (
+      !fingerprintsEqual(fingerprintPath(move.from), move.before) ||
+      source.dev.toString() !== move.object.dev ||
+      source.ino.toString() !== move.object.ino ||
+      lstatIfPresent(move.to)
+    )
+      throw new Error(`Workspace journal changed before rename: ${move.from}`);
+    try {
+      publishPreparedFile(move.from, move.to, true);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      plan.skipped.push(move.from);
+      continue;
+    }
+    const target = fs.lstatSync(move.to, { bigint: true });
+    if (
+      lstatIfPresent(move.from) ||
+      !fingerprintsEqual(fingerprintPath(move.to), move.before) ||
+      target.dev.toString() !== move.object.dev ||
+      target.ino.toString() !== move.object.ino
+    )
+      throw new Error(
+        `Workspace journal rename failed verification: ${move.to}`,
+      );
+    renamed++;
+  }
+  return { renamed, skipped: plan.skipped };
 }
 
 /**
@@ -2768,1155 +2677,943 @@ async function prepareTemplateUpdate(
 export async function update(options: UpdateOptions): Promise<void> {
   const cwd = process.cwd();
   const candidate = updateCandidate();
-  return withAssetMaintenance(
-    cwd,
-    async () => {
-      // Check if Trellis is initialized
-      if (!fs.existsSync(path.join(cwd, DIR_NAMES.WORKFLOW))) {
+  const run = async (original?: AssetBackup): Promise<void> => {
+    let record = original;
+    // Check if Trellis is initialized
+    if (!fs.existsSync(path.join(cwd, DIR_NAMES.WORKFLOW))) {
+      console.log(
+        chalk.red("Error: Trellis not initialized in this directory."),
+      );
+      console.log(chalk.gray("Run 'trellis init' first."));
+      process.exitCode = 1;
+      return;
+    }
+    resolveSupportedPython(cwd);
+
+    console.log(chalk.cyan("\nTrellis Update"));
+    console.log(chalk.cyan("══════════════\n"));
+
+    // Set up proxy before any network calls (npm version check)
+    setupProxy();
+
+    // Get versions
+    const projectVersion = getInstalledVersion(cwd);
+    const metadataSnapshots = new Map(
+      [".trellis/.version", ".trellis/.template-hashes.json"].map(
+        (relative) =>
+          [
+            relative,
+            readManagedMarkdown(assertSafeManagedPath(cwd, relative)),
+          ] as const,
+      ),
+    );
+    const cliVersion = VERSION;
+    const latestNpmVersion = await getLatestNpmVersion();
+
+    // Version comparison
+    const cliVsProject = compareVersions(cliVersion, projectVersion);
+    const cliVsNpm = latestNpmVersion
+      ? compareVersions(cliVersion, latestNpmVersion)
+      : 0;
+
+    // Display versions with context
+    console.log(`Project version: ${chalk.white(projectVersion)}`);
+    console.log(`CLI version:     ${chalk.white(cliVersion)}`);
+    if (latestNpmVersion) {
+      console.log(`Latest on npm:   ${chalk.white(latestNpmVersion)}`);
+    } else {
+      console.log(chalk.gray("Latest on npm:   (unable to fetch)"));
+    }
+    console.log("");
+
+    // Check if CLI is outdated compared to npm
+    if (cliVsNpm < 0 && latestNpmVersion) {
+      console.log(
+        chalk.yellow(
+          `⚠️  Your CLI (${cliVersion}) is behind npm (${latestNpmVersion}).`,
+        ),
+      );
+      console.log(chalk.yellow(`   Run: trellis upgrade\n`));
+    }
+
+    // Check for downgrade situation
+    if (cliVsProject < 0) {
+      console.log(
+        chalk.red(
+          `❌ Cannot update: CLI version (${cliVersion}) < project version (${projectVersion})`,
+        ),
+      );
+      console.log(chalk.red(`   This would DOWNGRADE your project!\n`));
+
+      if (!options.allowDowngrade) {
+        console.log(chalk.gray("Solutions:"));
+        console.log(chalk.gray(`  1. Update your CLI: trellis upgrade`));
         console.log(
-          chalk.red("Error: Trellis not initialized in this directory."),
+          chalk.gray(
+            `  2. Force downgrade: trellis update --allow-downgrade\n`,
+          ),
         );
-        console.log(chalk.gray("Run 'trellis init' first."));
         process.exitCode = 1;
         return;
       }
-      resolveSupportedPython(cwd);
 
-      console.log(chalk.cyan("\nTrellis Update"));
-      console.log(chalk.cyan("══════════════\n"));
-
-      // Set up proxy before any network calls (npm version check)
-      setupProxy();
-
-      // Get versions
-      const projectVersion = getInstalledVersion(cwd);
-      const metadataSnapshots = new Map(
-        [".trellis/.version", ".trellis/.template-hashes.json"].map(
-          (relative) =>
-            [
-              relative,
-              readManagedMarkdown(assertSafeManagedPath(cwd, relative)),
-            ] as const,
+      console.log(
+        chalk.yellow(
+          "⚠️  --allow-downgrade flag set. Proceeding with downgrade...\n",
         ),
       );
-      const cliVersion = VERSION;
-      const latestNpmVersion = await getLatestNpmVersion();
+    }
 
-      // Version comparison
-      const cliVsProject = compareVersions(cliVersion, projectVersion);
-      const cliVsNpm = latestNpmVersion
-        ? compareVersions(cliVersion, latestNpmVersion)
-        : 0;
+    // Migration metadata is displayed at the end to prevent scrolling off screen
 
-      // Display versions with context
-      console.log(`Project version: ${chalk.white(projectVersion)}`);
-      console.log(`CLI version:     ${chalk.white(cliVersion)}`);
-      if (latestNpmVersion) {
-        console.log(`Latest on npm:   ${chalk.white(latestNpmVersion)}`);
-      } else {
-        console.log(chalk.gray("Latest on npm:   (unable to fetch)"));
+    // Load template hashes for modification detection
+    let hashes = loadHashes(cwd);
+    const retirementHashes = { ...hashes };
+    // Keep ownership evidence before orphan pruning removes retired paths.
+    const nativeRetirement = planNativeRetirement(
+      cwd,
+      hashes,
+      loadUpdateSkipPaths(cwd),
+    );
+    if (nativeRetirement.deletions.length > 0) {
+      console.log(chalk.cyan("Retiring native execution assets:"));
+      for (const entry of nativeRetirement.deletions)
+        console.log(`  Delete: ${entry.path}`);
+    }
+    const zcodeConfigured = getConfiguredPlatforms(cwd).has("zcode");
+    const isFirstHashTracking = Object.keys(hashes).length === 0;
+
+    // Handle unknown version - skip regular migrations but safe-file-delete still runs
+    const isUnknownVersion = projectVersion === "unknown";
+    if (isUnknownVersion) {
+      console.log(
+        chalk.yellow(
+          "⚠️  No version file found. Skipping migrations — run trellis init to fix.",
+        ),
+      );
+      console.log(chalk.gray("   Template updates will still be applied."));
+      console.log(
+        chalk.gray("   Safe file cleanup will still run (hash-verified).\n"),
+      );
+    }
+
+    // Detect legacy Codex (has .agents/skills/ tracked by Trellis but no .codex/)
+    // NOTE: this MUST happen before pruneOrphanManifestKeys below, since the
+    // detector reads the raw manifest looking for .agents/skills/ markers that
+    // the prune step would otherwise consider orphans (codex hasn't been added
+    // to configuredPlatforms yet at this point).
+    const codexUpgradeNeeded = needsCodexUpgrade(cwd);
+    if (codexUpgradeNeeded) {
+      console.log(
+        chalk.yellow(
+          "  Legacy Codex detected: .agents/skills/ tracked without .codex/ — will create .codex/ directory",
+        ),
+      );
+    }
+
+    // Self-heal poisoned manifests: prune entries that no current platform
+    // configurator owns. This silently removes user-owned paths that early
+    // buggy versions of `trellis init` over-hashed (e.g. .codex/sessions/*).
+    // Include codex in known-platforms when codexUpgradeNeeded so legacy Codex
+    // markers under .agents/skills/ survive into the upgrade flow.
+    let prunedManifest: TemplateHashes | undefined;
+    {
+      const configuredPlatforms = new Set<AITool>(getConfiguredPlatforms(cwd));
+      if (codexUpgradeNeeded) configuredPlatforms.add("codex");
+      const prune = pruneOrphanManifestKeys(
+        cwd,
+        [...configuredPlatforms],
+        hashes,
+        { persist: false },
+      );
+      if (prune.pruned.length > 0) {
+        console.log(
+          chalk.gray(
+            `   Will prune ${prune.pruned.length} orphan manifest entries from .template-hashes.json`,
+          ),
+        );
+        hashes = prune.hashes;
+        prunedManifest = prune.hashes;
+      }
+    }
+
+    // For breaking releases with recommendMigrate + --migrate, bypass update.skip
+    // across the board (safe-file-delete, new file writes, template updates).
+    // Why: honoring skip here leaves users forever half-migrated — old deprecated
+    // files persist under skip-protected paths, new commands like `continue.md`
+    // never land, and every future update re-flags the same mess. Rename
+    // migrations already ignore update.skip; this makes the rest consistent
+    // during a breaking upgrade. User customizations are still guarded by the
+    // per-file conflict prompt ("Modified by you") at write time.
+    const breakingBypass =
+      options.migrate === true &&
+      cliVsProject > 0 &&
+      projectVersion !== "unknown" &&
+      (() => {
+        const md = getMigrationMetadata(projectVersion, cliVersion);
+        return md.breaking && md.recommendMigrate;
+      })();
+
+    // Collect templates (used for both migration classification and change analysis)
+    const agentsSnapshot = readManagedMarkdown(
+      path.join(cwd, FILE_NAMES.AGENTS),
+    );
+    const templates = await collectTemplateFiles(
+      cwd,
+      codexUpgradeNeeded ? new Set<AITool>(["codex"]) : undefined,
+      breakingBypass,
+    );
+    const mixedBaselines = new Map<string, string>();
+    for (const relative of mixedNativeAssets) {
+      const template = templates.get(relative);
+      const absolute = path.join(cwd, relative);
+      if (template === undefined || !fs.existsSync(absolute)) continue;
+      const current = fs.readFileSync(absolute, "utf8");
+      const baseline =
+        relative === ".trellis/config.yaml"
+          ? nativeProjectConfigTemplate(cwd)
+          : template;
+      if (nativeRetirement.edits.has(relative)) {
+        mixedBaselines.set(relative, baseline);
+      } else if (
+        current !== baseline &&
+        hashes[relative] === computeHash(current)
+      ) {
+        // A mixed-content receipt cannot authorize replacing user fields.
+        hashes[relative] = computeHash(baseline);
+        mixedBaselines.set(relative, baseline);
+      }
+    }
+    for (const [relative, content] of nativeRetirement.edits) {
+      templates.set(relative, content);
+    }
+    for (const [relative, hash] of nativeRetirement.originalHashes) {
+      hashes[relative] = hash;
+      retirementHashes[relative] = hash;
+    }
+    assertNativeRetirementWrites(
+      cwd,
+      templates,
+      retirementHashes,
+      nativeRetirement.edits,
+    );
+    if (
+      readManagedMarkdown(path.join(cwd, FILE_NAMES.AGENTS)) !== agentsSnapshot
+    ) {
+      throw new Error(
+        "AGENTS.md changed during template collection; preview again",
+      );
+    }
+
+    // Load update.skip paths (used for both safe-file-delete and template collection)
+    const skipPaths = loadUpdateSkipPaths(cwd);
+
+    // Collect safe-file-delete items from ALL manifests (hash match is the safety net)
+    // This runs regardless of version — unknown version still gets safe cleanup
+    const allMigrations = getAllMigrations();
+    const safeFileDeletes = collectSafeFileDeletes(
+      allMigrations,
+      cwd,
+      skipPaths,
+      new Set(templates.keys()),
+      breakingBypass,
+    );
+    const hasSafeDeletes =
+      safeFileDeletes.filter((c) => c.action === "delete").length > 0;
+
+    // Check for pending regular migrations (skip if unknown version)
+    let pendingMigrations = isUnknownVersion
+      ? []
+      : getMigrationsForVersion(projectVersion, cliVersion);
+
+    // Also check for "orphaned" migrations - where source still exists but version says we shouldn't migrate
+    // This handles cases where version was updated but migrations weren't applied
+    const orphanedMigrations = allMigrations.filter((item) => {
+      // Only check rename and rename-dir migrations
+      if (item.type !== "rename" && item.type !== "rename-dir") return false;
+      if (!item.from || !item.to) return false;
+
+      const oldPath = path.join(cwd, item.from);
+      const newPath = path.join(cwd, item.to);
+
+      // Orphaned if: source exists AND target doesn't exist
+      // AND this migration isn't already in pendingMigrations
+      const sourceExists = fs.existsSync(oldPath);
+      const targetExists = fs.existsSync(newPath);
+      const alreadyPending = pendingMigrations.some(
+        (m) => m.from === item.from && m.to === item.to,
+      );
+
+      return sourceExists && !targetExists && !alreadyPending;
+    });
+
+    // Add orphaned migrations to pending (they need to be applied)
+    if (orphanedMigrations.length > 0) {
+      console.log(
+        chalk.yellow(
+          "⚠️  Detected incomplete migrations from previous updates:",
+        ),
+      );
+      for (const item of orphanedMigrations) {
+        console.log(chalk.yellow(`    ${item.from} → ${item.to}`));
       }
       console.log("");
+      pendingMigrations = [...pendingMigrations, ...orphanedMigrations];
+    }
 
-      // Check if CLI is outdated compared to npm
-      if (cliVsNpm < 0 && latestNpmVersion) {
-        console.log(
-          chalk.yellow(
-            `⚠️  Your CLI (${cliVersion}) is behind npm (${latestNpmVersion}).`,
-          ),
-        );
-        console.log(chalk.yellow(`   Run: trellis upgrade\n`));
-      }
-
-      // Check for downgrade situation
-      if (cliVsProject < 0) {
-        console.log(
-          chalk.red(
-            `❌ Cannot update: CLI version (${cliVersion}) < project version (${projectVersion})`,
-          ),
-        );
-        console.log(chalk.red(`   This would DOWNGRADE your project!\n`));
-
-        if (!options.allowDowngrade) {
-          console.log(chalk.gray("Solutions:"));
-          console.log(chalk.gray(`  1. Update your CLI: trellis upgrade`));
-          console.log(
-            chalk.gray(
-              `  2. Force downgrade: trellis update --allow-downgrade\n`,
-            ),
-          );
-          process.exitCode = 1;
-          return;
-        }
-
-        console.log(
-          chalk.yellow(
-            "⚠️  --allow-downgrade flag set. Proceeding with downgrade...\n",
-          ),
-        );
-      }
-
-      // Migration metadata is displayed at the end to prevent scrolling off screen
-
-      // Load template hashes for modification detection
-      let hashes = loadHashes(cwd);
-      const retirementHashes = { ...hashes };
-      // Keep ownership evidence before orphan pruning removes retired paths.
-      const nativeRetirement = planNativeRetirement(
-        cwd,
-        hashes,
-        loadUpdateSkipPaths(cwd),
-      );
-      if (nativeRetirement.deletions.length > 0) {
-        console.log(chalk.cyan("Retiring native execution assets:"));
-        for (const entry of nativeRetirement.deletions)
-          console.log(`  Delete: ${entry.path}`);
-      }
-      const zcodeConfigured = getConfiguredPlatforms(cwd).has("zcode");
-      const isFirstHashTracking = Object.keys(hashes).length === 0;
-
-      // Handle unknown version - skip regular migrations but safe-file-delete still runs
-      const isUnknownVersion = projectVersion === "unknown";
-      if (isUnknownVersion) {
-        console.log(
-          chalk.yellow(
-            "⚠️  No version file found. Skipping migrations — run trellis init to fix.",
-          ),
-        );
-        console.log(chalk.gray("   Template updates will still be applied."));
-        console.log(
-          chalk.gray("   Safe file cleanup will still run (hash-verified).\n"),
-        );
-      }
-
-      // Detect legacy Codex (has .agents/skills/ tracked by Trellis but no .codex/)
-      // NOTE: this MUST happen before pruneOrphanManifestKeys below, since the
-      // detector reads the raw manifest looking for .agents/skills/ markers that
-      // the prune step would otherwise consider orphans (codex hasn't been added
-      // to configuredPlatforms yet at this point).
-      const codexUpgradeNeeded = needsCodexUpgrade(cwd);
-      if (codexUpgradeNeeded) {
-        console.log(
-          chalk.yellow(
-            "  Legacy Codex detected: .agents/skills/ tracked without .codex/ — will create .codex/ directory",
-          ),
-        );
-      }
-
-      // Self-heal poisoned manifests: prune entries that no current platform
-      // configurator owns. This silently removes user-owned paths that early
-      // buggy versions of `trellis init` over-hashed (e.g. .codex/sessions/*).
-      // Include codex in known-platforms when codexUpgradeNeeded so legacy Codex
-      // markers under .agents/skills/ survive into the upgrade flow.
-      let prunedManifest: TemplateHashes | undefined;
-      {
-        const configuredPlatforms = new Set<AITool>(
-          getConfiguredPlatforms(cwd),
-        );
-        if (codexUpgradeNeeded) configuredPlatforms.add("codex");
-        const prune = pruneOrphanManifestKeys(
-          cwd,
-          [...configuredPlatforms],
-          hashes,
-          { persist: false },
-        );
-        if (prune.pruned.length > 0) {
-          console.log(
-            chalk.gray(
-              `   Will prune ${prune.pruned.length} orphan manifest entries from .template-hashes.json`,
-            ),
-          );
-          hashes = prune.hashes;
-          prunedManifest = prune.hashes;
-        }
-      }
-
-      // For breaking releases with recommendMigrate + --migrate, bypass update.skip
-      // across the board (safe-file-delete, new file writes, template updates).
-      // Why: honoring skip here leaves users forever half-migrated — old deprecated
-      // files persist under skip-protected paths, new commands like `continue.md`
-      // never land, and every future update re-flags the same mess. Rename
-      // migrations already ignore update.skip; this makes the rest consistent
-      // during a breaking upgrade. User customizations are still guarded by the
-      // per-file conflict prompt ("Modified by you") at write time.
-      const breakingBypass =
-        options.migrate === true &&
-        cliVsProject > 0 &&
-        projectVersion !== "unknown" &&
-        (() => {
-          const md = getMigrationMetadata(projectVersion, cliVersion);
-          return md.breaking && md.recommendMigrate;
-        })();
-
-      // Collect templates (used for both migration classification and change analysis)
-      const agentsSnapshot = readManagedMarkdown(
-        path.join(cwd, FILE_NAMES.AGENTS),
-      );
-      const templates = await collectTemplateFiles(
-        cwd,
-        codexUpgradeNeeded ? new Set<AITool>(["codex"]) : undefined,
-        breakingBypass,
-      );
-      const mixedBaselines = new Map<string, string>();
-      for (const relative of mixedNativeAssets) {
-        const template = templates.get(relative);
-        const absolute = path.join(cwd, relative);
-        if (template === undefined || !fs.existsSync(absolute)) continue;
-        const current = fs.readFileSync(absolute, "utf8");
-        const baseline =
-          relative === ".trellis/config.yaml"
-            ? nativeProjectConfigTemplate(cwd)
-            : template;
-        if (nativeRetirement.edits.has(relative)) {
-          mixedBaselines.set(relative, baseline);
-        } else if (
-          current !== baseline &&
-          hashes[relative] === computeHash(current)
-        ) {
-          // A mixed-content receipt cannot authorize replacing user fields.
-          hashes[relative] = computeHash(baseline);
-          mixedBaselines.set(relative, baseline);
-        }
-      }
-      for (const [relative, content] of nativeRetirement.edits) {
-        templates.set(relative, content);
-      }
-      for (const [relative, hash] of nativeRetirement.originalHashes) {
-        hashes[relative] = hash;
-        retirementHashes[relative] = hash;
-      }
-      assertNativeRetirementWrites(
-        cwd,
-        templates,
-        retirementHashes,
-        nativeRetirement.edits,
-      );
+    const hashFilePath = assertSafeManagedPath(
+      cwd,
+      ".trellis/.template-hashes.json",
+    );
+    const templateRevision = computeHash(JSON.stringify([...templates]));
+    const previous = record?.migration;
+    if (original && previous) {
       if (
-        readManagedMarkdown(path.join(cwd, FILE_NAMES.AGENTS)) !==
-        agentsSnapshot
-      ) {
+        original.sourceVersion !== projectVersion ||
+        previous.templateRevision !== templateRevision ||
+        !fingerprintsEqual(previous.receipt, fingerprintPath(hashFilePath))
+      )
         throw new Error(
-          "AGENTS.md changed during template collection; preview again",
+          "Migration inputs changed; preserve the original update record.",
         );
+      const consumed = new Set<string>();
+      for (const move of [...previous.moves].reverse()) {
+        if (
+          !allMigrations.some(
+            (item) => item.from === move.from && item.to === move.to,
+          )
+        )
+          throw new Error(`Unknown migration: ${move.from}`);
+        if (!move.to || !consumed.has(move.to)) {
+          if (!move.complete)
+            applyMigrationMove(cwd, move, () => recordMigration(cwd, original));
+          else if (
+            lstatIfPresent(assertSafeManagedPath(cwd, move.from)) ||
+            (move.to &&
+              !move.retire &&
+              (!sameObject(
+                objectIdentity(
+                  assertSafeManagedPath(cwd, move.to),
+                  move.source.kind === "directory",
+                ),
+                move.object,
+              ) ||
+                !fingerprintsEqual(
+                  fingerprintPath(assertSafeManagedPath(cwd, move.to)),
+                  migrationAfter(move),
+                )))
+          )
+            throw new Error(`Completed migration changed: ${move.from}`);
+        }
+        consumed.add(move.from);
       }
+      hashes = previous.moves.reduce(migrateHashes, hashes);
+      pendingMigrations = pendingMigrations.filter(
+        (item) =>
+          !consumed.has(item.from) && !previous.skipped.includes(item.from),
+      );
+    }
+    // Classify the remaining migrations against the actual post-move state.
+    let classifiedMigrations: ClassifiedMigrationPlan | null = null;
 
-      // Load update.skip paths (used for both safe-file-delete and template collection)
-      const skipPaths = loadUpdateSkipPaths(cwd);
+    if (pendingMigrations.length) {
+      console.log(chalk.cyan("Analyzing migrations...\n"));
 
-      // Collect safe-file-delete items from ALL manifests (hash match is the safety net)
-      // This runs regardless of version — unknown version still gets safe cleanup
-      const allMigrations = getAllMigrations();
-      const safeFileDeletes = collectSafeFileDeletes(
-        allMigrations,
+      classifiedMigrations = classifyMigrations(
+        pendingMigrations,
         cwd,
-        skipPaths,
-        new Set(templates.keys()),
-        breakingBypass,
-      );
-      const hasSafeDeletes =
-        safeFileDeletes.filter((c) => c.action === "delete").length > 0;
-
-      // Check for pending regular migrations (skip if unknown version)
-      let pendingMigrations = isUnknownVersion
-        ? []
-        : getMigrationsForVersion(projectVersion, cliVersion);
-
-      // Also check for "orphaned" migrations - where source still exists but version says we shouldn't migrate
-      // This handles cases where version was updated but migrations weren't applied
-      const orphanedMigrations = allMigrations.filter((item) => {
-        // Only check rename and rename-dir migrations
-        if (item.type !== "rename" && item.type !== "rename-dir") return false;
-        if (!item.from || !item.to) return false;
-
-        const oldPath = path.join(cwd, item.from);
-        const newPath = path.join(cwd, item.to);
-
-        // Orphaned if: source exists AND target doesn't exist
-        // AND this migration isn't already in pendingMigrations
-        const sourceExists = fs.existsSync(oldPath);
-        const targetExists = fs.existsSync(newPath);
-        const alreadyPending = pendingMigrations.some(
-          (m) => m.from === item.from && m.to === item.to,
-        );
-
-        return sourceExists && !targetExists && !alreadyPending;
-      });
-
-      // Add orphaned migrations to pending (they need to be applied)
-      if (orphanedMigrations.length > 0) {
-        console.log(
-          chalk.yellow(
-            "⚠️  Detected incomplete migrations from previous updates:",
-          ),
-        );
-        for (const item of orphanedMigrations) {
-          console.log(chalk.yellow(`    ${item.from} → ${item.to}`));
-        }
-        console.log("");
-        pendingMigrations = [...pendingMigrations, ...orphanedMigrations];
-      }
-
-      const hasMigrations = pendingMigrations.length > 0;
-
-      // Classify migrations (stored for later backup creation)
-      let classifiedMigrations: ClassifiedMigrations | null = null;
-
-      if (hasMigrations) {
-        console.log(chalk.cyan("Analyzing migrations...\n"));
-
-        classifiedMigrations = classifyMigrations(
-          pendingMigrations,
-          cwd,
-          hashes,
-          templates,
-        );
-
-        printMigrationSummary(classifiedMigrations);
-
-        // Hard-stop: pending rename/delete work from a breaking release requires --migrate.
-        // Why: without --migrate, those entries are skipped and update()'s later path silently
-        // bumps the version stamp, leaving old paths orphaned next to new templates. Force
-        // explicit opt-in so the user can't half-migrate by accident.
-        const pendingMigrationCount =
-          classifiedMigrations.auto.length +
-          classifiedMigrations.confirm.length +
-          classifiedMigrations.conflict.length;
-
-        if (
-          pendingMigrationCount > 0 &&
-          !options.migrate &&
-          !options.dryRun &&
-          cliVsProject > 0 &&
-          projectVersion !== "unknown"
-        ) {
-          const gateMetadata = getMigrationMetadata(projectVersion, cliVersion);
-          if (gateMetadata.breaking && gateMetadata.recommendMigrate) {
-            console.log(
-              chalk.bgRed.white.bold(" ✖ MIGRATION REQUIRED ") +
-                chalk.red(
-                  ` Breaking changes between ${projectVersion} → ${cliVersion} require --migrate.`,
-                ),
-            );
-            console.log("");
-            console.log(chalk.yellow(`  Run: trellis update --migrate`));
-            console.log("");
-            console.log(
-              chalk.gray(
-                "  Without --migrate, renamed/relocated files from breaking releases aren't moved,\n" +
-                  "  leaving your project with stale paths alongside new templates.\n" +
-                  "  Use --dry-run to preview what --migrate will do.",
-              ),
-            );
-            process.exit(1);
-          }
-        }
-
-        // Soft hint: non-breaking migrations or projects that chose not to set recommendMigrate
-        if (!options.migrate) {
-          const autoCount = classifiedMigrations.auto.length;
-          const confirmCount = classifiedMigrations.confirm.length;
-
-          if (autoCount > 0 || confirmCount > 0) {
-            console.log(
-              chalk.gray(
-                `Tip: Use --migrate to apply migrations (prompts for modified files).`,
-              ),
-            );
-            if (confirmCount > 0) {
-              console.log(
-                chalk.gray(
-                  `     Use --migrate -f to force all, or --migrate -s to skip modified.\n`,
-                ),
-              );
-            } else {
-              console.log("");
-            }
-          }
-        }
-      }
-
-      // Print safe-file-delete summary (always shown, runs without --migrate)
-      if (safeFileDeletes.length > 0) {
-        printSafeFileDeleteSummary(safeFileDeletes);
-      }
-
-      // Analyze changes (pass hashes for modification detection)
-      const changes = analyzeChanges(cwd, hashes, templates);
-      const migrationTask =
-        cliVsProject > 0 && projectVersion !== "unknown"
-          ? prepareMigrationTask(cwd, projectVersion, cliVersion)
-          : undefined;
-      const sharedCodex = templates.has(CODEX_CONFIG_PATH)
-        ? readCodexConfig(path.join(cwd, CODEX_CONFIG_PATH))
-        : undefined;
-      const discardMixedCodexReceipt =
-        typeof sharedCodex === "string" &&
-        hashes[CODEX_CONFIG_PATH] === computeHash(sharedCodex) &&
-        !ownedCodexConfig(sharedCodex, hashes[CODEX_CONFIG_PATH]);
-      const unchangedFileHashRepairs = collectUnchangedFileHashRepairs(
-        changes,
         hashes,
+        templates,
       );
-      for (const [relative, baseline] of mixedBaselines) {
-        if (
-          changes.unchangedFiles.some((file) => file.relativePath === relative)
-        ) {
-          unchangedFileHashRepairs.set(relative, baseline);
-        }
-      }
 
-      // Print summary
-      printChangeSummary(changes);
-      if (migrationTask?.kind === "new") {
-        console.log(
-          chalk.cyan(
-            `  Will create migration task: ${migrationTask.relativePath}`,
-          ),
-        );
-      }
+      printMigrationSummary(classifiedMigrations);
 
-      // First-time hash tracking hint
-      if (isFirstHashTracking && changes.changedFiles.length > 0) {
-        console.log(chalk.cyan("ℹ️  First update with hash tracking enabled."));
-        console.log(
-          chalk.gray(
-            "   Changed files shown above may not be actual user modifications.",
-          ),
-        );
-        console.log(
-          chalk.gray(
-            "   After this update, hash tracking will accurately detect changes.\n",
-          ),
-        );
-      }
-
-      const gitattributesUpdate = planGitattributes(cwd);
-      if (gitattributesUpdate !== undefined)
-        console.log(
-          chalk.cyan("  Will add journal merge rule: .gitattributes"),
-        );
-      if (unchangedFileHashRepairs.size > 0)
-        console.log(
-          chalk.cyan(
-            `  Will repair ${unchangedFileHashRepairs.size} template hash receipt(s)`,
-          ),
-        );
-      if (discardMixedCodexReceipt)
-        console.log(
-          chalk.cyan(
-            `  Will remove mixed-content receipt: ${CODEX_CONFIG_PATH}`,
-          ),
-        );
-
-      // Check if there's anything to do
-      const isUpgrade = cliVsProject > 0;
-      const isDowngrade = cliVsProject < 0;
-      const isSameVersion = cliVsProject === 0;
-
-      // Check if we have pending migrations that need to be applied
-      const hasPendingMigrations =
-        options.migrate &&
-        classifiedMigrations &&
-        (classifiedMigrations.auto.length > 0 ||
-          classifiedMigrations.confirm.length > 0);
+      // Hard-stop: pending rename/delete work from a breaking release requires --migrate.
+      // Why: without --migrate, those entries are skipped and update()'s later path silently
+      // bumps the version stamp, leaving old paths orphaned next to new templates. Force
+      // explicit opt-in so the user can't half-migrate by accident.
+      const pendingMigrationCount =
+        classifiedMigrations.auto.length +
+        classifiedMigrations.confirm.length +
+        classifiedMigrations.conflict.length;
 
       if (
-        changes.newFiles.length === 0 &&
-        changes.autoUpdateFiles.length === 0 &&
-        changes.changedFiles.length === 0 &&
-        !hasPendingMigrations &&
-        !hasSafeDeletes &&
-        nativeRetirement.deletions.length === 0 &&
-        prunedManifest === undefined &&
-        gitattributesUpdate === undefined &&
-        unchangedFileHashRepairs.size === 0 &&
-        !discardMixedCodexReceipt &&
-        isSameVersion
+        pendingMigrationCount > 0 &&
+        !options.migrate &&
+        !options.dryRun &&
+        cliVsProject > 0 &&
+        projectVersion !== "unknown"
       ) {
-        assertCurrentExecutionTree(cwd);
-        console.log(chalk.green("✓ Already up to date!"));
-        if (zcodeConfigured) printZcodeSetupHint();
-        return;
-      }
-
-      // Show what this operation will do
-      if (isUpgrade) {
-        console.log(
-          chalk.green(`This will UPGRADE: ${projectVersion} → ${cliVersion}\n`),
-        );
-      } else if (isDowngrade) {
-        console.log(
-          chalk.red(
-            `⚠️  This will DOWNGRADE: ${projectVersion} → ${cliVersion}\n`,
-          ),
-        );
-      }
-
-      // Show breaking change warning before confirm
-      if (cliVsProject > 0 && projectVersion !== "unknown") {
-        const preConfirmMetadata = getMigrationMetadata(
-          projectVersion,
-          cliVersion,
-        );
-        if (preConfirmMetadata.breaking) {
-          console.log(chalk.cyan("═".repeat(60)));
+        const gateMetadata = getMigrationMetadata(projectVersion, cliVersion);
+        if (gateMetadata.breaking && gateMetadata.recommendMigrate) {
           console.log(
-            chalk.bgRed.white.bold(" ⚠️  BREAKING CHANGES ") +
-              chalk.red.bold(" Review the changes above carefully!"),
+            chalk.bgRed.white.bold(" ✖ MIGRATION REQUIRED ") +
+              chalk.red(
+                ` Breaking changes between ${projectVersion} → ${cliVersion} require --migrate.`,
+              ),
           );
-          if (preConfirmMetadata.changelog.length > 0) {
-            console.log("");
-            console.log(chalk.white(preConfirmMetadata.changelog[0]));
-          }
-          if (preConfirmMetadata.recommendMigrate && !options.migrate) {
-            console.log("");
-            console.log(
-              chalk.bgGreen.black.bold(" 💡 RECOMMENDED ") +
-                chalk.green.bold(
-                  " Review the migration report and use --migrate for supported migrations",
-                ),
-            );
-          }
-          // Notice when update.skip is bypassed so user isn't surprised when
-          // skipPaths-protected files get cleaned up during this breaking upgrade.
-          if (breakingBypass && skipPaths.length > 0) {
-            const willBypass = safeFileDeletes.filter(
-              (c) =>
-                c.action === "delete" &&
-                skipPaths.some(
-                  (skip) =>
-                    c.item.from === skip ||
-                    c.item.from.startsWith(
-                      skip.endsWith("/") ? skip : skip + "/",
-                    ),
-                ),
-            );
-            if (willBypass.length > 0) {
-              console.log("");
-              console.log(
-                chalk.bgYellow.black.bold(" ⚠ update.skip BYPASSED ") +
-                  chalk.yellow.bold(
-                    ` Breaking release — ${willBypass.length.toString()} file(s) under your update.skip paths will be cleaned up.`,
-                  ),
-              );
-              console.log(
-                chalk.gray(
-                  "  Hash-verified: only files matching known Trellis templates are deleted. Your local customizations (hash mismatch) are still preserved.",
-                ),
-              );
-            }
-          }
-          console.log(chalk.cyan("═".repeat(60)));
           console.log("");
+          console.log(chalk.yellow(`  Run: trellis update --migrate`));
+          console.log("");
+          console.log(
+            chalk.gray(
+              "  Without --migrate, renamed/relocated files from breaking releases aren't moved,\n" +
+                "  leaving your project with stale paths alongside new templates.\n" +
+                "  Use --dry-run to preview what --migrate will do.",
+            ),
+          );
+          process.exit(1);
         }
       }
 
-      // Dry run mode
-      if (options.dryRun) {
-        console.log(chalk.gray("[Dry run] No changes made."));
+      // Soft hint: non-breaking migrations or projects that chose not to set recommendMigrate
+      if (!options.migrate) {
+        const autoCount = classifiedMigrations.auto.length;
+        const confirmCount = classifiedMigrations.confirm.length;
+
+        if (autoCount > 0 || confirmCount > 0) {
+          console.log(
+            chalk.gray(
+              `Tip: Use --migrate to apply migrations (prompts for modified files).`,
+            ),
+          );
+          if (confirmCount > 0) {
+            console.log(
+              chalk.gray(
+                `     Use --migrate -f to force all, or --migrate -s to skip modified.\n`,
+              ),
+            );
+          } else {
+            console.log("");
+          }
+        }
+      }
+    }
+
+    // Print safe-file-delete summary (always shown, runs without --migrate)
+    if (safeFileDeletes.length > 0) {
+      printSafeFileDeleteSummary(safeFileDeletes);
+    }
+
+    // Analyze changes (pass hashes for modification detection)
+    const changes = analyzeChanges(cwd, hashes, templates);
+    const journalPlan = options.migrate
+      ? collectTraceRenames(path.join(cwd, PATHS.WORKSPACE))
+      : { moves: [], skipped: [] };
+    const migrationTask =
+      cliVsProject > 0 && projectVersion !== "unknown"
+        ? prepareMigrationTask(cwd, projectVersion, cliVersion)
+        : undefined;
+    const sharedCodex = templates.has(CODEX_CONFIG_PATH)
+      ? readCodexConfig(path.join(cwd, CODEX_CONFIG_PATH))
+      : undefined;
+    const discardMixedCodexReceipt =
+      typeof sharedCodex === "string" &&
+      hashes[CODEX_CONFIG_PATH] === computeHash(sharedCodex) &&
+      !ownedCodexConfig(sharedCodex, hashes[CODEX_CONFIG_PATH]);
+    const unchangedFileHashRepairs = collectUnchangedFileHashRepairs(
+      changes,
+      hashes,
+    );
+    for (const [relative, baseline] of mixedBaselines) {
+      if (
+        changes.unchangedFiles.some((file) => file.relativePath === relative)
+      ) {
+        unchangedFileHashRepairs.set(relative, baseline);
+      }
+    }
+
+    // Print summary
+    printChangeSummary(changes);
+    for (const move of journalPlan.moves)
+      console.log(
+        `  Rename workspace log: ${toPosix(path.relative(cwd, move.from))} → ${toPosix(path.relative(cwd, move.to))}`,
+      );
+    for (const source of journalPlan.skipped)
+      console.warn(
+        `Kept ${path.relative(cwd, source)}: its journal target already exists`,
+      );
+    if (migrationTask?.kind === "new") {
+      console.log(
+        chalk.cyan(
+          `  Will create migration task: ${migrationTask.relativePath}`,
+        ),
+      );
+    }
+
+    // First-time hash tracking hint
+    if (isFirstHashTracking && changes.changedFiles.length > 0) {
+      console.log(chalk.cyan("ℹ️  First update with hash tracking enabled."));
+      console.log(
+        chalk.gray(
+          "   Changed files shown above may not be actual user modifications.",
+        ),
+      );
+      console.log(
+        chalk.gray(
+          "   After this update, hash tracking will accurately detect changes.\n",
+        ),
+      );
+    }
+
+    const gitattributesUpdate = planGitattributes(cwd);
+    if (gitattributesUpdate !== undefined)
+      console.log(chalk.cyan("  Will add journal merge rule: .gitattributes"));
+    if (unchangedFileHashRepairs.size > 0)
+      console.log(
+        chalk.cyan(
+          `  Will repair ${unchangedFileHashRepairs.size} template hash receipt(s)`,
+        ),
+      );
+    if (discardMixedCodexReceipt)
+      console.log(
+        chalk.cyan(`  Will remove mixed-content receipt: ${CODEX_CONFIG_PATH}`),
+      );
+
+    // Check if there's anything to do
+    const isUpgrade = cliVsProject > 0;
+    const isDowngrade = cliVsProject < 0;
+    const isSameVersion = cliVsProject === 0;
+
+    // Check if we have pending migrations that need to be applied
+    const hasPendingMigrations =
+      options.migrate &&
+      classifiedMigrations &&
+      (classifiedMigrations.auto.length > 0 ||
+        classifiedMigrations.confirm.length > 0);
+
+    if (
+      changes.newFiles.length === 0 &&
+      changes.autoUpdateFiles.length === 0 &&
+      changes.changedFiles.length === 0 &&
+      !hasPendingMigrations &&
+      !hasSafeDeletes &&
+      nativeRetirement.deletions.length === 0 &&
+      prunedManifest === undefined &&
+      gitattributesUpdate === undefined &&
+      unchangedFileHashRepairs.size === 0 &&
+      !discardMixedCodexReceipt &&
+      journalPlan.moves.length === 0 &&
+      isSameVersion &&
+      !record
+    ) {
+      assertCurrentExecutionTree(cwd);
+      console.log(chalk.green("✓ Already up to date!"));
+      if (zcodeConfigured) printZcodeSetupHint();
+      return;
+    }
+
+    // Show what this operation will do
+    if (isUpgrade) {
+      console.log(
+        chalk.green(`This will UPGRADE: ${projectVersion} → ${cliVersion}\n`),
+      );
+    } else if (isDowngrade) {
+      console.log(
+        chalk.red(
+          `⚠️  This will DOWNGRADE: ${projectVersion} → ${cliVersion}\n`,
+        ),
+      );
+    }
+
+    // Show breaking change warning before confirm
+    if (cliVsProject > 0 && projectVersion !== "unknown") {
+      const preConfirmMetadata = getMigrationMetadata(
+        projectVersion,
+        cliVersion,
+      );
+      if (preConfirmMetadata.breaking) {
+        console.log(chalk.cyan("═".repeat(60)));
+        console.log(
+          chalk.bgRed.white.bold(" ⚠️  BREAKING CHANGES ") +
+            chalk.red.bold(" Review the changes above carefully!"),
+        );
+        if (preConfirmMetadata.changelog.length > 0) {
+          console.log("");
+          console.log(chalk.white(preConfirmMetadata.changelog[0]));
+        }
+        if (preConfirmMetadata.recommendMigrate && !options.migrate) {
+          console.log("");
+          console.log(
+            chalk.bgGreen.black.bold(" 💡 RECOMMENDED ") +
+              chalk.green.bold(
+                " Review the migration report and use --migrate for supported migrations",
+              ),
+          );
+        }
+        // Notice when update.skip is bypassed so user isn't surprised when
+        // skipPaths-protected files get cleaned up during this breaking upgrade.
+        if (breakingBypass && skipPaths.length > 0) {
+          const willBypass = safeFileDeletes.filter(
+            (c) =>
+              c.action === "delete" &&
+              skipPaths.some(
+                (skip) =>
+                  c.item.from === skip ||
+                  c.item.from.startsWith(
+                    skip.endsWith("/") ? skip : skip + "/",
+                  ),
+              ),
+          );
+          if (willBypass.length > 0) {
+            console.log("");
+            console.log(
+              chalk.bgYellow.black.bold(" ⚠ update.skip BYPASSED ") +
+                chalk.yellow.bold(
+                  ` Breaking release — ${willBypass.length.toString()} file(s) under your update.skip paths will be cleaned up.`,
+                ),
+            );
+            console.log(
+              chalk.gray(
+                "  Hash-verified: only files matching known Trellis templates are deleted. Your local customizations (hash mismatch) are still preserved.",
+              ),
+            );
+          }
+        }
+        console.log(chalk.cyan("═".repeat(60)));
+        console.log("");
+      }
+    }
+
+    // Dry run mode
+    if (options.dryRun) {
+      console.log(chalk.gray("[Dry run] No changes made."));
+      return;
+    }
+
+    // Batch-resolution flags are explicit consent for non-interactive runs.
+    // Prompting here breaks CI and `node ... update --force --migrate` smoke tests.
+    if (!record && !options.force && !options.skipAll && !options.createNew) {
+      const { proceed } = await inquirer.prompt<{ proceed: boolean }>([
+        {
+          type: "confirm",
+          name: "proceed",
+          message: "Proceed?",
+          default: true,
+        },
+      ]);
+
+      if (!proceed) {
+        console.log(chalk.yellow("Update cancelled."));
+        process.exitCode = 1;
         return;
       }
+    }
 
-      // Batch-resolution flags are explicit consent for non-interactive runs.
-      // Prompting here breaks CI and `node ... update --force --migrate` smoke tests.
-      if (!options.force && !options.skipAll && !options.createNew) {
+    if (hasPendingMigrations && classifiedMigrations) {
+      for (const item of [
+        ...classifiedMigrations.auto,
+        ...classifiedMigrations.confirm,
+      ])
+        assertMigrationFileSnapshot(
+          cwd,
+          item,
+          classifiedMigrations.fileSnapshots,
+        );
+      const inputs = [
+        ...classifiedMigrations.auto,
+        ...classifiedMigrations.confirm,
+      ].map((item) => migrationInput(cwd, item));
+      if (previous) {
+        for (const input of inputs) {
+          if (
+            !previous.inputs.some(
+              (prior) => JSON.stringify(prior) === JSON.stringify(input),
+            )
+          )
+            throw new Error(`Migration changed after preview: ${input.from}`);
+        }
+      } else {
+        const receipt = fingerprintPath(hashFilePath);
+        if (receipt.kind !== "file" && receipt.kind !== "absent")
+          throw new Error("Invalid migration receipt");
+        const { dryRun: _dryRun, ...choices } = options;
+        record = beginMigration(cwd, {
+          candidate,
+          templateRevision,
+          receipt,
+          inputs,
+          moves: [],
+          skipped: [],
+          options: { ...choices, migrate: true },
+        });
+      }
+      const priorCount = record?.migration?.moves.length ?? 0;
+      const migrationResult = await executeMigrations(
+        classifiedMigrations,
+        cwd,
+        options,
+        templates,
+        record,
+        hashes,
+      );
+      if (record?.migration)
+        hashes = record.migration.moves
+          .slice(priorCount)
+          .reduce(migrateHashes, hashes);
+      printMigrationResult(migrationResult);
+    }
+    const renamedPaths =
+      record?.migration?.moves.filter((move) => !move.retire && move.to) ?? [];
+    if (renamedPaths.length) {
+      const affected = (relative: string): boolean =>
+        renamedPaths.some(
+          (move) =>
+            relative === move.to ||
+            (move.source.kind === "directory" &&
+              relative.startsWith(`${move.to}/`)),
+        );
+      const migratedChanges = analyzeChanges(
+        cwd,
+        hashes,
+        new Map([...templates].filter(([relative]) => affected(relative))),
+      );
+      const previouslyConflicting = new Set(
+        changes.changedFiles.map((file) => file.relativePath),
+      );
+      if (
+        !options.skipAll &&
+        migratedChanges.changedFiles.some(
+          (file) => !!previous || !previouslyConflicting.has(file.relativePath),
+        )
+      ) {
+        printChangeSummary(migratedChanges);
         const { proceed } = await inquirer.prompt<{ proceed: boolean }>([
           {
             type: "confirm",
             name: "proceed",
-            message: "Proceed?",
-            default: true,
+            message:
+              "Migrations exposed new template conflicts. Review this revised scope and continue?",
+            default: false,
           },
         ]);
-
-        if (!proceed) {
-          console.log(chalk.yellow("Update cancelled."));
-          process.exitCode = 1;
-          return;
-        }
+        if (!proceed)
+          throw new Error(
+            "Migration changed the update plan; rerun trellis update to review the revised conflicts.",
+          );
       }
+      for (const bucket of [
+        "newFiles",
+        "unchangedFiles",
+        "autoUpdateFiles",
+        "changedFiles",
+        "userDeletedFiles",
+      ] as const)
+        changes[bucket] = [
+          ...changes[bucket].filter((file) => !affected(file.relativePath)),
+          ...migratedChanges[bucket],
+        ];
+    }
+    {
+      const deleted: UpdateDeletion[] = [];
+      for (const entry of nativeRetirement.deletions) {
+        const absolute = assertSafeManagedPath(cwd, entry.path);
+        const before = fingerprintPath(absolute);
+        if (
+          before.kind !== "file" ||
+          computeHash(fs.readFileSync(absolute, "utf8")) !== entry.hash
+        )
+          throw new Error(
+            `Retired asset changed after preflight: ${entry.path}`,
+          );
+        deleted.push({ path: entry.path, before });
+      }
+      for (const entry of safeFileDeletes.filter(
+        (item) => item.action === "delete",
+      )) {
+        const absolute = assertSafeManagedPath(cwd, entry.item.from);
+        const before = fingerprintPath(absolute);
+        if (before.kind === "absent") continue;
+        if (
+          entry.cacheSource &&
+          !fingerprintsEqual(
+            fingerprintPath(assertSafeManagedPath(cwd, entry.cacheSource.path)),
+            entry.cacheSource.before,
+          )
+        )
+          throw new Error(
+            `Retired script changed before cache deletion: ${entry.cacheSource.path}`,
+          );
+        if (!entry.before || !fingerprintsEqual(before, entry.before))
+          throw new Error(
+            `Deprecated asset changed before deletion: ${entry.item.from}`,
+          );
+        const source = entry.cacheSource;
+        let cacheSource: AssetUpdateStep["cacheSource"];
+        if (source) {
+          const sourceBefore = source.before;
+          if (sourceBefore.kind !== "file" && sourceBefore.kind !== "absent")
+            throw new Error(`Invalid retired script witness: ${source.path}`);
+          cacheSource = { path: source.path, before: sourceBefore };
+        }
+        deleted.push({
+          path: entry.item.from,
+          before,
+          ...(cacheSource ? { cacheSource } : {}),
+        });
+      }
+      const steps = await prepareTemplateUpdate(
+        cwd,
+        changes,
+        options,
+        hashes,
+        templates,
+        unchangedFileHashRepairs,
+        mixedBaselines,
+        discardMixedCodexReceipt,
+        cliVsProject > 0 && projectVersion !== "unknown"
+          ? getConfigSectionsAddedBetween(projectVersion, cliVersion)
+          : [],
+        deleted,
+        metadataSnapshots,
+      );
+      const backup = prepareAssetUpdate(
+        cwd,
+        record?.id,
+        candidate,
+        steps,
+        migrationTask,
+        [
+          ...changes.newFiles,
+          ...changes.unchangedFiles,
+          ...changes.autoUpdateFiles,
+          ...changes.changedFiles,
+          ...changes.userDeletedFiles,
+        ]
+          .filter((file) => file.relativePath.startsWith(".trellis/spec/"))
+          .map((file) => {
+            const before = fingerprintPath(
+              assertSafeManagedPath(cwd, file.relativePath),
+            );
+            if (before.kind !== "file" && before.kind !== "absent")
+              throw new Error(`Invalid spec object: ${file.relativePath}`);
+            if (file.previousContent === undefined)
+              throw new Error(`Missing spec snapshot: ${file.relativePath}`);
+            return {
+              path: file.relativePath,
+              before:
+                file.previousContent === null
+                  ? { kind: "absent" as const }
+                  : expectedFileFingerprint(
+                      file.previousContent,
+                      before.kind === "file" ? before.mode : 0,
+                    ),
+            };
+          }),
+        journalPlan.moves.map((move) => ({
+          ...move,
+          from: toPosix(path.relative(cwd, move.from)),
+          to: toPosix(path.relative(cwd, move.to)),
+        })),
+      );
+      executeAssetUpdate(cwd, backup, candidate, () =>
+        assertCurrentExecutionTree(cwd),
+      );
+    }
 
-      if (!options.migrate) {
-        const deleted: UpdateDeletion[] = [];
-        for (const entry of nativeRetirement.deletions) {
-          const absolute = assertSafeManagedPath(cwd, entry.path);
-          const before = fingerprintPath(absolute);
-          if (
-            before.kind !== "file" ||
-            computeHash(fs.readFileSync(absolute, "utf8")) !== entry.hash
-          )
-            throw new Error(
-              `Retired asset changed after preflight: ${entry.path}`,
-            );
-          deleted.push({ path: entry.path, before });
+    const actionWord = isDowngrade ? "Downgrade" : "Update";
+    console.log(
+      chalk.green(
+        `\n✅ ${actionWord} complete! (${projectVersion} → ${cliVersion})`,
+      ),
+    );
+    if (zcodeConfigured) printZcodeSetupHint();
+
+    // Display breaking change warnings at the very end (so they don't scroll off screen)
+    if (cliVsProject > 0 && projectVersion !== "unknown") {
+      const finalMetadata = getMigrationMetadata(projectVersion, cliVersion);
+
+      if (finalMetadata.breaking || finalMetadata.changelog.length > 0) {
+        console.log("");
+        console.log(chalk.cyan("═".repeat(60)));
+
+        if (finalMetadata.breaking) {
+          console.log(
+            chalk.bgRed.white.bold(" ⚠️  BREAKING CHANGES ") +
+              chalk.red.bold(" This update contains breaking changes!"),
+          );
+          console.log("");
         }
-        for (const entry of safeFileDeletes.filter(
-          (item) => item.action === "delete",
-        )) {
-          const absolute = assertSafeManagedPath(cwd, entry.item.from);
-          const before = fingerprintPath(absolute);
-          if (before.kind === "absent") continue;
-          if (
-            entry.cacheSource &&
-            !fingerprintsEqual(
-              fingerprintPath(
-                assertSafeManagedPath(cwd, entry.cacheSource.path),
-              ),
-              entry.cacheSource.before,
-            )
-          )
-            throw new Error(
-              `Retired script changed before cache deletion: ${entry.cacheSource.path}`,
-            );
-          if (!entry.before || !fingerprintsEqual(before, entry.before))
-            throw new Error(
-              `Deprecated asset changed before deletion: ${entry.item.from}`,
-            );
-          const source = entry.cacheSource;
-          let cacheSource: AssetUpdateStep["cacheSource"];
-          if (source) {
-            const sourceBefore = source.before;
-            if (sourceBefore.kind !== "file" && sourceBefore.kind !== "absent")
-              throw new Error(`Invalid retired script witness: ${source.path}`);
-            cacheSource = { path: source.path, before: sourceBefore };
+
+        if (finalMetadata.changelog.length > 0) {
+          console.log(chalk.cyan.bold("📋 What's Changed:"));
+          for (const entry of finalMetadata.changelog) {
+            console.log(chalk.white(`   ${entry}`));
           }
-          deleted.push({
-            path: entry.item.from,
-            before,
-            ...(cacheSource ? { cacheSource } : {}),
-          });
+          console.log("");
         }
-        const steps = await prepareTemplateUpdate(
-          cwd,
-          changes,
-          options,
-          hashes,
-          templates,
-          unchangedFileHashRepairs,
-          mixedBaselines,
-          discardMixedCodexReceipt,
-          cliVsProject > 0 && projectVersion !== "unknown"
-            ? getConfigSectionsAddedBetween(projectVersion, cliVersion)
-            : [],
-          deleted,
-          metadataSnapshots,
-        );
-        const backupDir = createFullBackup(cwd, [
-          ...templates.keys(),
-          ...steps.map((step) => step.path),
-        ]);
-        const backup = prepareAssetUpdate(
-          cwd,
-          path.basename(backupDir),
-          candidate,
-          steps,
-          migrationTask,
-          [
-            ...changes.newFiles,
-            ...changes.unchangedFiles,
-            ...changes.autoUpdateFiles,
-            ...changes.changedFiles,
-            ...changes.userDeletedFiles,
-          ]
-            .filter((file) => file.relativePath.startsWith(".trellis/spec/"))
-            .map((file) => {
-              const before = fingerprintPath(
-                assertSafeManagedPath(cwd, file.relativePath),
-              );
-              if (before.kind !== "file" && before.kind !== "absent")
-                throw new Error(`Invalid spec object: ${file.relativePath}`);
-              if (file.previousContent === undefined)
-                throw new Error(`Missing spec snapshot: ${file.relativePath}`);
-              return {
-                path: file.relativePath,
-                before:
-                  file.previousContent === null
-                    ? { kind: "absent" as const }
-                    : expectedFileFingerprint(
-                        file.previousContent,
-                        before.kind === "file" ? before.mode : 0,
-                      ),
-              };
-            }),
-        );
+
+        if (finalMetadata.recommendMigrate && !options.migrate) {
+          console.log(
+            chalk.bgGreen.black.bold(" 💡 RECOMMENDED ") +
+              chalk.green.bold(" Run with --migrate to complete the migration"),
+          );
+          console.log(
+            chalk.gray(
+              "   Retired artifacts may require an explicit cleanup; --migrate does not remove every legacy file.",
+            ),
+          );
+          console.log("");
+        }
+
+        console.log(chalk.cyan("═".repeat(60)));
+      }
+    }
+  };
+  return withAssetMaintenance(cwd, () => run(), options.dryRun, {
+    candidate,
+    resume: async (backup) => {
+      console.log(chalk.cyan(`Resuming original update: ${backup.id}`));
+      if (backup.settlement) {
         console.log(
-          chalk.gray(`\nBackup created: ${path.relative(cwd, backupDir)}/`),
+          options.dryRun
+            ? "Only update record cleanup remains."
+            : "Update complete! Pending record cleaned up.",
         );
-        executeAssetUpdate(cwd, backup, candidate, () =>
-          assertCurrentExecutionTree(cwd),
-        );
-        console.log(
-          chalk.green(
-            `\n✅ Update complete! (${projectVersion} → ${cliVersion})`,
-          ),
-        );
-        if (zcodeConfigured) printZcodeSetupHint();
         return;
       }
-
-      const assetMigrations =
-        options.migrate && classifiedMigrations
-          ? [
-              ...classifiedMigrations.auto,
-              ...classifiedMigrations.confirm,
-              ...classifiedMigrations.conflict,
-            ]
-          : [];
-      const migrationScope = assetMigrations.flatMap((item) => {
-        if (item.type !== "rename-dir")
-          return [
-            item.from,
-            `${item.from}.backup`,
-            ...(item.to ? [item.to, `${item.to}.backup`] : []),
-          ];
-        const source = collectAllFiles(path.join(cwd, item.from), cwd).map(
-          (file) => toPosix(path.relative(cwd, file)),
-        );
-        const target = item.to;
-        return [
-          ...source,
-          ...(target
-            ? source.map((file) => `${target}${file.slice(item.from.length)}`)
-            : []),
-          ...(target
-            ? collectAllFiles(path.join(cwd, target), cwd).map((file) =>
-                toPosix(path.relative(cwd, file)),
-              )
-            : []),
-        ];
-      });
-      const backupDir = createFullBackup(cwd, [
-        ...(gitattributesUpdate !== undefined ? [".gitattributes"] : []),
-        ...nativeRetirement.deletions.map((entry) => entry.path),
-        ...templates.keys(),
-        ...changes.changedFiles.map((file) => `${file.relativePath}.new`),
-        ...migrationScope,
-        ...migrationScope
-          .filter((relative) => templates.has(relative))
-          .map((relative) => `${relative}.new`),
-        ...safeFileDeletes
-          .filter((item) => item.action === "delete")
-          .map((item) => item.item.from),
-      ]);
-
-      if (backupDir) {
-        console.log(
-          chalk.gray(`\nBackup created: ${path.relative(cwd, backupDir)}/`),
-        );
-      }
-
-      // Re-read shared attributes after the prompt so other writers' rules survive.
-      ensureGitattributes(cwd);
-      if (prunedManifest) saveHashes(cwd, prunedManifest);
-
-      // Execute migrations if --migrate flag is set
-      if (options.migrate && classifiedMigrations) {
-        const migrationResult = await executeMigrations(
-          classifiedMigrations,
-          cwd,
-          {
-            force: options.force,
-            skipAll: options.skipAll,
-          },
-          templates,
-        );
-        printMigrationResult(migrationResult);
-
-        if (migrationResult.renamedPaths.length > 0) {
-          const affected = (relative: string): boolean =>
-            migrationResult.renamedPaths.some(
-              ({ to, directory }) =>
-                relative === to ||
-                (directory &&
-                  relative.startsWith(to.replace(/\/+$/, "") + "/")),
-            );
-          const previouslyConflicting = new Set(
-            changes.changedFiles.map((file) => file.relativePath),
-          );
-          const migratedChanges = analyzeChanges(
-            cwd,
-            loadHashes(cwd),
-            new Map([...templates].filter(([relative]) => affected(relative))),
-          );
-          const newConflicts = migratedChanges.changedFiles.filter(
-            (file) => !previouslyConflicting.has(file.relativePath),
-          );
-          if (newConflicts.length > 0 && !options.skipAll) {
-            printChangeSummary(migratedChanges);
-            const { proceed } = await inquirer.prompt<{ proceed: boolean }>([
-              {
-                type: "confirm",
-                name: "proceed",
-                message:
-                  "Migrations exposed new template conflicts. Review this revised scope and continue?",
-                default: false,
-              },
-            ]);
-            if (!proceed)
-              throw new Error(
-                "Migration changed the update plan; original assets are backed up. Review the revised conflicts before continuing.",
-              );
-          }
-          for (const bucket of [
-            "newFiles",
-            "unchangedFiles",
-            "autoUpdateFiles",
-            "changedFiles",
-            "userDeletedFiles",
-          ] as const) {
-            changes[bucket] = [
-              ...changes[bucket].filter((file) => !affected(file.relativePath)),
-              ...migratedChanges[bucket],
-            ];
-          }
-        }
-
-        // Hardcoded: Rename traces-*.md to journal-*.md in workspace directories
-        // Why hardcoded: The migration system only supports fixed path renames, not pattern-based.
-        // traces-*.md files are in .trellis/workspace/{developer}/ with variable developer names
-        // and variable file numbers (traces-1.md, traces-2.md, etc.), so we can't enumerate them
-        // in the migration manifest. This is a one-time migration for the 0.2.0 naming redesign.
-        const workspaceDir = path.join(cwd, PATHS.WORKSPACE);
-        const { renamed: journalRenamed, skipped: journalSkipped } =
-          renameTracesToJournal(workspaceDir);
-        if (journalRenamed > 0) {
-          console.log(
-            chalk.cyan(`Renamed ${journalRenamed} traces file(s) to journal`),
-          );
-        }
-        for (const oldPath of journalSkipped) {
-          console.warn(
-            chalk.yellow(
-              `Kept ${path.relative(cwd, oldPath)}: its journal target already exists`,
-            ),
-          );
-        }
-      }
-
-      // Execute safe-file-delete (after backup, before template writes)
-      executeNativeRetirement(cwd, nativeRetirement);
-      let safeDeleted = 0;
-      if (hasSafeDeletes) {
-        safeDeleted = executeSafeFileDeletes(safeFileDeletes, cwd);
-        if (safeDeleted > 0) {
-          console.log(
-            chalk.cyan(
-              `\nCleaned up ${safeDeleted} deprecated command file(s)`,
-            ),
-          );
-        }
-      }
-
-      // Track results
-      let added = 0;
-      let autoUpdated = 0;
-      let updated = 0;
-      let skipped = 0;
-      let createdNew = 0;
-      const skippedWrites = new Set<string>();
-
-      // Add new files
-      if (changes.newFiles.length > 0) {
-        console.log(chalk.blue("\nAdding new files..."));
-        for (const file of changes.newFiles) {
-          const dir = path.dirname(file.path);
-          fs.mkdirSync(dir, { recursive: true });
-          if (!writeUpdateFile(cwd, file)) {
-            skippedWrites.add(file.relativePath);
-            skipped++;
-            continue;
-          }
-
-          // Make scripts executable
-          if (
-            file.relativePath.endsWith(".sh") ||
-            file.relativePath.endsWith(".py")
-          ) {
-            fs.chmodSync(file.path, "755");
-          }
-
-          console.log(chalk.green(`  + ${file.relativePath}`));
-          added++;
-        }
-      }
-
-      // Auto-update files (template updated, user didn't modify)
-      if (changes.autoUpdateFiles.length > 0) {
-        console.log(chalk.blue("\nAuto-updating template files..."));
-        for (const file of changes.autoUpdateFiles) {
-          if (!writeUpdateFile(cwd, file)) {
-            skippedWrites.add(file.relativePath);
-            skipped++;
-            continue;
-          }
-
-          // Make scripts executable
-          if (
-            file.relativePath.endsWith(".sh") ||
-            file.relativePath.endsWith(".py")
-          ) {
-            fs.chmodSync(file.path, "755");
-          }
-
-          console.log(chalk.cyan(`  ↑ ${file.relativePath}`));
-          autoUpdated++;
-        }
-      }
-
-      // Handle changed files
-      if (changes.changedFiles.length > 0) {
-        console.log(chalk.blue("\n--- Resolving conflicts ---\n"));
-
-        const applyToAll: { action: ConflictAction | null } = { action: null };
-
-        for (const file of changes.changedFiles) {
-          const action = await promptConflictResolution(
-            file,
-            options,
-            applyToAll,
-          );
-
-          if (action === "overwrite") {
-            if (!writeUpdateFile(cwd, file)) {
-              skippedWrites.add(file.relativePath);
-              skipped++;
-              continue;
-            }
-            if (
-              file.relativePath.endsWith(".sh") ||
-              file.relativePath.endsWith(".py")
-            ) {
-              fs.chmodSync(file.path, "755");
-            }
-            console.log(chalk.yellow(`  ✓ Overwritten: ${file.relativePath}`));
-            updated++;
-          } else if (action === "create-new") {
-            const newPath = assertSafeManagedPath(
-              cwd,
-              `${file.relativePath}.new`,
-            );
-            if (lstatIfPresent(newPath)) {
-              throw new Error(
-                `Existing update conflict copy must be preserved: ${file.relativePath}.new`,
-              );
-            }
-            writeFileAtomic(newPath, file.newContent, undefined, true);
-            console.log(chalk.blue(`  ✓ Created: ${file.relativePath}.new`));
-            createdNew++;
-          } else {
-            console.log(chalk.gray(`  ○ Skipped: ${file.relativePath}`));
-            skipped++;
-          }
-        }
-      }
-
-      // Append additive config.yaml sections introduced between versions.
-      // Sentinel-gated, so users keep their customizations and re-running update
-      // on already-migrated files is a no-op. Skipped on unknown / downgrade.
-      let configSectionsAppended = 0;
-      if (cliVsProject > 0 && projectVersion !== "unknown") {
-        const sectionEntries = getConfigSectionsAddedBetween(
-          projectVersion,
-          cliVersion,
-        );
-        if (sectionEntries.length > 0) {
-          const { appended } = applyConfigSectionsAdded(
-            sectionEntries,
-            cwd,
-            new Map([
-              ...templates,
-              [".trellis/config.yaml", configYamlTemplate],
-            ]),
-          );
-          configSectionsAppended = appended;
-        }
-      }
-
-      // Update version file
-      assertCurrentExecutionTree(cwd);
-
-      // Update template hashes for new, auto-updated, and overwritten files
-      const filesToHash = new Map<string, string>(unchangedFileHashRepairs);
-      for (const file of changes.newFiles) {
-        if (
-          file.relativePath === `${DIR_NAMES.WORKFLOW}/.gitignore` ||
-          skippedWrites.has(file.relativePath)
-        )
-          continue;
-        filesToHash.set(file.relativePath, file.newContent);
-      }
-      // Auto-updated files always get new hash
-      for (const file of changes.autoUpdateFiles) {
-        if (
-          file.relativePath === `${DIR_NAMES.WORKFLOW}/.gitignore` ||
-          skippedWrites.has(file.relativePath)
-        )
-          continue;
-        filesToHash.set(
-          file.relativePath,
-          file.templateContent ?? file.newContent,
-        );
-      }
-      // Only hash overwritten files (not skipped or .new copies)
-      for (const file of changes.changedFiles) {
-        if (file.relativePath === `${DIR_NAMES.WORKFLOW}/.gitignore`) continue;
-        const fullPath = path.join(cwd, file.relativePath);
-        if (fs.existsSync(fullPath)) {
-          const content = fs.readFileSync(fullPath, "utf-8");
-          if (content === file.newContent) {
-            filesToHash.set(file.relativePath, file.newContent);
-          }
-        }
-      }
-      for (const [relative, template] of mixedBaselines) {
-        filesToHash.set(relative, template);
-      }
-      if (filesToHash.size > 0) {
-        updateHashes(cwd, filesToHash);
-      }
-      if (discardMixedCodexReceipt) removeHash(cwd, CODEX_CONFIG_PATH);
-
-      // Print summary
-      console.log(chalk.cyan("\n--- Summary ---\n"));
-      if (added > 0) {
-        console.log(`  Added: ${added} file(s)`);
-      }
-      if (autoUpdated > 0) {
-        console.log(`  Auto-updated: ${autoUpdated} file(s)`);
-      }
-      if (updated > 0) {
-        console.log(`  Updated: ${updated} file(s)`);
-      }
-      if (skipped > 0) {
-        console.log(`  Skipped: ${skipped} file(s)`);
-      }
-      if (createdNew > 0) {
-        console.log(`  Created .new copies: ${createdNew} file(s)`);
-      }
-      if (safeDeleted > 0) {
-        console.log(`  Cleaned up: ${safeDeleted} deprecated file(s)`);
-      }
-      if (configSectionsAppended > 0) {
-        console.log(`  Config sections added: ${configSectionsAppended}`);
-      }
-      if (backupDir) {
-        console.log(`  Backup: ${path.relative(cwd, backupDir)}/`);
-      }
-
-      if (createdNew > 0) {
-        console.log(
-          chalk.gray(
-            "\nTip: Review .new files and merge changes manually if needed.",
-          ),
-        );
-      }
-
-      if (migrationTask) {
-        const directory = applyMigrationTask(cwd, migrationTask);
-        if (migrationTask.kind === "new") {
-          console.log(chalk.bgCyan.black.bold(" 📋 MIGRATION TASK CREATED "));
-          console.log(
-            chalk.cyan(
-              "A task has been created to help you complete the migration:",
-            ),
-          );
-          console.log(
-            chalk.white(`   ${toPosix(path.relative(cwd, directory))}/`),
-          );
-          console.log(
-            chalk.gray(
-              "Use AI to help: Ask Claude/Cursor to read the task and fix your custom files.",
-            ),
-          );
-        }
-      }
-
-      updateVersionFile(cwd);
-      bindAssetUpdate(cwd, path.basename(backupDir));
-      const actionWord = isDowngrade ? "Downgrade" : "Update";
-      console.log(
-        chalk.green(
-          `\n✅ ${actionWord} complete! (${projectVersion} → ${cliVersion})`,
-        ),
-      );
-      if (zcodeConfigured) printZcodeSetupHint();
-
-      // Display breaking change warnings at the very end (so they don't scroll off screen)
-      if (cliVsProject > 0 && projectVersion !== "unknown") {
-        const finalMetadata = getMigrationMetadata(projectVersion, cliVersion);
-
-        if (finalMetadata.breaking || finalMetadata.changelog.length > 0) {
-          console.log("");
-          console.log(chalk.cyan("═".repeat(60)));
-
-          if (finalMetadata.breaking) {
-            console.log(
-              chalk.bgRed.white.bold(" ⚠️  BREAKING CHANGES ") +
-                chalk.red.bold(" This update contains breaking changes!"),
-            );
-            console.log("");
-          }
-
-          if (finalMetadata.changelog.length > 0) {
-            console.log(chalk.cyan.bold("📋 What's Changed:"));
-            for (const entry of finalMetadata.changelog) {
-              console.log(chalk.white(`   ${entry}`));
-            }
-            console.log("");
-          }
-
-          if (finalMetadata.recommendMigrate && !options.migrate) {
-            console.log(
-              chalk.bgGreen.black.bold(" 💡 RECOMMENDED ") +
-                chalk.green.bold(
-                  " Run with --migrate to complete the migration",
-                ),
-            );
-            console.log(
-              chalk.gray(
-                "   Retired artifacts may require an explicit cleanup; --migrate does not remove every legacy file.",
-              ),
-            );
-            console.log("");
-          }
-
-          console.log(chalk.cyan("═".repeat(60)));
-        }
-      }
-    },
-    options.dryRun,
-    {
-      candidate,
-      resume: async (backup) => {
-        console.log(chalk.cyan(`Resuming original update: ${backup.id}`));
+      if (backup.migration) {
         if (options.dryRun) {
-          for (const step of backup.updatePlan?.steps ?? [])
+          for (const move of backup.migration.moves)
             console.log(
-              `  ${step.complete ? "Completed" : "Pending"}: ${step.path}`,
+              `  ${move.complete ? "Completed" : "Pending"}: ${move.from}`,
             );
-          executeAssetUpdate(
-            cwd,
-            backup,
-            candidate,
-            () => assertCurrentExecutionTree(cwd),
-            true,
-          );
-          console.log(
-            chalk.gray(
-              "[Dry run] Original frozen plan verified; no changes made.",
-            ),
-          );
           return;
         }
-        executeAssetUpdate(cwd, backup, candidate, () =>
-          assertCurrentExecutionTree(cwd),
+        options = backup.migration.options;
+        return run(backup);
+      }
+      if (options.dryRun) {
+        for (const move of backup.updatePlan?.journalRenames ?? [])
+          console.log(
+            `  ${move.complete ? "Completed" : "Pending"}: ${move.from} → ${move.to}`,
+          );
+        for (const step of backup.updatePlan?.steps ?? [])
+          console.log(
+            `  ${step.complete ? "Completed" : "Pending"}: ${step.path}`,
+          );
+        executeAssetUpdate(
+          cwd,
+          backup,
+          candidate,
+          () => assertCurrentExecutionTree(cwd),
+          true,
         );
         console.log(
-          chalk.green(
-            `\n✅ Update complete! (${backup.sourceVersion} → ${VERSION})`,
+          chalk.gray(
+            "[Dry run] Original frozen plan verified; no changes made.",
           ),
         );
-      },
+        return;
+      }
+      executeAssetUpdate(cwd, backup, candidate, () =>
+        assertCurrentExecutionTree(cwd),
+      );
+      console.log(
+        chalk.green(
+          `\n✅ Update complete! (${backup.sourceVersion} → ${VERSION})`,
+        ),
+      );
     },
-  );
+  });
 }

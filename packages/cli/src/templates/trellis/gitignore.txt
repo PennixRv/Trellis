@@ -26,7 +26,7 @@ tasks/**/provider-stderr.log
 # Atomic update temp files
 *.tmp
 
-# Update backup directories
+# Asset backup directories
 .backup-*
 
 # Conflict resolution temp files

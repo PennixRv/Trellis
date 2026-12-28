@@ -20,6 +20,7 @@ import {
 import { publishPreparedTaskSkeleton } from "./task-skeleton.js";
 import { assertSafeManagedPath } from "./managed-removal.js";
 import {
+  cleanupEmptyDirs,
   TRELLIS_BLOCK_START,
   TRELLIS_BLOCK_END,
   isProtectedAssetPath,
@@ -117,6 +118,58 @@ const specObservationSchema = z
     before: fingerprintSchema,
   })
   .strict();
+const journalRenameSchema = z
+  .object({
+    from: z.string(),
+    to: z.string(),
+    before: fileSchema,
+    object: objectSchema,
+    complete: z.literal(true).optional(),
+  })
+  .strict();
+const migrationMoveSchema = z
+  .object({
+    from: z.string(),
+    to: z.string().optional(),
+    source: z.union([fileSchema, directorySchema]),
+    object: objectSchema,
+    target: z.union([fingerprintSchema, directorySchema]).optional(),
+    retire: z.boolean(),
+    staged: z.string().optional(),
+    sidecar: z.string().optional(),
+    sidecarObject: objectSchema.optional(),
+    moved: z.literal(true).optional(),
+    complete: z.literal(true).optional(),
+  })
+  .strict();
+const migrationSchema = z
+  .object({
+    candidate: z.string(),
+    options: z
+      .object({
+        force: z.boolean().optional(),
+        skipAll: z.boolean().optional(),
+        createNew: z.boolean().optional(),
+        allowDowngrade: z.boolean().optional(),
+        migrate: z.literal(true),
+      })
+      .strict(),
+    moves: z.array(migrationMoveSchema),
+    skipped: z.array(z.string()),
+    inputs: z.array(
+      z
+        .object({
+          from: z.string(),
+          to: z.string().optional(),
+          source: z.union([fileSchema, directorySchema]),
+          target: z.union([fingerprintSchema, directorySchema]).optional(),
+        })
+        .strict(),
+    ),
+    receipt: fingerprintSchema,
+    templateRevision: z.string(),
+  })
+  .strict();
 const manifestSchema = z
   .object({
     schema: z.literal(1),
@@ -133,14 +186,25 @@ const manifestSchema = z
     reason: z.enum(["manual", "update", "restore-recovery"]),
     update: z.enum(["pending", "succeeded", "restored", "not-applicable"]),
     entries: z.array(entrySchema),
+    migration: migrationSchema.optional(),
+    migrationDigest: z.string().optional(),
+    settlement: z
+      .object({ candidate: z.string(), payload: fileSchema })
+      .strict()
+      .optional(),
     updatePlan: z
       .object({
         schema: z.literal(1),
         candidate: z.string(),
         payload: fileSchema,
+        payloadIntent: z
+          .object({ name: z.string(), object: objectSchema })
+          .strict()
+          .optional(),
         steps: z.array(updateStepSchema),
         directories: z.array(updateDirectorySchema),
         specObservations: z.array(specObservationSchema).default([]),
+        journalRenames: z.array(journalRenameSchema).default([]),
         task: migrationTaskPlanSchema.optional(),
         taskStagingName: z.string().optional(),
         taskIntent: z
@@ -177,10 +241,13 @@ const manifestSchema = z
 export type AssetBackup = z.infer<typeof manifestSchema>;
 type Fingerprint = z.infer<typeof fingerprintSchema>;
 export type AssetUpdateStep = z.infer<typeof updateStepSchema>;
+export type AssetJournalRename = z.infer<typeof journalRenameSchema>;
+export type MigrationMove = z.infer<typeof migrationMoveSchema>;
 type ObjectIdentity = z.infer<typeof objectSchema>;
 const BACKUP_ID = /^\.backup-\d{4}-\d{2}-\d{2}T[\d-]+Z-[a-f0-9-]{36}$/;
 const LEGACY_ID = /^\.backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3}Z)?$/;
 const META = [".trellis/.version", ".trellis/.template-hashes.json"];
+const UPDATE_RECORD = ".runtime/update-pending";
 const RUNTIME = [
   ".trellis/scripts/common/task_layout.py",
   ".trellis/scripts/common/task_workflow.py",
@@ -274,18 +341,22 @@ function block(content: string): string | undefined {
 }
 
 function backupDir(root: string, id: string): string {
+  if (id === UPDATE_RECORD) return safePath(root, `.trellis/${id}`, true);
   if (!BACKUP_ID.test(id)) throw new Error(`Invalid asset backup id: ${id}`);
   return safePath(root, `.trellis/${id}`);
 }
 
 function save(root: string, backup: AssetBackup): void {
   const dir = backupDir(root, backup.id);
-  const file = safePath(dir, "manifest.json");
+  const file = safePath(dir, "manifest.json", backup.id === UPDATE_RECORD);
   writeFileAtomic(
     file,
     `${JSON.stringify(
       manifestSchema.parse({
         ...backup,
+        migrationDigest: backup.migration
+          ? digest(migrationSchema.parse(backup.migration))
+          : undefined,
         updatePlan: backup.updatePlan && {
           ...backup.updatePlan,
           steps: backup.updatePlan.steps.map((step) => ({
@@ -305,7 +376,12 @@ function readAssetManifest(root: string, id: string): AssetBackup {
   root = canonicalProjectRoot(root);
   const dir = backupDir(root, id);
   const result = manifestSchema.parse(
-    JSON.parse(fs.readFileSync(safePath(dir, "manifest.json"), "utf-8")),
+    JSON.parse(
+      fs.readFileSync(
+        safePath(dir, "manifest.json", id === UPDATE_RECORD),
+        "utf-8",
+      ),
+    ),
   );
   if (
     result.id !== id ||
@@ -320,8 +396,52 @@ function readAssetManifest(root: string, id: string): AssetBackup {
 }
 
 export function loadAssetBackup(root: string, id: string): AssetBackup {
+  if (!BACKUP_ID.test(id)) throw new Error(`Invalid asset backup id: ${id}`);
+  return loadUpdateRecord(root, id);
+}
+
+function loadUpdateRecord(root: string, id: string): AssetBackup {
   const result = readAssetManifest(root, id);
   const dir = backupDir(root, id);
+  if (result.settlement) {
+    if (
+      id !== UPDATE_RECORD ||
+      result.update !== "succeeded" ||
+      result.reason !== "update" ||
+      result.restore ||
+      result.entries.length ||
+      result.migration ||
+      result.updatePlan
+    )
+      throw new Error("Invalid update settlement record.");
+    const payload = fingerprintPath(safePath(dir, "update-plan.json", true));
+    if (
+      payload.kind !== "absent" &&
+      !fingerprintsEqual(payload, result.settlement.payload)
+    )
+      throw new Error("Update settlement payload changed.");
+    if (treeSize(dir).files !== (payload.kind === "absent" ? 1 : 2))
+      throw new Error("Unexpected files in update settlement.");
+    return result;
+  }
+  if (
+    id === UPDATE_RECORD &&
+    (result.reason !== "update" ||
+      result.restore ||
+      result.entries.length ||
+      !!result.updatePlan === !!result.migration ||
+      result.update !== "pending")
+  )
+    throw new Error("Invalid pending update record.");
+  if (result.migration && id !== UPDATE_RECORD)
+    throw new Error("Unexpected migration record in asset backup.");
+  if (
+    result.migrationDigest !==
+    (result.migration ? digest(result.migration) : undefined)
+  )
+    throw new Error(
+      "Migration record integrity failure; preserve the original.",
+    );
   const paths = new Set<string>();
   for (const entry of result.entries) {
     if (!assetPath(entry.path) || paths.has(entry.path))
@@ -342,9 +462,27 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
         throw new Error("Invalid restore path.");
   }
   if (result.updatePlan) {
+    const forwardPending = result.update === "pending" && !result.restore;
     if (result.reason !== "update")
       throw new Error("Invalid forward update recovery.");
-    const payloadPath = safePath(dir, "update-plan.json");
+    let payloadPath = safePath(dir, "update-plan.json", id === UPDATE_RECORD);
+    const intent = result.updatePlan.payloadIntent;
+    if (intent) {
+      if (
+        id !== UPDATE_RECORD ||
+        !/^\.update-plan\.json\.[\d]+\.[\da-f-]{36}\.tmp$/.test(intent.name)
+      )
+        throw new Error("Invalid update plan publication intent.");
+      const staged = safePath(dir, intent.name, true);
+      if (!fs.lstatSync(payloadPath, { throwIfNoEntry: false }))
+        payloadPath = staged;
+      if (
+        !sameObject(objectIdentity(payloadPath), intent.object) ||
+        (fs.lstatSync(staged, { throwIfNoEntry: false }) &&
+          !sameObject(objectIdentity(staged), intent.object))
+      )
+        throw new Error("Update plan publication object changed.");
+    }
     if (
       !fingerprintsEqual(
         fingerprintPath(payloadPath),
@@ -352,7 +490,7 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
       )
     )
       throw new Error(
-        "Frozen update plan integrity failure; retain the original backup.",
+        "Frozen update plan integrity failure; retain the original record.",
       );
     const frozen = z
       .object({
@@ -361,6 +499,7 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
         steps: z.array(updateStepSchema),
         directories: z.array(updateDirectorySchema),
         specObservations: z.array(specObservationSchema).default([]),
+        journalRenames: z.array(journalRenameSchema).default([]),
         task: migrationTaskPlanSchema.optional(),
         taskStagingName: z.string().optional(),
       })
@@ -372,12 +511,41 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
       frozen.directories.length !== result.updatePlan.directories.length ||
       JSON.stringify(frozen.specObservations) !==
         JSON.stringify(result.updatePlan.specObservations) ||
+      frozen.journalRenames.length !==
+        result.updatePlan.journalRenames.length ||
       JSON.stringify(frozen.task) !== JSON.stringify(result.updatePlan.task) ||
       frozen.taskStagingName !== result.updatePlan.taskStagingName
     )
       throw new Error(
         "Frozen update plan does not match its recovery control.",
       );
+    let pendingJournal = false;
+    const journalPaths = new Set<string>();
+    for (const [index, move] of result.updatePlan.journalRenames.entries()) {
+      const original = frozen.journalRenames[index];
+      validateManagedRelativePath(move.from);
+      validateManagedRelativePath(move.to);
+      const parts = move.from.split("/");
+      if (
+        !original ||
+        original.complete ||
+        JSON.stringify({ ...move, complete: undefined }) !==
+          JSON.stringify(original) ||
+        (pendingJournal && move.complete) ||
+        parts.length !== 4 ||
+        parts[0] !== ".trellis" ||
+        parts[1] !== "workspace" ||
+        !/^traces-.*\.md$/.test(parts[3] ?? "") ||
+        move.to !==
+          `${path.posix.dirname(move.from)}/${path.posix.basename(move.from).replace("traces-", "journal-")}` ||
+        journalPaths.has(move.from) ||
+        journalPaths.has(move.to)
+      )
+        throw new Error(`Invalid workspace journal rename: ${move.from}`);
+      journalPaths.add(move.from);
+      journalPaths.add(move.to);
+      if (!move.complete) pendingJournal = true;
+    }
     const directoryPaths = new Set<string>();
     const observedSpecs = new Set<string>();
     for (const observation of result.updatePlan.specObservations) {
@@ -403,8 +571,14 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
         throw new Error(`Invalid update directory intent: ${directory.path}`);
       directoryPaths.add(directory.path);
       if (!directory.complete) directoryPending = true;
-      const target = assertSafeManagedPath(root, directory.path);
-      const staged = safePath(root, directory.stagedPath, true);
+      validateManagedRelativePath(directory.path);
+      validateManagedRelativePath(directory.stagedPath);
+      const target = forwardPending
+        ? assertSafeManagedPath(root, directory.path)
+        : path.join(root, directory.path);
+      const staged = forwardPending
+        ? safePath(root, directory.stagedPath, true)
+        : path.join(root, directory.stagedPath);
       if (
         !path.basename(staged).startsWith(`.${path.basename(target)}.update-`)
       )
@@ -413,12 +587,19 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
         );
     }
     if (
-      directoryPending &&
+      (directoryPending || pendingJournal) &&
       (result.updatePlan.steps.some((step) => step.intent) ||
         result.updatePlan.taskIntent)
     )
       throw new Error(
         "Update writes precede their directory publication facts.",
+      );
+    if (
+      directoryPending &&
+      result.updatePlan.journalRenames.some((move) => move.complete)
+    )
+      throw new Error(
+        "Workspace journal publication precedes its directory facts.",
       );
     const steps = new Set<string>();
     let incomplete = false;
@@ -451,7 +632,10 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
       )
         throw new Error(`Invalid retired-script witness: ${step.path}`);
       if (
-        (!paths.has(step.path) && !step.path.startsWith(".trellis/spec/")) ||
+        (!(id === UPDATE_RECORD
+          ? assetPath(step.path)
+          : paths.has(step.path)) &&
+          !step.path.startsWith(".trellis/spec/")) ||
         steps.has(step.path) ||
         (step.codexPrefix && step.path !== CODEX_CONFIG_PATH) ||
         (step.after.kind === "file") !== (step.content !== undefined) ||
@@ -461,10 +645,22 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
       if (!step.complete) incomplete = true;
       steps.add(step.path);
       if (step.intent) {
-        const target = safePath(root, step.path);
-        const staged = safePath(root, step.intent.stagedPath, true);
+        validateManagedRelativePath(step.intent.stagedPath);
+        const target = forwardPending
+          ? safePath(root, step.path)
+          : path.join(root, step.path);
+        const staged = forwardPending
+          ? safePath(root, step.intent.stagedPath, true)
+          : path.join(root, step.intent.stagedPath);
+        const retiredParent =
+          step.complete &&
+          step.after.kind === "absent" &&
+          !fs.existsSync(path.dirname(target)) &&
+          !fs.existsSync(staged);
         if (
-          fs.realpathSync(path.dirname(target)) !== path.dirname(staged) ||
+          (forwardPending &&
+            !retiredParent &&
+            fs.realpathSync(path.dirname(target)) !== path.dirname(staged)) ||
           (step.stagingName && path.basename(staged) !== step.stagingName) ||
           !path.basename(staged).startsWith(`.${path.basename(target)}.`)
         )
@@ -502,14 +698,20 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
     )
       throw new Error("Invalid native migration task plan.");
     if (task?.kind === "new" && taskIntent) {
-      const target = assertSafeManagedPath(root, task.relativePath);
-      const staged = safePath(root, taskIntent.stagedPath, true);
-      if (!fs.existsSync(path.dirname(target)))
+      validateManagedRelativePath(taskIntent.stagedPath);
+      const target = forwardPending
+        ? assertSafeManagedPath(root, task.relativePath)
+        : path.join(root, task.relativePath);
+      const staged = forwardPending
+        ? safePath(root, taskIntent.stagedPath, true)
+        : path.join(root, taskIntent.stagedPath);
+      if (forwardPending && !fs.existsSync(path.dirname(target)))
         throw new Error(
           `Migration task publication parent disappeared: ${task.relativePath}`,
         );
       if (
-        fs.realpathSync(path.dirname(target)) !== path.dirname(staged) ||
+        (forwardPending &&
+          fs.realpathSync(path.dirname(target)) !== path.dirname(staged)) ||
         (taskStagingName && path.basename(staged) !== taskStagingName) ||
         !path
           .basename(staged)
@@ -522,6 +724,11 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
     treeSize(dir).files !==
     1 +
       (result.updatePlan ? 1 : 0) +
+      (result.updatePlan?.payloadIntent &&
+      fs.existsSync(path.join(dir, "update-plan.json")) &&
+      fs.existsSync(path.join(dir, result.updatePlan.payloadIntent.name))
+        ? 1
+        : 0) +
       result.entries.filter((entry) => entry.before.kind === "file").length
   )
     throw new Error(
@@ -530,7 +737,7 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
   return result;
 }
 
-function objectIdentity(
+export function objectIdentity(
   file: string,
   directory = false,
 ): ObjectIdentity | undefined {
@@ -541,30 +748,65 @@ function objectIdentity(
   return { dev: stat.dev.toString(), ino: stat.ino.toString() };
 }
 
-function sameObject(
+export function sameObject(
   actual: ObjectIdentity | undefined,
   expected: ObjectIdentity | undefined,
 ): boolean {
   return actual?.dev === expected?.dev && actual?.ino === expected?.ino;
 }
 
-/** Freeze confirmed bytes in the original private snapshot before asset writes. */
+function createUpdateDirectory(root: string): void {
+  const dir = backupDir(root, UPDATE_RECORD);
+  fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(dir, { mode: 0o700 });
+}
+
+export function beginMigration(
+  root: string,
+  migration: z.infer<typeof migrationSchema>,
+): AssetBackup {
+  root = canonicalProjectRoot(root);
+  const record = assetManifest(root, UPDATE_RECORD, "update", []);
+  record.migration = migration;
+  createUpdateDirectory(root);
+  save(root, record);
+  return record;
+}
+
+export function recordMigration(root: string, record: AssetBackup): void {
+  if (record.id !== UPDATE_RECORD || !record.migration)
+    throw new Error("Not a pending migration.");
+  save(root, record);
+}
+
+/** Freeze only the proposed writes, not a copy of the installed assets. */
 export function prepareAssetUpdate(
   root: string,
-  id: string,
+  id: string | undefined,
   candidate: string,
   steps: AssetUpdateStep[],
   task?: MigrationTaskPlan,
   specObservations: { path: string; before: Fingerprint }[] = [],
+  journalRenames: AssetJournalRename[] = [],
 ): AssetBackup {
   root = canonicalProjectRoot(root);
-  const backup = loadAssetBackup(root, id);
+  const backup = id
+    ? loadUpdateRecord(root, id)
+    : assetManifest(root, UPDATE_RECORD, "update", []);
+  if (backup.migration?.moves.some((move) => !move.complete))
+    throw new Error("Migration is not fully settled.");
+  if (backup.migration && backup.migration.candidate !== candidate)
+    throw new Error("Migration candidate changed.");
+  const continuingMigration = !!backup.migration;
+  delete backup.migration;
+  id = backup.id;
   if (backup.update !== "pending" || backup.updatePlan)
     throw new Error("The original asset update plan cannot be replaced.");
   for (const step of steps) {
     const entry = backup.entries.find((item) => item.path === step.path);
     if (
-      (!entry && !step.path.startsWith(".trellis/spec/")) ||
+      (!(id === UPDATE_RECORD ? assetPath(step.path) : entry) &&
+        !step.path.startsWith(".trellis/spec/")) ||
       step.intent ||
       step.complete ||
       !fingerprintsEqual(current(root, step.path), step.before) ||
@@ -593,6 +835,19 @@ export function prepareAssetUpdate(
     if (!fingerprintsEqual(current(root, observation.path), observation.before))
       throw new Error(
         `Spec changed before plan publication: ${observation.path}`,
+      );
+  }
+  for (const move of journalRenames) {
+    const source = safePath(root, move.from, true);
+    const target = safePath(root, move.to, true);
+    if (
+      move.complete ||
+      !fingerprintsEqual(fingerprintPath(source), move.before) ||
+      !sameObject(objectIdentity(source), move.object) ||
+      fs.lstatSync(target, { throwIfNoEntry: false })
+    )
+      throw new Error(
+        `Workspace journal changed before plan publication: ${move.from}`,
       );
   }
   const missing = new Set<string>();
@@ -640,22 +895,11 @@ export function prepareAssetUpdate(
     task?.kind === "new"
       ? `.${path.posix.basename(task.relativePath)}.preparing-${randomUUID()}`
       : undefined;
-  const payload = `${JSON.stringify({ schema: 1, candidate, steps, directories, task, taskStagingName, specObservations })}\n`;
-  const payloadPath = safePath(backupDir(root, id), "update-plan.json");
-  writeFileAtomic(payloadPath, payload, 0o600, true);
-  const payloadFingerprint = fingerprintPath(payloadPath);
-  if (
-    payloadFingerprint.kind !== "file" ||
-    !fingerprintsEqual(
-      payloadFingerprint,
-      expectedFileFingerprint(
-        payload,
-        process.platform === "win32" ? 0 : 0o600,
-      ),
-    )
-  )
-    throw new Error("Frozen update plan failed publication verification.");
-  backup.updatePlan = {
+  const payload = `${JSON.stringify({ schema: 1, candidate, steps, directories, task, taskStagingName, specObservations, journalRenames })}\n`;
+  const dir = backupDir(root, id);
+  if (id === UPDATE_RECORD && !continuingMigration) createUpdateDirectory(root);
+  const payloadPath = safePath(dir, "update-plan.json", true);
+  const plan: NonNullable<AssetBackup["updatePlan"]> = {
     schema: 1,
     candidate,
     steps,
@@ -663,10 +907,36 @@ export function prepareAssetUpdate(
     task,
     taskStagingName,
     specObservations,
-    payload: payloadFingerprint,
+    journalRenames,
+    payload: expectedFileFingerprint(
+      payload,
+      process.platform === "win32" ? 0 : 0o600,
+    ),
   };
+  backup.updatePlan = plan;
+  writeFileAtomic(
+    payloadPath,
+    payload,
+    0o600,
+    true,
+    id === UPDATE_RECORD
+      ? (staged) => {
+          const object = objectIdentity(staged);
+          if (
+            !object ||
+            !fingerprintsEqual(fingerprintPath(staged), plan.payload)
+          )
+            throw new Error(
+              "Frozen update plan failed publication verification.",
+            );
+          plan.payloadIntent = { name: path.basename(staged), object };
+          save(root, backup);
+        }
+      : undefined,
+  );
+  delete plan.payloadIntent;
   save(root, backup);
-  return loadAssetBackup(root, id);
+  return loadUpdateRecord(root, id);
 }
 
 /** Resume only publications backed by the original intent and physical object. */
@@ -678,7 +948,7 @@ export function executeAssetUpdate(
   readOnly = false,
 ): void {
   root = canonicalProjectRoot(root);
-  backup = loadAssetBackup(root, backup.id);
+  backup = loadUpdateRecord(root, backup.id);
   const plan = backup.updatePlan;
   if (
     plan?.candidate !== candidate ||
@@ -712,6 +982,25 @@ export function executeAssetUpdate(
             step.intent.stagedObject,
           );
   };
+  const journalPublished = (move: AssetJournalRename): boolean =>
+    fingerprintPath(safePath(root, move.from, true)).kind === "absent" &&
+    matches(safePath(root, move.to, true), move.before, move.object);
+  const journalLinked = (move: AssetJournalRename): boolean =>
+    matches(safePath(root, move.from, true), move.before, move.object) &&
+    matches(safePath(root, move.to, true), move.before, move.object);
+  const verifyJournals = (): void => {
+    for (const move of plan.journalRenames) {
+      if (journalPublished(move)) continue;
+      if (!move.complete && journalLinked(move)) continue;
+      if (
+        move.complete ||
+        !matches(safePath(root, move.from, true), move.before, move.object) ||
+        fs.lstatSync(safePath(root, move.to, true), { throwIfNoEntry: false })
+      )
+        drift(move.from);
+    }
+  };
+  verifyJournals();
   const verifyCacheSource = (step: AssetUpdateStep): void => {
     const source = step.cacheSource;
     if (!source) return;
@@ -923,6 +1212,17 @@ export function executeAssetUpdate(
     }
   }
   if (readOnly) return;
+  if (plan.payloadIntent) {
+    const dir = backupDir(root, backup.id);
+    const staged = safePath(dir, plan.payloadIntent.name, true);
+    const target = safePath(dir, "update-plan.json", true);
+    if (!fs.lstatSync(target, { throwIfNoEntry: false }))
+      publishPreparedFile(staged, target, true);
+    else if (fs.lstatSync(staged, { throwIfNoEntry: false }))
+      fs.unlinkSync(staged);
+    delete plan.payloadIntent;
+    save(root, backup);
+  }
   for (const directory of plan.directories) {
     if (directory.complete) continue;
     const target = assertSafeManagedPath(root, directory.path);
@@ -938,6 +1238,19 @@ export function executeAssetUpdate(
       if (!directoryMatches(target, directory)) drift(directory.path);
     }
     directory.complete = true;
+    save(root, backup);
+  }
+  for (const move of plan.journalRenames) {
+    if (move.complete) continue;
+    verifyJournals();
+    if (!journalPublished(move)) {
+      const source = safePath(root, move.from, true);
+      const target = safePath(root, move.to, true);
+      if (journalLinked(move)) fs.unlinkSync(source);
+      else publishPreparedFile(source, target, true);
+      if (!journalPublished(move)) drift(move.from);
+    }
+    move.complete = true;
     save(root, backup);
   }
   for (const step of plan.steps) {
@@ -1053,6 +1366,7 @@ export function executeAssetUpdate(
   verify();
   inspectTask();
   verifyUnchanged();
+  verifyJournals();
   for (const directory of plan.directories)
     if (
       !directoryMatches(assertSafeManagedPath(root, directory.path), directory)
@@ -1070,6 +1384,16 @@ export function executeAssetUpdate(
       )
     )
       drift(step.path);
+  }
+  for (const step of plan.steps) {
+    if (step.after.kind === "absent")
+      cleanupEmptyDirs(
+        root,
+        path.posix.dirname(step.path),
+        (_relative, error) => {
+          throw error;
+        },
+      );
   }
   bindAssetUpdate(root, backup.id);
 }
@@ -1159,9 +1483,25 @@ export function createAssetBackup(
     )
       throw new Error(`Asset changed during backup: ${entry.path}`);
   }
+  const backup = assetManifest(root, id, reason, entries);
+  fs.writeFileSync(
+    path.join(staging, "manifest.json"),
+    `${JSON.stringify(manifestSchema.parse(backup), null, 2)}\n`,
+    { mode: 0o600, flag: "wx" },
+  );
+  fs.renameSync(staging, dir);
+  return loadAssetBackup(root, id);
+}
+
+function assetManifest(
+  root: string,
+  id: string,
+  reason: AssetBackup["reason"],
+  entries: AssetBackup["entries"],
+): AssetBackup {
   const versionFile = safePath(root, ".trellis/.version");
   const workflowFile = safePath(root, ".trellis/workflow.md");
-  const backup: AssetBackup = {
+  return {
     schema: 1,
     contract: "status-layout-v1/five-phases-v1",
     id,
@@ -1183,25 +1523,32 @@ export function createAssetBackup(
     update: reason === "update" ? "pending" : "not-applicable",
     entries,
   };
-  fs.writeFileSync(
-    path.join(staging, "manifest.json"),
-    `${JSON.stringify(manifestSchema.parse(backup), null, 2)}\n`,
-    { mode: 0o600, flag: "wx" },
-  );
-  fs.renameSync(staging, dir);
-  return loadAssetBackup(root, id);
 }
 
 export function bindAssetUpdate(root: string, id: string): void {
-  const backup = loadAssetBackup(root, id);
+  const backup = loadUpdateRecord(root, id);
   if (
     backup.updatePlan &&
     (backup.updatePlan.directories.some((entry) => !entry.complete) ||
       backup.updatePlan.steps.some((step) => !step.complete) ||
+      backup.updatePlan.journalRenames.some((move) => !move.complete) ||
       (backup.updatePlan.task?.kind === "new" &&
         !backup.updatePlan.taskComplete))
   )
     throw new Error("Frozen update publications are not fully settled.");
+  if (id === UPDATE_RECORD) {
+    if (!backup.updatePlan)
+      throw new Error("Missing completed publication plan.");
+    backup.settlement = {
+      candidate: backup.updatePlan.candidate,
+      payload: backup.updatePlan.payload,
+    };
+    delete backup.updatePlan;
+    backup.update = "succeeded";
+    save(root, backup);
+    retireUpdateRecord(root);
+    return;
+  }
   for (const entry of backup.entries) {
     entry.after = current(root, entry.path);
     if (entry.path === "AGENTS.md" && entry.after.kind === "file") {
@@ -1219,6 +1566,16 @@ export function bindAssetUpdate(root: string, id: string): void {
   }
   backup.update = "succeeded";
   save(root, backup);
+}
+
+function retireUpdateRecord(root: string): void {
+  const record = loadUpdateRecord(root, UPDATE_RECORD);
+  if (!record.settlement) throw new Error("Cannot retire a pending update.");
+  const dir = backupDir(root, UPDATE_RECORD);
+  const payload = safePath(dir, "update-plan.json", true);
+  if (fs.lstatSync(payload, { throwIfNoEntry: false })) fs.unlinkSync(payload);
+  fs.unlinkSync(safePath(dir, "manifest.json", true));
+  fs.rmdirSync(dir);
 }
 
 export interface BackupInventoryItem {
@@ -1413,6 +1770,7 @@ export function listAssetBackups(root: string): BackupInventoryItem[] {
 }
 
 export function assertNoAssetRecovery(root: string): void {
+  assertNoPendingUpdate(root);
   if (loadUninstallRecovery(root)) {
     throw new Error(
       "An unfinished uninstall exists; rerun trellis uninstall to finish its exact remaining scope.",
@@ -1422,6 +1780,13 @@ export function assertNoAssetRecovery(root: string): void {
   if (active.length)
     throw new Error(
       `Unresolved asset recovery: ${active.map((item) => item.id).join(", ")}. Inspect the backup before changing assets.`,
+    );
+}
+
+function assertNoPendingUpdate(root: string): void {
+  if (fs.lstatSync(backupDir(root, UPDATE_RECORD), { throwIfNoEntry: false }))
+    throw new Error(
+      "Unresolved asset recovery: rerun trellis update with the original CLI.",
     );
 }
 
@@ -1440,17 +1805,40 @@ export function withAssetMaintenance<T>(
         "An ablation transaction exists; use trellis restore first.",
       );
     if (pendingUpdate && !loadUninstallRecovery(root)) {
-      const active = listAssetBackups(root).filter((item) => item.unresolved);
+      const active = listAssetBackups(root)
+        .filter((item) => item.unresolved)
+        .map((item) => item.id);
+      const dir = backupDir(root, UPDATE_RECORD);
+      if (fs.lstatSync(dir, { throwIfNoEntry: false })) {
+        if (active.length)
+          throw new Error(
+            "Multiple unresolved asset recoveries; preserve both records.",
+          );
+        if (fs.readdirSync(dir).length) active.push(UPDATE_RECORD);
+        else if (!readOnly) fs.rmdirSync(dir);
+      }
       if (active.length === 1) {
-        const backup = loadAssetBackup(root, active[0].id);
+        const backup = loadUpdateRecord(root, active[0]);
+        if (backup.settlement) {
+          if (
+            backup.version !== VERSION ||
+            backup.settlement.candidate !== pendingUpdate.candidate
+          )
+            throw new Error(
+              "Use the original CLI to finish update settlement.",
+            );
+          if (!readOnly) retireUpdateRecord(root);
+          return pendingUpdate.resume(backup);
+        }
         if (backup.update === "pending" && !backup.restore) {
-          if (!backup.updatePlan)
+          if (!backup.updatePlan && !backup.migration)
             throw new Error(
               `Unresolved asset recovery: ${backup.id}. No frozen publication plan exists, so forward recovery cannot prove the original writes. Preserve the snapshot and inspect trellis backup list --json; restore remains subject to runtime compatibility.`,
             );
           if (
             backup.version !== VERSION ||
-            backup.updatePlan.candidate !== pendingUpdate.candidate
+            (backup.updatePlan ?? backup.migration)?.candidate !==
+              pendingUpdate.candidate
           )
             throw new Error(
               `Unresolved asset recovery: ${backup.id}. Original update candidate unavailable; use the original CLI ${backup.version} and its frozen update-plan.json, not a replacement snapshot.`,
@@ -1518,6 +1906,7 @@ export function pruneAssetBackups(
   deleted: string[];
   failed: { path: string; error: string }[];
 } {
+  if (options.yes) assertNoPendingUpdate(root);
   if (options.yes && loadUninstallRecovery(root)) {
     throw new Error(
       "An unfinished uninstall exists; rerun trellis uninstall before pruning.",
@@ -1671,6 +2060,7 @@ export function planAssetRestore(
   id: string,
   replaceModified = false,
 ): AssetRestorePlan {
+  assertNoPendingUpdate(root);
   const backup = loadAssetBackup(root, id);
   // Asset rollback cannot roll back task data; require the exact task runtime.
   if (
