@@ -9,6 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { downloadTemplate } from "giget";
+import { z } from "zod";
+import { writeFileAtomic } from "./atomic-write.js";
 import { toPosix } from "./posix.js";
 import { recordWrite } from "./file-writer.js";
 import { fingerprintPath, fingerprintsEqual } from "./ablation-store.js";
@@ -52,6 +54,223 @@ interface TemplateIndex {
 }
 
 export type TemplateStrategy = "skip" | "overwrite" | "append";
+
+const templateTree = z
+  .object({
+    kind: z.literal("directory"),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    mode: z.number().int(),
+    dev: z.string(),
+    ino: z.string(),
+  })
+  .strict();
+const templateBatch = z
+  .object({
+    root: z.string(),
+    committed: z.boolean(),
+    targets: z.array(
+      z
+        .object({
+          name: z
+            .string()
+            .regex(/^[^/\\]+$/)
+            .refine((name) => name !== "." && name !== ".."),
+          before: templateTree.nullable(),
+          candidate: templateTree,
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+
+function templateIdentity(dir: string): z.infer<typeof templateTree> | null {
+  const stat = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return null;
+  const fp = fingerprintPath(dir);
+  if (fp.kind !== "directory" || !stat.isDirectory())
+    throw new Error(`Unsafe package template directory: ${dir}`);
+  return { ...fp, dev: String(stat.dev), ino: String(stat.ino) };
+}
+
+function templateBatchPath(cwd: string): string {
+  return resolveInsideRegistryRoot(
+    cwd,
+    ".trellis/.runtime/template-pending",
+    "Template publication",
+  );
+}
+
+/** Only init under the maintenance lock may settle the original package group. */
+export function recoverPackageTemplates(cwd: string): boolean {
+  const dir = templateBatchPath(cwd);
+  if (!fs.existsSync(dir)) return false;
+  const manifest = resolveInsideRegistryRoot(
+    dir,
+    "manifest.json",
+    "Template manifest",
+  );
+  const batch = templateBatch.parse(
+    JSON.parse(fs.readFileSync(manifest, "utf8")),
+  );
+  if (
+    batch.root !== fs.realpathSync(cwd) ||
+    new Set(batch.targets.map((item) => item.name)).size !==
+      batch.targets.length
+  )
+    throw new Error(
+      "Template publication belongs to a different project or has duplicate destinations.",
+    );
+  const expected = new Set(["manifest.json"]);
+  const paths = batch.targets.map((item, i) => {
+    const dest = resolveInsideRegistryRoot(
+      cwd,
+      `.trellis/spec/${item.name}`,
+      "Package spec",
+    );
+    const candidate = path.join(dir, `candidate-${i}`);
+    const previous = path.join(dir, `previous-${i}`);
+    expected.add(path.basename(candidate));
+    expected.add(path.basename(previous));
+    const current = templateIdentity(dest);
+    const staged = templateIdentity(candidate);
+    const saved = templateIdentity(previous);
+    const published = sameTemplate(current, item.candidate) && !staged;
+    const untouched = sameTemplate(current, item.before) && !saved;
+    const moved = !current && sameTemplate(saved, item.before);
+    if (
+      (staged && !sameTemplate(staged, item.candidate)) ||
+      (saved && !sameTemplate(saved, item.before)) ||
+      (batch.committed
+        ? !published
+        : !(published || untouched || moved) ||
+          (published && item.before && !saved))
+    )
+      throw new Error(`Package template changed; preserve ${dest} and ${dir}.`);
+    return { dest, candidate, previous, published, saved, staged };
+  });
+  if (fs.readdirSync(dir).some((name) => !expected.has(name)))
+    throw new Error(`Unexpected package template recovery data: ${dir}`);
+  for (const item of paths.reverse()) {
+    if (batch.committed) {
+      if (item.saved) fs.rmSync(item.previous, { recursive: true });
+    } else {
+      if (item.published) fs.renameSync(item.dest, item.candidate);
+      if (item.saved) fs.renameSync(item.previous, item.dest);
+      if (item.staged || item.published)
+        fs.rmSync(item.candidate, { recursive: true });
+    }
+  }
+  fs.unlinkSync(manifest);
+  fs.rmdirSync(dir);
+  return true;
+}
+
+function sameTemplate(
+  a: ReturnType<typeof templateIdentity>,
+  b: ReturnType<typeof templateIdentity>,
+): boolean {
+  return (
+    a === b ||
+    !!(a && a.dev === b?.dev && a.ino === b.ino && fingerprintsEqual(a, b))
+  );
+}
+
+export async function installPackageTemplates(
+  cwd: string,
+  requests: {
+    destDir: string;
+    templateId: string;
+    template?: SpecTemplate;
+    backend?: RegistryBackend;
+  }[],
+  strategy: TemplateStrategy,
+  registry: RegistrySource,
+): Promise<string[]> {
+  const dir = templateBatchPath(cwd);
+  const spec = resolveInsideRegistryRoot(cwd, ".trellis/spec", "Package specs");
+  const targets = requests
+    .map((request) => {
+      const name = path.basename(request.destDir);
+      const dest = resolveInsideRegistryRoot(spec, name, "Package spec");
+      if (dest !== request.destDir)
+        throw new Error(`Invalid package spec target: ${request.destDir}`);
+      return { request, name, dest, before: templateIdentity(dest) };
+    })
+    .filter((item) => strategy !== "skip" || !item.before);
+  if (!targets.length) return [];
+  fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const manifest = path.join(dir, "manifest.json");
+  const batch: z.infer<typeof templateBatch> = {
+    root: fs.realpathSync(cwd),
+    committed: false,
+    targets: [],
+  };
+  const files: string[] = [];
+  try {
+    for (const [i, { request, name, dest, before }] of targets.entries()) {
+      const candidate = path.join(dir, `candidate-${i}`);
+      const result = await downloadTemplateById(
+        cwd,
+        request.templateId,
+        "overwrite",
+        request.template,
+        registry,
+        candidate,
+        request.backend,
+      );
+      if (!result.success)
+        throw new Error(
+          `Remote spec initialization failed for ${name}: ${result.message}`,
+        );
+      const identity = templateIdentity(candidate);
+      if (!identity) throw new Error(`Missing package template: ${name}`);
+      batch.targets.push({ name, before, candidate: identity });
+      for (const file of collectDirectoryFiles(candidate, dest).keys())
+        files.push(file);
+    }
+    for (const item of targets) {
+      if (!sameTemplate(templateIdentity(item.dest), item.before))
+        throw new Error(`Package spec changed during download: ${item.dest}`);
+    }
+    fs.mkdirSync(spec, { recursive: true });
+    writeFileAtomic(
+      manifest,
+      JSON.stringify(templateBatch.parse(batch)),
+      0o600,
+      true,
+    );
+    for (const [i, item] of targets.entries()) {
+      if (!sameTemplate(templateIdentity(item.dest), item.before))
+        throw new Error(`Package spec changed during download: ${item.dest}`);
+      if (item.before)
+        fs.renameSync(item.dest, path.join(dir, `previous-${i}`));
+      if (
+        fs.lstatSync(item.dest, { throwIfNoEntry: false }) ||
+        !sameTemplate(
+          templateIdentity(path.join(dir, `candidate-${i}`)),
+          batch.targets[i].candidate,
+        )
+      )
+        throw new Error(`Package template publication changed: ${item.dest}`);
+      fs.renameSync(path.join(dir, `candidate-${i}`), item.dest);
+      if (
+        !sameTemplate(templateIdentity(item.dest), batch.targets[i].candidate)
+      )
+        throw new Error(
+          `Package template publication failed verification: ${item.dest}`,
+        );
+    }
+    batch.committed = true;
+    writeFileAtomic(manifest, JSON.stringify(batch), 0o600);
+  } catch (error) {
+    if (fs.existsSync(manifest)) recoverPackageTemplates(cwd);
+    else fs.rmSync(dir, { recursive: true });
+    throw error;
+  }
+  recoverPackageTemplates(cwd);
+  return files;
+}
 export type RegistryBackend = "http" | "git";
 export type RegistrySourceKind = "prefixed" | "https" | "ssh";
 export type RegistryErrorKind =

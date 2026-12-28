@@ -248,6 +248,7 @@ const BACKUP_ID = /^\.backup-\d{4}-\d{2}-\d{2}T[\d-]+Z-[a-f0-9-]{36}$/;
 const LEGACY_ID = /^\.backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3}Z)?$/;
 const META = [".trellis/.version", ".trellis/.template-hashes.json"];
 const UPDATE_RECORD = ".runtime/update-pending";
+const TEMPLATE_RECORD = ".runtime/template-pending";
 const RUNTIME = [
   ".trellis/scripts/common/task_layout.py",
   ".trellis/scripts/common/task_workflow.py",
@@ -341,7 +342,8 @@ function block(content: string): string | undefined {
 }
 
 function backupDir(root: string, id: string): string {
-  if (id === UPDATE_RECORD) return safePath(root, `.trellis/${id}`, true);
+  if (id === UPDATE_RECORD || id === TEMPLATE_RECORD)
+    return safePath(root, `.trellis/${id}`, true);
   if (!BACKUP_ID.test(id)) throw new Error(`Invalid asset backup id: ${id}`);
   return safePath(root, `.trellis/${id}`);
 }
@@ -1769,8 +1771,12 @@ export function listAssetBackups(root: string): BackupInventoryItem[] {
   return result;
 }
 
-export function assertNoAssetRecovery(root: string): void {
+export function assertNoAssetRecovery(
+  root: string,
+  resumeTemplates = false,
+): void {
   assertNoPendingUpdate(root);
+  if (!resumeTemplates) assertNoTemplateRecovery(root);
   if (loadUninstallRecovery(root)) {
     throw new Error(
       "An unfinished uninstall exists; rerun trellis uninstall to finish its exact remaining scope.",
@@ -1780,6 +1786,13 @@ export function assertNoAssetRecovery(root: string): void {
   if (active.length)
     throw new Error(
       `Unresolved asset recovery: ${active.map((item) => item.id).join(", ")}. Inspect the backup before changing assets.`,
+    );
+}
+
+function assertNoTemplateRecovery(root: string): void {
+  if (fs.lstatSync(backupDir(root, TEMPLATE_RECORD), { throwIfNoEntry: false }))
+    throw new Error(
+      "Unresolved package template publication: rerun trellis init to recover it.",
     );
 }
 
@@ -1798,6 +1811,7 @@ export function withAssetMaintenance<T>(
     candidate: string;
     resume: (backup: AssetBackup) => T;
   },
+  resumeTemplates = false,
 ): T {
   const run = (): T => {
     if (!readOnly && loadAblationTransaction(root))
@@ -1805,6 +1819,7 @@ export function withAssetMaintenance<T>(
         "An ablation transaction exists; use trellis restore first.",
       );
     if (pendingUpdate && !loadUninstallRecovery(root)) {
+      if (!readOnly) assertNoTemplateRecovery(root);
       const active = listAssetBackups(root)
         .filter((item) => item.unresolved)
         .map((item) => item.id);
@@ -1847,7 +1862,7 @@ export function withAssetMaintenance<T>(
         }
       }
     }
-    if (!readOnly) assertNoAssetRecovery(root);
+    if (!readOnly) assertNoAssetRecovery(root, resumeTemplates);
     return operation();
   };
   if (readOnly) return pendingUpdate ? run() : operation();
@@ -1906,7 +1921,10 @@ export function pruneAssetBackups(
   deleted: string[];
   failed: { path: string; error: string }[];
 } {
-  if (options.yes) assertNoPendingUpdate(root);
+  if (options.yes) {
+    assertNoPendingUpdate(root);
+    assertNoTemplateRecovery(root);
+  }
   if (options.yes && loadUninstallRecovery(root)) {
     throw new Error(
       "An unfinished uninstall exists; rerun trellis uninstall before pruning.",
@@ -2061,6 +2079,7 @@ export function planAssetRestore(
   replaceModified = false,
 ): AssetRestorePlan {
   assertNoPendingUpdate(root);
+  assertNoTemplateRecovery(root);
   const backup = loadAssetBackup(root, id);
   // Asset rollback cannot roll back task data; require the exact task runtime.
   if (

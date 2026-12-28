@@ -1546,6 +1546,99 @@ describe("init() integration", () => {
     expect(fs.existsSync(path.join(tmpDir, DIR_NAMES.WORKFLOW))).toBe(false);
   });
 
+  it.each(["download", "publication", "interrupted rollback", "success"])(
+    "keeps the multi-package spec set consistent: %s",
+    async (scenario) => {
+      setupPnpmWorkspace(tmpDir, [
+        { rel: "packages/web", name: "@app/web" },
+        { rel: "packages/api", name: "@app/api" },
+      ]);
+      const spec = path.join(tmpDir, ".trellis/spec");
+      for (const name of ["api", "web"]) {
+        fs.mkdirSync(path.join(spec, name), { recursive: true });
+        fs.writeFileSync(path.join(spec, name, "local.md"), name);
+      }
+      const index = JSON.stringify({
+        version: 1,
+        templates: [
+          { id: "backend", type: "spec", name: "Backend", path: "backend" },
+        ],
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({ ok: true, text: async () => index }),
+      );
+      registryDownload.files.set("index.md", "new template");
+      const options = {
+        yes: true,
+        claude: true,
+        monorepo: true,
+        overwrite: true,
+        registry: "gh:example/specs",
+        template: "backend",
+      };
+      const pending = path.join(tmpDir, ".trellis/.runtime/template-pending");
+      if (scenario === "success") {
+        await init(options);
+        for (const name of ["api", "web"]) {
+          expect(
+            fs.readFileSync(path.join(spec, name, "index.md"), "utf8"),
+          ).toBe("new template");
+          expect(loadHashes(tmpDir)[`.trellis/spec/${name}/index.md`]).toBe(
+            computeHash("new template"),
+          );
+        }
+        expect(fs.existsSync(pending)).toBe(false);
+        return;
+      }
+      if (scenario === "download") {
+        vi.mocked(downloadTemplate)
+          .mockImplementationOnce(async (_source, opts) => {
+            fs.mkdirSync(opts.dir, { recursive: true });
+            fs.writeFileSync(path.join(opts.dir, "index.md"), "new template");
+          })
+          .mockRejectedValueOnce(new Error("second package unavailable"));
+        await expect(init(options)).rejects.toThrow(
+          "second package unavailable",
+        );
+      } else {
+        const rename = fs.renameSync;
+        const fault = vi
+          .spyOn(fs, "renameSync")
+          .mockImplementation((from, to) => {
+            if (String(from) === path.join(pending, "candidate-1"))
+              throw new Error("second publication failed");
+            if (
+              scenario === "interrupted rollback" &&
+              String(from) === path.join(pending, "previous-1")
+            )
+              throw new Error("rollback interrupted");
+            rename(from, to);
+          });
+        await expect(init(options)).rejects.toThrow(
+          scenario === "publication"
+            ? "second publication failed"
+            : "rollback interrupted",
+        );
+        fault.mockRestore();
+        if (scenario === "interrupted rollback") {
+          expect(fs.existsSync(path.join(pending, "manifest.json"))).toBe(true);
+          await expect(init(options)).rejects.toThrow(
+            "Recovered the previous package template publication",
+          );
+        }
+      }
+      expect(fs.existsSync(pending)).toBe(false);
+      for (const name of ["api", "web"]) {
+        expect(fs.readdirSync(path.join(spec, name))).toEqual(["local.md"]);
+        expect(fs.readFileSync(path.join(spec, name, "local.md"), "utf8")).toBe(
+          name,
+        );
+      }
+      expect(fs.existsSync(path.join(tmpDir, ".trellis/.version"))).toBe(false);
+    },
+  );
+
   it("does not write monorepo specs before the user selects tools", async () => {
     setupPnpmWorkspace(tmpDir, [
       { rel: "packages/web", name: "@app/web" },

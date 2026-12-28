@@ -89,6 +89,8 @@ import {
   probeRegistryIndex,
   downloadTemplateById,
   downloadRegistryDirect,
+  installPackageTemplates,
+  recoverPackageTemplates,
   parseRegistrySource,
   TIMEOUTS,
   type SpecTemplate,
@@ -946,7 +948,7 @@ export async function init(options: InitOptions): Promise<void> {
     fs.existsSync(path.join(projectRoot, ".codex/config.toml"))
   )
     await preflightProjectInit(projectRoot, projectPlan);
-  return withAssetMaintenance(process.cwd(), async () => {
+  const initialize = async (): Promise<void> => {
     // Refuse to run in $HOME — running here would scoop platform runtime data
     // (Claude/Codex/OpenCode session histories etc.) into the trellis hash
     // manifest, and a subsequent `trellis uninstall` would wipe it.
@@ -964,6 +966,11 @@ export async function init(options: InitOptions): Promise<void> {
     }
 
     const cwd = process.cwd();
+    if (recoverPackageTemplates(cwd)) {
+      throw new Error(
+        "Recovered the previous package template publication. Review the project before running trellis init again.",
+      );
+    }
     const previousHashes = loadHashes(cwd);
     for (const status of ["planning", "in_progress"]) {
       const bootstrap = path.join(
@@ -1680,9 +1687,26 @@ export async function init(options: InitOptions): Promise<void> {
       }
     }
 
+    const batchRegistry =
+      packageTemplates.length > 1 && templateStrategy !== "append"
+        ? registry
+        : undefined;
+    const packageWrites = batchRegistry
+      ? await installPackageTemplates(
+          cwd,
+          packageTemplates,
+          templateStrategy,
+          batchRegistry,
+        )
+      : [];
     const writtenPaths = startRecordingWrites(cwd);
     try {
+      for (const file of packageWrites) recordWrite(file);
       for (const request of packageTemplates) {
+        if (batchRegistry) {
+          remoteSpecPackages?.add(sanitizePkgName(request.packageName));
+          continue;
+        }
         const result = await downloadTemplateById(
           cwd,
           request.templateId,
@@ -1772,7 +1796,10 @@ export async function init(options: InitOptions): Promise<void> {
                 choices: [
                   { name: "Skip (keep existing)", value: "skip" },
                   { name: "Overwrite (replace all)", value: "overwrite" },
-                  { name: "Append (add missing files only)", value: "append" },
+                  {
+                    name: "Append (add missing files only)",
+                    value: "append",
+                  },
                 ],
                 default: "skip",
               },
@@ -1970,7 +1997,14 @@ export async function init(options: InitOptions): Promise<void> {
     if (fs.readFileSync(versionPath, "utf-8") !== VERSION) {
       throw new Error("Initialization version stamp failed verification");
     }
-  });
+  };
+  return withAssetMaintenance(
+    process.cwd(),
+    initialize,
+    false,
+    undefined,
+    true,
+  );
 }
 
 /**
