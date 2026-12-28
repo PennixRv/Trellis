@@ -40,6 +40,87 @@ const {
   MemSessionNotFoundError,
   MemSessionAmbiguousError,
 } = await import("../../src/mem/index.js");
+const { MEM_PLATFORMS } = await import("../../src/mem/platforms.js");
+
+describe("search-scoped store ownership", () => {
+  it("releases the first store when preparing a second source fails", () => {
+    const release = vi.spyOn(MEM_PLATFORMS.devin, "release");
+    const fail = vi
+      .spyOn(MEM_PLATFORMS.opencode, "prepare")
+      .mockImplementation(() => {
+        throw new Error("second source failed");
+      });
+    const first = vi
+      .spyOn(MEM_PLATFORMS.devin, "list")
+      .mockReturnValue([
+        {
+          platform: "devin",
+          id: "a",
+          filePath: "/first",
+          updated: "2026-01-02",
+        },
+      ]);
+    const second = vi
+      .spyOn(MEM_PLATFORMS.opencode, "list")
+      .mockReturnValue([
+        {
+          platform: "opencode",
+          id: "b",
+          filePath: "/second",
+          updated: "2026-01-01",
+        },
+      ]);
+    try {
+      expect(() => searchMemSessions({ keyword: "needle" })).toThrow(
+        "second source failed",
+      );
+      expect(release).toHaveBeenCalledOnce();
+    } finally {
+      release.mockRestore();
+      fail.mockRestore();
+      first.mockRestore();
+      second.mockRestore();
+    }
+  });
+
+  it("does not absorb a child under a same-ID parent in another database", () => {
+    const list = vi.spyOn(MEM_PLATFORMS.opencode, "list").mockReturnValue([
+      { platform: "opencode", id: "same", filePath: "/other" },
+      {
+        platform: "opencode",
+        id: "child",
+        filePath: "/current",
+        parent_id: "same",
+      },
+    ]);
+    const prepare = vi
+      .spyOn(MEM_PLATFORMS.opencode, "prepare")
+      .mockImplementation(() => undefined);
+    const search = vi.spyOn(MEM_PLATFORMS.opencode, "search").mockReturnValue({
+      count: 1,
+      userCount: 1,
+      asstCount: 0,
+      totalTurns: 1,
+      excerpts: [],
+    });
+    try {
+      const found = searchMemSessions({
+        keyword: "needle",
+        includeChildren: true,
+        filter: { platform: "opencode" },
+      });
+      expect(found.matches.map((m) => m.session.id).sort()).toEqual([
+        "child",
+        "same",
+      ]);
+      expect(prepare).toHaveBeenCalledTimes(2);
+    } finally {
+      list.mockRestore();
+      search.mockRestore();
+      prepare.mockRestore();
+    }
+  });
+});
 
 const CLAUDE_PROJECTS = nodePath.join(fakeHome, ".claude", "projects");
 const PI_SESSIONS = nodePath.join(fakeHome, ".pi", "agent", "sessions");
@@ -475,6 +556,52 @@ describe.skipIf(!SQLITE_PY)("OpenCode sub-agent merging", () => {
     });
     expect(result.matches.map((m) => m.session.id)).toEqual(["ses_parent"]);
     expect(result.matches[0]?.descendantsMerged).toBe(1);
+    expect(result.matches[0]?.hit.excerpts[0]?.origin).toEqual({
+      platform: "opencode",
+      sessionId: "ses_child",
+      filePath: OPENCODE_DB,
+      idx: 0,
+    });
+  });
+
+  it("keeps surrounding turns inside the matching session", () => {
+    const merged = readMemContext({
+      sessionId: "ses_parent",
+      includeChildren: true,
+      filter: { platform: "opencode" },
+      grep: "marmalade",
+      around: 2,
+    });
+    expect(merged.turns).toHaveLength(1);
+    expect(merged.turns[0]).toMatchObject({
+      idx: 1,
+      isHit: true,
+      origin: {
+        platform: "opencode",
+        sessionId: "ses_child",
+        filePath: OPENCODE_DB,
+        idx: 0,
+      },
+    });
+  });
+
+  it("retains independent matches when a parent chain is cyclic", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(OPENCODE_DB);
+    try {
+      db.exec("UPDATE session SET parent_id='ses_child' WHERE id='ses_parent'");
+    } finally {
+      db.close();
+    }
+    const found = searchMemSessions({
+      keyword: "marmalade",
+      includeChildren: true,
+      filter: { platform: "opencode" },
+    });
+    expect(found.matches.map((m) => m.session.id)).toEqual(["ses_child"]);
+    expect(found.warnings.some((w) => w.code === "mem-parent-cycle")).toBe(
+      true,
+    );
   });
 
   it("readMemContext merges the child's turns when asked", () => {

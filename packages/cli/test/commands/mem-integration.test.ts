@@ -22,6 +22,7 @@ import {
 } from "vitest";
 import * as nodeFs from "node:fs";
 import * as nodePath from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 const { fakeHome } = vi.hoisted(() => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -400,6 +401,83 @@ describe("runMem subcommand integration", () => {
   });
 
   // ---------- context ----------
+
+  it.each([
+    ["projects", "--cwd", projectCwd],
+    ["extract", sessionId, "--limit", "1"],
+    ["context", sessionId, "--limit", "1"],
+    ["context", sessionId, "--around", "-1"],
+    ["list", "--limit", "-1"],
+  ])("rejects an inapplicable or negative flag: %s %s", (...args) => {
+    expect(() => runMem(args)).toThrow(/__exit__:2/);
+  });
+
+  it("reports the number of visible hits when the budget is too small", () => {
+    runMem([
+      "context",
+      sessionId,
+      "--cwd",
+      projectCwd,
+      "--grep",
+      "memory",
+      "--max-chars",
+      "1",
+    ]);
+    expect(logs.join("\n")).toContain("shown_hits=0");
+    expect(errs.join("\n")).toContain("0 of");
+  });
+
+  it("shows original session and local index for merged search and context", () => {
+    const filePath = nodePath.join(fakeHome, "merged.db");
+    const db = new DatabaseSync(filePath);
+    try {
+      db.exec(`CREATE TABLE session(id TEXT, parent_id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+        INSERT INTO session VALUES ('parent',NULL,'/p',1,2), ('child','parent','/p',1,2);
+        CREATE TABLE message(id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+        INSERT INTO message VALUES ('m','child',1,'{"role":"user"}');
+        CREATE TABLE part(message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+        INSERT INTO part VALUES ('m','child',1,'{"type":"text","text":"needle"}');`);
+    } finally {
+      db.close();
+    }
+    vi.stubEnv("OPENCODE_DB", filePath);
+    try {
+      for (const args of [
+        ["search", "needle"],
+        ["context", "parent", "--grep", "needle"],
+      ]) {
+        const command = [
+          ...args,
+          "--include-children",
+          "--platform",
+          "opencode",
+          "--global",
+        ];
+        runMem(command);
+        expect(logs.join("\n")).toContain("[opencode:child turn 0]");
+        logs.length = 0;
+        runMem([...command, "--json"]);
+        const value = JSON.parse(logs.join("\n"));
+        const turn =
+          args[0] === "search" ? value[0].excerpts[0] : value.turns[0];
+        expect(turn.origin).toEqual({
+          platform: "opencode",
+          sessionId: "child",
+          filePath,
+          idx: 0,
+        });
+        logs.length = 0;
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      nodeFs.rmSync(filePath, { force: true });
+    }
+  });
+
+  it("extract matches every token in one turn even when the phrase is not contiguous", () => {
+    runMem(["extract", sessionId, "--cwd", projectCwd, "--grep", "debug leak"]);
+    expect(logs.join("\n")).toContain("debug a memory leak");
+  });
 
   it("context: prints turns from the matched session", () => {
     runMem([

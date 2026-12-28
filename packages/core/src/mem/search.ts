@@ -4,6 +4,21 @@
 
 import type { DialogueTurn, SearchExcerpt, SearchHit } from "./types.js";
 
+export type LocatedTurn = DialogueTurn & Pick<SearchExcerpt, "origin">;
+
+export function searchTokens(keyword: string): string[] {
+  return keyword.toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+export function matchesTurn(
+  turn: DialogueTurn,
+  tokens: readonly string[],
+): boolean {
+  if (turn.kind === "marker" || !tokens.length) return false;
+  const text = turn.text.toLowerCase();
+  return tokens.every((token) => text.includes(token));
+}
+
 /**
  * Weighted-density relevance score:
  *   `(3 * userCount + asstCount) / totalTurns`
@@ -55,13 +70,13 @@ export function chunkAround(
  * two turns.
  */
 export function searchInDialogue(
-  turns: readonly DialogueTurn[],
+  turns: readonly LocatedTurn[],
   kw: string,
   maxExcerpts = 3,
   chunkChars = 400,
 ): SearchHit {
   const dialogue = turns.filter((t) => t.kind !== "marker");
-  const tokens = kw.toLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = searchTokens(kw);
   if (tokens.length === 0) {
     return {
       count: 0,
@@ -78,8 +93,8 @@ export function searchInDialogue(
   const asstExcerpts: SearchExcerpt[] = [];
 
   for (const t of dialogue) {
+    if (!matchesTurn(t, tokens)) continue;
     const hay = t.text.toLowerCase();
-    if (!tokens.every((tok) => hay.includes(tok))) continue;
 
     const hitPositions: { idx: number; tok: string }[] = [];
     const tokenFreq = new Map<string, number>();
@@ -133,6 +148,7 @@ export function searchInDialogue(
       (t.role === "user" ? userExcerpts : asstExcerpts).push({
         role: t.role,
         snippet,
+        ...(t.origin && { origin: t.origin }),
       });
     }
   }

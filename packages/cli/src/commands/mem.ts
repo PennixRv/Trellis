@@ -30,6 +30,7 @@ import {
 } from "@pennixrv/trellis-core/mem";
 import type {
   MemFilter,
+  MemTurnOrigin,
   MemPhase,
   MemSessionInfo,
   MemSourceFilter,
@@ -55,22 +56,20 @@ export function parseArgv(argv: readonly string[]): Argv {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
   const booleans = new Set(["global", "json", "include-children", "help"]);
-  const common = [
-    "platform",
-    "since",
-    "until",
-    "cwd",
-    "global",
-    "limit",
-    "json",
-    "help",
-  ];
+  const common = ["platform", "since", "until", "global", "json", "help"];
   const specific: Record<string, string[]> = {
-    list: [],
-    projects: [],
-    search: ["include-children"],
-    extract: ["grep", "phase"],
-    context: ["grep", "turns", "around", "max-chars", "include-children"],
+    list: ["cwd", "limit"],
+    projects: ["limit"],
+    search: ["cwd", "limit", "include-children"],
+    extract: ["cwd", "grep", "phase"],
+    context: [
+      "cwd",
+      "grep",
+      "turns",
+      "around",
+      "max-chars",
+      "include-children",
+    ],
     help: [],
   };
   if (!Object.hasOwn(specific, cmd))
@@ -158,7 +157,7 @@ function parseOptionalNumberFlag(
   if (raw === undefined || raw === false) return fallback;
   if (typeof raw !== "string") die(`${name} requires a number`);
   const value = Number(raw);
-  if (!Number.isFinite(value)) die(`bad ${name}: ${raw}`);
+  if (!Number.isSafeInteger(value) || value < 0) die(`bad ${name}: ${raw}`);
   return value;
 }
 
@@ -230,6 +229,12 @@ function cmdList(argv: Argv): void {
   console.log(`\n${rows.length} session(s)`);
 }
 
+function originLabel(origin?: MemTurnOrigin): string {
+  return origin
+    ? ` [${origin.platform}:${origin.sessionId} turn ${origin.idx}]`
+    : "";
+}
+
 function cmdSearch(argv: Argv): void {
   const kw = argv.positional.join(" ");
   if (!kw) die("usage: search <keyword>");
@@ -284,7 +289,7 @@ function cmdSearch(argv: Argv): void {
         (s.title ? `  — ${s.title}` : ""),
     );
     for (const ex of m.hit.excerpts) {
-      console.log(`    [${ex.role}] ${ex.snippet}`);
+      console.log(`    [${ex.role}]${originLabel(ex.origin)} ${ex.snippet}`);
     }
   }
   console.log(
@@ -394,6 +399,7 @@ function cmdContext(argv: Argv): void {
             role: t.role,
             text: t.text,
             is_hit: t.isHit,
+            ...(t.origin && { origin: t.origin }),
           })),
         },
         null,
@@ -403,18 +409,16 @@ function cmdContext(argv: Argv): void {
     return;
   }
 
-  // `hitIndices.length` from the legacy implementation — recomputed here for
-  // the human-readable header only.
   const shown = grep
-    ? Math.min(result.totalHitTurns, nTurns)
-    : Math.min(nTurns, result.totalTurns);
+    ? result.turns.filter((turn) => turn.isHit).length
+    : result.turns.length;
 
   console.log(`# context: [${s.platform}] ${s.id}`);
   if (s.title) console.log(`# title: ${s.title}`);
   if (s.cwd) console.log(`# cwd:   ${shortPath(s.cwd)}`);
   if (grep)
     console.log(
-      `# query: "${grep}"  hit_turns=${result.totalHitTurns}  showing top ${shown}`,
+      `# query: "${grep}"  hit_turns=${result.totalHitTurns}  shown_hits=${shown}`,
     );
   else
     console.log(
@@ -429,7 +433,9 @@ function cmdContext(argv: Argv): void {
 
   for (const t of result.turns) {
     const marker = t.isHit ? "  ← hit" : "";
-    console.log(`## turn ${t.idx} (${t.role})${marker}\n`);
+    console.log(
+      `## turn ${t.idx} (${t.role})${originLabel(t.origin)}${marker}\n`,
+    );
     console.log(t.text);
     console.log("\n---\n");
   }
@@ -522,9 +528,9 @@ flags:
   --platform ${PLATFORM_HELP}   default all
   --since YYYY-MM-DD                     inclusive lower bound
   --until YYYY-MM-DD                     inclusive upper bound
-  --global                               include all projects (default: cwd-scoped)
-  --cwd <path>                           override the project cwd
-  --limit N                              cap output (default 50)
+  --global                               all projects, overrides --cwd (projects is always global)
+  --cwd <path>                           scope list / search / context / extract to a project
+  --limit N                              cap list / search (default 50) or projects (default 30)
   --grep KW                              extract / context: filter turns by keyword (multi-token AND)
   --phase brainstorm|implement|all       extract: slice by Trellis brainstorm windows
                                          (default all; brainstorm = [task.py create, task.py start);

@@ -8,6 +8,7 @@
 import { describe, it, expect } from "vitest";
 
 import { isBootstrapTurn, stripInjectionTags } from "../../src/mem/dialogue.js";
+import { selectContextTurns } from "../../src/mem/context.js";
 import { inRange, inRangeOverlap, sameProject } from "../../src/mem/filter.js";
 import {
   chunkAround,
@@ -118,6 +119,12 @@ describe("inRange", () => {
 });
 
 describe("inRangeOverlap", () => {
+  it("uses the valid endpoint when the other is malformed", () => {
+    const f = { since: new Date("2026-05-01"), until: new Date("2026-05-31") };
+    expect(inRangeOverlap("bad", "2026-06-01", f)).toBe(false);
+    expect(inRangeOverlap("2026-04-01", "bad", f)).toBe(false);
+    expect(inRangeOverlap("bad", "bad", f)).toBe(true);
+  });
   it("returns true when both endpoints are undefined (no filter applied)", () => {
     const f: MemFilter = { since: new Date("2026-05-01") };
     expect(inRangeOverlap(undefined, undefined, f)).toBe(true);
@@ -171,6 +178,33 @@ describe("inRangeOverlap", () => {
     expect(
       inRangeOverlap("2026-05-10T00:00:00Z", "2026-05-12T00:00:00Z", f),
     ).toBe(true);
+  });
+});
+
+describe("context budget", () => {
+  const turns = [
+    { role: "assistant" as const, text: "prior".repeat(40) },
+    { role: "user" as const, text: "prefix ".repeat(80) + "needle" },
+    {
+      role: "user" as const,
+      text: "needle in a summary",
+      kind: "marker" as const,
+    },
+  ];
+  it("preserves the real tail hit before spending on neighbors", () => {
+    const selected = selectContextTurns(turns, "needle", 3, 1, 20);
+    expect(selected.totalHitTurns).toBe(1);
+    expect(selected.turns.find((t) => t.isHit)?.text).toContain("needle");
+    expect(selected.budgetUsed).toBeLessThanOrEqual(20);
+    expect(selected.turns.every((t) => t.idx !== 2 || !t.isHit)).toBe(true);
+  });
+
+  it("does not claim a hit that cannot fit in one character", () => {
+    const selected = selectContextTurns(turns, "needle", 3, 1, 1);
+    expect(selected.totalHitTurns).toBe(1);
+    expect(selected.turns.some((t) => t.isHit)).toBe(false);
+    expect(selected.budgetUsed).toBeLessThanOrEqual(1);
+    expect(selected.truncated).toBe(true);
   });
 });
 

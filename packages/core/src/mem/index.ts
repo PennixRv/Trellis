@@ -34,6 +34,7 @@ export type {
   DialogueTurn,
   MemFilter,
   MemSessionInfo,
+  MemTurnOrigin,
   SearchExcerpt,
   SearchHit,
   MemWarning,

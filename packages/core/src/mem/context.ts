@@ -6,16 +6,17 @@
 
 import {
   buildChildIndex,
-  extractDialogue,
+  descendants,
+  mergedDialogue,
   findSessionById,
   listAll,
   MemSessionNotFoundError,
   resolveFilter,
   WIDE_LIMIT,
 } from "./sessions.js";
+import { matchesTurn, searchTokens, type LocatedTurn } from "./search.js";
 import type {
   DialogueRole,
-  DialogueTurn,
   MemContextResult,
   MemContextTurn,
   MemWarning,
@@ -26,16 +27,17 @@ interface SelectedContext {
   turns: MemContextTurn[];
   totalHitTurns: number;
   budgetUsed: number;
+  truncated: boolean;
 }
 
 /**
  * Pure selection: rank turns against `grep` (user-role first, then hit
  * density), take the top `nTurns`, expand each by `around` turns of context,
- * then emit turns within `maxChars` — head-truncating any single turn that
- * exceeds half the budget. With no `grep`, returns the first `nTurns` turns.
+ * then spend the budget on hits before their neighbors. With no `grep`,
+ * return the beginning of the dialogue.
  */
 export function selectContextTurns(
-  turns: readonly DialogueTurn[],
+  turns: readonly LocatedTurn[],
   grep: string | undefined,
   nTurns: number,
   around: number,
@@ -43,12 +45,11 @@ export function selectContextTurns(
 ): SelectedContext {
   let hitIndices: number[] = [];
   let totalHitTurns = 0;
+  const tokens = searchTokens(grep ?? "");
 
   if (grep) {
-    const tokens = grep.toLowerCase().split(/\s+/).filter(Boolean);
     const matchCount = (text: string): number => {
       const hay = text.toLowerCase();
-      if (!tokens.every((tok) => hay.includes(tok))) return 0;
       let n = 0;
       for (const tok of tokens) {
         let from = 0;
@@ -64,8 +65,8 @@ export function selectContextTurns(
     const ranked: { idx: number; role: DialogueRole; hits: number }[] = [];
     for (let i = 0; i < turns.length; i++) {
       const turn = turns[i];
-      if (!turn) continue;
-      const h = tokens.length === 0 ? 0 : matchCount(turn.text);
+      if (!turn || !matchesTurn(turn, tokens)) continue;
+      const h = matchCount(turn.text);
       if (h > 0) ranked.push({ idx: i, role: turn.role, hits: h });
     }
     totalHitTurns = ranked.length;
@@ -80,34 +81,68 @@ export function selectContextTurns(
   }
 
   // Expand each hit by `around` turns on either side; dedupe via Set.
-  const display = new Set<number>();
+  const display = new Set(hitIndices);
   for (const idx of hitIndices) {
+    const origin = turns[idx]?.origin;
     for (
       let j = Math.max(0, idx - around);
       j <= Math.min(turns.length - 1, idx + around);
       j++
     ) {
+      const neighbor = turns[j]?.origin;
+      if (
+        origin &&
+        (neighbor?.platform !== origin.platform ||
+          neighbor.filePath !== origin.filePath ||
+          neighbor.sessionId !== origin.sessionId)
+      )
+        continue;
       display.add(j);
     }
   }
-  const ordered = [...display].sort((a, b) => a - b);
   const hitSet = new Set(hitIndices);
 
   const out: MemContextTurn[] = [];
   let used = 0;
-  for (const i of ordered) {
+  let truncated = false;
+  for (const i of display) {
     const t = turns[i];
     if (!t) continue;
+    const remaining = maxChars - used;
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    const hit = Boolean(grep && hitSet.has(i));
     let text = t.text;
-    const cap = Math.floor(maxChars / 2);
-    if (text.length > cap)
-      text = text.slice(0, cap) + `\n…[+${t.text.length - cap} chars]`;
-    if (used + text.length > maxChars && out.length > 0) break;
-    out.push({ idx: i, role: t.role, text, isHit: hitSet.has(i) });
+    const cap = Math.min(remaining, Math.max(1, Math.floor(maxChars / 2)));
+    if (text.length > cap) {
+      truncated = true;
+      const token = hit ? (tokens[0] ?? "") : "";
+      const anchor = text.toLowerCase().indexOf(token);
+      const length = token.length;
+      if (length > remaining) continue;
+      const width = Math.max(cap, length);
+      const start = Math.max(
+        0,
+        Math.min(
+          text.length - width,
+          anchor - Math.floor((width - length) / 2),
+        ),
+      );
+      text = text.slice(start, start + width);
+    }
+    out.push({
+      idx: i,
+      role: t.role,
+      text,
+      isHit: hit && matchesTurn({ ...t, text }, tokens),
+      ...(t.origin && { origin: t.origin }),
+    });
     used += text.length;
   }
-
-  return { turns: out, totalHitTurns, budgetUsed: used };
+  out.sort((a, b) => a.idx - b.idx);
+  return { turns: out, totalHitTurns, budgetUsed: used, truncated };
 }
 
 /** Drill into a single session: top-N hit turns plus surrounding context,
@@ -117,7 +152,8 @@ export function readMemContext(
 ): MemContextResult {
   const f = resolveFilter(options.filter);
   const warnings: MemWarning[] = [];
-  const s = findSessionById(options.sessionId, f, warnings);
+  const all = listAll({ ...f, limit: WIDE_LIMIT }, warnings);
+  const s = findSessionById(options.sessionId, f, warnings, all);
   if (!s) throw new MemSessionNotFoundError(options.sessionId, warnings);
 
   const grep = typeof options.grep === "string" ? options.grep : undefined;
@@ -125,26 +161,28 @@ export function readMemContext(
   const around = options.around ?? 1;
   const maxChars = options.maxChars ?? 6000;
 
-  let turns: DialogueTurn[] = extractDialogue(s, warnings);
-  let mergedChildren = 0;
-  if (options.includeChildren === true) {
-    const all = listAll({ ...f, limit: WIDE_LIMIT }, warnings);
-    const childIndex = buildChildIndex(all);
-    const kids = childIndex.get(s.id) ?? [];
-    mergedChildren = kids.length;
-    for (const c of kids) {
-      turns = [...turns, ...extractDialogue(c, warnings)];
-    }
-  }
-
+  const kids = options.includeChildren
+    ? descendants(s, buildChildIndex(all, warnings).children)
+    : [];
+  const turns = mergedDialogue(s, kids, warnings);
   const selected = selectContextTurns(turns, grep, nTurns, around, maxChars);
+  if (selected.truncated) {
+    const hits = selected.turns.filter((t) => t.isHit).length;
+    const shown = grep
+      ? `${hits} of ${selected.totalHitTurns} matching turns shown`
+      : `${selected.turns.length} turns shown`;
+    warnings.push({
+      code: "mem-context-truncated",
+      message: `Context limited to ${maxChars} characters; ${shown}.`,
+    });
+  }
 
   return {
     session: s,
     query: grep,
     totalTurns: turns.length,
     totalHitTurns: selected.totalHitTurns,
-    mergedChildren,
+    mergedChildren: kids.length,
     budgetUsed: selected.budgetUsed,
     maxChars,
     turns: selected.turns,

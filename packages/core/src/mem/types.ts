@@ -62,9 +62,18 @@ export interface MemSessionInfo {
   parent_id?: string;
 }
 
+export interface MemTurnOrigin {
+  platform: MemSourceKind;
+  sessionId: string;
+  filePath: string;
+  /** Index in the original cleaned dialogue, before merging. */
+  idx: number;
+}
+
 export interface SearchExcerpt {
   role: DialogueRole;
   snippet: string;
+  origin?: MemTurnOrigin;
 }
 
 /** Per-session search hit: occurrence counts plus paragraph-aligned excerpts. */
@@ -109,6 +118,7 @@ export interface MemContextTurn {
   role: DialogueRole;
   text: string;
   isHit: boolean;
+  origin?: MemTurnOrigin;
 }
 
 export interface MemContextResult {

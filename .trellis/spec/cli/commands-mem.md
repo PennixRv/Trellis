@@ -93,7 +93,7 @@ or exits.
 ## Subcommand surface
 
 Entry point: `commands/mem.ts:runMem` dispatches on `argv.cmd` after
-`commands/mem.ts:parseArgv`, then calls the matching core `@mindfoldhq/trellis-core/mem`
+`commands/mem.ts:parseArgv`, then calls the matching core `@pennixrv/trellis-core/mem`
 API and renders the result. The cross-cutting `--platform / --since / --until /
 --cwd / --global / --limit` flags are parsed by the CLI and translated into a
 core `MemFilter`.
@@ -116,19 +116,19 @@ Cross-cutting (`buildFilter`):
 | `--platform claude\|codex\|devin\|grok\|opencode\|pi\|zcode\|all` | `all` | Validated by the CLI against the `MemSourceFilter` union (hand-written guard, no zod). Unknown value → exit 2. `devin` is Cognition Devin CLI, not `trellis init --devin`. |
 | `--since YYYY-MM-DD`                          | none            | Inclusive lower bound. Parsed by `new Date(value)`; invalid → exit 2.                                                                                                |
 | `--until YYYY-MM-DD`                          | none            | Inclusive upper bound; parser appends `T23:59:59.999Z` so a date string covers the whole UTC day.                                                                    |
-| `--cwd <path>`                                | `process.cwd()` | Project scope. Resolved with `path.resolve`. Combined with `--global` → `--global` wins.                                                                             |
-| `--global`                                    | off             | Drops cwd scoping (`f.cwd = undefined`).                                                                                                                             |
-| `--limit N`                                   | `50`            | Cap on output rows. Internally bumped to `1_000_000` for `search` candidate gathering and `findSessionById` so the limit only controls _display_, not search recall. |
+| `--cwd <path>`                                | `process.cwd()` | Project scope for list/search/context/extract. Combined with `--global` → `--global` wins.                                                                            |
+| `--global`                                    | off             | Drops cwd scoping. `projects` always scans globally and rejects `--cwd`.                                                                                             |
+| `--limit N`                                   | `50` / `30`     | Cap on displayed list/search results or projects. Context and extract reject this flag.                                                                              |
 
 Subcommand-specific:
 
 | Flag                 | Subcommands          | Default               | Notes                                                                                                                                                              |
 | -------------------- | -------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--grep KW`          | `extract`, `context` | none                  | Multi-token AND. `extract` filters turns by substring; `context` ranks turns and shows top hits. Required-non-empty for `context --grep`.                          |
+| `--grep KW`          | `extract`, `context` | none                  | All whitespace-separated tokens must match in one turn, after phase selection. `context` ranks turns and shows top hits.                                            |
 | `--turns N`          | `context`            | `3`                   | Number of hit turns to surface.                                                                                                                                    |
 | `--around M`         | `context`            | `1`                   | Turns of context on either side of each hit; deduped via `Set`.                                                                                                    |
-| `--max-chars N`      | `context`            | `6000` (~1500 tokens) | Total char budget. Per-turn cap is `floor(N/2)`; turns exceeding it are head-truncated with `…[+X chars]`.                                                         |
-| `--include-children` | `search`, `context`  | off                   | Merge OpenCode sub-agent descendants into parent before search/context (only OpenCode populates `parent_id`). No-op in 0.6.0-beta.4 (OpenCode reader unavailable). |
+| `--max-chars N`      | `context`            | `6000` (~1500 tokens) | Spend the budget on hit text before nearby turns. Truncation reports the number of visible hits; markers count against the budget but never score.                 |
+| `--include-children` | `search`, `context`  | off                   | Merge verified OpenCode child links only within one store. Cycles and ambiguous parents stay independent.                                                          |
 | `--json`             | all                  | off                   | Machine-readable output for AI consumption.                                                                                                                        |
 
 ---
@@ -356,6 +356,12 @@ newest channel database. List from `session`; read `message` and `part`
 for dialogue. Both prepared and local reads check the message/session
 association. Older schemas without `part.session_id` use the message ID.
 The reader uses the Node runtime, not the reverted `better-sqlite3` dependency.
+
+For merged dialogue, `SearchExcerpt` and `MemContextTurn` include `origin`
+with `platform`, `sessionId`, `filePath` and the original cleaned turn `idx`.
+The context turn's top-level `idx` remains the merged position. Neighboring
+turns stay in the same source session. Text output identifies the original
+session and local index; unmerged results need no extra origin.
 
 ### `SessionInfo` contract
 

@@ -6,7 +6,13 @@
 
 import { MEM_PLATFORMS } from "./platforms.js";
 import { buildBrainstormWindows } from "./phase.js";
-import { relevanceScore, searchInDialogue } from "./search.js";
+import {
+  matchesTurn,
+  relevanceScore,
+  searchInDialogue,
+  searchTokens,
+  type LocatedTurn,
+} from "./search.js";
 import {
   MEM_SOURCE_KINDS,
   type DialogueTurn,
@@ -53,7 +59,7 @@ export class MemSessionAmbiguousError extends Error {
   ) {
     super(
       `mem session id is ambiguous: ${id} (${matches
-        .map((s) => `${s.platform}:${s.id} at ${s.cwd ?? "(unknown cwd)"}`)
+        .map((s) => `${s.platform}:${s.id} at ${s.filePath}`)
         .join(", ")}). Use a full id, --cwd or --platform.`,
     );
     this.name = "MemSessionAmbiguousError";
@@ -114,61 +120,97 @@ function collectTurnsAndEvents(
   return MEM_PLATFORMS[s.platform].collect(s, warnings);
 }
 
-function prepareSqliteStores(
-  candidates: readonly MemSessionInfo[],
-  warnings: MemWarning[],
-): (() => void)[] {
-  const seen = new Set<MemSourceKind>();
-  const releases: (() => void)[] = [];
-  for (const s of candidates) {
-    if (seen.has(s.platform)) continue;
-    seen.add(s.platform);
-    const platform = MEM_PLATFORMS[s.platform];
-    if (!platform.prepare || !platform.release) continue;
-    platform.prepare(s.filePath, warnings);
-    releases.push(platform.release);
-  }
-  return releases;
-}
-
-/** Build a parent → descendants index (transitively flattened) for OpenCode
- * sub-agent chains. Other platforms have no native `parent_id`. */
-function buildChildIndex(
+/** Parent IDs are local to a platform and store. Only verified edges absorb children. */
+export function buildChildIndex(
   sessions: readonly MemSessionInfo[],
-): Map<string, MemSessionInfo[]> {
-  const directChildren = new Map<string, MemSessionInfo[]>();
+  warnings: MemWarning[],
+): {
+  parents: Map<MemSessionInfo, MemSessionInfo>;
+  children: Map<MemSessionInfo, MemSessionInfo[]>;
+} {
+  const byId = new Map<string, MemSessionInfo | null>();
+  const key = (s: MemSessionInfo, id: string): string =>
+    JSON.stringify([s.platform, s.filePath, id]);
+  for (const s of sessions) {
+    const id = key(s, s.id);
+    byId.set(id, byId.has(id) ? null : s);
+  }
+  const parents = new Map<MemSessionInfo, MemSessionInfo>();
   for (const s of sessions) {
     if (!s.parent_id) continue;
-    const list = directChildren.get(s.parent_id) ?? [];
-    list.push(s);
-    directChildren.set(s.parent_id, list);
+    const parent = byId.get(key(s, s.parent_id));
+    if (parent === null || byId.get(key(s, s.id)) === null) {
+      warnings.push({
+        code: "mem-parent-ambiguous",
+        message: `Ambiguous parent link for ${s.id} (${s.filePath})`,
+      });
+    } else if (parent) parents.set(s, parent);
   }
-  const out = new Map<string, MemSessionInfo[]>();
-  for (const [pid] of directChildren) {
-    const stack = [...(directChildren.get(pid) ?? [])];
-    const flat: MemSessionInfo[] = [];
-    while (stack.length) {
-      const cur = stack.pop();
-      if (cur === undefined) break;
-      flat.push(cur);
-      for (const c of directChildren.get(cur.id) ?? []) stack.push(c);
+  const checked = new Set<MemSessionInfo>();
+  for (const s of parents.keys()) {
+    const chain = new Set<MemSessionInfo>();
+    let cursor: MemSessionInfo | undefined = s;
+    while (cursor && !checked.has(cursor)) {
+      if (chain.has(cursor)) {
+        warnings.push({
+          code: "mem-parent-cycle",
+          message: `Cyclic parent link at ${cursor.id} (${cursor.filePath})`,
+        });
+        let member = cursor;
+        do {
+          const next = parents.get(member);
+          parents.delete(member);
+          if (!next) break;
+          member = next;
+        } while (member !== cursor);
+        break;
+      }
+      chain.add(cursor);
+      cursor = parents.get(cursor);
     }
-    out.set(pid, flat);
+    for (const member of chain) checked.add(member);
   }
-  return out;
+  const children = new Map<MemSessionInfo, MemSessionInfo[]>();
+  for (const [child, parent] of parents) {
+    const list = children.get(parent) ?? [];
+    list.push(child);
+    children.set(parent, list);
+  }
+  return { parents, children };
 }
 
-function searchSessionWithChildren(
+export function descendants(
   s: MemSessionInfo,
-  kw: string,
-  childIndex: Map<string, MemSessionInfo[]>,
+  children: Map<MemSessionInfo, MemSessionInfo[]>,
+): MemSessionInfo[] {
+  const stack = [...(children.get(s) ?? [])];
+  const result: MemSessionInfo[] = [];
+  while (stack.length) {
+    const child = stack.pop();
+    if (!child) break;
+    result.push(child);
+    for (const next of children.get(child) ?? []) stack.push(next);
+  }
+  return result;
+}
+
+export function mergedDialogue(
+  s: MemSessionInfo,
+  children: MemSessionInfo[],
   warnings: MemWarning[],
-): SearchHit {
-  const children = childIndex.get(s.id) ?? [];
-  if (children.length === 0) return searchSession(s, kw, warnings);
-  const merged: DialogueTurn[] = [...extractDialogue(s, warnings)];
-  for (const c of children) merged.push(...extractDialogue(c, warnings));
-  return searchInDialogue(merged, kw);
+): LocatedTurn[] {
+  if (!children.length) return extractDialogue(s, warnings);
+  return [s, ...children].flatMap((session) =>
+    extractDialogue(session, warnings).map((turn, idx) => ({
+      ...turn,
+      origin: {
+        platform: session.platform,
+        sessionId: session.id,
+        filePath: session.filePath,
+        idx,
+      },
+    })),
+  );
 }
 
 /** Resolve an exact id or unique prefix without broadening the caller's scope. */
@@ -176,9 +218,8 @@ export function findSessionById(
   id: string,
   f: MemFilter,
   warnings: MemWarning[] = [],
+  all = listAll({ ...f, limit: WIDE_LIMIT }, warnings),
 ): MemSessionInfo | undefined {
-  const wide: MemFilter = { ...f, limit: WIDE_LIMIT };
-  const all = listAll(wide, warnings);
   const exact = all.filter((s) => s.id === id);
   const matches =
     exact.length > 0 ? exact : all.filter((s) => s.id.startsWith(id));
@@ -300,29 +341,36 @@ export function searchMemSessions(
   const warnings: MemWarning[] = [];
 
   const candidates = listAll({ ...f, limit: WIDE_LIMIT }, warnings);
-  const childIndex = includeChildren
-    ? buildChildIndex(candidates)
-    : new Map<string, MemSessionInfo[]>();
-  const candidateIds = new Set(candidates.map((s) => s.id));
-  const isAbsorbedChild = (s: MemSessionInfo): boolean =>
-    includeChildren &&
-    s.parent_id !== undefined &&
-    candidateIds.has(s.parent_id);
+  const links = includeChildren
+    ? buildChildIndex(candidates, warnings)
+    : undefined;
 
   const matches: MemSearchMatch[] = [];
-  const releases = prepareSqliteStores(candidates, warnings);
+  const prepared = new Map<MemSourceKind, string>();
+  const releases = new Set<() => void>();
   try {
     for (const s of candidates) {
-      if (isAbsorbedChild(s)) continue;
-      const hit = includeChildren
-        ? searchSessionWithChildren(s, kw, childIndex, warnings)
+      if (links?.parents.has(s)) continue;
+      const platform = MEM_PLATFORMS[s.platform];
+      if (
+        platform.prepare &&
+        platform.release &&
+        prepared.get(s.platform) !== s.filePath
+      ) {
+        releases.add(platform.release);
+        platform.prepare(s.filePath, warnings);
+        prepared.set(s.platform, s.filePath);
+      }
+      const kids = links ? descendants(s, links.children) : [];
+      const hit = kids.length
+        ? searchInDialogue(mergedDialogue(s, kids, warnings), kw)
         : searchSession(s, kw, warnings);
       if (hit.count === 0) continue;
       matches.push({
         session: s,
         hit,
         score: relevanceScore(hit),
-        descendantsMerged: childIndex.get(s.id)?.length ?? 0,
+        descendantsMerged: kids.length,
       });
     }
   } finally {
@@ -355,10 +403,9 @@ export function extractMemDialogue(
   if (!s) throw new MemSessionNotFoundError(options.sessionId, warnings);
 
   const slice = sliceMemPhase(s, phase, warnings);
-  const grepLc =
-    typeof options.grep === "string" ? options.grep.toLowerCase() : undefined;
+  const tokens = searchTokens(options.grep ?? "");
   const filterTurns = (turns: DialogueTurn[]): DialogueTurn[] =>
-    grepLc ? turns.filter((t) => t.text.toLowerCase().includes(grepLc)) : turns;
+    tokens.length ? turns.filter((t) => matchesTurn(t, tokens)) : turns;
 
   const groups = slice.groups.map((g) => ({
     label: g.label,
@@ -376,6 +423,3 @@ export function extractMemDialogue(
     warnings: slice.warnings,
   };
 }
-
-// Re-exports needed by sibling orchestration modules.
-export { extractDialogue, buildChildIndex };

@@ -41,17 +41,12 @@ export function inRangeOverlap(
   end: string | undefined,
   f: MemFilter,
 ): boolean {
-  const s = start ?? end;
-  const e = end ?? start;
-  if (!s && !e) return true;
-  if (f.since && e) {
-    const eT = new Date(e);
-    if (!Number.isNaN(+eT) && eT < f.since) return false;
-  }
-  if (f.until && s) {
-    const sT = new Date(s);
-    if (!Number.isNaN(+sT) && sT > f.until) return false;
-  }
+  const s = Date.parse(start ?? "");
+  const e = Date.parse(end ?? "");
+  if (!Number.isFinite(s)) return inRange(end, f);
+  if (!Number.isFinite(e)) return inRange(start, f);
+  if (f.since && e < f.since.getTime()) return false;
+  if (f.until && s > f.until.getTime()) return false;
   return true;
 }
 
