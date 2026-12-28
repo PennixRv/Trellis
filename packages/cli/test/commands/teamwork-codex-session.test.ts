@@ -24,6 +24,7 @@ function fixture() {
   let instruction = "Only the assigned work.\n";
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const effective = {
+    thread: { id: "thread-1", cwd: root, status: { type: "idle" }, turns: [] },
     model: "chosen",
     modelProvider: "backend",
     reasoningEffort: "high",
@@ -110,9 +111,48 @@ function fixture() {
   };
 }
 
+it("admits a new thread before its first message without listing unmaterialized turns", async () => {
+  const f = fixture();
+  const request = f.input.request;
+  f.input.request = async (method, params) => {
+    if (method === "thread/turns/list")
+      throw new Error("thread is not materialized yet");
+    return request(method, params);
+  };
+  await expect(
+    inspectCodexSession({ ...f.input, fresh: true }),
+  ).resolves.toMatchObject({ threadId: "thread-1" });
+  expect(f.calls.filter(({ method }) => method === "thread/read")).toHaveLength(
+    2,
+  );
+  expect(f.calls.some(({ method }) => method === "config/read")).toBe(true);
+  await expect(inspectCodexSession(f.input)).rejects.toThrow(
+    "not materialized",
+  );
+});
+
+it.each([
+  { id: "other" },
+  { status: { type: "active" } },
+  { turns: [{ id: "previous" }] },
+  { turns: undefined },
+])(
+  "rejects a contradictory fresh thread/start response: %o",
+  async (change) => {
+    const f = fixture();
+    const effective = {
+      ...f.input.effective,
+      thread: { ...f.input.effective.thread, ...change },
+    };
+    await expect(
+      inspectCodexSession({ ...f.input, effective, fresh: true }),
+    ).rejects.toThrow();
+  },
+);
+
 it("binds fresh and resumed native sessions to the same actual configuration without full history", async () => {
   const f = fixture();
-  const fresh = await inspectCodexSession(f.input);
+  const fresh = await inspectCodexSession({ ...f.input, fresh: true });
   f.tail("turn-a");
   const resumed = await inspectCodexSession({
     ...f.input,

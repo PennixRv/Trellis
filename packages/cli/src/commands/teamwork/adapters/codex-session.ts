@@ -196,6 +196,7 @@ export async function inspectCodexSession(input: {
   model?: string;
   reasoningEffort?: string;
   sandbox?: string;
+  fresh?: boolean;
   previousTurnId?: string;
   interrupted?: boolean;
 }): Promise<CodexSessionState> {
@@ -232,8 +233,25 @@ export async function inspectCodexSession(input: {
         "Codex native thread changed its identity or working directory",
       );
   };
+  // A new thread has no materialized turn list until its first user message.
+  // Only the original thread/start result can establish this empty baseline.
+  if (input.fresh) {
+    const { thread } = z
+      .object({
+        thread: nativeThread.extend({ turns: z.array(z.never()).length(0) }),
+      })
+      .parse(input.effective);
+    if (
+      thread.id !== input.threadId ||
+      thread.status.type !== "idle" ||
+      fs.realpathSync(thread.cwd) !== fs.realpathSync(input.cwd)
+    )
+      throw new Error("Codex did not return a fresh idle thread");
+  }
   await assertIdle();
-  const tail = await readTail(input.request, input.threadId, input.interrupted);
+  const tail = input.fresh
+    ? undefined
+    : await readTail(input.request, input.threadId, input.interrupted);
   if (tail !== input.previousTurnId)
     throw new Error(
       "Codex native tail does not match the last authorized completed turn",
@@ -313,6 +331,7 @@ export async function inspectCodexSession(input: {
     .sort((a, b) => a.path.localeCompare(b.path));
   await assertIdle();
   if (
+    !input.fresh &&
     (await readTail(input.request, input.threadId, input.interrupted)) !== tail
   )
     throw new Error("Codex native tail changed during admission inspection");

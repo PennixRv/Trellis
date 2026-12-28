@@ -411,6 +411,7 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
       effective: ctx.effective,
       threadId,
       ...view,
+      fresh: !view.resume && ctx.startRequestId === undefined && !ctx.turnId,
       previousTurnId,
       interrupted,
     });
