@@ -449,7 +449,7 @@ def main() -> int:
     cwd = Path(cwd_str)
 
     root = find_trellis_root(cwd)
-    if root is None:
+    if root is None or not (root / ".trellis/scripts/common/active_task.py").is_file():
         return 0  # not a Trellis project
 
     config = _read_trellis_config(root)

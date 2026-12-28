@@ -266,16 +266,16 @@ def _detect_platform(input_data: dict) -> str | None:
     return None
 
 
-def _resolve_context_key(trellis_dir: Path, input_data: dict) -> str | None:
+def _resolve_session_context(trellis_dir: Path, input_data: dict) -> tuple[str | None, dict | None]:
     scripts_dir = trellis_dir / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
-    from common.active_task import resolve_context_key  # type: ignore[import-not-found]
+    from common.active_task import _resolve_session_context as resolve  # type: ignore[import-not-found]
 
-    return resolve_context_key(input_data, platform=_detect_platform(input_data))
+    return resolve(input_data, platform=_detect_platform(input_data))
 
 
-def _persist_context_key_for_bash(context_key: str | None) -> None:
+def _persist_context_key_for_bash(context_key: str | None, identity: dict | None = None) -> None:
     """Expose Trellis session identity to later Claude Code Bash commands.
 
     Claude Code SessionStart hooks can append exports to CLAUDE_ENV_FILE; those
@@ -297,16 +297,18 @@ def _persist_context_key_for_bash(context_key: str | None) -> None:
     if not env_file:
         return
     export_line = f"export TRELLIS_CONTEXT_ID={shlex.quote(context_key)}"
+    identity_line = "export TRELLIS_NATIVE_IDENTITY=" + shlex.quote(json.dumps(identity, ensure_ascii=False, separators=(",", ":")) if identity else "")
     try:
-        if _last_context_key_export(env_file) == export_line:
+        if (_last_context_key_export(env_file) == export_line
+                and _last_context_key_export(env_file, "TRELLIS_NATIVE_IDENTITY") == identity_line):
             return
         with open(env_file, "a", encoding="utf-8") as handle:
-            handle.write(f"{export_line}\n")
+            handle.write(f"{export_line}\n{identity_line}\n")
     except OSError:
         pass  # Optional shell bridge; keep session-start non-fatal.
 
 
-def _last_context_key_export(env_file: str) -> str | None:
+def _last_context_key_export(env_file: str, name: str = "TRELLIS_CONTEXT_ID") -> str | None:
     """Return the last `export TRELLIS_CONTEXT_ID=` line in env_file, if any.
 
     A missing file means "no previous export" (the caller then creates it).
@@ -319,7 +321,7 @@ def _last_context_key_export(env_file: str) -> str | None:
         with open(env_file, "r", encoding="utf-8", errors="replace") as handle:
             for raw_line in handle:
                 stripped = raw_line.strip()
-                if stripped.startswith("export TRELLIS_CONTEXT_ID="):
+                if stripped.startswith(f"export {name}="):
                     last_export = stripped
     except FileNotFoundError:
         return None
@@ -715,8 +717,12 @@ def main():
         return
 
     trellis_dir = project_dir / ".trellis"
-    context_key = _resolve_context_key(trellis_dir, hook_input)
-    _persist_context_key_for_bash(context_key)
+    try:
+        context_key, identity = _resolve_session_context(trellis_dir, hook_input)
+    except (ValueError, UnicodeError) as error:
+        print(f"Session identity unavailable: {error}; no session was claimed.", file=sys.stderr)
+        context_key, identity = None, None
+    _persist_context_key_for_bash(context_key, identity)
 
     output = StringIO()
     spec_index_paths = _discover_spec_indexes(trellis_dir, hook_input)

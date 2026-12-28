@@ -159,9 +159,9 @@ def _load_active_task_resolver(root: Path):
     scripts_dir = root / DIR_WORKFLOW / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
-    from common.active_task import resolve_context_key  # type: ignore[import-not-found]
+    from common.active_task import _resolve_session_context  # type: ignore[import-not-found]
 
-    return resolve_context_key
+    return _resolve_session_context
 
 
 def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
@@ -203,7 +203,7 @@ def _cleanup_expired_tickets(ticket_dir: Path, now: float) -> None:
 
 
 def _has_context_identity(hook_input: dict[str, Any]) -> bool:
-    return any(_string_value(hook_input.get(key)) for key in CONTEXT_IDENTITY_KEYS)
+    return any(isinstance(hook_input.get(key), str) and hook_input[key] for key in CONTEXT_IDENTITY_KEYS)
 
 
 def _write_ticket(
@@ -213,6 +213,7 @@ def _write_ticket(
     command: str,
     platform_name: str | None,
     subcommands: list[dict[str, str]],
+    native_identity: dict[str, str] | None,
 ) -> None:
     now = time.time()
     ticket_dir = _runtime_ticket_dir(root)
@@ -229,8 +230,8 @@ def _write_ticket(
         # and subcommand — never on this field.
         "platform": platform_name,
         "context_key": context_key,
-        "conversation_id": _string_value(hook_input.get("conversation_id")),
-        "session_id": _string_value(hook_input.get("session_id")),
+        "conversation_id": hook_input.get("conversation_id"),
+        "session_id": hook_input.get("session_id"),
         "generation_id": _string_value(hook_input.get("generation_id")),
         # The resolved project root, not the payload's cwd. The consumer
         # rejects a ticket whose cwd is outside the repo, and CodeBuddy IDE
@@ -246,6 +247,8 @@ def _write_ticket(
         "created_at_epoch": now,
         "expires_at_epoch": now + TICKET_TTL_SECONDS,
     }
+    if native_identity is not None:
+        payload["native_identity"] = native_identity
     ticket_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -318,13 +321,13 @@ def main() -> int:
     if not _has_context_identity(hook_input):
         return 0
 
-    resolve_context_key = _load_active_task_resolver(root)
-    context_key = resolve_context_key(hook_input, platform=platform_name)
+    resolve_session_context = _load_active_task_resolver(root)
+    context_key, native_identity = resolve_session_context(hook_input, platform=platform_name)
     if not context_key:
         return 0
 
     try:
-        _write_ticket(root, hook_input, context_key, command, platform_name, subcommands)
+        _write_ticket(root, hook_input, context_key, command, platform_name, subcommands, native_identity)
     except OSError:
         return 0
 

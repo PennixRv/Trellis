@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { createRequire } from "node:module";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import vm from "node:vm";
 import ts from "typescript";
 import { collectPiTemplates } from "../../src/configurators/pi.js";
@@ -126,6 +128,16 @@ export {
 };
 `;
   return evaluateExtension<PiExtensionInternals>(source, cwd, env);
+}
+
+function nativeSession(value: string) {
+  const identity = { platform: "pi", kind: "session", value };
+  const key =
+    "ctx2_" +
+    createHash("sha256")
+      .update(JSON.stringify(["pi", "session", value]))
+      .digest("hex");
+  return { key, identity };
 }
 
 function createMinimalTrellisRoot(): string {
@@ -584,9 +596,12 @@ describe("pi templates", () => {
         ".trellis",
         ".runtime",
         "sessions",
-        "pi_pi-unit-task-update.json",
+        `${nativeSession("pi-unit-task-update").key}.json`,
       ),
-      JSON.stringify({ current_task: "tasks/07-07-cache-fix" }),
+      JSON.stringify({
+        current_task: "tasks/07-07-cache-fix",
+        native_identity: nativeSession("pi-unit-task-update").identity,
+      }),
     );
 
     const second = fire();
@@ -651,7 +666,7 @@ describe("pi templates", () => {
       };
       handlers.get("tool_call")?.(bashEvent, ctx);
       expect(bashEvent.input.command).toBe(
-        "export TRELLIS_CONTEXT_ID='pi_native-window-b'; printf safe",
+        `export TRELLIS_CONTEXT_ID='${nativeSession("native-window-b").key}'; export TRELLIS_NATIVE_IDENTITY='${JSON.stringify(nativeSession("native-window-b").identity)}'; printf safe`,
       );
 
       const collisionKeys = ["native/window", "native:window"].map(
@@ -677,8 +692,8 @@ describe("pi templates", () => {
           )?.[1];
         },
       );
-      expect(collisionKeys[0]).toMatch(/^pi_native_window_[a-f0-9]{24}$/);
-      expect(collisionKeys[1]).toMatch(/^pi_native_window_[a-f0-9]{24}$/);
+      expect(collisionKeys[0]).toBe(nativeSession("native/window").key);
+      expect(collisionKeys[1]).toBe(nativeSession("native:window").key);
       expect(collisionKeys[0]).not.toBe(collisionKeys[1]);
 
       const beforeAgentStart = handlers.get("before_agent_start")?.(
@@ -726,6 +741,204 @@ describe("pi templates", () => {
     }
   });
 
+  it.each([" 原生/会话' ", "x".repeat(300)])(
+    "bridges an exact native Pi identity to real Bash/Python: %s",
+    (value) => {
+      const root = createMinimalTrellisRoot();
+      try {
+        const handlers = new Map<
+          string,
+          (event: unknown, ctx?: unknown) => unknown
+        >();
+        loadExtensionInternals(root).trellisExtension({
+          on(event, handler) {
+            handlers.set(event, handler);
+          },
+        });
+        const manager = {
+          value,
+          getSessionId() {
+            return this.value;
+          },
+        };
+        const event = {
+          toolName: "bash",
+          input: {
+            command:
+              "python3 -c 'import json;from common.active_task import resolve_session_context;print(json.dumps(resolve_session_context(),ensure_ascii=False))'",
+          },
+        };
+        handlers.get("tool_call")?.(event, { sessionManager: manager });
+        const result = spawnSync("bash", ["-c", event.input.command], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            PYTHONPATH: resolve("src/templates/trellis/scripts"),
+          },
+        });
+        expect(result.status, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout)).toEqual([
+          nativeSession(value).key,
+          nativeSession(value).identity,
+        ]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("does not silently fall back after a native Pi identity source error", () => {
+    const root = createMinimalTrellisRoot();
+    try {
+      const handlers = new Map<
+        string,
+        (event: unknown, ctx?: unknown) => unknown
+      >();
+      loadExtensionInternals(root).trellisExtension({
+        on(event, handler) {
+          handlers.set(event, handler);
+        },
+      });
+      const ctx = {
+        sessionManager: {
+          getSessionId() {
+            throw new Error("native source failed");
+          },
+        },
+      };
+      expect(() =>
+        handlers.get("tool_call")?.(
+          { toolName: "bash", input: { command: "true" } },
+          ctx,
+        ),
+      ).toThrow("native source failed");
+      const result = handlers.get("before_agent_start")?.(
+        { systemPrompt: "BASE" },
+        ctx,
+      ) as { systemPrompt: string };
+      expect(result.systemPrompt).toContain("native source failed");
+      expect(result.systemPrompt).not.toContain("No active Trellis task found");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("clears inherited native metadata before an explicit normalized Pi command override", () => {
+    const root = createMinimalTrellisRoot();
+    try {
+      const handlers = new Map<
+        string,
+        (event: unknown, ctx?: unknown) => unknown
+      >();
+      const inherited = JSON.stringify(nativeSession("outer").identity);
+      loadExtensionInternals(root, {
+        TRELLIS_NATIVE_IDENTITY: inherited,
+      }).trellisExtension({
+        on(event, handler) {
+          handlers.set(event, handler);
+        },
+      });
+      const event = {
+        toolName: "bash",
+        input: {
+          command:
+            "TRELLIS_CONTEXT_ID=manual python3 -c 'import json;from common.active_task import resolve_session_context;print(json.dumps(resolve_session_context()))'",
+        },
+      };
+      handlers.get("tool_call")?.(event);
+      const result = spawnSync("bash", ["-c", event.input.command], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          TRELLIS_NATIVE_IDENTITY: inherited,
+          PYTHONPATH: resolve("src/templates/trellis/scripts"),
+        },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual(["manual", null]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it.each([
+    "proven-pi",
+    "proven-python",
+    "unknown",
+    "conflicting",
+    "multiple",
+    "canonical",
+  ])(
+    "preserves original Pi evidence and scopes task content for %s",
+    (scenario) => {
+      const root = createMinimalTrellisRoot();
+      try {
+        const value = "native:old";
+        const session = nativeSession(value);
+        const directory = join(root, ".trellis/.runtime/sessions");
+        const task = join(root, ".trellis/tasks/own");
+        mkdirSync(directory, { recursive: true });
+        mkdirSync(task, { recursive: true });
+        writeFileSync(
+          join(task, "task.json"),
+          JSON.stringify({ status: "in_progress" }),
+        );
+        writeFileSync(join(task, "prd.md"), "EXACT PI TASK BODY");
+        const historical = `pi_native_old_${createHash("sha256").update(value).digest("hex").slice(0, 24)}.json`;
+        const pointer = {
+          current_task: "tasks/own",
+          ...(scenario === "unknown"
+            ? {}
+            : {
+                platform: "pi",
+                session_id: scenario === "conflicting" ? "other" : value,
+              }),
+        };
+        const file = join(
+          directory,
+          scenario === "canonical"
+            ? `${session.key}.json`
+            : scenario === "proven-python"
+              ? "pi_native_old.json"
+              : historical,
+        );
+        const original = JSON.stringify(
+          scenario === "canonical"
+            ? { current_task: "tasks/own", native_identity: session.identity }
+            : pointer,
+        );
+        writeFileSync(file, original);
+        if (scenario === "multiple")
+          writeFileSync(join(directory, "pi_native_old.json"), original);
+        const handlers = new Map<
+          string,
+          (event: unknown, ctx?: unknown) => unknown
+        >();
+        loadExtensionInternals(root).trellisExtension({
+          on(event, handler) {
+            handlers.set(event, handler);
+          },
+        });
+        const result = handlers.get("before_agent_start")?.(
+          { systemPrompt: "BASE" },
+          {
+            sessionManager: { getSessionId: () => value },
+          },
+        ) as { systemPrompt: string; message?: { content: string } };
+        const combined = result.systemPrompt + (result.message?.content ?? "");
+        expect(combined.includes("EXACT PI TASK BODY")).toBe(
+          ["proven-pi", "proven-python", "canonical"].includes(scenario),
+        );
+        if (["unknown", "conflicting", "multiple"].includes(scenario)) {
+          expect(combined).toContain("--rebind-session");
+          expect(combined).not.toContain("No active Trellis task found");
+        }
+        expect(readFileSync(file, "utf8")).toBe(original);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("scopes per-session caches by resolved root when ctx.cwd changes", () => {
     const root1 = createMinimalTrellisRoot();
     const root2 = createMinimalTrellisRoot();
@@ -739,9 +952,18 @@ describe("pi templates", () => {
     mkdirSync(taskDir2, { recursive: true });
     writeFileSync(join(taskDir1, "prd.md"), "ROOT ONE PRD CONTENT");
     writeFileSync(join(taskDir2, "prd.md"), "ROOT TWO PRD CONTENT");
-    const sessionRef = JSON.stringify({ current_task: "tasks/shared-task" });
-    writeFileSync(join(sessionsDir1, "pi_shared-session.json"), sessionRef);
-    writeFileSync(join(sessionsDir2, "pi_shared-session.json"), sessionRef);
+    const sessionRef = JSON.stringify({
+      current_task: "tasks/shared-task",
+      native_identity: nativeSession("shared-session").identity,
+    });
+    writeFileSync(
+      join(sessionsDir1, `${nativeSession("shared-session").key}.json`),
+      sessionRef,
+    );
+    writeFileSync(
+      join(sessionsDir2, `${nativeSession("shared-session").key}.json`),
+      sessionRef,
+    );
 
     try {
       const { trellisExtension } = loadExtensionInternals();
@@ -789,9 +1011,18 @@ describe("pi templates", () => {
     mkdirSync(taskDir2, { recursive: true });
     writeFileSync(join(taskDir1, "prd.md"), "ROOT ONE PRD CONTENT");
     writeFileSync(join(taskDir2, "prd.md"), "ROOT TWO PRD CONTENT");
-    const sessionRef = JSON.stringify({ current_task: "tasks/shared-task" });
-    writeFileSync(join(sessionsDir1, "pi_shared-session.json"), sessionRef);
-    writeFileSync(join(sessionsDir2, "pi_shared-session.json"), sessionRef);
+    const sessionRef = JSON.stringify({
+      current_task: "tasks/shared-task",
+      native_identity: nativeSession("shared-session").identity,
+    });
+    writeFileSync(
+      join(sessionsDir1, `${nativeSession("shared-session").key}.json`),
+      sessionRef,
+    );
+    writeFileSync(
+      join(sessionsDir2, `${nativeSession("shared-session").key}.json`),
+      sessionRef,
+    );
 
     try {
       const { trellisExtension } = loadExtensionInternals();

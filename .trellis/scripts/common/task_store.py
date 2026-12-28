@@ -610,7 +610,7 @@ def cmd_create(args: argparse.Namespace) -> int:
             )
         else:
             try:
-                context_key = resolve_context_key()
+                context_key = resolve_context_key(repo_root=repo_root)
             except Exception as exc:
                 print(
                     colored(f"Warning: session activation failed (context resolution: {exc})", Colors.YELLOW),

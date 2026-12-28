@@ -40,8 +40,8 @@ def main() -> int:
             turn = begin(root, event)
             from common.task_turn import _session, _identity, _taskless_eligible  # type: ignore[import-not-found]
 
-            key, _, _ = _identity(event)
-            _, context = _session(root, key)
+            key, session, _ = _identity(event, root)
+            _, context = _session(root, key, session)
             taskless = _taskless_eligible(context, turn, None)
             exit_guidance = (
                 "This native turn is taskless. Answer directly without turn record; native Stop observes "

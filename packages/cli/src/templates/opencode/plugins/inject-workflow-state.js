@@ -139,9 +139,10 @@ function getActiveTask(ctx, platformInput = null) {
   const taskJsonPath = join(taskDir, "task.json")
   if (!existsSync(taskJsonPath)) return { id: taskRef.split("/").pop(), status: "task_error" }
   try {
-    const data = JSON.parse(readFileSync(taskJsonPath, "utf-8"))
+    const data = JSON.parse(readWorkflowText(taskJsonPath))
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid task object")
     const status = typeof data.status === "string" ? data.status : ""
-    if (!status) return null
+    if (!status) return { id: taskRef.split("/").pop(), status: "task_error", source: active.source }
     const phaseWorkflow = data.meta?.task_workflow
     const phases = phaseWorkflow?.phases
     const phaseId = phaseWorkflow?.current_phase_id
@@ -159,7 +160,7 @@ function getActiveTask(ctx, platformInput = null) {
     if (data.meta && "task_workflow" in data.meta) return { id, status: "task_error", lifecycle: status }
     return { id, status, source: active.source }
   } catch {
-    return null
+    return { id: taskRef.split("/").pop(), status: "task_error", source: active.source }
   }
 }
 

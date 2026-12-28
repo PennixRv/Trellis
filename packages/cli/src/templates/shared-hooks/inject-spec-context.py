@@ -330,23 +330,10 @@ def get_spec_injection_settings(
 
 
 def _sanitize(raw: str) -> str:
-    """Map a session/agent id to a filename-safe, collision-free token.
-
-    A readable head (the first 80 characters, every character outside
-    ``[A-Za-z0-9_-]`` replaced one-for-one by ``-``) plus, whenever anything
-    was replaced or the id was longer than 80 characters, ``-`` and 8 hex of
-    sha256(raw). The suffix is what makes the mapping injective: without it,
-    "a/b" and "a:b" — or two ids sharing an 80-character prefix — would fold
-    onto one state file, and a collision that MISSES an injection is the
-    unacceptable failure. Output stays inside the GC name class.
-    """
-    raw = raw.strip()
-    head = raw[:80]
-    safe = re.sub(r"[^A-Za-z0-9_-]", "-", head)
-    if safe != head or len(raw) > 80:
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
-        return f"{safe}-{digest}"
-    return safe
+    """Keep canonical keys intact; bound legacy exposure-state filenames."""
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", raw):
+        return raw
+    return "spec_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _shared_context_key(root: Path, payload: dict) -> str | None:
@@ -371,7 +358,7 @@ def _shared_context_key(root: Path, payload: dict) -> str | None:
         if key:
             return key
         return resolve_context_key(payload)
-    except Exception:
+    except ImportError:
         return None
 
 
@@ -390,23 +377,27 @@ def resolve_base_identity(root: Path, payload: dict) -> tuple[str, bool]:
         # later PostToolUse events.
         identity_payload = dict(payload)
         identity_payload.pop("source", None)
-    key = _shared_context_key(root, identity_payload)
+    try:
+        key = _shared_context_key(root, identity_payload)
+    except Exception as error:
+        print(f"Spec session identity unavailable: {error}; using stateless tickets, no session was claimed.", file=sys.stderr)
+        return "", True
 
     if not key:
         # Minimal payload-only fallback for scripts trees that predate
         # resolve_context_key. Mirrors its payload lookup order.
         for k in ("session_id", "sessionId", "sessionID"):
             value = payload.get(k)
-            if isinstance(value, str) and value.strip():
-                key = "s-" + value.strip()
+            if isinstance(value, str) and value:
+                key = "s-" + value
                 break
         if not key:
             transcript = payload.get("transcript_path")
-            if isinstance(transcript, str) and transcript.strip():
+            if isinstance(transcript, str) and transcript:
                 digest = hashlib.sha256(
-                    transcript.strip().encode("utf-8")
+                    transcript.encode("utf-8")
                 ).hexdigest()
-                key = "t-" + digest[:16]
+                key = "t-" + digest
 
     if not key:
         return "", True

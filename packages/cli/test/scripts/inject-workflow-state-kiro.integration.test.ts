@@ -153,7 +153,14 @@ describeFn("Kiro hook output branch", () => {
     fs.mkdirSync(path.join(tmp, ".trellis/workflows"));
     fs.mkdirSync(path.join(tmp, ".trellis/.runtime/sessions"), { recursive: true });
     const pointer = path.join(tmp, ".trellis/.runtime/sessions/kiro_test-session.json");
-    fs.writeFileSync(pointer, JSON.stringify({ current_task: ".trellis/tasks/in_progress/task" }));
+    fs.writeFileSync(
+      pointer,
+      JSON.stringify({
+        current_task: ".trellis/tasks/in_progress/task",
+        platform: "kiro",
+        session_id: "test-session",
+      }),
+    );
     const code = [
       "import json, runpy, sys",
       "from pathlib import Path",

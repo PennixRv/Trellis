@@ -49,6 +49,7 @@ from common.active_task import (
     clear_active_task,
     resolve_active_task,
     resolve_context_key,
+    session_rebind_target,
     set_active_task,
 )
 from common.git import current_branch_name
@@ -211,7 +212,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     """Set active task."""
     repo_root = get_repo_root()
     active = resolve_active_task(repo_root)
-    if active.error:
+    rebind_session = getattr(args, "rebind_session", False)
+    if active.error and not (rebind_session and active.error.get("reason") == "identity-unproven"):
         print(active.error["message"], file=sys.stderr)
         return 1
     task_input = args.dir
@@ -257,7 +259,8 @@ def cmd_start(args: argparse.Namespace) -> int:
             print(colored(f"TASK_PHASE_TASK_TERMINAL: task is already {task_data['status']}", Colors.RED), file=sys.stderr)
             return 1
 
-    if not resolve_context_key():
+    context_key = session_rebind_target(repo_root)[0] if rebind_session else resolve_context_key()
+    if not context_key:
         # Degraded mode: no session identity available.
         # Hook didn't inject TRELLIS_CONTEXT_ID (common on Windows + Claude Code,
         # --continue resume path, fork distribution, hooks disabled, etc.). Skip
@@ -282,7 +285,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     if task_json_path.is_file():
         task_json_path = _record_start_state(task_json_path, repo_root)
         task_dir = task_json_path.parent.relative_to(repo_root).as_posix()
-    active = set_active_task(task_dir, repo_root)
+    active = set_active_task(task_dir, repo_root, rebind_session=rebind_session)
     if active:
         print(colored(f"✓ Current task set to: {task_json_path.parent.relative_to(repo_root).as_posix()}", Colors.GREEN))
         print(f"Source: {active.source}")
@@ -784,6 +787,8 @@ def main() -> int:
     # start
     p_start = subparsers.add_parser("start", help="Set current task")
     p_start.add_argument("dir", help="Task directory")
+    p_start.add_argument("--rebind-session", action="store_true",
+                         help="Bind the native session to a new identity-proven pointer; preserve an ambiguous legacy record without copying its authority or turn evidence")
     # current
     p_current = subparsers.add_parser("current", help="Show current task")
     p_current.add_argument("--source", action="store_true",

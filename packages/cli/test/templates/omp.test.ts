@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 
 import { createRequire } from "node:module";
 import vm from "node:vm";
@@ -28,6 +30,7 @@ function loadOmpExtension(): OmpExtension {
   const sandboxProcess = Object.create(process) as NodeJS.Process;
   const sandboxEnv = { ...process.env };
   delete sandboxEnv.TRELLIS_CONTEXT_ID;
+  delete sandboxEnv.TRELLIS_NATIVE_IDENTITY;
   Object.defineProperty(sandboxProcess, "env", { value: sandboxEnv });
   const sandbox = vm.createContext({
     Buffer,
@@ -57,6 +60,16 @@ function requiredHandler(handlers: Map<string, OmpEventHandler>, name: string): 
   return handler;
 }
 
+function nativeSession(value: string) {
+  const identity = { platform: "omp", kind: "session", value };
+  const key =
+    "ctx2_" +
+    createHash("sha256")
+      .update(JSON.stringify(["omp", "session", value]))
+      .digest("hex");
+  return { identity, key };
+}
+
 function makeOmpProject(): { root: string; taskDir: string; sessionId: string } {
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "trellis-omp-") );
   const taskDir = path.join(root, ".trellis", "tasks", "08-13-context-limits");
@@ -65,8 +78,17 @@ function makeOmpProject(): { root: string; taskDir: string; sessionId: string } 
   fs.mkdirSync(taskDir, { recursive: true });
   fs.writeFileSync(path.join(taskDir, "task.json"), JSON.stringify({ status: "in_progress", title: "Context limits" }));
   fs.writeFileSync(
-    path.join(root, ".trellis", ".runtime", "sessions", "omp_context_limits.json"),
-    JSON.stringify({ current_task: ".trellis/tasks/08-13-context-limits" }),
+    path.join(
+      root,
+      ".trellis",
+      ".runtime",
+      "sessions",
+      `${nativeSession(sessionId).key}.json`,
+    ),
+    JSON.stringify({
+      current_task: ".trellis/tasks/08-13-context-limits",
+      native_identity: nativeSession(sessionId).identity,
+    }),
   );
   return { root, taskDir, sessionId };
 }
@@ -303,18 +325,13 @@ describe("omp templates", () => {
 
     expect(extension).not.toContain("pi.setLabel(");
     expect(extension).not.toContain("process.env.TRELLIS_CONTEXT_ID =");
-    expect(extension).toContain('buildContextKey("omp", "session", sessionId)');
+    expect(extension).toContain(
+      'nativeIdentity("omp", sessionId ? "session" : "transcript"',
+    );
     expect(extension).toContain("realpathSync");
     expect(extension).toContain("resolveProjectFile(projectRoot, file, trustedRoots)");
     expect(extension).toContain("readFilePrefix(targetPath");
-    expect(extension).toContain("if (!key) return null;");
-    expect(extension).toContain("return key;");
-    expect(extension).toMatch(
-      /if \(existsSync\(candidate\)\)\s*\{\s*sessionFilePath = candidate;\s*\} else \{\s*return \{ status: "no_task", phaseStatus: null, taskDir: null, taskTitle: null \};\s*\}\s*\} else \{/,
-    );
-    expect(extension).toContain(
-      "No identity: use single-session fallback only when there is exactly one session file.",
-    );
+    expect(extension).toContain("TRELLIS_NATIVE_IDENTITY");
     expect(extension).not.toContain("currentContextKey");
   });
 
@@ -331,7 +348,10 @@ describe("omp templates", () => {
       { sessionManager: { getSessionId: () => "session/a" } },
     );
 
-    expect(params.env?.TRELLIS_CONTEXT_ID).toBe("omp_session_a");
+    expect(params.env?.TRELLIS_CONTEXT_ID).toBe(nativeSession("session/a").key);
+    expect(params.env?.TRELLIS_NATIVE_IDENTITY).toBe(
+      JSON.stringify(nativeSession("session/a").identity),
+    );
     expect(params.env?.EXISTING).toBe("kept");
   });
 
@@ -346,12 +366,144 @@ describe("omp templates", () => {
     };
 
     handler(
-      { type: "tool_call", toolName: "bash", toolCallId: "call-2", input: params },
+      {
+        type: "tool_call",
+        toolName: "bash",
+        toolCallId: "call-2",
+        input: params,
+      },
       { sessionManager: { getSessionId: () => "session/b" } },
     );
 
     expect(params.command).toBe(command);
     expect(params.env?.TRELLIS_CONTEXT_ID).toBe("explicit");
+    expect(params.env?.TRELLIS_NATIVE_IDENTITY).toBe("");
+  });
+
+  it.each([" 原生/会话' ", "x".repeat(300)])(
+    "forwards the raw identity to a real Python child: %s",
+    (value) => {
+      const handler = requiredHandler(captureOmpHandlers(), "tool_call");
+      const params: { env?: Record<string, string> } = {};
+      const manager = {
+        value,
+        getSessionId() {
+          return this.value;
+        },
+      };
+      handler({ toolName: "bash", input: params }, { sessionManager: manager });
+      const result = spawnSync(
+        "python3",
+        [
+          "-c",
+          "import json;from common.active_task import resolve_session_context;print(json.dumps(resolve_session_context(),ensure_ascii=False))",
+        ],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            ...params.env,
+            PYTHONPATH: path.resolve("src/templates/trellis/scripts"),
+          },
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual([
+        nativeSession(value).key,
+        nativeSession(value).identity,
+      ]);
+    },
+  );
+
+  it("refuses invalid native identity rather than running an unscoped Bash tool", () => {
+    const handler = requiredHandler(captureOmpHandlers(), "tool_call");
+    expect(() =>
+      handler(
+        { toolName: "bash", input: {} },
+        {
+          sessionManager: { getSessionId: () => "\ud800" },
+        },
+      ),
+    ).toThrow("UTF-8");
+  });
+
+  it.each([
+    "known-miss",
+    "unproven-legacy",
+    "proven-legacy",
+    "conflicting-original",
+  ])("keeps exact session ownership for %s", async (scenario) => {
+    const { root, taskDir, sessionId } = makeOmpProject();
+    try {
+      fs.writeFileSync(path.join(taskDir, "prd.md"), "OWN TASK BODY");
+      const session = nativeSession(sessionId);
+      const canonical = path.join(
+        root,
+        ".trellis",
+        ".runtime",
+        "sessions",
+        `${session.key}.json`,
+      );
+      const legacy = path.join(
+        path.dirname(canonical),
+        "omp_context_limits.json",
+      );
+      const pointer = { current_task: ".trellis/tasks/08-13-context-limits" };
+      if (scenario === "conflicting-original") {
+        fs.writeFileSync(
+          canonical,
+          JSON.stringify({
+            ...pointer,
+            native_identity: nativeSession("other").identity,
+          }),
+        );
+      } else {
+        fs.unlinkSync(canonical);
+        fs.writeFileSync(
+          scenario === "known-miss"
+            ? path.join(path.dirname(canonical), "unrelated.json")
+            : legacy,
+          JSON.stringify({
+            ...pointer,
+            ...(scenario === "proven-legacy"
+              ? { platform: "omp", session_id: sessionId }
+              : {}),
+          }),
+        );
+      }
+      const original = fs.readFileSync(
+        scenario === "conflicting-original"
+          ? canonical
+          : scenario === "known-miss"
+            ? path.join(path.dirname(canonical), "unrelated.json")
+            : legacy,
+        "utf8",
+      );
+      const body = await runSessionStart(root, sessionId);
+      expect(body.includes("OWN TASK BODY")).toBe(scenario === "proven-legacy");
+      if (scenario === "unproven-legacy" || scenario === "proven-legacy") {
+        expect(fs.readFileSync(legacy, "utf8")).toBe(original);
+        expect(fs.existsSync(canonical)).toBe(false);
+      }
+      const result = (await requiredHandler(
+        captureOmpHandlers(),
+        "before_agent_start",
+      )(
+        {},
+        {
+          cwd: root,
+          sessionManager: { getSessionId: () => sessionId },
+        },
+      )) as { message: { content: string } };
+      if (scenario === "unproven-legacy") {
+        expect(result.message.content).toContain(legacy);
+        expect(result.message.content).toContain("--rebind-session");
+      }
+      if (scenario === "conflicting-original")
+        expect(result.message.content).toContain("identity");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("does not mutate non-Bash tool params", () => {
@@ -367,6 +519,56 @@ describe("omp templates", () => {
     expect(params).toEqual({ path: "README.md" });
   });
 
+  it("does not pair an inline context override with the SDK's unrelated identity", () => {
+    const handler = requiredHandler(captureOmpHandlers(), "tool_call");
+    const command =
+      "TRELLIS_CONTEXT_ID=manual python3 .trellis/scripts/task.py current";
+    const params: { command: string; env?: Record<string, string> } = {
+      command,
+    };
+    handler(
+      { toolName: "bash", input: params },
+      {
+        sessionManager: {
+          getSessionId() {
+            throw new Error("must not read SDK for explicit override");
+          },
+        },
+      },
+    );
+    expect(params.command).toBe(command);
+    expect(params.env).toEqual({ TRELLIS_NATIVE_IDENTITY: "" });
+  });
+
+  it("proves OMP's original untrimmed hash address for a non-ASCII legacy ID", async () => {
+    const { root, taskDir } = makeOmpProject();
+    try {
+      const value = " 中文 ";
+      const filename = `omp_${createHash("sha256").update(value).digest("hex").slice(0, 24)}.json`;
+      const file = path.join(root, ".trellis/.runtime/sessions", filename);
+      const original = JSON.stringify({
+        platform: "omp",
+        session_id: value,
+        current_task: ".trellis/tasks/08-13-context-limits",
+      });
+      fs.writeFileSync(file, original);
+      fs.writeFileSync(
+        path.join(taskDir, "prd.md"),
+        "ORIGINAL OMP LEGACY TASK",
+      );
+      expect(await runSessionStart(root, value)).toContain(
+        "ORIGINAL OMP LEGACY TASK",
+      );
+      expect(fs.readFileSync(file, "utf8")).toBe(original);
+      expect(
+        fs.existsSync(
+          path.join(path.dirname(file), `${nativeSession(value).key}.json`),
+        ),
+      ).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
   it("extension template contains session context injection markers", () => {
     const extension = getExtensionTemplate();
     // R1: Session start rich injection via get_context.py
@@ -389,7 +591,7 @@ describe("omp templates", () => {
     );
     const sharedFile = path.join(projectRoot, "docs", "shared.md");
     const checkOnlyFile = path.join(projectRoot, "docs", "check-only.md");
-    const contextKey = "omp_session_dedupe";
+    const session = nativeSession("session/dedupe");
     const taskRef = ".trellis/tasks/demo-task";
     const messages: { customType?: string; content?: string }[] = [];
 
@@ -415,8 +617,11 @@ describe("omp templates", () => {
         `${JSON.stringify({ file: "./docs/../docs/shared.md" })}\n${JSON.stringify({ file: "docs/check-only.md" })}\n`,
       );
       fs.writeFileSync(
-        path.join(sessionDir, `${contextKey}.json`),
-        JSON.stringify({ current_task: taskRef }),
+        path.join(sessionDir, `${session.key}.json`),
+        JSON.stringify({
+          current_task: taskRef,
+          native_identity: session.identity,
+        }),
       );
 
       const handlers = new Map<string, OmpEventHandler>();
@@ -470,8 +675,11 @@ describe("omp templates", () => {
         `${JSON.stringify({ file: "docs/changing.md" })}\n${JSON.stringify({ file: "docs/created-later.md" })}\n`,
       );
       fs.writeFileSync(
-        path.join(sessionsDir, "omp_session_refresh.json"),
-        JSON.stringify({ current_task: ".trellis/tasks/demo-task" }),
+        path.join(sessionsDir, `${nativeSession("session/refresh").key}.json`),
+        JSON.stringify({
+          current_task: ".trellis/tasks/demo-task",
+          native_identity: nativeSession("session/refresh").identity,
+        }),
       );
 
       const handlers = new Map<string, OmpEventHandler>();

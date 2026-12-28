@@ -163,7 +163,7 @@ def _assert_teamwork_relocation_clear(root: Path, sources) -> None:
 
 def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict], *,
           reopen: tuple[Path, Path] | None = None) -> dict:
-    from .active_task import resolve_active_task, resolve_context_key
+    from .active_task import is_empty_session_projection, resolve_active_task, resolve_context_key
     from .task_continuity import _load_owner, _ownership_path
     from .task_turn import TurnError, _turn
 
@@ -247,7 +247,7 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
                 if data.get("status") in {"completed", "cancelled"}}
     finishing = {directory.relative_to(root).as_posix() for directory in terminal_moves}
     finishing_refs = finishing | {str(root / ref) for ref in finishing}
-    finishing_session = resolve_context_key() if finishing else None
+    finishing_session = resolve_context_key(repo_root=root) if finishing else None
     if reopen is not None:
         terminal.update(directory.relative_to(root).as_posix() for directory in reopen)
     terminal_hashes = {hashlib.sha256(ref.encode()).hexdigest() for ref in terminal}
@@ -265,11 +265,12 @@ def _plan(root: Path, moves: list[tuple[Path, Path]], updates: dict[Path, dict],
                         pass  # An unsupported turn does not prevent task archival.
                     else:
                         if not turn["interrupted"] and resolve_context_key(
-                            {"session_id": turn["session_id"]}, platform="codex", allow_environment_context=False
+                            {"session_id": turn["session_id"]}, platform="codex", allow_environment_context=False,
+                            repo_root=root,
                         ) == finishing_session:
                             # Retain the terminal target for the completing session's current turn.
                             updated["turn"] = {**turn, "observed_task": _rewrite(binding, rewrites)}
-                change(path, _json(updated) if updated else None)
+                change(path, None if is_empty_session_projection(path, updated) else _json(updated))
                 continue
             if folder != "sessions" and path.stem in terminal_hashes:
                 change(path, None)

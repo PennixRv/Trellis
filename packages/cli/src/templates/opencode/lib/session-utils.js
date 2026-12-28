@@ -65,21 +65,21 @@ function getTaskStatus(ctx, platformInput = null) {
     return `Status: STALE POINTER\nTask: ${taskRef}\nNext-Action: Task directory not found. Run: python3 ./.trellis/scripts/task.py finish`;
   }
 
-  let taskData = {};
+  let taskData;
   const taskJsonPath = join(taskDir, "task.json");
-  if (existsSync(taskJsonPath)) {
-    try {
-      taskData = JSON.parse(readFileSync(taskJsonPath, "utf-8"));
-    } catch {
-      // Ignore parse errors
-    }
+  try {
+    taskData = JSON.parse(readWorkflowText(taskJsonPath));
+    if (!taskData || typeof taskData !== "object" || Array.isArray(taskData) ||
+        typeof taskData.status !== "string" || !taskData.status) throw new Error("Task record requires an object and a usable lifecycle status");
+  } catch (error) {
+    return `Status: TASK RECORD ERROR\nTask: ${taskJsonPath}\n${error.message}\nNext-Action: Preserve and repair the original task record; inspect task.py phase show <task>.`;
   }
 
   const taskTitle = taskData.title || taskRef;
   const taskStatus = taskData.status || "unknown";
 
-  if (taskStatus === "completed") {
-    return `Status: COMPLETED\nTask: ${taskTitle}\nNext-Action: Start another task or end the session; finish-work only records the session journal.`;
+  if (["completed", "cancelled"].includes(taskStatus)) {
+    return `Status: ${taskStatus.toUpperCase()}\nTask: ${taskTitle}\nNext-Action: Start another task or end the session; finish-work only records the session journal.`;
   }
 
   const artifactNames = [
@@ -121,7 +121,7 @@ function getTaskStatus(ctx, platformInput = null) {
   );
 }
 
-function loadTrellisConfig(directory, contextKey = null) {
+function loadTrellisConfig(directory, contextKey = null, nativeIdentity = null) {
   const scriptPath = join(directory, ".trellis", "scripts", "get_context.py");
   if (!existsSync(scriptPath)) {
     return {
@@ -143,7 +143,10 @@ function loadTrellisConfig(directory, contextKey = null) {
         stdio: ["pipe", "pipe", "pipe"],
         env: {
           ...process.env,
-          ...(contextKey ? { TRELLIS_CONTEXT_ID: contextKey } : {}),
+          ...(contextKey ? {
+            TRELLIS_CONTEXT_ID: contextKey,
+            TRELLIS_NATIVE_IDENTITY: nativeIdentity ? JSON.stringify(nativeIdentity) : "",
+          } : {}),
         },
       },
     );
@@ -536,12 +539,22 @@ export function workflowSourceNotice(source, content) {
 
 export function buildSessionContext(ctx, platformInput = null) {
   const directory = ctx.directory;
-  const contextKey =
-    typeof ctx.getContextKey === "function"
-      ? ctx.getContextKey(platformInput)
-      : null;
+  let contextKey = null;
+  let nativeIdentity = null;
+  let identityIssue = "";
+  try {
+    if (typeof ctx.getSessionContext === "function") {
+      const session = ctx.getSessionContext(platformInput);
+      contextKey = session.key;
+      nativeIdentity = session.identity;
+    } else if (typeof ctx.getContextKey === "function") {
+      contextKey = ctx.getContextKey(platformInput);
+    }
+  } catch (error) {
+    identityIssue = `Session identity unavailable: ${error.message}; preserve the original session.`;
+  }
 
-  const config = loadTrellisConfig(directory, contextKey);
+  const config = loadTrellisConfig(directory, contextKey, nativeIdentity);
   const allowedPkgs = resolveSpecScope(config);
   const paths = collectSpecIndexPaths(
     directory,
@@ -561,6 +574,7 @@ Trellis compact SessionStart context. Use it to orient the session; load details
   }
 
   parts.push("<current-state>");
+  if (identityIssue) parts.push(identityIssue);
   parts.push(buildCompactCurrentState(ctx, platformInput, paths));
   parts.push("</current-state>");
 

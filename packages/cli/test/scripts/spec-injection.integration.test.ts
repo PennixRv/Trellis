@@ -1406,6 +1406,34 @@ print(f"v={rec['v']} version={STATE_VERSION} reset={rec['reset']}")
       expect(listJsonl(stateBase(tmp)).length).toBe(1);
     });
 
+    it("keeps distinct whitespace-bearing native sessions in separate exposure state", () => {
+      writeGoverningSpec();
+      for (const session of ["raw ", " raw"]) {
+        const result = runHook(
+          tmp,
+          buildPayload(tmp, { filePath: EDITED, session }),
+        );
+        expect(result.status, result.stderr).toBe(0);
+        expect(additionalContext(result.stdout)).toContain("<spec-context");
+      }
+      expect(listJsonl(stateBase(tmp))).toHaveLength(2);
+    });
+
+    it("reports invalid forwarded identity and uses stateless tickets without claiming fallback state", () => {
+      writeGoverningSpec();
+      const result = runHook(
+        tmp,
+        buildPayload(tmp, { filePath: EDITED, session: null }),
+        {
+          TRELLIS_CONTEXT_ID: "../not-a-normalized-key",
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).toContain("Spec session identity unavailable");
+      expect(additionalContext(result.stdout)).toContain("<spec-ticket");
+      expect(listJsonl(stateBase(tmp))).toHaveLength(0);
+    });
+
     it("fires on a Read tool event exactly like Edit (touching a file counts)", () => {
       writeGoverningSpec();
 
@@ -1764,9 +1792,12 @@ print(f"v={rec['v']} version={STATE_VERSION} reset={rec['reset']}")
         additionalContext(r.stdout);
 
         const shard = soleShard(tmp);
-        // Identity comes from common.active_task.resolve_context_key
-        // ("session_" + sanitized session_id) — and nothing else.
-        expect(path.basename(shard)).toBe("session_sess-1.jsonl");
+        const key =
+          "ctx2_" +
+          createHash("sha256")
+            .update(JSON.stringify(["session", "session", "sess-1"]))
+            .digest("hex");
+        expect(path.basename(shard)).toBe(`${key}.jsonl`);
         expect(path.basename(path.dirname(shard))).toMatch(/^[0-9a-f]{16}$/);
         expect(path.dirname(path.dirname(shard))).toBe(stateBase(tmp));
       });
@@ -1996,10 +2027,8 @@ print(f"v={rec['v']} version={STATE_VERSION} reset={rec['reset']}")
 
         const names = shardNames();
         expect(names.length).toBe(2);
-        // Readable 80-character head + "-" + 8 hex of sha256(raw key): the
-        // suffix is what keeps the mapping injective past the head.
         for (const name of names) {
-          expect(name).toMatch(/^session_x{72}-[0-9a-f]{8}\.jsonl$/);
+          expect(name).toMatch(/^ctx2_[0-9a-f]{64}\.jsonl$/);
         }
         expect(names[0]).not.toBe(names[1]);
       });
@@ -2016,16 +2045,18 @@ print(f"v={rec['v']} version={STATE_VERSION} reset={rec['reset']}")
           expect(additionalContext(r.stdout)).toContain("<spec-context");
         }
 
-        // The resolver hands the hook "session_<id>"; "." is outside the
-        // filename-safe class and is replaced, which arms the hash suffix.
-        const digest = createHash("sha256")
-          .update("session_a.b")
-          .digest("hex")
-          .slice(0, 8);
-        expect(shardNames()).toEqual([
-          `session_a-b-${digest}.jsonl`,
-          "session_a_b.jsonl",
-        ]);
+        expect(shardNames()).toEqual(
+          ["a.b", "a_b"]
+            .map(
+              (value) =>
+                "ctx2_" +
+                createHash("sha256")
+                  .update(JSON.stringify(["session", "session", value]))
+                  .digest("hex") +
+                ".jsonl",
+            )
+            .sort(),
+        );
       });
     });
 

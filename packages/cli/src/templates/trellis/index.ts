@@ -43,6 +43,9 @@ export const commonTaskUtils = readTemplate("scripts/common/task_utils.py");
 export const commonTaskLayout = readTemplate("scripts/common/task_layout.py");
 export const commonTaskMove = readTemplate("scripts/common/task_move.py");
 export const commonActiveTask = readTemplate("scripts/common/active_task.py");
+export const commonSessionIdentity = readTemplate(
+  "scripts/common/session_identity.py",
+);
 export const commonCliAdapter = readTemplate("scripts/common/cli_adapter.py");
 export const commonConfig = readTemplate("scripts/common/config.py");
 export const commonIo = readTemplate("scripts/common/io.py");
@@ -121,6 +124,7 @@ export function getAllScripts(): Map<string, string> {
   scripts.set("common/task_layout.py", commonTaskLayout);
   scripts.set("common/task_move.py", commonTaskMove);
   scripts.set("common/active_task.py", commonActiveTask);
+  scripts.set("common/session_identity.py", commonSessionIdentity);
   scripts.set("common/cli_adapter.py", commonCliAdapter);
   scripts.set("common/config.py", commonConfig);
   scripts.set("common/io.py", commonIo);

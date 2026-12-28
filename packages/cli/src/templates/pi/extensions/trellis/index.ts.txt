@@ -41,6 +41,9 @@ function isObj(v: unknown): v is JsonObject {
 function str(v: unknown): string | null {
   return typeof v === "string" && v.trim() ? v.trim() : null;
 }
+function identityString(v: unknown): string | null {
+  return typeof v === "string" && v ? v : null;
+}
 function hash(s: string) {
   return createHash("sha256").update(s).digest("hex").slice(0, 24);
 }
@@ -66,16 +69,12 @@ function callStr(
   receiver?: unknown,
 ): string | null {
   if (!cb) return null;
-  try {
-    return str(cb.call(receiver));
-  } catch {
-    return null;
-  }
+  return identityString(cb.call(receiver));
 }
 function lookupStr(data: unknown, keys: string[]): string | null {
   if (!isObj(data)) return null;
   for (const k of keys) {
-    const v = str(data[k]);
+    const v = identityString(data[k]);
     if (v) return v;
   }
   for (const nk of [
@@ -348,21 +347,76 @@ function cacheKey(k: string | null, ctx?: PiExtensionContext): string {
   return `${k ?? "default"}::${resolveRoot(ctx)}`;
 }
 
-function contextKey(input?: unknown, ctx?: PiExtensionContext): string | null {
+type NativeIdentity = { platform: string; kind: "session" | "transcript"; value: string };
+type SessionContext = { key: string; identity: NativeIdentity | null; error?: string };
+
+function nativeIdentity(platform: string, kind: string, value: string): NativeIdentity {
+  if (!platform || !value || Buffer.from(platform).toString("utf8") !== platform || Buffer.from(value).toString("utf8") !== value) throw new Error("Invalid UTF-8 native session identity");
+  if (kind === "conversation") kind = "session";
+  if (kind !== "session" && kind !== "transcript") throw new Error("Invalid native identity kind");
+  return { platform: platform === "zcode" ? "claude" : platform === "factory" ? "droid" : platform, kind, value };
+}
+
+function identityKey(identity: NativeIdentity): string {
+  return "ctx2_" + createHash("sha256").update(JSON.stringify([identity.platform, identity.kind, identity.value])).digest("hex");
+}
+
+function sameIdentity(left: NativeIdentity, right: NativeIdentity): boolean {
+  return left.platform === right.platform && left.kind === right.kind && left.value === right.value;
+}
+
+function recordedIdentity(record: JsonObject): NativeIdentity | null {
+  const proofs: NativeIdentity[] = [];
+  if (Object.hasOwn(record, "native_identity")) {
+    const value = record.native_identity;
+    if (!isObj(value) || Object.keys(value).sort().join(",") !== "kind,platform,value" ||
+        typeof value.platform !== "string" || typeof value.value !== "string" || !["session", "transcript"].includes(String(value.kind))) throw new Error("Invalid native_identity record");
+    const proof = nativeIdentity(value.platform, String(value.kind), value.value);
+    if (proof.platform !== value.platform) throw new Error("Noncanonical native_identity");
+    proofs.push(proof);
+  }
+  if (typeof record.platform === "string" && record.platform) {
+    for (const [kind, keys] of [
+      ["session", ["session_id", "sessionId", "sessionID"]],
+      ["conversation", ["conversation_id", "conversationId", "conversationID"]],
+      ["transcript", ["transcript_path", "transcriptPath", "transcript"]],
+    ] as const) {
+      const key = keys.find((key) => typeof record[key] === "string" && record[key]);
+      if (key) { proofs.push(nativeIdentity(record.platform, kind, record[key] as string)); break; }
+    }
+  }
+  if (isObj(record.turn) && record.turn.schema_version === 1 && typeof record.turn.session_id === "string" && record.turn.session_id) proofs.push(nativeIdentity("codex", "session", record.turn.session_id));
+  if (proofs.some((proof) => !sameIdentity(proof, proofs[0]))) throw new Error("Conflicting original session identity proofs");
+  return proofs[0] ?? null;
+}
+
+function legacyKeys(identity: NativeIdentity): string[] {
+  const value = identity.value.trim();
+  if (!value) return [];
+  const safe = value.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "").slice(0, 160);
+  if (identity.kind === "transcript") return [`pi_transcript_${hash(value)}`];
+  const normalized = value.replace(/[^A-Za-z0-9._-]+/g, "_");
+  return [...new Set([`pi_${safe || hash(value)}`, `pi_${normalized}${normalized === value ? "" : `_${hash(value)}`}`])]
+    .filter((key) => /^[A-Za-z0-9][A-Za-z0-9_.-]{0,249}$/.test(key));
+}
+
+function nativeSession(input?: unknown, ctx?: PiExtensionContext): { key: string; identity: NativeIdentity } | null {
   const sessionId =
     callStr(ctx?.sessionManager?.getSessionId, ctx?.sessionManager) ??
-    str(process.env.PI_SESSION_ID) ??
-    str(process.env.PI_SESSIONID) ??
+    identityString(process.env.PI_SESSION_ID) ??
+    identityString(process.env.PI_SESSIONID) ??
     lookupStr(input, ["session_id", "sessionId", "sessionID"]);
   if (sessionId) {
-    const normalized = sessionId.replace(/[^A-Za-z0-9._-]+/g, "_");
-    if (!normalized) return `pi_${hash(sessionId)}`;
-    return `pi_${normalized}${normalized === sessionId ? "" : `_${hash(sessionId)}`}`;
+    const identity = nativeIdentity("pi", "session", sessionId);
+    return { key: identityKey(identity), identity };
   }
   const transcriptPath =
     callStr(ctx?.sessionManager?.getSessionFile, ctx?.sessionManager) ??
     lookupStr(input, ["transcript_path", "transcriptPath", "transcript"]);
-  if (transcriptPath) return `pi_transcript_${hash(transcriptPath)}`;
+  if (transcriptPath) {
+    const identity = nativeIdentity("pi", "transcript", transcriptPath);
+    return { key: identityKey(identity), identity };
+  }
   return null;
 }
 
@@ -388,13 +442,32 @@ function containInRoot(root: string, candidate: string): string | null {
   }
 }
 
-function readTaskDir(root: string, key: string | null, strict = false): string | null {
+function readTaskDir(root: string, key: string | null, strict = false, identity: NativeIdentity | null = null): string | null {
   if (!key) return null;
-  const file = join(root, ".trellis", ".runtime", "sessions", `${key}.json`);
+  let file = join(root, ".trellis", ".runtime", "sessions", `${key}.json`);
   try {
-    if (!lstatSync(file, { throwIfNoEntry: false })) return null;
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,249}$/.test(key)) throw new Error("Invalid normalized session key");
+    for (const path of [dirname(dirname(file)), dirname(file)]) {
+      if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`Redirected session path: ${path}`);
+    }
+    if (!lstatSync(file, { throwIfNoEntry: false }) && identity) {
+      const previous = legacyKeys(identity).map((legacy) => join(root, ".trellis", ".runtime", "sessions", `${legacy}.json`))
+        .filter((candidate) => lstatSync(candidate, { throwIfNoEntry: false }));
+      if (previous.length > 1) throw new Error(`Multiple legacy records: ${previous.join(", ")}; preserve them and explicitly use task.py start <task> --rebind-session`);
+      if (previous.length === 1) file = previous[0];
+    }
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (!info) return null;
+    if (!info.isFile()) throw new Error(`Redirected or nonregular session pointer: ${file}`);
     const ctx = JSON.parse(readWorkflowText(file)) as JsonObject;
     if (!isObj(ctx)) throw new Error(`Invalid session object: ${file}`);
+    if (identity || key.startsWith("ctx2_")) {
+      const proof = recordedIdentity(ctx);
+      if (!proof || (identity && !sameIdentity(proof, identity)) || (file.endsWith(`${key}.json`) && key.startsWith("ctx2_") && identityKey(proof) !== key)) {
+        throw new Error(`Unproven session identity: ${file}; preserve it and explicitly use task.py start <task> --rebind-session`);
+      }
+    }
+    if (ctx.current_task != null && typeof ctx.current_task !== "string") throw new Error(`Invalid current_task: ${file}`);
     let ref = str(ctx.current_task);
     if (!ref) return null;
     ref = ref;
@@ -457,8 +530,8 @@ function configDefaultWorkflowId(root: string): string {
 
 /** Mirrors common/workflow_selection.py without spawning another Python
  * process on every Pi turn. Only unset selections fall through. */
-function resolveWorkflowMd(root: string, key: string | null): string {
-  const taskDir = readTaskDir(root, key, true);
+function resolveWorkflowMd(root: string, key: string | null, identity: NativeIdentity | null = null): string {
+  const taskDir = readTaskDir(root, key, true, identity);
   let workflowId = "";
   if (taskDir) {
     const file = join(taskDir, "task.json");
@@ -488,11 +561,11 @@ function resolveWorkflowMd(root: string, key: string | null): string {
 
 const WF_RE =
   /\[workflow-state:([A-Za-z0-9_-]+)\]\s*\n([\s\S]*?)\n\s*\[\/workflow-state:\1\]/g;
-function workflowBreadcrumb(root: string, key: string | null): string {
+function workflowBreadcrumb(root: string, key: string | null, identity: NativeIdentity | null = null): string {
   let source: string;
   let wf: string;
   try {
-    source = resolveWorkflowMd(root, key);
+    source = resolveWorkflowMd(root, key, identity);
     wf = readWorkflowText(source);
   } catch (error) {
     return `<workflow-state>\nWorkflow source unavailable: ${String(error)}\nInspect task.py phase show <task>; accepted task contracts remain authoritative. No fallback guidance was loaded.\n</workflow-state>`;
@@ -506,7 +579,7 @@ function workflowBreadcrumb(root: string, key: string | null): string {
       b = (m[2] ?? "").trim();
     if (s && b) templates[s] = b;
   }
-  const dir = readTaskDir(root, key);
+  const dir = readTaskDir(root, key, true, identity);
   let header = "Status: no_task",
     lookup = "no_task";
   if (dir) {
@@ -544,14 +617,14 @@ function workflowBreadcrumb(root: string, key: string | null): string {
 }
 
 // ── Session Overview ───────────────────────────────────────────────────
-function runContextScript(root: string, key: string | null, args: string[]): string {
+function runContextScript(root: string, key: string | null, args: string[], identity: NativeIdentity | null = null): string {
   const script = join(root, ".trellis", "scripts", "get_context.py");
   if (!exists(script)) return "";
   try {
     const py = process.platform === "win32" ? "python" : "python3";
     const result = spawnSync(py, [script, ...args], {
       cwd: root,
-      env: key ? { ...process.env, TRELLIS_CONTEXT_ID: key } : process.env,
+      env: key ? { ...process.env, TRELLIS_CONTEXT_ID: key, TRELLIS_NATIVE_IDENTITY: identity ? JSON.stringify(identity) : "" } : process.env,
       encoding: "utf-8",
       timeout: SESSION_OVERVIEW_TIMEOUT_MS,
       windowsHide: true,
@@ -564,18 +637,18 @@ function runContextScript(root: string, key: string | null, args: string[]): str
   }
 }
 
-function sessionOverview(root: string, key: string | null): string {
-  const stdout = runContextScript(root, key, []);
+function sessionOverview(root: string, key: string | null, identity: NativeIdentity | null = null): string {
+  const stdout = runContextScript(root, key, [], identity);
   return stdout ? `<session-overview>\n${stdout}\n</session-overview>` : "";
 }
 
-function workflowOverview(root: string, key: string | null): string {
+function workflowOverview(root: string, key: string | null, identity: NativeIdentity | null = null): string {
   const stdout = runContextScript(root, key, [
     "--mode",
     "phase",
     "--platform",
     "pi",
-  ]);
+  ], identity);
   return stdout
     ? `<trellis-workflow>\n${stdout}\n</trellis-workflow>`
     : "<trellis-workflow>\nPhase guidance unavailable; inspect the selected workflow source and task.py phase show <task>. Do not substitute guidance for the accepted task contract.\n</trellis-workflow>";
@@ -585,8 +658,9 @@ function buildStartupContext(
   root: string,
   key: string | null,
   overview: string,
+  identity: NativeIdentity | null = null,
 ): string {
-  const workflow = workflowOverview(root, key);
+  const workflow = workflowOverview(root, key, identity);
   return [
     "<session-context>\nTrellis compact SessionStart context. Use it to orient the session; load details on demand.\n</session-context>",
     FIRST_REPLY_NOTICE,
@@ -598,8 +672,13 @@ function buildStartupContext(
     .join("\n\n");
 }
 
-function buildContext(root: string, key: string | null): string {
-  const dir = readTaskDir(root, key);
+function buildContext(root: string, key: string | null, identity: NativeIdentity | null = null): string {
+  let dir: string | null;
+  try {
+    dir = readTaskDir(root, key, true, identity);
+  } catch (error) {
+    return `Task context unavailable: ${String(error)}. Preserve the session; no task was claimed.`;
+  }
   if (!dir)
     return "No active Trellis task found. Read .trellis/ before proceeding.";
   const relTaskDir = relative(root, dir).replace(/\\/g, "/");
@@ -667,12 +746,15 @@ export default function trellisExtension(pi: {
   // resolveRoot(ctx) so the active project (session cwd) is used instead.
   const root = resolveRoot();
   const procKey = `pi_process_${hash([root, process.pid, Date.now(), randomBytes(8).toString("hex")].join(":"))}`;
-  let curKey: string | null = null;
+  let current: SessionContext | null = null;
 
-  const getKey = (input?: unknown, ctx?: PiExtensionContext) => {
-    const k = contextKey(input, ctx) ?? curKey ?? procKey;
-    curKey = k;
-    return k;
+  const getSession = (input?: unknown, ctx?: PiExtensionContext): SessionContext => {
+    try {
+      current = nativeSession(input, ctx) ?? current ?? { key: procKey, identity: null };
+      return current;
+    } catch (error) {
+      return { key: procKey, identity: null, error: String(error) };
+    }
   };
 
   // Per-turn cache to avoid double-spawning python
@@ -682,17 +764,18 @@ export default function trellisExtension(pi: {
     wf: string;
     ov: string;
   } | null = null;
-  const getTurnCtx = (k: string | null, ctx?: PiExtensionContext) => {
+  const getTurnCtx = (session: SessionContext, ctx?: PiExtensionContext) => {
+    const { key: k, identity } = session;
     const now = Date.now();
-    const ck = cacheKey(k, ctx);
+    const ck = JSON.stringify([cacheKey(k, ctx), identity, session.error]);
     if (turnCache && turnCache.key === ck && now - turnCache.ts < 1500)
       return turnCache;
     const r = resolveRoot(ctx);
     turnCache = {
       key: ck,
       ts: now,
-      wf: workflowBreadcrumb(r, k),
-      ov: sessionOverview(r, k),
+      wf: session.error ? `Session identity error: ${session.error}. No session was claimed.` : workflowBreadcrumb(r, k, identity),
+      ov: session.error ? "" : sessionOverview(r, k, identity),
     };
     return turnCache;
   };
@@ -702,14 +785,16 @@ export default function trellisExtension(pi: {
   // travels through persisted custom messages instead (append-only history).
   const startupCtxCache = new Map<string, string>();
   const getStartupCtx = (
-    k: string | null,
+    session: SessionContext,
     turn: { ov: string },
     ctx?: PiExtensionContext,
   ): string => {
+    const { key: k, identity } = session;
+    if (session.error) return `Session identity error: ${session.error}. No session was claimed.`;
     const key = cacheKey(k, ctx);
     let startup = startupCtxCache.get(key);
     if (startup === undefined) {
-      startup = buildStartupContext(resolveRoot(ctx), k, turn.ov);
+      startup = buildStartupContext(resolveRoot(ctx), k, turn.ov, identity);
       startupCtxCache.set(key, startup);
     }
     return startup;
@@ -728,33 +813,42 @@ export default function trellisExtension(pi: {
 
   // Events
   pi.on?.("session_start", (event, ctx) => {
-    getKey(event, ctx);
+    const session = getSession(event, ctx);
+    if (session.error) ctx?.ui?.notify?.(session.error, "error");
     ctx?.ui?.notify?.(
       "Trellis project context is available. Use /trellis-start to bootstrap or /trellis-continue to resume.",
       "info",
     );
   });
   pi.on?.("tool_call", (event, ctx) => {
-    const k = getKey(event, ctx);
     const ev = event as { toolName?: string; input?: JsonObject };
+    if (ev.toolName === "bash" && isObj(ev.input) && typeof ev.input.command === "string"
+        && cmdHasTrellisCtx(ev.input.command) && process.env.TRELLIS_NATIVE_IDENTITY) {
+      ev.input.command = `export TRELLIS_NATIVE_IDENTITY=''; ${ev.input.command}`;
+      return;
+    }
     if (
       ev.toolName === "bash" &&
       isObj(ev.input) &&
       typeof ev.input.command === "string" &&
       !cmdHasTrellisCtx(ev.input.command)
-    )
-      ev.input.command = `export TRELLIS_CONTEXT_ID=${shellQuote(k)}; ${ev.input.command}`;
+    ) {
+      const session = getSession(event, ctx);
+      if (session.error) throw new Error(session.error);
+      ev.input.command = `export TRELLIS_CONTEXT_ID=${shellQuote(session.key)}; export TRELLIS_NATIVE_IDENTITY=${shellQuote(session.identity ? JSON.stringify(session.identity) : "")}; ${ev.input.command}`;
+    }
   });
   pi.on?.("before_agent_start", (event, ctx) => {
-    const k = getKey(event, ctx);
+    const session = getSession(event, ctx);
+    const k = session.key;
     const key = cacheKey(k, ctx);
     const cur = (event as { systemPrompt?: string }).systemPrompt ?? "";
     const root = resolveRoot(ctx);
-    const turn = getTurnCtx(k, ctx);
-    const startup = getStartupCtx(k, turn, ctx);
+    const turn = getTurnCtx(session, ctx);
+    const startup = getStartupCtx(session, turn, ctx);
     // Task context is snapshotted into systemPrompt once; later on-disk
     // changes are delivered as persisted messages so the prefix stays stable.
-    const freshTaskCtx = buildContext(root, k);
+    const freshTaskCtx = session.error ? `Task context unavailable: ${session.error}. No task was claimed.` : buildContext(root, k, session.identity);
     let taskCtx = taskCtxSnapshot.get(key);
     if (taskCtx === undefined) {
       taskCtx = freshTaskCtx;
@@ -801,6 +895,6 @@ export default function trellisExtension(pi: {
     };
   });
   pi.on?.("context", (event, ctx) => {
-    getKey(event, ctx);
+    getSession(event, ctx);
   });
 }

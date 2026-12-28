@@ -19,6 +19,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from common import active_task, git, session_context, task_continuity, task_move, task_runtime, task_store, task_workflow, worktree_delegation
 from common.task_move import layout_lock
+from common.session_identity import native_session_identity, native_session_key
 
 
 class TaskRuntimeTest(unittest.TestCase):
@@ -70,6 +71,37 @@ class TaskRuntimeTest(unittest.TestCase):
         with mock.patch("common.io.os.replace", side_effect=OSError("injected failure")):
             self.assertFalse(active_task.compare_and_set_active_task(self.root, "test-session", self.a, self.b))
         self.assertEqual(path.read_bytes(), original)
+
+    def test_pointer_cas_rejects_invalid_records_without_replacing_them(self):
+        path = self.pointer()
+        for raw in (b"{}", b"{bad", b'{"current_task":false}', b'{"current_task":12}'):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                self.assertFalse(active_task.compare_and_set_active_task(self.root, "test-session", None, self.b))
+                self.assertFalse(active_task.clear_active_task_if_matches(self.root, "test-session", self.a))
+                self.assertEqual(path.read_bytes(), raw)
+
+    def test_native_identity_is_metadata_only_for_a_verified_empty_projection(self):
+        identity = native_session_identity("codex", "session", " 原始:会话 ")
+        path = self.root / ".trellis/.runtime/sessions" / (native_session_key(identity) + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        empty = {"native_identity": identity, "current_task": None, "current_run": None, "platform": "codex"}
+        path.write_text(json.dumps(empty))
+        self.assertTrue(active_task._write_json(path, empty))
+        self.assertFalse(path.exists())
+        for field in ("turn", "approval_wait", "pending"):
+            data = {**empty, field: {"retain": True}}
+            self.assertTrue(active_task._write_json(path, data))
+            self.assertEqual(json.loads(path.read_text()), data)
+            self.assertFalse(active_task.is_empty_session_projection(path, data))
+        invalid = {**empty, "native_identity": {**identity, "value": "another"}}
+        original = path.read_bytes()
+        self.assertFalse(active_task._write_json(path, invalid))
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(active_task.is_empty_session_projection(path, invalid))
+        path.write_text(json.dumps(empty))
+        item = next(item for item in task_runtime.preview(self.root)["items"] if item["path"].endswith(path.name))
+        self.assertTrue(item["eligible"])
 
     def test_failed_owner_write_leaves_a_durable_fence(self):
         owner = task_continuity._ownership_path(self.root, self.a)
@@ -160,7 +192,7 @@ print(json.dumps(compare_and_set_active_task(root,'test-session',sys.argv[3],sys
     def test_runtime_preview_is_bounded_owner_scoped_and_rechecks_confirmation(self):
         scripts = self.root / ".trellis/scripts"
         (scripts / "common").mkdir(parents=True)
-        for name in ["task.py", "common/active_task.py", "common/task_workflow.py", "common/task_continuity.py"]:
+        for name in ["task.py", "common/active_task.py", "common/task_workflow.py", "common/task_continuity.py", "common/session_identity.py"]:
             shutil.copyfile(SCRIPTS / name, scripts / name)
         runtime = self.root / ".trellis/.runtime"
         empty = self.pointer()

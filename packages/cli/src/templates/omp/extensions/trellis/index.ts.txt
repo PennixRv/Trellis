@@ -3,7 +3,6 @@ import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, re
 import { join, dirname, basename, isAbsolute, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { isUtf8 } from "node:buffer";
 
 // ---------------------------------------------------------------------------
 // Project root detection
@@ -21,8 +20,12 @@ function findProjectRoot(startDir: string): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// Session identity helpers (mirrors Python _sanitize_key / _hash_value / _context_key)
+// Session identity helpers (same wire format as Python session_identity.py)
 // ---------------------------------------------------------------------------
+
+type NativeIdentity = { platform: string; kind: "session" | "transcript"; value: string };
+type SessionContext = { key: string | null; identity: NativeIdentity | null; error?: string };
+type SessionManagerContext = { sessionManager?: { getSessionId?: () => string | undefined; getSessionFile?: () => string | undefined } };
 
 function sanitizeKey(raw: string): string {
    const safe = raw.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "");
@@ -33,25 +36,124 @@ function hashValue(raw: string): string {
    return createHash("sha256").update(raw).digest("hex").slice(0, 24);
 }
 
-function buildContextKey(platformName: string, kind: string, value: string): string {
-   if (kind === "transcript") {
-      return `${platformName}_transcript_${hashValue(value)}`;
+function nativeIdentity(platform: string, kind: string, value: string): NativeIdentity {
+   if (!platform || !value || Buffer.from(platform).toString("utf8") !== platform || Buffer.from(value).toString("utf8") !== value) {
+      throw new Error("Invalid UTF-8 native session identity");
    }
-   const safeValue = sanitizeKey(value);
-   return safeValue ? `${platformName}_${safeValue}` : `${platformName}_${hashValue(value)}`;
+   if (kind === "conversation") kind = "session";
+   if (kind !== "session" && kind !== "transcript") throw new Error("Invalid native identity kind");
+   return { platform: platform === "zcode" ? "claude" : platform === "factory" ? "droid" : platform, kind, value };
 }
 
-function deriveContextKey(ctx?: { sessionManager?: { getSessionId?: () => string | undefined; getSessionFile?: () => string | undefined } }): string | null {
-   const sessionId = ctx?.sessionManager?.getSessionId?.();
-   if (sessionId) {
-      return buildContextKey("omp", "session", sessionId);
+function identityKey(identity: NativeIdentity): string {
+   return "ctx2_" + createHash("sha256").update(JSON.stringify([identity.platform, identity.kind, identity.value])).digest("hex");
+}
+
+function sameIdentity(left: NativeIdentity, right: NativeIdentity): boolean {
+   return left.platform === right.platform && left.kind === right.kind && left.value === right.value;
+}
+
+function checkedIdentity(value: unknown): NativeIdentity {
+   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).sort().join(",") !== "kind,platform,value") {
+      throw new Error("Invalid native_identity record");
    }
-   const sessionFile = ctx?.sessionManager?.getSessionFile?.();
-   if (sessionFile) {
-      return buildContextKey("omp", "transcript", sessionFile);
+   const fields = value as Record<string, unknown>;
+   if (typeof fields.platform !== "string" || typeof fields.value !== "string" || !["session", "transcript"].includes(String(fields.kind))) {
+      throw new Error("Invalid native_identity fields");
    }
-   const override = process.env.TRELLIS_CONTEXT_ID?.trim();
-   return override ? sanitizeKey(override) || hashValue(override) : null;
+   const result = nativeIdentity(fields.platform, String(fields.kind), fields.value);
+   if (result.platform !== fields.platform) throw new Error("Noncanonical native_identity");
+   return result;
+}
+
+function legacyKey(identity: NativeIdentity): string | null {
+   const value = identity.value.trim();
+   if (!value) return null;
+   const safePlatform = sanitizeKey(identity.platform) || "session";
+   const platform = safePlatform === "zcode" ? "claude" : safePlatform === "factory" ? "droid" : safePlatform;
+   return identity.kind === "transcript" ? `${platform}_transcript_${hashValue(value)}` : `${platform}_${sanitizeKey(value) || hashValue(value)}`;
+}
+
+function legacyKeys(identity: NativeIdentity): string[] {
+   const key = legacyKey(identity);
+   const keys = key ? [key] : [];
+   const value = identity.value.trim();
+   if (identity.platform === "pi" && identity.kind === "session" && value) {
+      const normalized = value.replace(/[^A-Za-z0-9._-]+/g, "_");
+      const previous = `pi_${normalized}${normalized === value ? "" : `_${hashValue(value)}`}`;
+      if (/^[A-Za-z0-9][A-Za-z0-9_.-]{0,249}$/.test(previous) && !keys.includes(previous)) keys.push(previous);
+   }
+   if (identity.platform === "omp") {
+      const previous = identity.kind === "transcript" ? `omp_transcript_${hashValue(identity.value)}` : `omp_${sanitizeKey(identity.value) || hashValue(identity.value)}`;
+      if (!keys.includes(previous)) keys.push(previous);
+   }
+   return keys;
+}
+
+function recordedIdentity(record: Record<string, unknown>): NativeIdentity | null {
+   const proofs: NativeIdentity[] = [];
+   if (Object.hasOwn(record, "native_identity")) proofs.push(checkedIdentity(record.native_identity));
+   if (typeof record.platform === "string" && record.platform) {
+      for (const [kind, keys] of [
+         ["session", ["session_id", "sessionId", "sessionID"]],
+         ["conversation", ["conversation_id", "conversationId", "conversationID"]],
+         ["transcript", ["transcript_path", "transcriptPath", "transcript"]],
+      ] as const) {
+         const key = keys.find((key) => typeof record[key] === "string" && record[key]);
+         if (key) {
+            proofs.push(nativeIdentity(record.platform, kind, record[key] as string));
+            break;
+         }
+      }
+   }
+   const turn = record.turn as Record<string, unknown> | undefined;
+   if (turn?.schema_version === 1 && typeof turn.session_id === "string" && turn.session_id) proofs.push(nativeIdentity("codex", "session", turn.session_id));
+   if (proofs.some((proof) => !sameIdentity(proof, proofs[0]))) throw new Error("Conflicting original session identity proofs");
+   return proofs[0] ?? null;
+}
+
+function deriveSessionContext(ctx?: SessionManagerContext): SessionContext {
+   try {
+      const sessionId = ctx?.sessionManager?.getSessionId?.();
+      const sessionFile = sessionId ? undefined : ctx?.sessionManager?.getSessionFile?.();
+      const value = sessionId || sessionFile;
+      if (value) {
+         const identity = nativeIdentity("omp", sessionId ? "session" : "transcript", value);
+         return { key: identityKey(identity), identity };
+      }
+      const key = process.env.TRELLIS_CONTEXT_ID;
+      if (!key) return { key: null, identity: null };
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,249}$/.test(key)) throw new Error("Invalid normalized session key");
+      const forwarded = process.env.TRELLIS_NATIVE_IDENTITY;
+      const identity = forwarded ? checkedIdentity(JSON.parse(forwarded)) : null;
+      if (identity && key !== identityKey(identity) && !legacyKeys(identity).includes(key)) throw new Error("Forwarded identity and normalized key disagree");
+      return { key, identity };
+   } catch (error) {
+      return { key: null, identity: null, error: String(error) };
+   }
+}
+
+function readSessionRecord(file: string, key: string): Record<string, unknown> | null {
+   let bytes: Buffer;
+   try {
+      for (const path of [dirname(dirname(file)), dirname(file), file]) {
+         const info = lstatSync(path, { throwIfNoEntry: false });
+         if (info?.isSymbolicLink() || (path === file && info && !info.isFile())) throw new Error(`Redirected or nonregular session path: ${path}`);
+      }
+      bytes = readFileSync(file);
+   } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && !lstatSync(file, { throwIfNoEntry: false })) return null;
+      throw error;
+   }
+   if (!isUtf8(bytes)) throw new Error(`Invalid UTF-8 session pointer: ${file}`);
+   const record = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
+   if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error(`Invalid session pointer: ${file}`);
+   if (record.current_task != null && typeof record.current_task !== "string") throw new Error(`Invalid current_task: ${file}`);
+   if (key.startsWith("ctx2_")) {
+      const proof = recordedIdentity(record);
+      if (!proof || identityKey(proof) !== key) throw new Error(`Original session identity conflicts with address: ${file}`);
+   }
+   return record;
 }
 
 function isInsideRoot(root: string, candidate: string): boolean {
@@ -202,44 +304,38 @@ function displayProjectPath(projectRoot: string, filePath: string, taskDir?: str
 
 function resolveActiveTaskStatus(
    projectRoot: string,
-   contextKey: string | null,
-): { status: string; phaseStatus: string | null; lifecycle?: string; taskDir: string | null; taskTitle: string | null } {
+   session: SessionContext,
+): { status: string; phaseStatus: string | null; lifecycle?: string; taskDir: string | null; taskTitle: string | null; error?: string } {
    const sessionsDir = join(projectRoot, ".trellis", ".runtime", "sessions");
-   if (!existsSync(sessionsDir)) return { status: "no_task", phaseStatus: null, taskDir: null, taskTitle: null };
-
-   // --- 通过 context key 解析 session 文件 ---
-   let sessionFilePath: string | null = null;
-
-   if (contextKey) {
-      const candidate = join(sessionsDir, `${contextKey}.json`);
-      if (existsSync(candidate)) {
-         sessionFilePath = candidate;
-      } else {
-         return { status: "no_task", phaseStatus: null, taskDir: null, taskTitle: null };
-      }
-   } else {
-      // No identity: use single-session fallback only when there is exactly one session file.
-      let sessionFiles: string[];
-      try {
-         sessionFiles = readdirSync(sessionsDir).filter((f) => f.endsWith(".json"));
-      } catch {
-         return { status: "no_task", phaseStatus: null, taskDir: null, taskTitle: null };
-      }
-      if (sessionFiles.length === 1) {
-         sessionFilePath = join(sessionsDir, sessionFiles[0]);
-      } else {
-         return { status: "no_task", phaseStatus: null, taskDir: null, taskTitle: null };
-      }
-   }
-
-   // --- 读取 session 数据 ---
-   let sessionData: Record<string, unknown>;
+   let sessionData: Record<string, unknown> | null;
    try {
-      sessionData = JSON.parse(readFileSync(sessionFilePath, "utf-8"));
-      if (!sessionData || typeof sessionData !== "object" || Array.isArray(sessionData)) throw new Error("Invalid session record");
-   } catch {
-      return { status: "task_error", phaseStatus: null, taskDir: null, taskTitle: null };
+      if (session.error) throw new Error(session.error);
+      if (session.key) {
+         sessionData = readSessionRecord(join(sessionsDir, `${session.key}.json`), session.key);
+         if (!sessionData && session.identity) {
+            const candidates = legacyKeys(session.identity).map((legacy) => ({ legacy, record: readSessionRecord(join(sessionsDir, `${legacy}.json`), legacy) })).filter(({ record }) => record !== null);
+            if (candidates.length > 1) throw new Error(`Multiple legacy session records: ${candidates.map(({ legacy }) => legacy).join(", ")}. Preserve them; explicitly use task.py start <task> --rebind-session`);
+            if (candidates.length === 1) {
+               const { legacy, record } = candidates[0];
+               sessionData = record;
+               const proof = sessionData && recordedIdentity(sessionData);
+               if (!proof || !sameIdentity(proof, session.identity)) throw new Error(`Unproven legacy session: ${join(sessionsDir, `${legacy}.json`)}. Preserve it; explicitly use task.py start <task> --rebind-session`);
+            }
+         }
+         if (sessionData && session.identity) {
+            const proof = recordedIdentity(sessionData);
+            if (!proof || !sameIdentity(proof, session.identity)) throw new Error(`Original session identity conflicts: ${session.key}`);
+         }
+      } else {
+         let files: string[];
+         try { files = readdirSync(sessionsDir).filter((f) => f.endsWith(".json")); }
+         catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") files = []; else throw error; }
+         sessionData = files.length === 1 ? readSessionRecord(join(sessionsDir, files[0]), files[0].slice(0, -5)) : null;
+      }
+   } catch (error) {
+      return { status: "task_error", phaseStatus: null, taskDir: null, taskTitle: null, error: String(error) };
    }
+   if (!sessionData) return { status: "no_task", phaseStatus: null, taskDir: null, taskTitle: null };
 
    const currentTask = sessionData.current_task;
    if (typeof currentTask !== "string" || !currentTask)
@@ -294,7 +390,8 @@ function resolveActiveTaskStatus(
 
 const SESSION_CONTEXT_TIMEOUT_MS = 5000;
 
-function buildSessionContext(projectRoot: string, contextKey: string | null): string {
+function buildSessionContext(projectRoot: string, session: SessionContext): string {
+   if (session.error) return `<session-context>\nSession identity error: ${session.error}. No session was claimed.\n</session-context>`;
    const script = join(projectRoot, ".trellis", "scripts", "get_context.py");
    if (!existsSync(script)) return "";
 
@@ -302,8 +399,8 @@ function buildSessionContext(projectRoot: string, contextKey: string | null): st
       const result = spawnSync("python3", [script], {
          cwd: projectRoot,
          encoding: "utf-8",
-         env: contextKey
-            ? { ...process.env, TRELLIS_CONTEXT_ID: contextKey }
+         env: session.key
+            ? { ...process.env, TRELLIS_CONTEXT_ID: session.key, TRELLIS_NATIVE_IDENTITY: session.identity ? JSON.stringify(session.identity) : "" }
             : process.env,
          timeout: SESSION_CONTEXT_TIMEOUT_MS,
          windowsHide: true,
@@ -874,9 +971,9 @@ class TurnContextCache {
       this.key = null;
    }
 
-   get(projectRoot: string, contextKey: string | null, taskNotice = ""): { workflowMsg: string } {
+   get(projectRoot: string, session: SessionContext, taskNotice = ""): { workflowMsg: string } {
       const now = Date.now();
-      const cacheKey = `${projectRoot}:${contextKey ?? ""}:${taskNotice}`;
+      const cacheKey = JSON.stringify([projectRoot, session, taskNotice]);
       if (
          this.key === cacheKey &&
          now - this.timestamp < TurnContextCache.TTL_MS
@@ -884,13 +981,13 @@ class TurnContextCache {
          return { workflowMsg: this.workflowMsg };
       }
 
-      const { status, phaseStatus, lifecycle, taskDir } = resolveActiveTaskStatus(projectRoot, contextKey);
+      const { status, phaseStatus, lifecycle, taskDir, error } = resolveActiveTaskStatus(projectRoot, session);
 
       let workflowPath = "";
       let workflowMd = "";
       let sourceNotice = "";
       try {
-         if (status === "task_error" && !taskDir) throw new Error(`Invalid session task pointer in ${join(projectRoot, ".trellis", ".runtime", "sessions")}; inspect task.py current.`);
+         if (status === "task_error" && !taskDir) throw new Error(error ?? `Invalid session task pointer in ${join(projectRoot, ".trellis", ".runtime", "sessions")}; inspect task.py current.`);
          workflowPath = resolveWorkflowMd(projectRoot, taskDir);
          workflowMd = readWorkflowText(workflowPath);
          if (/planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(workflowMd)) {
@@ -970,12 +1067,6 @@ export default function(pi: ExtensionAPI): void {
    let lastCompactionTs = 0;
    let lastInjectionTs = 0;
 
-   const rememberContextKey = (ctx?: { sessionManager?: { getSessionId?: () => string | undefined; getSessionFile?: () => string | undefined } }): string | null => {
-      const key = deriveContextKey(ctx);
-      if (!key) return null;
-      return key;
-   };
-
    const getTaskContext = (taskDir: string, root: string): string => {
       const signature = taskContextSignature(root, taskDir);
       if (taskContextCache?.projectRoot === root && taskContextCache.taskDir === taskDir && taskContextCache.signature === signature) {
@@ -987,8 +1078,8 @@ export default function(pi: ExtensionAPI): void {
       return content;
    };
 
-   const taskNoticeFor = (root: string, contextKey: string | null): string => {
-      const { taskDir } = resolveActiveTaskStatus(root, contextKey);
+   const taskNoticeFor = (root: string, session: SessionContext): string => {
+      const { taskDir } = resolveActiveTaskStatus(root, session);
       if (!taskDir) return "";
       getTaskContext(taskDir, root);
       return taskContextCache?.notice ?? "";
@@ -996,13 +1087,13 @@ export default function(pi: ExtensionAPI): void {
 
    pi.on("session_start", async (_event, ctx) => {
       projectRoot = findProjectRoot(ctx.cwd);
-      const contextKey = rememberContextKey(ctx);
+      const session = deriveSessionContext(ctx);
 
       if (!projectRoot) return;
 
 
          // Main session: inject session context (global map) + task context
-         const sessionContext = buildSessionContext(projectRoot, contextKey);
+         const sessionContext = buildSessionContext(projectRoot, session);
          if (sessionContext) {
             await pi.sendMessage({
                customType: "trellis-session-context",
@@ -1011,7 +1102,8 @@ export default function(pi: ExtensionAPI): void {
             });
          }
 
-         const { taskDir } = resolveActiveTaskStatus(projectRoot, contextKey);
+         const { taskDir, error } = resolveActiveTaskStatus(projectRoot, session);
+         if (error) ctx.ui.notify(error, "warning");
          if (taskDir) {
             const taskContext = getTaskContext(taskDir, projectRoot);
             if (taskContext) {
@@ -1037,10 +1129,10 @@ export default function(pi: ExtensionAPI): void {
          projectRoot = findProjectRoot(ctx.cwd);
       }
       if (!projectRoot) return;
-      const contextKey = rememberContextKey(ctx);
+      const session = deriveSessionContext(ctx);
 
       // Persistent injection: workflow state for this turn
-      const cached = turnCache.get(projectRoot, contextKey, taskNoticeFor(projectRoot, contextKey));
+      const cached = turnCache.get(projectRoot, session, taskNoticeFor(projectRoot, session));
       lastInjectionTs = Date.now();
 
       // Skip turn: inject nothing (escape hatch)
@@ -1060,10 +1152,10 @@ export default function(pi: ExtensionAPI): void {
    // before_agent_start's persisted message was removed by compaction.
    pi.on("context", async (event, ctx) => {
       if (!projectRoot) return;
-      const contextKey = rememberContextKey(ctx);
+      const session = deriveSessionContext(ctx);
 
       const messages = event.messages as { role?: string; customType?: string; content?: string }[];
-      const { taskDir } = resolveActiveTaskStatus(projectRoot, contextKey);
+      const { taskDir } = resolveActiveTaskStatus(projectRoot, session);
       const currentTaskContext = taskDir ? getTaskContext(taskDir, projectRoot) : "";
       const taskContextIndexes = messages
          .map((message, index) => message.customType === "trellis-task-context" ? index : -1)
@@ -1089,7 +1181,7 @@ export default function(pi: ExtensionAPI): void {
 
       // Resolve the turn state before the fast path: a skip turn must still
       // run breadcrumb cleanup even when nothing else changed.
-      const cached = turnCache.get(projectRoot, contextKey, taskNoticeFor(projectRoot, contextKey));
+      const cached = turnCache.get(projectRoot, session, taskNoticeFor(projectRoot, session));
       const skipping = !cached.workflowMsg;
       const workflowChanged = projectedMessages.some(
          (message) => message.role === "custom" && message.customType === "trellis-workflow-state"
@@ -1143,11 +1235,20 @@ export default function(pi: ExtensionAPI): void {
    // per-call value wins over the derived key.
    pi.on("tool_call", (event, ctx) => {
       if (event.toolName !== "bash") return;
-      const contextKey = rememberContextKey(ctx);
-      if (!contextKey) return;
-      const input = event.input as { env?: Record<string, string> };
+      const input = event.input as { command?: string; env?: Record<string, string> };
+      const command = input.command?.trimStart() ?? "";
+      if ((input.env && Object.hasOwn(input.env, "TRELLIS_CONTEXT_ID")) ||
+          /^(?:export\s+|env\s+(?:(?:-\S+|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*)?TRELLIS_CONTEXT_ID\s*=/.test(command) ||
+          /^\$env:TRELLIS_CONTEXT_ID\s*=/i.test(command)) {
+         input.env = { TRELLIS_NATIVE_IDENTITY: "", ...input.env };
+         return;
+      }
+      const session = deriveSessionContext(ctx);
+      if (session.error) throw new Error(session.error);
+      if (!session.key) return;
       input.env = {
-         TRELLIS_CONTEXT_ID: contextKey,
+         TRELLIS_CONTEXT_ID: session.key,
+         TRELLIS_NATIVE_IDENTITY: session.identity ? JSON.stringify(session.identity) : "",
          ...input.env,
       };
    });
@@ -1158,7 +1259,7 @@ export default function(pi: ExtensionAPI): void {
       }
       // Resolve projectRoot on first input if session_start missed it
       if (!projectRoot) return;
-      const contextKey = rememberContextKey(ctx);
+      const session = deriveSessionContext(ctx);
 
       // Check if this turn should skip workflow state injection
       const skipKeyword = readPromptInjectionSkipKeyword(projectRoot);
@@ -1167,6 +1268,6 @@ export default function(pi: ExtensionAPI): void {
       // Record the turn's skip decision and pre-warm the cache so
       // before_agent_start and context can use it
       turnCache.beginTurn(skipThisTurn);
-      turnCache.get(projectRoot, contextKey, taskNoticeFor(projectRoot, contextKey));
+      turnCache.get(projectRoot, session, taskNoticeFor(projectRoot, session));
    });
 }

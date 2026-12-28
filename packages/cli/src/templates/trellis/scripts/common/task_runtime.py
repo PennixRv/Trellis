@@ -14,13 +14,13 @@ import stat
 import sys
 
 from .io import read_json_checked
+from .active_task import is_empty_session_projection
 from .paths import get_repo_root
 from .task_move import layout_lock, require_settled_layout
 from .task_utils import is_within_tasks_dir, resolve_task_dir
 
 MAX_FILES = 2048
 MAX_BYTES = 256 * 1024
-SESSION_KEYS = {"current_task", "current_run", "platform", "last_seen_at"}
 MARKER = re.compile(r"update-check-[A-Za-z0-9_.-]+\.marker\Z")
 
 
@@ -59,6 +59,16 @@ def _protocol(root: Path) -> dict:
             ):
                 return {"ready": False, "reason": "per-record continuity writer remains"}
             result[relative] = hashlib.sha256(raw).hexdigest()
+            if relative == "common/active_task.py" and any(
+                isinstance(n, ast.ImportFrom) and n.module == "session_identity"
+                for n in tree.body
+            ):
+                identity_path = scripts / "common/session_identity.py"
+                if identity_path.resolve() != identity_path.absolute():
+                    return {"ready": False, "reason": "redirected native identity dependency"}
+                identity_source = identity_path.read_bytes()
+                ast.parse(identity_source)
+                result["common/session_identity.py"] = hashlib.sha256(identity_source).hexdigest()
         except (OSError, SyntaxError, StopIteration, ValueError):
             return {"ready": False, "reason": "cannot verify materialized native writers"}
     return {"ready": True, "writers": result}
@@ -156,11 +166,7 @@ def preview(root: Path, task: str | None = None) -> dict:
                 elif family == "sessions":
                     data, _ = read_json_checked(path)
                     item["role"] = "session-projection"
-                    item["eligible"] = (
-                        data is not None and set(data) <= SESSION_KEYS
-                        and data.get("current_task") in (None, "") and data.get("current_run") is None
-                        and all(data.get(key) is None or isinstance(data[key], str) for key in ("platform", "last_seen_at"))
-                    )
+                    item["eligible"] = data is not None and is_empty_session_projection(path, data)
                     item["reason"] = "known empty business projection" if item["eligible"] else "task, run, unknown field or invalid record is retained"
                 else:
                     item["role"] = "control-evidence"

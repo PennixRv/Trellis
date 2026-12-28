@@ -1,6 +1,16 @@
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TrellisContext } from "../../src/templates/opencode/lib/trellis-context.js";
 import { findUserTextPart, insertSyntheticTextPart, MESSAGES_TRANSFORM_HOOK, prependEphemeralText } from "../../src/templates/opencode/lib/context-visibility.js";
@@ -16,6 +26,21 @@ interface OpenCodeInjectHooks {
     input: unknown,
     output: { args: { command: string } },
   ) => Promise<void>;
+}
+
+function nativeSession(sessionID: string): {
+  key: string;
+  identity: { platform: string; kind: string; value: string };
+} {
+  const identity = { platform: "opencode", kind: "session", value: sessionID };
+  return {
+    key:
+      "ctx2_" +
+      createHash("sha256")
+        .update(JSON.stringify(["opencode", "session", sessionID]))
+        .digest("hex"),
+    identity,
+  };
 }
 
 async function createOpenCodeInjectHooks(
@@ -482,6 +507,101 @@ describe("opencode session-start history detection", () => {
 });
 
 describe("opencode bash session context", () => {
+  const session = nativeSession("oc-a");
+  const posixPrefix = `export TRELLIS_CONTEXT_ID='${session.key}'; export TRELLIS_NATIVE_IDENTITY='${JSON.stringify(session.identity)}'; `;
+  const powershellPrefix = `$env:TRELLIS_CONTEXT_ID = '${session.key}'; $env:TRELLIS_NATIVE_IDENTITY = '${JSON.stringify(session.identity)}'; `;
+
+  it.each(["原生 session ' with space ", `${"x".repeat(300)}:tail`])(
+    "forwards the complete native identity through a real Bash/Python child: %s",
+    async (sessionID) => {
+      const directory = setupTrellisProject();
+      try {
+        cpSync(
+          join(__dirname, "../../src/templates/trellis/scripts"),
+          join(directory, ".trellis/scripts"),
+          {
+            recursive: true,
+            filter: (source) => !source.includes("__pycache__"),
+          },
+        );
+        const hooks = (await injectShellSessionContextPlugin({
+          directory,
+        })) as OpenCodeInjectHooks;
+        const code =
+          'import json,sys;sys.path.insert(0,".trellis/scripts");from common.active_task import resolve_session_context;print(json.dumps(resolve_session_context(),ensure_ascii=False))';
+        const output = { args: { command: `python3 -c '${code}'` } };
+        await hooks["tool.execute.before"]({ tool: "bash", sessionID }, output);
+        const result = execFileSync("bash", ["-c", output.args.command], {
+          cwd: directory,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            DSH_TRELLIS_CONTEXT_ID: "",
+            DSH_SHELL: "",
+            DSH_SESSION_ID: "",
+          },
+        });
+        const expected = nativeSession(sessionID);
+        expect(JSON.parse(result)).toEqual([expected.key, expected.identity]);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("rejects an invalid native identity instead of silently omitting the shell bridge", async () => {
+    const hooks = await createOpenCodeInjectHooks();
+    const output = {
+      args: { command: "python3 .trellis/scripts/task.py current" },
+    };
+    await expect(
+      hooks["tool.execute.before"](
+        { tool: "bash", sessionID: "session-\ud800" },
+        output,
+      ),
+    ).rejects.toThrow("Invalid UTF-8 native session identity");
+    expect(output.args.command).toBe(
+      "python3 .trellis/scripts/task.py current",
+    );
+  });
+
+  it("clears inherited original identity before an explicit normalized command override", async () => {
+    const directory = setupTrellisProject();
+    const previous = process.env.TRELLIS_NATIVE_IDENTITY;
+    try {
+      cpSync(
+        join(__dirname, "../../src/templates/trellis/scripts"),
+        join(directory, ".trellis/scripts"),
+        {
+          recursive: true,
+          filter: (source) => !source.includes("__pycache__"),
+        },
+      );
+      process.env.TRELLIS_NATIVE_IDENTITY = JSON.stringify(
+        nativeSession("outer").identity,
+      );
+      const hooks = await createOpenCodeInjectHooks();
+      const command =
+        "TRELLIS_CONTEXT_ID=manual python3 -c 'import json,sys;sys.path.insert(0,\".trellis/scripts\");from common.active_task import resolve_session_context;print(json.dumps(resolve_session_context()))'";
+      const output = { args: { command } };
+      await hooks["tool.execute.before"](
+        { tool: "bash", sessionID: "\ud800" },
+        output,
+      );
+      expect(output.args.command).toBe(
+        "export TRELLIS_NATIVE_IDENTITY=''; " + command,
+      );
+      const result = execFileSync("bash", ["-c", output.args.command], {
+        cwd: directory,
+        encoding: "utf8",
+      });
+      expect(JSON.parse(result)).toEqual(["manual", null]);
+    } finally {
+      if (previous === undefined) delete process.env.TRELLIS_NATIVE_IDENTITY;
+      else process.env.TRELLIS_NATIVE_IDENTITY = previous;
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
   it("injects TRELLIS_CONTEXT_ID into Bash commands from plugin sessionID", async () => {
     const hooks = await createOpenCodeInjectHooks();
     const output = {
@@ -496,7 +616,8 @@ describe("opencode bash session context", () => {
     );
 
     expect(output.args.command).toBe(
-      "export TRELLIS_CONTEXT_ID='opencode_oc-a'; python3 ./.trellis/scripts/task.py start .trellis/tasks/demo",
+      posixPrefix +
+        "python3 ./.trellis/scripts/task.py start .trellis/tasks/demo",
     );
   });
 
@@ -514,7 +635,8 @@ describe("opencode bash session context", () => {
     );
 
     expect(output.args.command).toBe(
-      "$env:TRELLIS_CONTEXT_ID = 'opencode_oc-a'; python ./.trellis/scripts/task.py start .trellis/tasks/demo",
+      powershellPrefix +
+        "python ./.trellis/scripts/task.py start .trellis/tasks/demo",
     );
   });
 
@@ -533,9 +655,7 @@ describe("opencode bash session context", () => {
       output,
     );
 
-    expect(output.args.command).toBe(
-      "export TRELLIS_CONTEXT_ID='opencode_oc-a'; git diff --name-only",
-    );
+    expect(output.args.command).toBe(posixPrefix + "git diff --name-only");
   });
 
   it("uses POSIX environment syntax when Windows OSTYPE indicates MSYS", async () => {
@@ -553,9 +673,7 @@ describe("opencode bash session context", () => {
       output,
     );
 
-    expect(output.args.command).toBe(
-      "export TRELLIS_CONTEXT_ID='opencode_oc-a'; git status --short",
-    );
+    expect(output.args.command).toBe(posixPrefix + "git status --short");
   });
 
   it("uses POSIX environment syntax when Windows MINGW_PREFIX is set", async () => {
@@ -573,9 +691,7 @@ describe("opencode bash session context", () => {
       output,
     );
 
-    expect(output.args.command).toBe(
-      "export TRELLIS_CONTEXT_ID='opencode_oc-a'; git log --oneline -1",
-    );
+    expect(output.args.command).toBe(posixPrefix + "git log --oneline -1");
   });
 
   it("uses POSIX environment syntax when Windows SHELL is bash", async () => {
@@ -593,9 +709,7 @@ describe("opencode bash session context", () => {
       output,
     );
 
-    expect(output.args.command).toBe(
-      "export TRELLIS_CONTEXT_ID='opencode_oc-a'; git branch --show-current",
-    );
+    expect(output.args.command).toBe(posixPrefix + "git branch --show-current");
   });
 
   it("uses POSIX environment syntax when OpenCode Git Bash path is configured", async () => {
@@ -614,7 +728,7 @@ describe("opencode bash session context", () => {
     );
 
     expect(output.args.command).toBe(
-      "export TRELLIS_CONTEXT_ID='opencode_oc-a'; git rev-parse --show-toplevel",
+      posixPrefix + "git rev-parse --show-toplevel",
     );
   });
 
@@ -708,7 +822,7 @@ describe("opencode bash session context", () => {
     );
 
     expect(output.args.command).toBe(
-      "export TRELLIS_CONTEXT_ID='opencode_oc-a'; env | sort | grep '^TRELLIS_CONTEXT_ID='",
+      posixPrefix + "env | sort | grep '^TRELLIS_CONTEXT_ID='",
     );
   });
 });
@@ -950,6 +1064,50 @@ function writeSessionFile(dir: string, key: string, taskRef: string): void {
 }
 
 describe("opencode TrellisContext single-session fallback", () => {
+  it("uses one verified native session snapshot for original proof and task selection", () => {
+    const directory = setupTrellisProject();
+    try {
+      const session = nativeSession("one-read");
+      const file = join(
+        directory,
+        ".trellis/.runtime/sessions",
+        `${session.key}.json`,
+      );
+      writeFileSync(
+        file,
+        JSON.stringify({
+          native_identity: session.identity,
+          current_task: ".trellis/tasks/demo-task",
+        }),
+      );
+      const ctx = new TrellisContext(directory);
+      const read = ctx.readContext.bind(ctx);
+      let reads = 0;
+      ctx.readContext = (key: string) => {
+        reads++;
+        const snapshot = read(key);
+        writeFileSync(
+          file,
+          JSON.stringify({
+            native_identity: session.identity,
+            current_task: ".trellis/tasks/next-turn",
+          }),
+        );
+        return snapshot;
+      };
+      expect(ctx.getActiveTask({ sessionID: "one-read" }).taskPath).toBe(
+        ".trellis/tasks/demo-task",
+      );
+      expect(reads).toBe(1);
+      expect(
+        new TrellisContext(directory).getActiveTask({ sessionID: "one-read" })
+          .taskPath,
+      ).toBe(".trellis/tasks/next-turn");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   let dir: string;
 
   beforeEach(() => {
@@ -959,6 +1117,43 @@ describe("opencode TrellisContext single-session fallback", () => {
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
   });
+
+  it.each(["native:old", "native?old"])(
+    "only reads the legacy alias when its original identity matches: %s",
+    (stored) => {
+      const file = join(
+        dir,
+        ".trellis/.runtime/sessions/opencode_native_old.json",
+      );
+      const contents = JSON.stringify({
+        platform: "opencode",
+        session_id: stored,
+        current_task: ".trellis/tasks/demo-task",
+        unknown: { retained: true },
+      });
+      writeFileSync(file, contents);
+      const context = new TrellisContext(dir);
+      const key = nativeSession("native:old").key;
+      const active = context.getActiveTask({ sessionID: "native:old" });
+      if (stored === "native:old") {
+        expect(active).toMatchObject({
+          taskPath: ".trellis/tasks/demo-task",
+          source: "session:opencode_native_old",
+          stale: false,
+        });
+      } else {
+        expect(active).toMatchObject({
+          taskPath: null,
+          stale: true,
+          error: { file, reason: "identity-unproven" },
+        });
+      }
+      expect(readFileSync(file, "utf8")).toBe(contents);
+      expect(
+        existsSync(join(dir, ".trellis/.runtime/sessions", `${key}.json`)),
+      ).toBe(false);
+    },
+  );
 
   it("does not claim the sole foreign session when a known native identity misses", () => {
     writeSessionFile(dir, "opencode_sole", ".trellis/tasks/demo-task");
@@ -983,9 +1178,13 @@ describe("opencode TrellisContext single-session fallback", () => {
   it.each(["{}", '{"current_task":null}', '{"current_task":""}'])(
     "keeps a valid empty exact session distinct from a damaged record: %s",
     (contents) => {
+      const session = nativeSession("exact");
       writeFileSync(
-        join(dir, ".trellis/.runtime/sessions/opencode_exact.json"),
-        contents,
+        join(dir, ".trellis/.runtime/sessions", `${session.key}.json`),
+        JSON.stringify({
+          ...JSON.parse(contents),
+          native_identity: session.identity,
+        }),
       );
       expect(
         new TrellisContext(dir).getActiveTask({ sessionID: "exact" }),
@@ -1000,14 +1199,19 @@ describe("opencode TrellisContext single-session fallback", () => {
   it.each(["{", "null", "[]", '{"current_task":3}', Buffer.from([0xff])])(
     "reports a damaged exact session instead of falling through: %s",
     async (contents) => {
-      const file = join(dir, ".trellis/.runtime/sessions/opencode_exact.json");
+      const session = nativeSession("exact");
+      const file = join(
+        dir,
+        ".trellis/.runtime/sessions",
+        `${session.key}.json`,
+      );
       writeFileSync(file, contents);
       const before = readFileSync(file);
       const ctx = new TrellisContext(dir);
       const active = ctx.getActiveTask({ sessionID: "exact" });
       expect(active).toMatchObject({
         taskPath: null,
-        source: "session-error:opencode_exact",
+        source: `session-error:${session.key}`,
         stale: true,
         error: { file, message: expect.stringContaining("Preserve the file") },
       });
@@ -1049,13 +1253,20 @@ describe("opencode TrellisContext single-session fallback", () => {
   });
 
   it("prefers an exact context-key match over the fallback", () => {
-    writeSessionFile(dir, "opencode_exact", ".trellis/tasks/demo-task");
+    const session = nativeSession("exact");
+    writeFileSync(
+      join(dir, ".trellis/.runtime/sessions", `${session.key}.json`),
+      JSON.stringify({
+        current_task: ".trellis/tasks/demo-task",
+        native_identity: session.identity,
+      }),
+    );
     writeSessionFile(dir, "opencode_other", ".trellis/tasks/demo-task");
     const ctx = new TrellisContext(dir);
     const active = ctx.getActiveTask({ sessionID: "exact" });
 
     expect(active.taskPath).toBe(".trellis/tasks/demo-task");
-    expect(active.source).toBe("session:opencode_exact");
+    expect(active.source).toBe(`session:${session.key}`);
   });
 });
 
@@ -1436,15 +1647,49 @@ describe("opencode inject-workflow-state layered default (parity with Python)", 
       const taskDir = join(dir, ".trellis/tasks/task");
       mkdirSync(taskDir, { recursive: true });
       writeFileSync(join(taskDir, "task.json"), body);
-      const key = new TrellisContext(dir).getContextKey({ sessionID: "main-session" });
+      const key = new TrellisContext(dir).getContextKey({
+        sessionID: "main-session",
+      });
       if (!key) throw new Error("Missing fixture session identity");
       writeFileSync(
         join(dir, ".trellis/.runtime/sessions", `${key}.json`),
-        JSON.stringify({ current_task: taskDir }),
+        JSON.stringify({
+          current_task: taskDir,
+          native_identity: nativeSession("main-session").identity,
+        }),
       );
       const text = await breadcrumb();
       expect(text).toContain("Workflow source unavailable");
+      expect(text).toContain("task.json");
+      expect(text).toContain("(task_error)");
       expect(text).not.toContain("GLOBAL_BREADCRUMB");
+      const startup = buildSessionContext(new TrellisContext(dir), {
+        sessionID: "main-session",
+      });
+      expect(startup).toContain("Status: TASK RECORD ERROR");
+      expect(startup).not.toContain("Status: NO ACTIVE TASK");
+    },
+  );
+
+  it.each(["completed", "cancelled"])(
+    "does not offer implementation context for a %s task",
+    (status) => {
+      const taskDir = join(dir, ".trellis/tasks/terminal");
+      mkdirSync(taskDir, { recursive: true });
+      writeFileSync(join(taskDir, "task.json"), JSON.stringify({ status }));
+      const session = nativeSession("main-session");
+      writeFileSync(
+        join(dir, ".trellis/.runtime/sessions", `${session.key}.json`),
+        JSON.stringify({
+          current_task: taskDir,
+          native_identity: session.identity,
+        }),
+      );
+      const startup = buildSessionContext(new TrellisContext(dir), {
+        sessionID: "main-session",
+      });
+      expect(startup).toContain(`Status: ${status.toUpperCase()}`);
+      expect(startup).not.toContain("Implementation/check context order");
     },
   );
 

@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 
 const templates = path.resolve(__dirname, "../../src/templates");
 const taskRef = ".trellis/tasks/planning/11-28-turn-fixture";
@@ -59,7 +60,9 @@ describe("native Codex turn evidence", () => {
 
   function task(...args: string[]) {
     return spawnSync("python3", [".trellis/scripts/task.py", ...args], {
-      cwd: root, env: { ...env, TRELLIS_CONTEXT_ID: "codex_source" }, encoding: "utf-8",
+      cwd: root,
+      env: sessionEnv(),
+      encoding: "utf-8",
     });
   }
 
@@ -106,8 +109,32 @@ describe("native Codex turn evidence", () => {
     expect(record().status).toBe(0);
   });
 
+  function sessionKey(sessionId = "source"): string {
+    return (
+      "ctx2_" +
+      createHash("sha256")
+        .update(JSON.stringify(["codex", "session", sessionId]))
+        .digest("hex")
+    );
+  }
+
+  function sessionEnv(): NodeJS.ProcessEnv {
+    return {
+      ...env,
+      TRELLIS_CONTEXT_ID: sessionKey(),
+      TRELLIS_NATIVE_IDENTITY: JSON.stringify({
+        platform: "codex",
+        kind: "session",
+        value: "source",
+      }),
+    };
+  }
+
   function session(sessionId = "source") {
-    return path.join(root, `.trellis/.runtime/sessions/codex_${sessionId}.json`);
+    return path.join(
+      root,
+      `.trellis/.runtime/sessions/${sessionKey(sessionId)}.json`,
+    );
   }
 
   function bindTask() {
@@ -183,13 +210,20 @@ describe("native Codex turn evidence", () => {
     fs.writeFileSync(path.join(directory, "task.json"), JSON.stringify({
       id: "turn-fixture", name: "11-28-turn-fixture", status: "planning", meta: {},
     }));
-    const result = spawnSync("python3", ["-c", [
-      "import sys; from pathlib import Path",
-      "sys.path.insert(0, '.trellis/scripts')",
-      "from common.active_task import compare_and_set_active_task, clear_task_from_sessions",
-      `assert compare_and_set_active_task(Path.cwd(), 'codex_source', None, ${JSON.stringify(taskRef)})`,
-      `assert clear_task_from_sessions(${JSON.stringify(taskRef)}, Path.cwd()) == 1`,
-    ].join("; ")], { cwd: root, env, encoding: "utf8" });
+    const result = spawnSync(
+      "python3",
+      [
+        "-c",
+        [
+          "import sys; from pathlib import Path",
+          "sys.path.insert(0, '.trellis/scripts')",
+          "from common.active_task import compare_and_set_active_task, clear_task_from_sessions",
+          `assert compare_and_set_active_task(Path.cwd(), ${JSON.stringify(sessionKey())}, None, ${JSON.stringify(taskRef)})`,
+          `assert clear_task_from_sessions(${JSON.stringify(taskRef)}, Path.cwd()) == 1`,
+        ].join("; "),
+      ],
+      { cwd: root, env, encoding: "utf8" },
+    );
     expect(result.status, result.stderr).toBe(0);
     expect(hook("Stop").decision).toBe("block");
     const state = JSON.parse(fs.readFileSync(session(), "utf8"));
@@ -204,13 +238,20 @@ describe("native Codex turn evidence", () => {
     fs.writeFileSync(path.join(directory, "task.json"), JSON.stringify({
       id: "turn-fixture", name: "11-28-turn-fixture", status: "planning", meta: {},
     }));
-    const result = spawnSync("python3", ["-c", [
-      "import sys; from pathlib import Path",
-      "sys.path.insert(0, '.trellis/scripts')",
-      "from common.active_task import set_active_task, clear_active_task",
-      `assert set_active_task(${JSON.stringify(taskRef)}, Path.cwd())`,
-      "clear_active_task(Path.cwd())",
-    ].join("; ")], { cwd: root, env: { ...env, TRELLIS_CONTEXT_ID: "codex_source" }, encoding: "utf8" });
+    const result = spawnSync(
+      "python3",
+      [
+        "-c",
+        [
+          "import sys; from pathlib import Path",
+          "sys.path.insert(0, '.trellis/scripts')",
+          "from common.active_task import set_active_task, clear_active_task",
+          `assert set_active_task(${JSON.stringify(taskRef)}, Path.cwd())`,
+          "clear_active_task(Path.cwd())",
+        ].join("; "),
+      ],
+      { cwd: root, env: sessionEnv(), encoding: "utf8" },
+    );
     expect(result.status, result.stderr).toBe(0);
     const state = JSON.parse(fs.readFileSync(session(), "utf8"));
     expect(state.current_task).toBeUndefined();
@@ -589,7 +630,11 @@ describe("native Codex turn evidence", () => {
       if (mode === "native") {
         const before = fs.readFileSync(file("task.json"), "utf8");
         const original = path.join(root, ".trellis/scripts/task.py");
-        const failWrite = spawnSync("python3", ["-c", `
+        const failWrite = spawnSync(
+          "python3",
+          [
+            "-c",
+            `
 import sys
 from unittest.mock import patch
 from runpy import run_path
@@ -597,11 +642,29 @@ sys.path.insert(0, ".trellis/scripts")
 sys.argv = sys.argv[1:]
 with patch("common.task_workflow.write_json", return_value=False):
     run_path(sys.argv[0], run_name="__main__")
-`, original, "phase", "accept", taskRef, "--expected-route-revision", "1",
-        "--expected-input-revision", candidate.input_revision, "--artifact-revision", candidate.artifact_revision,
-        "--outcome-kind", "implementation_contract", "--result-ref", "design.md",
-        "--includes-implementation-approval", "--approval-ref", "fixture:user", "--evidence-ref", "fixture:user"
-        ], { cwd: root, env: { ...env, TRELLIS_CONTEXT_ID: "codex_source" }, encoding: "utf8" });
+`,
+            original,
+            "phase",
+            "accept",
+            taskRef,
+            "--expected-route-revision",
+            "1",
+            "--expected-input-revision",
+            candidate.input_revision,
+            "--artifact-revision",
+            candidate.artifact_revision,
+            "--outcome-kind",
+            "implementation_contract",
+            "--result-ref",
+            "design.md",
+            "--includes-implementation-approval",
+            "--approval-ref",
+            "fixture:user",
+            "--evidence-ref",
+            "fixture:user",
+          ],
+          { cwd: root, env: sessionEnv(), encoding: "utf8" },
+        );
         expect(failWrite.stderr).toContain("TASK_PHASE_WRITE_FAILED");
         expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
       }

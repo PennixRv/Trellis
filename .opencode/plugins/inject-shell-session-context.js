@@ -30,12 +30,13 @@ function isWindowsPosixShell(env = process.env) {
   return /^(bash|sh|zsh)(\.exe)?$/.test(shell)
 }
 
-function buildTrellisContextPrefix(contextKey, hostPlatform = process.platform, env = process.env) {
+function buildTrellisContextPrefix(contextKey, identity, hostPlatform = process.platform, env = process.env) {
+  const native = identity ? JSON.stringify(identity) : ""
   if (hostPlatform === "win32" && !isWindowsPosixShell(env)) {
-    return `$env:TRELLIS_CONTEXT_ID = ${powershellQuote(contextKey)}; `
+    return `$env:TRELLIS_CONTEXT_ID = ${powershellQuote(contextKey)}; $env:TRELLIS_NATIVE_IDENTITY = ${powershellQuote(native)}; `
   }
 
-  return `export TRELLIS_CONTEXT_ID=${shellQuote(contextKey)}; `
+  return `export TRELLIS_CONTEXT_ID=${shellQuote(contextKey)}; export TRELLIS_NATIVE_IDENTITY=${shellQuote(native)}; `
 }
 
 function getBashCommandKey(args) {
@@ -68,12 +69,17 @@ function injectTrellisContextIntoBash(ctx, input, output, hostPlatform, env) {
 
   const command = args[commandKey]
   if (!command.trim()) return false
-  if (commandStartsWithTrellisContext(command)) return false
+  if (commandStartsWithTrellisContext(command)) {
+    if (!process.env.TRELLIS_NATIVE_IDENTITY) return false
+    args[commandKey] = (hostPlatform === "win32" && !isWindowsPosixShell(env)
+      ? "$env:TRELLIS_NATIVE_IDENTITY = ''; " : "export TRELLIS_NATIVE_IDENTITY=''; ") + command
+    return true
+  }
 
-  const contextKey = ctx.getContextKey(input)
+  const { key: contextKey, identity } = ctx.getSessionContext(input)
   if (!contextKey) return false
 
-  args[commandKey] = `${buildTrellisContextPrefix(contextKey, hostPlatform, env)}${command}`
+  args[commandKey] = `${buildTrellisContextPrefix(contextKey, identity, hostPlatform, env)}${command}`
   return true
 }
 
@@ -87,6 +93,7 @@ export default async ({ directory, platform: hostPlatform = process.platform, en
         if (input?.tool?.toLowerCase() === "bash") injectTrellisContextIntoBash(ctx, input, output, hostPlatform, env)
       } catch (error) {
         debugLog("shell-context", "Session identity bridge failed:", error)
+        throw error
       }
     },
   }

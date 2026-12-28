@@ -16,6 +16,7 @@ import unicodedata
 import uuid
 
 from .active_task import _context_path, _write_json, resolve_context_key
+from .session_identity import SessionIdentityError, native_session_identity, recorded_session_identity
 from .io import JSON_READ_MISSING, read_json_checked, write_json
 from .task_move import layout_lock, require_settled_layout
 from .task_utils import resolve_task_dir
@@ -159,9 +160,16 @@ def _read(path: Path, *, missing: bool = False) -> dict:
     return value
 
 
-def _session(root: Path, key: str) -> tuple[Path, dict]:
-    path = _runtime_path(root, _context_path(root, key))
-    return path, _read(path, missing=True)
+def _session(root: Path, key: str, session: str | None = None) -> tuple[Path, dict]:
+    identity = native_session_identity("codex", "session", session) if session is not None else None
+    try:
+        path = _runtime_path(root, _context_path(root, key, identity))
+        context = _read(path, missing=True)
+        if context and identity is not None and recorded_session_identity(context) != identity:
+            raise SessionIdentityError(f"Stored native identity conflicts at {path}; preserve the original state")
+        return path, context
+    except SessionIdentityError as error:
+        raise TurnError(f"TASK_TURN_WITHHELD: {error}") from error
 
 
 def _save(path: Path, context: dict) -> None:
@@ -197,10 +205,13 @@ def _turn(context: dict, session: str | None = None, turn_id: str | None = None)
     return value
 
 
-def _identity(event: dict) -> tuple[str, str, str]:
+def _identity(event: dict, root: Path) -> tuple[str, str, str]:
     session = _text(event.get("session_id"), "native session_id")
     turn_id = _text(event.get("turn_id"), "native turn_id")
-    key = resolve_context_key(event, platform="codex", allow_environment_context=False)
+    try:
+        key = resolve_context_key(event, platform="codex", allow_environment_context=False, repo_root=root)
+    except SessionIdentityError as error:
+        raise TurnError(f"TASK_TURN_WITHHELD: {error}") from error
     if key is None:
         raise TurnError("TASK_TURN_WITHHELD: direct Codex identity is required")
     return key, session, turn_id
@@ -248,7 +259,7 @@ def _snapshot(root: Path, context: dict, turn: dict) -> dict | None:
 
 
 def begin(root: Path, event: dict) -> dict:
-    key, session, turn_id = _identity(event)
+    key, session, turn_id = _identity(event, root)
     prompt = event.get("prompt")
     # Codex projects only text parts here; an attachment-only UserPromptSubmit
     # has a real session and turn but can carry an empty prompt.
@@ -257,10 +268,17 @@ def begin(root: Path, event: dict) -> dict:
     prompt_digest = _digest(prompt)
     with layout_lock(root):
         require_settled_layout(root)
-        path, context = _session(root, key)
+        path, context = _session(root, key, session)
         previous = _turn(context) if "turn" in context else None
         if previous and previous["session_id"] != session:
             raise TurnError("TASK_TURN_WITHHELD: stored native session identity conflicts; original state retained")
+        identity = native_session_identity("codex", "session", session)
+        recorded_identity = recorded_session_identity(context)
+        if recorded_identity is not None and recorded_identity != identity:
+            raise TurnError("TASK_TURN_WITHHELD: stored native identity conflicts; original state retained")
+        if context and recorded_identity is None:
+            raise TurnError("TASK_TURN_WITHHELD: session identity is unproven; preserve and repair the original identity record before retrying")
+        context["native_identity"] = identity
         if previous and previous["turn_id"] == turn_id:
             if previous["prompt_digest"] != prompt_digest:
                 raise TurnError("TASK_TURN_WITHHELD: the same native turn has different prompt content; original state retained")
@@ -359,14 +377,14 @@ def ticket_input(root: Path, event: dict) -> dict | None:
             ["--help"], ["-h"], ["record", "--help"], ["record", "-h"],
             ["show", "--help"], ["show", "-h"]]):
         return None
-    key, session, turn_id = _identity(event)
+    key, session, turn_id = _identity(event, root)
     call_id = _text(event.get("tool_use_id"), "tool_use_id")
     cwd = Path(_text(event.get("cwd"), "cwd", 4096)).resolve()
     if cwd != root.resolve():
         raise TurnError("TASK_TURN_WITHHELD: run turn commands from the project root")
     with layout_lock(root):
         require_settled_layout(root)
-        path, context = _session(root, key)
+        path, context = _session(root, key, session)
         turn = _turn(context, session, turn_id)
         if turn["interrupted"]:
             raise TurnError("TASK_TURN_WITHHELD: user interrupted this turn")
@@ -540,7 +558,7 @@ def cli(root: Path, args: argparse.Namespace, argv: list[str]) -> dict:
         if ticket_id is None:
             if args.turn_action == "record":
                 raise TurnError("TASK_TURN_WITHHELD: record requires the exact PreToolUse invocation ticket")
-            key = resolve_context_key()
+            key = resolve_context_key(repo_root=root)
             if key is None:
                 return {"status": "unavailable", "reason": "no direct session identity"}
             _, context = _session(root, key)
@@ -551,10 +569,10 @@ def cli(root: Path, args: argparse.Namespace, argv: list[str]) -> dict:
         key = _text(ticket.get("context_key"), "ticket context_key")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
             raise TurnError("TASK_TURN_WITHHELD: invalid ticket context key")
-        path, context = _session(root, key)
+        path, context = _session(root, key, _text(ticket.get("session_id"), "ticket session_id"))
         turn = _turn(context)
         _check_ticket(ticket, root, argv, turn)
-        direct = resolve_context_key(allow_environment_context=True)
+        direct = resolve_context_key(allow_environment_context=True, repo_root=root)
         if direct is not None and direct != key:
             raise TurnError("TASK_TURN_WITHHELD: native session and ticket disagree")
         if turn["interrupted"]:
@@ -584,9 +602,9 @@ def cli(root: Path, args: argparse.Namespace, argv: list[str]) -> dict:
 def observe(root: Path, event: dict) -> dict:
     if event.get("tool_name") != "request_user_input":
         return {}
-    key, session, turn_id = _identity(event)
+    key, session, turn_id = _identity(event, root)
     with layout_lock(root):
-        path, context = _session(root, key)
+        path, context = _session(root, key, session)
         turn = _turn(context, session, turn_id)
         snapshot = _snapshot(root, context, turn)
         if snapshot:
@@ -680,11 +698,11 @@ def _native_task_matches(approval: dict, snapshot: dict) -> bool:
 
 
 def question_started(root: Path, event: dict) -> None:
-    key, session, turn_id = _identity(event)
+    key, session, turn_id = _identity(event, root)
     call_id = _text(event.get("tool_use_id"), "tool_use_id")
     input_digest = _digest(event.get("tool_input"))
     with layout_lock(root):
-        path, context = _session(root, key)
+        path, context = _session(root, key, session)
         turn = _turn(context, session, turn_id)
         tool_input = event.get("tool_input")
         questions = tool_input.get("questions") if isinstance(tool_input, dict) else None
@@ -760,9 +778,9 @@ def _start_formal_question(root: Path, context: dict, turn: dict, question: dict
 
 
 def stop(root: Path, event: dict) -> dict:
-    key, session, turn_id = _identity(event)
+    key, session, turn_id = _identity(event, root)
     with layout_lock(root):
-        path, context = _session(root, key)
+        path, context = _session(root, key, session)
         turn = _turn(context, session, turn_id)
         if turn["interrupted"]:
             return {"continue": False, "systemMessage": "Trellis: user interruption preserved; no automatic continuation."}
@@ -847,9 +865,9 @@ def stop(root: Path, event: dict) -> dict:
 
 
 def interrupt(root: Path, event: dict) -> None:
-    key, session, turn_id = _identity(event)
+    key, session, turn_id = _identity(event, root)
     with layout_lock(root):
-        path, context = _session(root, key)
+        path, context = _session(root, key, session)
         turn = _turn(context, session, turn_id)
         turn.update(interrupted=True, evidence=None)
         context.pop("approval_wait", None)
@@ -863,7 +881,7 @@ def require_phase_answer(root: Path, task_dir: Path, candidate: dict, purpose: s
                          require_combined: bool = False) -> None:
     # Phase holds the same layout lock. A successful transition invalidates
     # the candidate without a second transactional write.
-    key = resolve_context_key()
+    key = resolve_context_key(repo_root=root)
     if key:
         try:
             _, context = _session(root, key)

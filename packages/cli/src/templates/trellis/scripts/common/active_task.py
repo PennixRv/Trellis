@@ -9,9 +9,8 @@ session key there is no active task.
 from __future__ import annotations
 
 import contextlib
-import hashlib
+import json
 import os
-import re
 import sys
 import time
 from dataclasses import dataclass
@@ -20,6 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from .io import JSON_READ_EMPTY, JSON_READ_MISSING, read_json as _io_read_json, read_json_checked, write_json as _io_write_json
+from .session_identity import (
+    NativeSessionIdentity, SessionIdentityError, legacy_session_keys,
+    native_session_identity, native_session_key, normalized_session_key,
+    read_native_session_identity, recorded_session_identity,
+)
 
 DIR_WORKFLOW = ".trellis"
 DIR_TASKS = "tasks"
@@ -149,16 +153,6 @@ _ENV_PLATFORM_ALIASES = {
     "factory-ai": "droid",
     "github-copilot": "copilot",
 }
-# ZCode intentionally reuses Claude's session env var name. Hooks know the host
-# is ZCode, while later shell commands see only the shared env name and resolve
-# it through the claude entry. Canonicalize both paths to one runtime filename.
-_CONTEXT_KEY_PLATFORM_ALIASES = {
-    "zcode": "claude",
-    # Factory Droid's config directory is `.factory/`, so a hook that names its
-    # platform after the directory it was installed in reports "factory". Its
-    # sibling hooks report "droid". One runtime filename either way.
-    "factory": "droid",
-}
 
 
 @dataclass(frozen=True)
@@ -214,16 +208,6 @@ def _runtime_sessions_dir(repo_root: Path) -> Path:
     return repo_root / DIR_WORKFLOW / DIR_RUNTIME / DIR_SESSIONS
 
 
-def _sanitize_key(raw: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw.strip())
-    safe = safe.strip("._-")
-    return safe[:160] if safe else ""
-
-
-def _hash_value(raw: str) -> str:
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-
-
 def _as_dict(value: Any) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
@@ -235,9 +219,13 @@ def _string_value(value: Any) -> str | None:
     return None
 
 
+def _identity_string_value(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _lookup_string(data: dict[str, Any], keys: tuple[str, ...]) -> str | None:
     for key in keys:
-        value = _string_value(data.get(key))
+        value = _identity_string_value(data.get(key))
         if value:
             return value
 
@@ -254,25 +242,15 @@ def _lookup_string(data: dict[str, Any], keys: tuple[str, ...]) -> str | None:
 
 def _detect_platform(platform_input: dict[str, Any] | None, platform: str | None) -> str:
     if platform:
-        return _sanitize_key(platform) or "session"
+        return platform
     if platform_input:
         for key in ("_trellis_platform", "trellis_platform", "platform", "source"):
-            value = _string_value(platform_input.get(key))
+            value = _identity_string_value(platform_input.get(key))
             if value:
-                return _sanitize_key(value) or "session"
+                return value
         if _string_value(platform_input.get("cursor_version")):
             return "cursor"
     return "session"
-
-
-def _context_key(platform_name: str, kind: str, value: str) -> str:
-    platform_name = _CONTEXT_KEY_PLATFORM_ALIASES.get(platform_name, platform_name)
-    if kind == "transcript":
-        return f"{platform_name}_transcript_{_hash_value(value)}"
-    safe_value = _sanitize_key(value)
-    if safe_value:
-        return f"{platform_name}_{safe_value}"
-    return f"{platform_name}_{_hash_value(value)}"
 
 
 def _iter_env_keys(
@@ -297,7 +275,7 @@ def _env_platform_name(platform_name: str | None) -> str | None:
     return _ENV_PLATFORM_ALIASES.get(platform_name, platform_name)
 
 
-def _lookup_env_context_key(platform_name: str | None) -> str | None:
+def _lookup_env_identity(platform_name: str | None) -> NativeSessionIdentity | None:
     """Resolve a context key from platform-provided environment variables.
 
     Hooks pass `TRELLIS_CONTEXT_ID` to subprocesses they launch, but an AI-run
@@ -309,21 +287,21 @@ def _lookup_env_context_key(platform_name: str | None) -> str | None:
 
     for name, keys in _iter_env_keys(_ENV_SESSION_KEYS, env_platform_name):
         for key in keys:
-            value = _string_value(os.environ.get(key))
+            value = _identity_string_value(os.environ.get(key))
             if value:
-                return _context_key(name, "session", value)
+                return native_session_identity(name, "session", value)
 
     for name, keys in _iter_env_keys(_ENV_CONVERSATION_KEYS, env_platform_name):
         for key in keys:
-            value = _string_value(os.environ.get(key))
+            value = _identity_string_value(os.environ.get(key))
             if value:
-                return _context_key(name, "conversation", value)
+                return native_session_identity(name, "conversation", value)
 
     for name, keys in _iter_env_keys(_ENV_TRANSCRIPT_KEYS, env_platform_name):
         for key in keys:
-            value = _string_value(os.environ.get(key))
+            value = _identity_string_value(os.environ.get(key))
             if value:
-                return _context_key(name, "transcript", value)
+                return native_session_identity(name, "transcript", value)
 
     return None
 
@@ -419,11 +397,11 @@ def _ticket_cwd_matches_repo(ticket: dict[str, Any], repo_root: Path) -> bool:
     return True
 
 
-def _matching_ticket_context_key(
+def _matching_ticket_context(
     ticket_path: Path,
     repo_root: Path,
     now: float,
-) -> str | None:
+) -> tuple[str, NativeSessionIdentity | None] | None:
     """Accept a ticket on its merits, never on which platform wrote it.
 
     The `platform` field a ticket carries is debugging metadata; gating on it
@@ -438,10 +416,19 @@ def _matching_ticket_context_key(
         return None
     if not _pending_ticket_matches_args(ticket, repo_root):
         return None
-    return _string_value(ticket.get("context_key"))
+    key = _identity_string_value(ticket.get("context_key"))
+    if key is None:
+        return None
+    key = normalized_session_key(key)
+    identity = read_native_session_identity(ticket["native_identity"]) if "native_identity" in ticket else None
+    if identity is not None and key not in (native_session_key(identity), *legacy_session_keys(identity)):
+        raise SessionIdentityError(f"Shell ticket identity disagrees with its address: {ticket_path}")
+    if key.startswith("ctx2_") and identity is None:
+        raise SessionIdentityError(f"Shell ticket lacks its original native identity: {ticket_path}")
+    return key, identity
 
 
-def _lookup_shell_ticket_context_key() -> str | None:
+def _lookup_shell_ticket_context() -> tuple[str | None, NativeSessionIdentity | None]:
     """Resolve session identity from a short-lived shell ticket.
 
     No researched platform exports its session id into a shell child, but every
@@ -454,29 +441,30 @@ def _lookup_shell_ticket_context_key() -> str | None:
     """
     repo_root = _find_repo_root_from_cwd()
     if repo_root is None:
-        return None
+        return None, None
 
     now = time.time()
-    candidates: set[str] = set()
+    candidates: dict[tuple[str, str], tuple[str, NativeSessionIdentity | None]] = {}
     for ticket_dir in _shell_ticket_dirs(repo_root):
         if not ticket_dir.is_dir():
             continue
         for ticket_path in ticket_dir.glob("*.json"):
-            context_key = _matching_ticket_context_key(ticket_path, repo_root, now)
-            if context_key:
-                candidates.add(context_key)
+            context = _matching_ticket_context(ticket_path, repo_root, now)
+            if context:
+                key, identity = context
+                candidates[(key, json.dumps(identity, sort_keys=True))] = context
 
     if len(candidates) == 1:
-        return next(iter(candidates))
-    return None
+        return next(iter(candidates.values()))
+    return None, None
 
 
-def resolve_context_key(
+def _resolve_session_context(
     platform_input: dict[str, Any] | None = None,
     platform: str | None = None,
     *,
     allow_environment_context: bool = True,
-) -> str | None:
+) -> tuple[str | None, NativeSessionIdentity | None]:
     """Resolve a stable session/window context key, if one is available.
 
     `TRELLIS_CONTEXT_ID` is an explicit context-key override used by CLI
@@ -489,9 +477,9 @@ def resolve_context_key(
         # cannot be inherited from an outer Claude/Codex Trellis session. It
         # must outrank the generic override below, which ordinary child
         # processes inherit indiscriminately.
-        dsh_override = _string_value(os.environ.get("DSH_TRELLIS_CONTEXT_ID"))
+        dsh_override = _identity_string_value(os.environ.get("DSH_TRELLIS_CONTEXT_ID"))
         if dsh_override:
-            return _sanitize_key(dsh_override) or _hash_value(dsh_override)
+            return normalized_session_key(dsh_override), None
 
         # A real DSH managed shell rebuilds the complete DSH_* namespace: the
         # paired sentinel and session id cannot be inherited from an outer
@@ -501,13 +489,20 @@ def resolve_context_key(
             _string_value(os.environ.get("DSH_SHELL")) == "1"
             and _string_value(os.environ.get("DSH_SESSION_ID"))
         ):
-            dsh_context_key = _lookup_env_context_key("dsh")
-            if dsh_context_key:
-                return dsh_context_key
+            dsh_identity = _lookup_env_identity("dsh")
+            if dsh_identity:
+                return native_session_key(dsh_identity), dsh_identity
 
-        override = _string_value(os.environ.get("TRELLIS_CONTEXT_ID"))
+        override = _identity_string_value(os.environ.get("TRELLIS_CONTEXT_ID"))
         if override:
-            return _sanitize_key(override) or _hash_value(override)
+            key = normalized_session_key(override)
+            raw_identity = os.environ.get("TRELLIS_NATIVE_IDENTITY")
+            if raw_identity in (None, ""):
+                return key, None
+            identity = read_native_session_identity(json.loads(raw_identity))
+            if key not in (native_session_key(identity), *legacy_session_keys(identity)):
+                raise SessionIdentityError("Forwarded native identity and normalized session key disagree; no session was claimed")
+            return key, identity
 
     data = _as_dict(platform_input)
     platform_name = _detect_platform(data, platform) if data or platform else None
@@ -515,32 +510,85 @@ def resolve_context_key(
     if data:
         session_id = _lookup_string(data, _SESSION_KEYS)
         if session_id:
-            return _context_key(platform_name or "session", "session", session_id)
+            identity = native_session_identity(platform_name or "session", "session", session_id)
+            return native_session_key(identity), identity
 
         conversation_id = _lookup_string(data, _CONVERSATION_KEYS)
         if conversation_id:
-            return _context_key(platform_name or "session", "conversation", conversation_id)
+            identity = native_session_identity(platform_name or "session", "conversation", conversation_id)
+            return native_session_key(identity), identity
 
         transcript_path = _lookup_string(data, _TRANSCRIPT_KEYS)
         if transcript_path:
-            return _context_key(platform_name or "session", "transcript", transcript_path)
+            identity = native_session_identity(platform_name or "session", "transcript", transcript_path)
+            return native_session_key(identity), identity
 
     if allow_environment_context:
-        env_context_key = _lookup_env_context_key(platform_name)
-        if env_context_key:
-            return env_context_key
+        env_identity = _lookup_env_identity(platform_name)
+        if env_identity:
+            return native_session_key(env_identity), env_identity
 
     # Last in the chain on purpose: a platform that genuinely exports identity
     # into the shell outranks a ticket, and no platform name gates the lookup.
     if allow_environment_context:
-        return _lookup_shell_ticket_context_key()
-    return None
+        return _lookup_shell_ticket_context()
+    return None, None
+
+
+def resolve_session_context(
+    platform_input: dict[str, Any] | None = None,
+    platform: str | None = None,
+    *,
+    allow_environment_context: bool = True,
+    repo_root: Path | None = None,
+) -> tuple[str | None, NativeSessionIdentity | None]:
+    key, identity = _resolve_session_context(
+        platform_input, platform, allow_environment_context=allow_environment_context,
+    )
+    root = repo_root or _find_repo_root_from_cwd()
+    if key is not None and identity is not None and root is not None:
+        # Proven historical addresses retain continuity/ownership session IDs.
+        key = _context_path(root, key, identity).stem
+    return key, identity
+
+
+def resolve_context_key(
+    platform_input: dict[str, Any] | None = None,
+    platform: str | None = None,
+    *,
+    allow_environment_context: bool = True,
+    repo_root: Path | None = None,
+) -> str | None:
+    return resolve_session_context(
+        platform_input, platform, allow_environment_context=allow_environment_context, repo_root=repo_root,
+    )[0]
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     """Tolerant read of a session runtime file, non-objects included."""
     data = _io_read_json(path)
     return data if isinstance(data, dict) else None
+
+
+def is_empty_session_projection(path: Path, data: dict[str, Any]) -> bool:
+    """Only known, empty business fields may retire a session projection."""
+    if set(data) - {"current_task", "current_run", "platform", "last_seen_at", "native_identity"}:
+        return False
+    if data.get("current_task") not in (None, "") or data.get("current_run") is not None:
+        return False
+    if any(data.get(key) is not None and not isinstance(data[key], str) for key in ("platform", "last_seen_at")):
+        return False
+    if "native_identity" in data or path.stem.startswith("ctx2_"):
+        try:
+            identity = recorded_session_identity(data)
+            return (
+                identity is not None
+                and path.stem in (native_session_key(identity), *legacy_session_keys(identity))
+                and data.get("platform", identity["platform"]) == identity["platform"]
+            )
+        except SessionIdentityError:
+            return False
+    return True
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> bool:
@@ -551,17 +599,21 @@ def _write_json(path: Path, data: dict[str, Any]) -> bool:
     truncates the target first, so a crash mid-write would leave a session
     file that reads back as no active task.
     """
+    if path.stem.startswith("ctx2_"):
+        try:
+            identity = recorded_session_identity(data)
+            if identity is None or native_session_key(identity) != path.stem:
+                raise SessionIdentityError("a new-format session requires its matching original identity")
+        except SessionIdentityError as error:
+            print(f"SESSION_IDENTITY_WITHHELD: {path}: {error}", file=sys.stderr)
+            return False
     task = data.get("current_task")
     turn = data.get("turn")
     if task and isinstance(turn, dict):
         # Persist the association before any native clear can make the pointer empty.
         turn["observed_task"] = task
         data.pop("taskless_turn", None)
-    if data.get("current_task") in (None, "") and data.get("current_run") is None and all(
-        data.get(key) is None or isinstance(data[key], str) for key in ("platform", "last_seen_at")
-    ) and set(data) <= {
-        "current_task", "current_run", "platform", "last_seen_at",
-    }:
+    if is_empty_session_projection(path, data):
         return not path.exists() or _remove_file(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -633,12 +685,84 @@ def _active_from_ref(
     return ActiveTask(task_ref, source_type, context_key, stale)
 
 
-def _context_path(repo_root: Path, context_key: str) -> Path:
-    return _runtime_sessions_dir(repo_root) / f"{context_key}.json"
+def _session_record(
+    repo_root: Path, context_key: str, identity: NativeSessionIdentity | None = None,
+) -> tuple[Path, dict | None, dict[str, str] | None]:
+    context_key = normalized_session_key(context_key)
+    if identity is None:
+        current_key, current_identity = _resolve_session_context()
+        if current_key == context_key or current_identity is not None and context_key in legacy_session_keys(current_identity):
+            identity = current_identity
+    if identity is not None and context_key not in (native_session_key(identity), *legacy_session_keys(identity)):
+        raise SessionIdentityError("Native identity and session address disagree; preserve the original session")
+    path = _runtime_sessions_dir(repo_root) / f"{context_key}.json"
+    if identity is None:
+        context, error = _read_session_context(path)
+        return path, context, error
+    context, error = _read_session_context(path)
+    if error:
+        raise SessionIdentityError(error["message"], filename=error["file"])
+    if context is not None:
+        try:
+            proof = recorded_session_identity(context) if context is not None else None
+        except SessionIdentityError as error:
+            raise SessionIdentityError(f"{path}: {error}", filename=str(path)) from error
+        if context is not None and proof != identity:
+            raise SessionIdentityError(f"Session identity is unproven or conflicts at {path}; preserve and repair the original identity record before retrying", filename=str(path))
+        return path, context, None
+    previous_paths = [
+        _runtime_sessions_dir(repo_root) / f"{legacy}.json"
+        for legacy in legacy_session_keys(identity)
+    ]
+    previous_records = []
+    for old in previous_paths:
+        previous, error = _read_session_context(old)
+        if error:
+            raise SessionIdentityError(error["message"], filename=error["file"])
+        if previous is not None:
+            previous_records.append((old, previous))
+    previous_paths = [old for old, _ in previous_records]
+    if not previous_paths:
+        return path, None, None
+    if len(previous_paths) > 1:
+        raise SessionIdentityError(
+            f"Multiple legacy session records: {', '.join(map(str, previous_paths))}; preserve them "
+            "and explicitly use task.py start <task> --rebind-session",
+            filename=str(previous_paths[0]),
+        )
+    old_path, context = previous_records[0]
+    try:
+        proof = recorded_session_identity(context) if context is not None else None
+    except SessionIdentityError as error:
+        raise SessionIdentityError(f"{old_path}: {error}", filename=str(old_path)) from error
+    if proof != identity:
+        raise SessionIdentityError(f"Legacy session identity is unproven or conflicts at {old_path}; preserve the record and explicitly use task.py start <task> --rebind-session under the native host bridge", filename=str(old_path))
+    # A proven old path stays put so continuity and live invocations keep their evidence.
+    return old_path, context, None
+
+
+def _context_path(
+    repo_root: Path, context_key: str, identity: NativeSessionIdentity | None = None,
+) -> Path:
+    """Select the proven address; mutations independently re-read under the lock."""
+    path, _, error = _session_record(repo_root, context_key, identity)
+    if error and error["reason"] == "unsafe-path":
+        raise SessionIdentityError(error["message"], filename=error["file"])
+    return path
 
 
 def _read_session_context(context_path: Path) -> tuple[dict | None, dict[str, str] | None]:
     """Keep an absent session distinct from an unreadable or malformed pointer."""
+    from .task_move import _safe_path
+
+    try:
+        root = context_path.parents[3]
+        _safe_path(root, context_path.relative_to(root).as_posix())
+    except (OSError, ValueError) as error:
+        return None, {
+            "file": str(context_path), "reason": "unsafe-path",
+            "message": f"Session pointer path unavailable: {context_path}: {error}; preserve the original record",
+        }
     context, reason = read_json_checked(context_path)
     if reason == JSON_READ_MISSING:
         return None, None
@@ -648,8 +772,19 @@ def _read_session_context(context_path: Path) -> tuple[dict | None, dict[str, st
     if context is not None:
         task_ref = context.get("current_task")
         if task_ref is None or isinstance(task_ref, str):
-            return context, None
-        reason = "invalid-current-task"
+            if context_path.stem.startswith("ctx2_"):
+                try:
+                    identity = recorded_session_identity(context)
+                    if identity is None or native_session_key(identity) != context_path.stem:
+                        raise SessionIdentityError("missing or mismatching native identity")
+                except SessionIdentityError:
+                    reason = "identity-unproven"
+                else:
+                    return context, None
+            else:
+                return context, None
+        else:
+            reason = "invalid-current-task"
     return None, {
         "file": str(context_path),
         "reason": reason or "invalid",
@@ -661,8 +796,18 @@ def _read_session_context(context_path: Path) -> tuple[dict | None, dict[str, st
     }
 
 
-def _active_from_session(repo_root: Path, context_key: str, source_type: str) -> ActiveTask | None:
-    context, error = _read_session_context(_context_path(repo_root, context_key))
+def _active_from_session(
+    repo_root: Path, context_key: str, source_type: str,
+    identity: NativeSessionIdentity | None = None,
+) -> ActiveTask | None:
+    try:
+        path, context, error = _session_record(repo_root, context_key, identity)
+    except SessionIdentityError as error:
+        return ActiveTask(None, "session-error", context_key, stale=True, error={
+            "file": error.filename or str(_runtime_sessions_dir(repo_root) / f"{context_key}.json"),
+            "reason": "identity-unproven", "message": str(error),
+        })
+    context_key = path.stem
     if error:
         return ActiveTask(None, "session-error", context_key, stale=True, error=error)
     return _active_from_ref(
@@ -695,13 +840,19 @@ def resolve_active_task(
     number of session files. Pull-based child-agent callers that cannot inherit
     a parent identity must opt into the compatibility fallback explicitly.
     """
-    context_key = resolve_context_key(
-        platform_input,
-        platform,
-        allow_environment_context=allow_environment_context,
-    )
+    try:
+        context_key, identity = _resolve_session_context(
+            platform_input,
+            platform,
+            allow_environment_context=allow_environment_context,
+        )
+    except (SessionIdentityError, json.JSONDecodeError) as error:
+        return ActiveTask(None, "session-error", stale=True, error={
+            "file": "environment:TRELLIS_CONTEXT_ID/TRELLIS_NATIVE_IDENTITY",
+            "reason": "invalid-identity", "message": str(error),
+        })
     if context_key:
-        active = _active_from_session(repo_root, context_key, "session")
+        active = _active_from_session(repo_root, context_key, "session", identity)
         if active:
             return active
 
@@ -751,6 +902,10 @@ def _context_metadata(
         "platform": platform_name,
         "last_seen_at": _utc_now(),
     }
+    resolved_key, identity = _resolve_session_context(platform_input, platform)
+    if identity is not None and context_key in (resolved_key, *legacy_session_keys(identity)):
+        metadata["native_identity"] = identity
+        metadata["platform"] = identity["platform"]
     for key in (*_SESSION_KEYS, *_CONVERSATION_KEYS, *_TRANSCRIPT_KEYS):
         value = _lookup_string(data, (key,))
         if value:
@@ -758,11 +913,25 @@ def _context_metadata(
     return metadata
 
 
+def session_rebind_target(repo_root: Path) -> tuple[str, NativeSessionIdentity, Path]:
+    """Preflight an explicit new binding; never copy or retire ambiguous history."""
+    _, identity = _resolve_session_context()
+    if identity is None:
+        raise SessionIdentityError("Explicit session rebind requires a native identity, not an unproven normalized key")
+    key = native_session_key(identity)
+    path = _runtime_sessions_dir(repo_root) / f"{key}.json"
+    if path.exists() or path.is_symlink():
+        raise SessionIdentityError(f"Session rebind will not replace {path}; preserve and repair the existing record")
+    return key, identity, path
+
+
 def set_active_task(
     task_path: str,
     repo_root: Path,
     platform_input: dict[str, Any] | None = None,
     platform: str | None = None,
+    *,
+    rebind_session: bool = False,
 ) -> ActiveTask | None:
     """Set the active task in session scope.
 
@@ -773,11 +942,14 @@ def set_active_task(
     if canonical is None:
         return None
 
-    context_key = resolve_context_key(platform_input, platform)
+    if rebind_session:
+        context_key, identity, context_path = session_rebind_target(repo_root)
+    else:
+        context_key, identity = resolve_session_context(platform_input, platform, repo_root=repo_root)
+        context_path = _context_path(repo_root, context_key, identity) if context_key else None
     if not context_key:
         return None
-
-    context_path = _context_path(repo_root, context_key)
+    assert context_path is not None
     from .task_continuity import active_task_change_guard
 
     with active_task_change_guard(repo_root, context_key, canonical, clearing=False) as allowed:
@@ -788,6 +960,8 @@ def set_active_task(
             if error:
                 print(error["message"], file=sys.stderr)
                 return None
+            if context and identity is not None and recorded_session_identity(context) != identity:
+                raise SessionIdentityError(f"Session identity changed at {context_path}; preserve the original record")
             context = context or {}
             context.update(_context_metadata(platform_input, platform, context_key))
             context["current_task"] = canonical
@@ -804,14 +978,22 @@ def compare_and_set_active_task(
     task_path: str | None,
 ) -> bool:
     """Change one direct session pointer only when its current value matches."""
-    context_path = _context_path(repo_root, context_key)
+    try:
+        context_path = _context_path(repo_root, context_key)
+    except SessionIdentityError:
+        return False
     with _session_file_lock(context_path):
-        context, reason = read_json_checked(context_path)
-        if context is None and reason == JSON_READ_MISSING:
+        context, error = _read_session_context(context_path)
+        if context is None and error is None:
             if expected_task is not None or task_path is None:
                 return False
             context = {}
-        elif context is None:
+            if context_key.startswith("ctx2_"):
+                key, identity = _resolve_session_context()
+                if key != context_key or identity is None:
+                    return False
+                context["native_identity"] = identity
+        elif not context:
             return False
         current = _string_value(context.get("current_task"))
         current_ref = _canonical_task_ref(current, repo_root) if current else None
@@ -831,12 +1013,15 @@ def compare_and_set_active_task(
 
 def clear_active_task_if_matches(repo_root: Path, context_key: str, expected_task: str) -> bool:
     """Clear one session pointer when it still references the expected task."""
-    context_path = _context_path(repo_root, context_key)
+    try:
+        context_path = _context_path(repo_root, context_key)
+    except SessionIdentityError:
+        return False
     with _session_file_lock(context_path):
-        context, reason = read_json_checked(context_path)
+        context, error = _read_session_context(context_path)
         if context is None:
-            return reason == JSON_READ_MISSING
-        if not isinstance(context, dict):
+            return error is None
+        if not context:
             return False
         current = _string_value(context.get("current_task"))
         current_ref = _canonical_task_ref(current, repo_root) if current else None
@@ -853,7 +1038,7 @@ def clear_active_task(
     platform: str | None = None,
 ) -> ActiveTask:
     """Clear the task pointer while preserving other session data."""
-    context_key = resolve_context_key(platform_input, platform)
+    context_key = resolve_context_key(platform_input, platform, repo_root=repo_root)
     if not context_key:
         return ActiveTask(None, "none")
 

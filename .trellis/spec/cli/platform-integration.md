@@ -397,14 +397,26 @@ extension, and sub-agent consumers must call the shared resolver path:
 | Existing Python callers         | `common.paths.get_current_task()` / `get_current_task_abs()` / `get_current_task_source()`            |
 | OpenCode plugin                 | JS resolver in `lib/trellis-context.js`, mirroring `active_task.py`                                   |
 | Pi extension                    | Extension-local resolver using `ctx.sessionManager.getSessionId()` and Bash `tool_call` env injection |
+| Oh My Pi extension              | Extension-local resolver using `ctx.sessionManager` and Bash `event.input.env` |
 | Optional DSH companion          | Managed `DSH_TRELLIS_CONTEXT_ID` from the current shell execution's native DSH session                |
 
 Do not add direct `.trellis/.current-task` reads in hooks, statusline scripts,
 sub-agent context injection, or platform plugins. Direct reads reintroduce
 multi-window task pollution.
 
-Context-key precedence, as implemented in `active_task.py:resolve_context_key`
-(`:478-540`):
+#### 原始身份与规范地址
+
+原始身份为精确三字段对象 `{"platform":"codex","kind":"session","value":"原生 ID"}`。`value` 不去空白、不替换字符、不截断；`conversation` 与 `session` 沿用同一语义，transcript 路径使用 `kind=transcript`。`zcode` 和 `factory` 分别沿用 `claude` 和 `droid` 的平台别名。
+
+新地址为 `ctx2_` 加 `SHA-256(UTF-8(JSON.stringify([platform,kind,value])))` 的完整小写十六进制摘要；Python 使用无额外空格、`ensure_ascii=False` 的 JSON。摘要只用于有界文件地址，不能替代原文复验。新指针保存 `native_identity`，读写时同时检查原始字段、地址及已有原生 turn 证据，冲突不作为无任务处理。
+
+`TRELLIS_CONTEXT_ID` 是已经规范化的内部地址，按原值检查，不再次编码。新桥接必须同时传递 `TRELLIS_NATIVE_IDENTITY` 的 JSON；显式旧规范地址仍保留原入口。继承或覆盖一个地址时，不得把另一个会话的原文身份与它配对。Hook、shell ticket、Claude env 文件、OpenCode、Pi、OMP 和它们的 Python 子进程使用相同格式；原生来源出错时报告错误，工具桥接不得静默无身份执行。
+
+旧地址只作有原文依据的读取候选，包括 Python、Pi 和 OMP 已存在的地址规则。只有原记录的 `native_identity`、旧原生 ID 字段或 Codex 原生 turn 能精确证明身份时，才保留原文件和原键继续读取；不迁移批准、归属或回合证据。多个候选、未知原文或身份冲突须保留现场，在真实宿主桥接下显式运行 `task.py start <task> --rebind-session`。该入口仍经过原归属守卫，只创建不存在的新指针，不覆盖已有新指针，不复制旧控制状态。
+
+无身份的既有单会话兼容读取不用于修补已知身份的未命中。无任务／run 且只含合法身份元数据的空投影可按原生清理规则退役；turn、批准、pending、未知字段和旧原始 ID 证据仍保留。会话运行态的重定向或非普通文件产生可定位错误。
+
+Context-key precedence, as implemented in `active_task.py:resolve_context_key`:
 
 1. Managed `DSH_TRELLIS_CONTEXT_ID`, when the optional `dsh-trellis` plugin
    contributes it for the current DSH shell execution.
@@ -419,9 +431,9 @@ Context-key precedence, as implemented in `active_task.py:resolve_context_key`
    names that have actually been verified to exist, and only for the platform
    the resolver detected (`_iter_env_keys` filters by platform name, so ZCode's
    entry cannot fire in a Claude session). Session names are tried first, then
-   conversation names, then transcript names (`active_task.py:294-322`).
+   conversation names, then transcript names.
 8. A short-lived shell ticket, checked **last** and **not** gated on platform
-   name (`active_task.py:537-540`) — see "Shell-ticket bridge" below. Last on
+   name — see "Shell-ticket bridge" below. Last on
    purpose: a platform that genuinely exports identity into the shell outranks
    a ticket written on its behalf.
 
@@ -449,15 +461,15 @@ that forwarded identity remains first because a child may differ from the
 shell's own session. Plugin-owned subprocess commands must also set
 `TRELLIS_CONTEXT_ID` explicitly to the same DSH context key. Regression coverage
 must pin the plugin-present and plugin-absent nested cases, assert that only the
-`dsh_*` runtime pointer is written, and prove that `DSH_SESSION_ID` without the
+DSH-owned runtime pointer is written, and prove that `DSH_SESSION_ID` without the
 `DSH_SHELL=1` sentinel does not displace an explicit generic override.
 
 OpenCode has **no** entry in any env table. Its plugin holds the session
 identity and injects it, so the plugin must prefix Bash tool commands in
 `tool.execute.before` with a shell-aware `TRELLIS_CONTEXT_ID` assignment when
 the command does not already set one: POSIX shells use
-`export TRELLIS_CONTEXT_ID=<context-key>;`, while Windows PowerShell uses
-`$env:TRELLIS_CONTEXT_ID = '<context-key>';`. That prefix is the only channel
+`export TRELLIS_CONTEXT_ID=<context-key>; export TRELLIS_NATIVE_IDENTITY=<json>;`, while Windows PowerShell uses
+`$env:TRELLIS_CONTEXT_ID = '<context-key>'; $env:TRELLIS_NATIVE_IDENTITY = '<json>';`. That prefix is the only channel
 by which an AI-run `task.py` sees an OpenCode session. Do not infer the
 shell dialect from `process.platform` alone: on Windows, Git Bash / MSYS2 still
 parse POSIX syntax. OpenCode must treat `MSYSTEM`, `MINGW_PREFIX`,
@@ -485,10 +497,11 @@ forms.
 
 Pi Agent exposes its real session identity through the extension context, not
 through ordinary Bash environment. The generated `.pi/extensions/trellis/index.ts`
-extension must read `ctx.sessionManager.getSessionId()`, derive the same
-`pi_<session-id>` context key for context injection and sub-agent launches, and
+extension must read `ctx.sessionManager.getSessionId()` with its SDK receiver,
+derive the same original-identity descriptor and `ctx2_` address for context
+injection and subprocesses, and
 prefix Bash tool calls in `tool_call` with
-`export TRELLIS_CONTEXT_ID=<context-key>;` when the command does not already set
+`export TRELLIS_CONTEXT_ID=<context-key>; export TRELLIS_NATIVE_IDENTITY=<json>;` when the command does not already set
 one.
 Copilot should use
 `session_id` / `sessionId` only if the actual payload provides it; otherwise it
@@ -497,9 +510,9 @@ has no active task.
 `task.py start <task>` has no hook stdin when it is run as a normal shell
 command. It can write session-local state only when a context key is available
 through `TRELLIS_CONTEXT_ID` or a platform-native environment variable exposed
-by the host. Hooks and plugins should pass `TRELLIS_CONTEXT_ID` to subprocesses
-they launch. Claude Code is special: SessionStart provides `CLAUDE_ENV_FILE`,
-so the shared hook must persist `export TRELLIS_CONTEXT_ID=<context-key>` there
+by the host. Hooks and plugins should pass both `TRELLIS_CONTEXT_ID` and
+`TRELLIS_NATIVE_IDENTITY` to subprocesses they launch. Claude Code is special:
+SessionStart provides `CLAUDE_ENV_FILE`, so the shared hook must persist both exports there
 for later Bash tool calls in the same conversation. OpenCode is also special:
 there is no env-file bridge, so the JS plugin must prefix Bash tool commands
 with a shell-aware `TRELLIS_CONTEXT_ID` assignment using plugin session identity

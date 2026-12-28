@@ -55,6 +55,7 @@ import { execSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -2692,12 +2693,16 @@ describe("regression: current-task path normalization", () => {
   }
 
   function writeSessionContext(contextKey: string, taskRef: string): void {
+    const known = /^(claude|codex|cursor|opencode|session)_(.+)$/.exec(
+      contextKey,
+    );
     writeProjectFile(
       path.join(".trellis", ".runtime", "sessions", `${contextKey}.json`),
       JSON.stringify(
         {
           current_task: taskRef,
-          platform: "test",
+          platform: known?.[1] ?? "test",
+          ...(known ? { session_id: known[2] } : {}),
         },
         null,
         2,
@@ -2707,6 +2712,7 @@ describe("regression: current-task path normalization", () => {
 
   const SESSION_ENV_KEYS = [
     "TRELLIS_CONTEXT_ID",
+    "TRELLIS_NATIVE_IDENTITY",
     "DSH_TRELLIS_CONTEXT_ID",
     "DSH_SESSION_ID",
     "DSH_SHELL",
@@ -2748,6 +2754,19 @@ describe("regression: current-task path normalization", () => {
       }
     }
     return { ...env, ...overrides };
+  }
+
+  function nativeKey(
+    platform: string,
+    value: string,
+    kind = "session",
+  ): string {
+    return (
+      "ctx2_" +
+      createHash("sha256")
+        .update(JSON.stringify([platform, kind, value]))
+        .digest("hex")
+    );
   }
 
   function setupTaskRepo(): void {
@@ -3393,13 +3412,15 @@ describe("regression: current-task path normalization", () => {
       },
     );
 
-    expect(output).toContain("Source: session:claude_native-a");
+    expect(output).toContain(
+      `Source: session:${nativeKey("claude", "native-a")}`,
+    );
     const contextPath = path.join(
       tmpDir,
       ".trellis",
       ".runtime",
       "sessions",
-      "claude_native-a.json",
+      `${nativeKey("claude", "native-a")}.json`,
     );
     const context = JSON.parse(fs.readFileSync(contextPath, "utf-8")) as {
       current_task: string;
@@ -3434,8 +3455,8 @@ describe("regression: current-task path normalization", () => {
     ) as { hook: string; shell: string };
 
     expect(result).toEqual({
-      hook: "claude_sess-zcode-review",
-      shell: "claude_sess-zcode-review",
+      hook: nativeKey("claude", "sess-zcode-review"),
+      shell: nativeKey("claude", "sess-zcode-review"),
     });
   });
 
@@ -3599,13 +3620,15 @@ print(json.dumps({
       },
     );
 
-    expect(output).toContain("Source: session:codex_thread-a");
+    expect(output).toContain(
+      `Source: session:${nativeKey("codex", "thread-a")}`,
+    );
     const contextPath = path.join(
       tmpDir,
       ".trellis",
       ".runtime",
       "sessions",
-      "codex_thread-a.json",
+      `${nativeKey("codex", "thread-a")}.json`,
     );
     const context = JSON.parse(fs.readFileSync(contextPath, "utf-8")) as {
       current_task: string;
@@ -3626,13 +3649,15 @@ print(json.dumps({
       },
     );
 
-    expect(output).toContain("Source: session:dsh_session-a");
+    expect(output).toContain(
+      `Source: session:${nativeKey("dsh", "session-a")}`,
+    );
     const contextPath = path.join(
       tmpDir,
       ".trellis",
       ".runtime",
       "sessions",
-      "dsh_session-a.json",
+      `${nativeKey("dsh", "session-a")}.json`,
     );
     const context = JSON.parse(fs.readFileSync(contextPath, "utf-8")) as {
       current_task: string;
@@ -3656,11 +3681,15 @@ print(json.dumps({
       },
     );
 
-    expect(output).toContain("Source: session:dsh_inner-dsh");
-    const sessionsDir = path.join(tmpDir, ".trellis", ".runtime", "sessions");
-    expect(fs.existsSync(path.join(sessionsDir, "dsh_inner-dsh.json"))).toBe(
-      true,
+    expect(output).toContain(
+      `Source: session:${nativeKey("dsh", "inner-dsh")}`,
     );
+    const sessionsDir = path.join(tmpDir, ".trellis", ".runtime", "sessions");
+    expect(
+      fs.existsSync(
+        path.join(sessionsDir, `${nativeKey("dsh", "inner-dsh")}.json`),
+      ),
+    ).toBe(true);
     expect(
       fs.existsSync(path.join(sessionsDir, "codex_outer-codex.json")),
     ).toBe(false);
@@ -3710,10 +3739,14 @@ print(json.dumps({
       },
     );
 
-    expect(output).toContain("Source: session:dsh_inner-session");
+    expect(output).toContain(
+      `Source: session:${nativeKey("dsh", "inner-session")}`,
+    );
     const sessionsDir = path.join(tmpDir, ".trellis", ".runtime", "sessions");
     expect(
-      fs.existsSync(path.join(sessionsDir, "dsh_inner-session.json")),
+      fs.existsSync(
+        path.join(sessionsDir, `${nativeKey("dsh", "inner-session")}.json`),
+      ),
     ).toBe(true);
     expect(
       fs.existsSync(path.join(sessionsDir, "claude_outer-session.json")),
@@ -3942,7 +3975,10 @@ print(json.dumps({
     // it there — and _CONTEXT_KEY_PLATFORM_ALIASES canonicalizes zcode to
     // claude, which is why the key reads `claude_`. Deleting it outright would
     // take away ZCode's only remaining candidate.
-    expected["claude:CLAUDE_SESSION_ID"].unscoped = "claude_purge-probe";
+    expected["claude:CLAUDE_SESSION_ID"].unscoped = nativeKey(
+      "claude",
+      "purge-probe",
+    );
 
     expect(result).toEqual(expected);
   });
@@ -4069,25 +4105,23 @@ print(json.dumps({
     );
 
     expect(result).toEqual({
-      claude: "claude_probe",
-      codex: "codex_probe",
-      gemini: "gemini_probe",
-      qoder: "qoder_probe",
-      kiro: "kiro_probe",
-      copilot: "copilot_probe",
-      "copilot-alt": "copilot_probe",
-      snow: "snow_probe",
-      "cursor-conversation": "cursor_probe",
-      "cursor-transcript": expect.stringMatching(
-        /^cursor_transcript_[0-9a-f]{24}$/,
-      ),
+      claude: nativeKey("claude", "probe"),
+      codex: nativeKey("codex", "probe"),
+      gemini: nativeKey("gemini", "probe"),
+      qoder: nativeKey("qoder", "probe"),
+      kiro: nativeKey("kiro", "probe"),
+      copilot: nativeKey("copilot", "probe"),
+      "copilot-alt": nativeKey("copilot", "probe"),
+      snow: nativeKey("snow", "probe"),
+      "cursor-conversation": nativeKey("cursor", "probe"),
+      "cursor-transcript": nativeKey("cursor", "/tmp/t.md", "transcript"),
       // zcode keys canonicalize to `claude_` via _CONTEXT_KEY_PLATFORM_ALIASES
       // so the hook path and the shell path land on the same runtime file.
-      "zcode-real": "claude_probe",
-      "zcode-legacy": "claude_probe",
-      "zcode-prefers-real": "claude_real",
-      dsh: "dsh_probe",
-      "dsh-inherits-codex": "dsh_own",
+      "zcode-real": nativeKey("claude", "probe"),
+      "zcode-legacy": nativeKey("claude", "probe"),
+      "zcode-prefers-real": nativeKey("claude", "real"),
+      dsh: nativeKey("dsh", "probe"),
+      "dsh-inherits-codex": nativeKey("dsh", "own"),
     });
   });
 
@@ -4200,6 +4234,7 @@ print(json.dumps({
         {
           current_task: ".trellis/tasks/in_progress/session-task",
           platform: "claude",
+          session_id: "status-a",
         },
         null,
         2,
@@ -4424,7 +4459,7 @@ print(json.dumps({
     );
 
     expect(fs.readFileSync(envFile, "utf-8")).toContain(
-      "export TRELLIS_CONTEXT_ID=claude_bash-start-a",
+      `export TRELLIS_CONTEXT_ID=${nativeKey("claude", "bash-start-a")}`,
     );
   });
 
@@ -4479,7 +4514,7 @@ print(json.dumps({
     runSessionStart("dedup-a", envFile);
 
     expect(contextIdExports(envFile)).toEqual([
-      "export TRELLIS_CONTEXT_ID=claude_dedup-a",
+      `export TRELLIS_CONTEXT_ID=${nativeKey("claude", "dedup-a")}`,
     ]);
     expect(fs.readFileSync(envFile, "utf-8")).toContain(
       'export http_proxy="http://127.0.0.1:7890"',
@@ -4497,8 +4532,8 @@ print(json.dumps({
     runSessionStart("dedup-b", envFile);
 
     expect(contextIdExports(envFile)).toEqual([
-      "export TRELLIS_CONTEXT_ID=claude_dedup-a",
-      "export TRELLIS_CONTEXT_ID=claude_dedup-b",
+      `export TRELLIS_CONTEXT_ID=${nativeKey("claude", "dedup-a")}`,
+      `export TRELLIS_CONTEXT_ID=${nativeKey("claude", "dedup-b")}`,
     ]);
   });
 
@@ -4516,9 +4551,9 @@ print(json.dumps({
     runSessionStart("dedup-a", envFile);
 
     expect(contextIdExports(envFile)).toEqual([
-      "export TRELLIS_CONTEXT_ID=claude_dedup-a",
-      "export TRELLIS_CONTEXT_ID=claude_dedup-b",
-      "export TRELLIS_CONTEXT_ID=claude_dedup-a",
+      `export TRELLIS_CONTEXT_ID=${nativeKey("claude", "dedup-a")}`,
+      `export TRELLIS_CONTEXT_ID=${nativeKey("claude", "dedup-b")}`,
+      `export TRELLIS_CONTEXT_ID=${nativeKey("claude", "dedup-a")}`,
     ]);
   });
 
@@ -4550,7 +4585,7 @@ print(json.dumps({
 
     expect(() => runSessionStart("dedup-latin", envFile)).not.toThrow();
     expect(contextIdExports(envFile)).toEqual([
-      "export TRELLIS_CONTEXT_ID=claude_dedup-latin",
+      `export TRELLIS_CONTEXT_ID=${nativeKey("claude", "dedup-latin")}`,
     ]);
   });
 
@@ -4805,7 +4840,9 @@ print(json.dumps({
         env: sessionEnv(),
       },
     );
-    expect(startOutput).toContain("Source: session:cursor_cursor-shell-a");
+    expect(startOutput).toContain(
+      `Source: session:${nativeKey("cursor", "cursor-shell-a")}`,
+    );
 
     const currentOutput = execSync(
       `${pythonCmd} ${JSON.stringify(taskScriptPath)} current --source`,
@@ -4818,14 +4855,16 @@ print(json.dumps({
     expect(currentOutput).toContain(
       "Current task: .trellis/tasks/in_progress/issue-106",
     );
-    expect(currentOutput).toContain("Source: session:cursor_cursor-shell-a");
+    expect(currentOutput).toContain(
+      `Source: session:${nativeKey("cursor", "cursor-shell-a")}`,
+    );
 
     const contextPath = path.join(
       tmpDir,
       ".trellis",
       ".runtime",
       "sessions",
-      "cursor_cursor-shell-a.json",
+      `${nativeKey("cursor", "cursor-shell-a")}.json`,
     );
     const context = JSON.parse(fs.readFileSync(contextPath, "utf-8")) as {
       current_task: string;
@@ -5170,6 +5209,7 @@ print(json.dumps({
         {
           current_task: ".trellis/tasks/in_progress/cursor-task",
           platform: "cursor",
+          conversation_id: "cursor-a",
         },
         null,
         2,
@@ -5224,6 +5264,7 @@ print(json.dumps({
         {
           current_task: ".trellis/tasks/in_progress/opencode-task",
           platform: "opencode",
+          session_id: "oc-a",
         },
         null,
         2,
@@ -5292,6 +5333,7 @@ print(json.dumps({
         {
           current_task: ".trellis/tasks/in_progress/issue-106",
           platform: "opencode",
+          session_id: "oc-a",
         },
         null,
         2,
@@ -5666,7 +5708,15 @@ print(json.dumps({
 
   it("[issue #469] finish removes only the exact matched session file", () => {
     setupTaskRepo();
-    writeSessionContext("codex_exact", ".trellis/tasks/in_progress/issue-106");
+    const key = nativeKey("codex", "exact");
+    writeProjectFile(
+      path.join(".trellis", ".runtime", "sessions", `${key}.json`),
+      JSON.stringify({
+        current_task: ".trellis/tasks/in_progress/issue-106",
+        platform: "codex",
+        native_identity: { platform: "codex", kind: "session", value: "exact" },
+      }),
+    );
     writeSessionContext(
       "codex_thread_sibling",
       ".trellis/tasks/in_progress/issue-106",
@@ -5683,10 +5733,8 @@ print(json.dumps({
       },
     );
 
-    expect(output).toContain("Source: session:codex_exact");
-    expect(fs.existsSync(path.join(sessionsDir, "codex_exact.json"))).toBe(
-      false,
-    );
+    expect(output).toContain(`Source: session:${key}`);
+    expect(fs.existsSync(path.join(sessionsDir, `${key}.json`))).toBe(false);
     expect(
       fs.existsSync(path.join(sessionsDir, "codex_thread_sibling.json")),
     ).toBe(true);
