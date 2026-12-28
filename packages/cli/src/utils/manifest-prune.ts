@@ -74,6 +74,15 @@ function buildKnownKeys(configuredPlatforms: readonly AITool[]): Set<string> {
       known.add(toPosix(key));
     }
   }
+  const templateKeys = [...known];
+  for (const migration of getAllMigrations()) {
+    if (migration.type !== "rename-dir" || !migration.to) continue;
+    const from = toPosix(migration.from).replace(/\/+$/, "") + "/";
+    const to = toPosix(migration.to).replace(/\/+$/, "") + "/";
+    for (const key of templateKeys) {
+      if (key.startsWith(to)) known.add(from + key.slice(to.length));
+    }
+  }
   // Preserve any path referenced by a migration: legitimate pending
   // rename/delete operations need to resolve their `from` (and the target's
   // hash record for `to`) even if the current registry doesn't list it.

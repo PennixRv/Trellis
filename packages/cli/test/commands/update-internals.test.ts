@@ -595,4 +595,62 @@ describe("classifyMigrations rename-dir ownership gate", () => {
       );
     },
   );
+
+  it.each(["rename-target", "rename-source", "delete-source"])(
+    "does not reuse original force consent after the %s file changes",
+    async (scenario) => {
+      const source = ".windsurf/workflows/old.md";
+      const target = ".windsurf/workflows/new.md";
+      const original = "installed source";
+      const sourceFile = path.join(tmpDir, source);
+      const targetFile = path.join(tmpDir, target);
+      fs.writeFileSync(sourceFile, original);
+      const hashes = { [source]: computeHash(original) };
+      fs.mkdirSync(path.join(tmpDir, ".trellis"));
+      saveHashes(tmpDir, hashes);
+      const templates = new Map([[target, "current template"]]);
+      const classified = classifyMigrations(
+        [
+          scenario === "delete-source"
+            ? { type: "delete", from: source }
+            : { type: "rename", from: source, to: target },
+        ],
+        tmpDir,
+        hashes,
+        templates,
+      );
+      expect(classified.auto).toHaveLength(1);
+      const changedFile =
+        scenario === "rename-target" ? targetFile : sourceFile;
+      fs.writeFileSync(changedFile, "new user data");
+      await expect(
+        executeMigrations(classified, tmpDir, { force: true }, templates),
+      ).rejects.toThrow(/migration.*changed|unsafe.*migration/i);
+      expect(fs.readFileSync(sourceFile, "utf8")).toBe(
+        scenario === "rename-target" ? original : "new user data",
+      );
+      if (scenario === "rename-target")
+        expect(fs.readFileSync(targetFile, "utf8")).toBe("new user data");
+      else expect(fs.existsSync(targetFile)).toBe(false);
+    },
+  );
+
+  it("rejects a file migration through a source alias without reading or deleting protected user data", () => {
+    const source = ".windsurf/workflows/old.md";
+    const original = path.join(tmpDir, "user-data.txt");
+    fs.writeFileSync(original, "preserve original user bytes");
+    fs.symlinkSync(original, path.join(tmpDir, source));
+    expect(() =>
+      classifyMigrations(
+        [{ type: "delete", from: source }],
+        tmpDir,
+        { [source]: computeHash("preserve original user bytes") },
+        new Map(),
+      ),
+    ).toThrow("Unsafe migration file object");
+    expect(fs.readFileSync(original, "utf8")).toBe(
+      "preserve original user bytes",
+    );
+    expect(fs.lstatSync(path.join(tmpDir, source)).isSymbolicLink()).toBe(true);
+  });
 });

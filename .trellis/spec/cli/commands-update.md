@@ -181,6 +181,10 @@ Migration state is then run through `commands/update.ts:classifyMigrations` agai
 
 Sorting before execution is by `commands/update.ts:sortMigrationsForExecution`: deeper `rename-dir` first, then other `rename-dir`, then `rename` / `delete`. Critical for nested directory renames — without depth ordering, a parent move would leave child entries pointing at a dead source.
 
+文件rename／delete在分类时绑定实际两侧对象的快照，执行前复核；原`--force`不能覆盖确认后新出现的用户文件或源漂移，链接／非普通文件不视为可改文件。保留原直接调用的分类结果入口，不靠重新读取当前内容扩大原确认。
+
+成功迁移后，只对本次实际移动到的模板路径重新分类，其余模板继续使用原预览快照。迁移带入用户正文时，新`changedFiles`按实际冲突进入skip／create-new／overwrite选择；首次备份包括可能新出现的`.new`路径。新冲突先展示修订范围，默认拒绝继续，不能沿用原`--force`自动确认；`--skip-all`直接保留正文。
+
 ### The breaking-change gate
 
 This is the safety mechanism that prevents accidental half-migration across a major version. In `commands/update.ts:update`, after `classifyMigrations`:

@@ -246,6 +246,8 @@ Existing users may have poisoned manifests from older trellis versions. `pruneOr
 3. Path appears in `from` or `to` of ANY migration manifest entry (across all `migrations/manifests/*.json`, not just pending) — must preserve so rename/delete migration logic still has a hash to compare against
 4. Path is `AGENTS.md` AND the file on disk contains `TRELLIS_BLOCK_START` + `TRELLIS_BLOCK_END` markers, OR the file is missing. Files lacking markers are treated as user-owned and pruned.
 
+目录迁移还保留可准确映射到已配置平台现行模板的旧叶基线。例如已配置Pi的`.agents/skills/<原生Skill>/SKILL.md`，可证明其声明的旧`.pi/skills/`来源；仅保留迁移根的精确键会丢掉实际文件归属。该规则不认领目录中任意用户Skill、历史或相邻文件。
+
 `options.persist: false` for dry-run paths (e.g. `uninstall --dry-run`).
 `update --dry-run` must also pass this option before classifying migrations.
 

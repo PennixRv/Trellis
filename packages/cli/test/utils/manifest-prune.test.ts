@@ -47,6 +47,20 @@ describe("pruneOrphanManifestKeys", () => {
     expect(kept).toEqual(hashes);
   });
 
+  it("keeps a native skill baseline through a declared directory rename without preserving arbitrary siblings", () => {
+    const skill = ".pi/skills/trellis-request-intake/SKILL.md";
+    const unknown = ".pi/skills/private/history.jsonl";
+    const hashes = {
+      [skill]: "original-native-baseline",
+      [unknown]: "poisoned-user-baseline",
+    };
+    const result = pruneOrphanManifestKeys(tmpDir, ["pi"], hashes, {
+      persist: false,
+    });
+    expect(result.hashes).toEqual({ [skill]: "original-native-baseline" });
+    expect(result.pruned).toEqual([unknown]);
+  });
+
   it("untracks excluded user data and caches without removing their files", () => {
     const excluded = [
       ".trellis/.runtime/sessions/current.json",

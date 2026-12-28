@@ -942,6 +942,93 @@ describe("update() integration", () => {
     );
   });
 
+  it.each(["skip", "create-new"])(
+    "reclassifies a migrated user skill before template writes and honors the %s decision",
+    async (decision) => {
+      await init({ yes: true, force: true, pi: true });
+      const shared = ".agents/skills/trellis-request-intake/SKILL.md";
+      const originalTemplate = readProjectFile(shared);
+      const legacy = ".pi/skills/trellis-request-intake/SKILL.md";
+      fs.rmSync(projectFile(".agents/skills"), { recursive: true });
+      const hashes = Object.fromEntries(
+        Object.entries(readHashesV2(hashFilePath())).filter(
+          ([relative]) => !relative.startsWith(".agents/skills/"),
+        ),
+      );
+      hashes[legacy] = computeHash("old installed template");
+      writeHashesV2(hashFilePath(), hashes);
+      const userContent =
+        "# User-owned skill\nKeep my migration customization.\n";
+      writeProjectFile(legacy, userContent);
+
+      await expect(
+        update({
+          migrate: true,
+          skipAll: decision === "skip",
+          createNew: decision === "create-new",
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(fs.existsSync(projectFile(legacy))).toBe(false);
+      expect(readProjectFile(shared)).toBe(userContent);
+      expect(readProjectFile(".trellis/.version")).toBe(VERSION);
+      const copies = fs
+        .readdirSync(projectFile(".trellis"))
+        .filter((name) => name.startsWith(".backup-"));
+      expect(copies).toHaveLength(1);
+      const backup = loadAssetBackup(tmpDir, copies[0]);
+      expect(backup.update).toBe("succeeded");
+      if (decision === "create-new") {
+        expect(readProjectFile(`${shared}.new`)).toBe(originalTemplate);
+        expect(
+          backup.entries.find((entry) => entry.path === `${shared}.new`),
+        ).toMatchObject({
+          before: { kind: "absent" },
+          after: { kind: "file" },
+        });
+      } else {
+        expect(fs.existsSync(projectFile(`${shared}.new`))).toBe(false);
+      }
+    },
+  );
+
+  it("requires a fresh decision for conflicts exposed by a migration even under the original force flag", async () => {
+    await init({ yes: true, force: true, pi: true });
+    const shared = ".agents/skills/trellis-request-intake/SKILL.md";
+    const legacy = ".pi/skills/trellis-request-intake/SKILL.md";
+    fs.rmSync(projectFile(".agents/skills"), { recursive: true });
+    const hashes = Object.fromEntries(
+      Object.entries(readHashesV2(hashFilePath())).filter(
+        ([relative]) => !relative.startsWith(".agents/skills/"),
+      ),
+    );
+    hashes[legacy] = computeHash("original installed template");
+    writeHashesV2(hashFilePath(), hashes);
+    const original = "user customization moved by the native migration";
+    writeProjectFile(legacy, original);
+    fs.writeFileSync(versionFilePath(), "0.7.2-beta.72");
+    vi.mocked(inquirer.prompt).mockResolvedValueOnce({ proceed: false });
+    await expect(update({ migrate: true, force: true })).rejects.toThrow(
+      "Migration changed the update plan",
+    );
+    expect(readProjectFile(shared)).toBe(original);
+    expect(readProjectFile(".trellis/.version")).toBe("0.7.2-beta.72");
+    expect(vi.mocked(inquirer.prompt)).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "proceed", default: false }),
+      ]),
+    );
+    const id = fs
+      .readdirSync(projectFile(".trellis"))
+      .find((name) => name.startsWith(".backup-"));
+    expect(id).toBeDefined();
+    const backup = loadAssetBackup(tmpDir, id ?? "");
+    expect(backup.update).toBe("pending");
+    expect(backup.entries.some((entry) => entry.path === `${shared}.new`)).toBe(
+      true,
+    );
+  });
+
   it("#2 dry run makes no file changes even when changes exist", async () => {
     await setupProject();
 

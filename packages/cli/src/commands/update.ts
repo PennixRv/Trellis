@@ -197,6 +197,13 @@ interface ChangeAnalysis {
   protectedPaths: string[];
 }
 
+interface ClassifiedMigrationPlan extends ClassifiedMigrations {
+  fileSnapshots?: Map<
+    MigrationItem,
+    { source: PathFingerprint; target?: PathFingerprint }
+  >;
+}
+
 type ConflictAction = "overwrite" | "skip" | "create-new";
 
 const CLAUDE_SETTINGS_PATH = ".claude/settings.json";
@@ -1747,12 +1754,17 @@ export function classifyMigrations(
   cwd: string,
   hashes: TemplateHashes,
   templates: Map<string, string>,
-): ClassifiedMigrations {
-  const result: ClassifiedMigrations = {
+): ClassifiedMigrationPlan {
+  const fileSnapshots = new Map<
+    MigrationItem,
+    { source: PathFingerprint; target?: PathFingerprint }
+  >();
+  const result: ClassifiedMigrationPlan = {
     auto: [],
     confirm: [],
     conflict: [],
     skip: [],
+    fileSnapshots,
   };
 
   for (const item of migrations) {
@@ -1783,6 +1795,23 @@ export function classifyMigrations(
       // Old file doesn't exist, nothing to migrate
       result.skip.push(item);
       continue;
+    }
+
+    const snapshot =
+      item.type === "rename" || item.type === "delete"
+        ? {
+            source: fingerprintPath(assertSafeManagedPath(cwd, item.from)),
+            ...(item.to
+              ? { target: fingerprintPath(assertSafeManagedPath(cwd, item.to)) }
+              : {}),
+          }
+        : undefined;
+    if (
+      snapshot &&
+      (snapshot.source.kind !== "file" ||
+        (snapshot.target && !["file", "absent"].includes(snapshot.target.kind)))
+    ) {
+      throw new Error(`Unsafe migration file object: ${item.from}`);
     }
 
     if (item.type === "rename" && item.to) {
@@ -1843,9 +1872,51 @@ export function classifyMigrations(
         result.auto.push(item);
       }
     }
+    if (snapshot) {
+      if (
+        !fingerprintsEqual(fingerprintPath(oldPath), snapshot.source) ||
+        (item.to &&
+          snapshot.target &&
+          !fingerprintsEqual(
+            fingerprintPath(path.join(cwd, item.to)),
+            snapshot.target,
+          ))
+      ) {
+        throw new Error(
+          `Migration changed during classification: ${item.from}`,
+        );
+      }
+      fileSnapshots.set(item, snapshot);
+    }
   }
 
   return result;
+}
+
+function assertMigrationFileSnapshot(
+  cwd: string,
+  item: MigrationItem,
+  snapshots: ClassifiedMigrationPlan["fileSnapshots"],
+): void {
+  if (!snapshots || item.type === "rename-dir") return;
+  const expected = snapshots.get(item);
+  if (
+    !expected ||
+    !fingerprintsEqual(
+      fingerprintPath(assertSafeManagedPath(cwd, item.from)),
+      expected.source,
+    ) ||
+    (item.to &&
+      expected.target &&
+      !fingerprintsEqual(
+        fingerprintPath(assertSafeManagedPath(cwd, item.to)),
+        expected.target,
+      ))
+  ) {
+    throw new Error(
+      `Migration changed after preview: ${item.from}; preserve both sides and preview again`,
+    );
+  }
 }
 
 /**
@@ -2029,13 +2100,14 @@ export function sortMigrationsForExecution(
  * If neither is set, prompts interactively for modified files
  */
 export async function executeMigrations(
-  classified: ClassifiedMigrations,
+  classified: ClassifiedMigrationPlan,
   cwd: string,
   options: { force?: boolean; skipAll?: boolean },
   templates: Map<string, string>,
 ): Promise<MigrationResult> {
   const result: MigrationResult = {
     renamed: 0,
+    renamedPaths: [],
     deleted: 0,
     skipped: 0,
     conflicts: classified.conflict.length,
@@ -2046,6 +2118,7 @@ export async function executeMigrations(
 
   // 1. Execute auto migrations (unmodified files and directories)
   for (const item of sortedAuto) {
+    assertMigrationFileSnapshot(cwd, item, classified.fileSnapshots);
     if (item.type === "rename" && item.to) {
       const oldPath = path.join(cwd, item.from);
       const newPath = path.join(cwd, item.to);
@@ -2066,6 +2139,11 @@ export async function executeMigrations(
       cleanupEmptyDirs(cwd, path.dirname(item.from));
 
       result.renamed++;
+      result.renamedPaths.push({
+        from: item.from,
+        to: item.to,
+        directory: false,
+      });
     } else if (item.type === "rename-dir" && item.to) {
       const oldPath = path.join(cwd, item.from);
       const newPath = path.join(cwd, item.to);
@@ -2141,6 +2219,11 @@ export async function executeMigrations(
       saveHashes(cwd, updatedHashes);
 
       result.renamed++;
+      result.renamedPaths.push({
+        from: item.from,
+        to: item.to,
+        directory: true,
+      });
     } else if (item.type === "delete") {
       const filePath = path.join(cwd, item.from);
       fs.unlinkSync(filePath);
@@ -2175,6 +2258,7 @@ export async function executeMigrations(
       result.skipped++;
       continue;
     }
+    assertMigrationFileSnapshot(cwd, item, classified.fileSnapshots);
 
     // For `backup-rename`, leave an inline .backup copy of the user's modified
     // original next to the new location (for rename) or in place (for delete).
@@ -2208,6 +2292,11 @@ export async function executeMigrations(
       cleanupEmptyDirs(cwd, path.dirname(item.from));
 
       result.renamed++;
+      result.renamedPaths.push({
+        from: item.from,
+        to: item.to,
+        directory: false,
+      });
     } else if (item.type === "delete") {
       const filePath = path.join(cwd, item.from);
 
@@ -2901,6 +2990,9 @@ export async function update(options: UpdateOptions): Promise<void> {
         ...templates.keys(),
         ...changes.changedFiles.map((file) => `${file.relativePath}.new`),
         ...migrationScope,
+        ...migrationScope
+          .filter((relative) => templates.has(relative))
+          .map((relative) => `${relative}.new`),
         ...safeFileDeletes
           .filter((item) => item.action === "delete")
           .map((item) => item.item.from),
@@ -2928,6 +3020,55 @@ export async function update(options: UpdateOptions): Promise<void> {
           templates,
         );
         printMigrationResult(migrationResult);
+
+        if (migrationResult.renamedPaths.length > 0) {
+          const affected = (relative: string): boolean =>
+            migrationResult.renamedPaths.some(
+              ({ to, directory }) =>
+                relative === to ||
+                (directory &&
+                  relative.startsWith(to.replace(/\/+$/, "") + "/")),
+            );
+          const previouslyConflicting = new Set(
+            changes.changedFiles.map((file) => file.relativePath),
+          );
+          const migratedChanges = analyzeChanges(
+            cwd,
+            loadHashes(cwd),
+            new Map([...templates].filter(([relative]) => affected(relative))),
+          );
+          const newConflicts = migratedChanges.changedFiles.filter(
+            (file) => !previouslyConflicting.has(file.relativePath),
+          );
+          if (newConflicts.length > 0 && !options.skipAll) {
+            printChangeSummary(migratedChanges);
+            const { proceed } = await inquirer.prompt<{ proceed: boolean }>([
+              {
+                type: "confirm",
+                name: "proceed",
+                message:
+                  "Migrations exposed new template conflicts. Review this revised scope and continue?",
+                default: false,
+              },
+            ]);
+            if (!proceed)
+              throw new Error(
+                "Migration changed the update plan; original assets are backed up. Review the revised conflicts before continuing.",
+              );
+          }
+          for (const bucket of [
+            "newFiles",
+            "unchangedFiles",
+            "autoUpdateFiles",
+            "changedFiles",
+            "userDeletedFiles",
+          ] as const) {
+            changes[bucket] = [
+              ...changes[bucket].filter((file) => !affected(file.relativePath)),
+              ...migratedChanges[bucket],
+            ];
+          }
+        }
 
         // Hardcoded: Rename traces-*.md to journal-*.md in workspace directories
         // Why hardcoded: The migration system only supports fixed path renames, not pattern-based.

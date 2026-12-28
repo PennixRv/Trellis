@@ -117,6 +117,8 @@ export interface ClassifiedMigrations {
 export interface MigrationResult {
   /** Number of files renamed */
   renamed: number;
+  /** Exact moves completed here; unrelated template snapshots remain frozen. */
+  renamedPaths: { from: string; to: string; directory: boolean }[];
   /** Number of files deleted */
   deleted: number;
   /** Number of files skipped (user choice or no action needed) */
