@@ -130,4 +130,20 @@ describe("migration task publication", () => {
       "created independently\n",
     );
   });
+
+  it("does not remove an existing planned staging directory after exclusive creation fails", () => {
+    const plan = newPlan();
+    const target = path.join(root, plan.relativePath);
+    const name = `.${path.basename(target)}.preparing-fixture`;
+    const staged = path.join(path.dirname(target), name);
+    fs.mkdirSync(staged, { recursive: true });
+    fs.writeFileSync(path.join(staged, "owner.txt"), "unproven prepared data");
+    expect(() =>
+      publishTaskSkeleton(target, plan.record, plan.prd, undefined, name),
+    ).toThrow();
+    expect(fs.readFileSync(path.join(staged, "owner.txt"), "utf8")).toBe(
+      "unproven prepared data",
+    );
+    expect(fs.existsSync(target)).toBe(false);
+  });
 });

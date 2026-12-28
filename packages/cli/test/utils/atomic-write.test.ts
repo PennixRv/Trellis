@@ -45,13 +45,39 @@ describe("writeFileAtomic", () => {
       staged = fs.lstatSync(temporary, { bigint: true });
     });
     expect(fs.lstatSync(target, { bigint: true }).ino).toBe(staged?.ino);
+    let retained = "";
     expect(() =>
-      writeFileAtomic(target, "unpublished", undefined, false, () => {
+      writeFileAtomic(target, "unpublished", undefined, false, (temporary) => {
+        retained = temporary;
         throw new Error("intent was not saved");
       }),
     ).toThrow("intent was not saved");
     expect(fs.readFileSync(target, "utf8")).toBe("after");
-    expect(fs.readdirSync(dir)).toEqual(["record.json"]);
+    expect(fs.readFileSync(retained, "utf8")).toBe("unpublished");
+  });
+
+  it("does not remove an existing planned temporary when exclusive creation fails", () => {
+    const target = path.join(dir, "record.json");
+    const temporary = ".record.json.planned.tmp";
+    writeFileAtomic(target, "original");
+    fs.writeFileSync(path.join(dir, temporary), "unproven object");
+    expect(() =>
+      writeFileAtomic(target, "new", undefined, false, undefined, temporary),
+    ).toThrow();
+    expect(fs.readFileSync(path.join(dir, temporary), "utf8")).toBe(
+      "unproven object",
+    );
+    expect(fs.readFileSync(target, "utf8")).toBe("original");
+  });
+
+  it("cleans its own temporary when legacy exclusive target publication fails", () => {
+    const target = path.join(dir, "existing.json");
+    writeFileAtomic(target, "original");
+    expect(() =>
+      writeFileAtomic(target, "unpublished", undefined, true),
+    ).toThrow();
+    expect(fs.readdirSync(dir)).toEqual(["existing.json"]);
+    expect(fs.readFileSync(target, "utf8")).toBe("original");
   });
 
   it("preserves the original file when the write fails", () => {

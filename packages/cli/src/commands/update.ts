@@ -155,6 +155,11 @@ interface FileChange {
   templateContent?: string;
   status: "new" | "unchanged" | "changed";
 }
+interface UpdateDeletion {
+  path: string;
+  before: PathFingerprint;
+  cacheSource?: AssetUpdateStep["cacheSource"];
+}
 
 function writeUpdateFile(cwd: string, file: FileChange): boolean {
   assertSafeManagedPath(cwd, file.relativePath);
@@ -2521,17 +2526,31 @@ export function renameTracesToJournal(workspaceDir: string): {
 } {
   const skipped: string[] = [];
   let renamed = 0;
-  if (!fs.existsSync(workspaceDir)) return { renamed, skipped };
+  const workspace = lstatIfPresent(workspaceDir);
+  if (!workspace) return { renamed, skipped };
+  if (!workspace.isDirectory())
+    throw new Error(
+      `Workspace log migration requires a literal directory: ${workspaceDir}`,
+    );
 
   for (const dev of fs.readdirSync(workspaceDir)) {
     const devPath = path.join(workspaceDir, dev);
-    if (!fs.statSync(devPath).isDirectory()) continue;
+    const developer = fs.lstatSync(devPath);
+    if (developer.isSymbolicLink()) {
+      console.warn(`Kept linked developer workspace: ${devPath}`);
+      continue;
+    }
+    if (!developer.isDirectory()) continue;
 
     for (const file of fs.readdirSync(devPath)) {
       if (!(file.startsWith("traces-") && file.endsWith(".md"))) continue;
       const oldPath = path.join(devPath, file);
       const newPath = path.join(devPath, file.replace("traces-", "journal-"));
-      if (fs.existsSync(newPath)) {
+      if (!fs.lstatSync(oldPath).isFile()) {
+        console.warn(`Kept non-regular trace path: ${oldPath}`);
+        continue;
+      }
+      if (lstatIfPresent(newPath)) {
         skipped.push(oldPath);
         continue;
       }
@@ -2572,7 +2591,7 @@ async function prepareTemplateUpdate(
   mixedBaselines: Map<string, string>,
   discardMixedCodexReceipt: boolean,
   configSections: ConfigSectionAdded[],
-  deleted: { path: string; before: PathFingerprint }[],
+  deleted: UpdateDeletion[],
   metadataSnapshots: Map<string, string | null>,
 ): Promise<AssetUpdateStep[]> {
   const writes = new Map<string, string>();
@@ -2697,6 +2716,7 @@ async function prepareTemplateUpdate(
         path: entry.path,
         before: entry.before,
         after: { kind: "absent" },
+        ...(entry.cacheSource ? { cacheSource: entry.cacheSource } : {}),
       });
     }
   }
@@ -3316,8 +3336,8 @@ export async function update(options: UpdateOptions): Promise<void> {
         }
       }
 
-      if (!options.migrate && ![...templates.keys()].some(isProtectedPath)) {
-        const deleted: { path: string; before: PathFingerprint }[] = [];
+      if (!options.migrate) {
+        const deleted: UpdateDeletion[] = [];
         for (const entry of nativeRetirement.deletions) {
           const absolute = assertSafeManagedPath(cwd, entry.path);
           const before = fingerprintPath(absolute);
@@ -3352,7 +3372,19 @@ export async function update(options: UpdateOptions): Promise<void> {
             throw new Error(
               `Deprecated asset changed before deletion: ${entry.item.from}`,
             );
-          deleted.push({ path: entry.item.from, before });
+          const source = entry.cacheSource;
+          let cacheSource: AssetUpdateStep["cacheSource"];
+          if (source) {
+            const sourceBefore = source.before;
+            if (sourceBefore.kind !== "file" && sourceBefore.kind !== "absent")
+              throw new Error(`Invalid retired script witness: ${source.path}`);
+            cacheSource = { path: source.path, before: sourceBefore };
+          }
+          deleted.push({
+            path: entry.item.from,
+            before,
+            ...(cacheSource ? { cacheSource } : {}),
+          });
         }
         const steps = await prepareTemplateUpdate(
           cwd,
@@ -3379,6 +3411,33 @@ export async function update(options: UpdateOptions): Promise<void> {
           candidate,
           steps,
           migrationTask,
+          [
+            ...changes.newFiles,
+            ...changes.unchangedFiles,
+            ...changes.autoUpdateFiles,
+            ...changes.changedFiles,
+            ...changes.userDeletedFiles,
+          ]
+            .filter((file) => file.relativePath.startsWith(".trellis/spec/"))
+            .map((file) => {
+              const before = fingerprintPath(
+                assertSafeManagedPath(cwd, file.relativePath),
+              );
+              if (before.kind !== "file" && before.kind !== "absent")
+                throw new Error(`Invalid spec object: ${file.relativePath}`);
+              if (file.previousContent === undefined)
+                throw new Error(`Missing spec snapshot: ${file.relativePath}`);
+              return {
+                path: file.relativePath,
+                before:
+                  file.previousContent === null
+                    ? { kind: "absent" as const }
+                    : expectedFileFingerprint(
+                        file.previousContent,
+                        before.kind === "file" ? before.mode : 0,
+                      ),
+              };
+            }),
         );
         console.log(
           chalk.gray(`\nBackup created: ${path.relative(cwd, backupDir)}/`),

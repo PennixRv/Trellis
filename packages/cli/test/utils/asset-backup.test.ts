@@ -207,6 +207,32 @@ describe("asset snapshots", () => {
     expect(loadAssetBackup(root, backup.id).update).toBe("pending");
   });
 
+  it("retains the prepared native task when its intent was published but reporting failed", () => {
+    const task = prepareMigrationTask(root, "0.7.1-beta.5", VERSION);
+    if (task?.kind !== "new")
+      throw new Error("fixture requires a migration task");
+    const backup = freeze([[workflow, "frozen workflow"]], task);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      const taskIntent =
+        to === manifest(backup.id) &&
+        JSON.parse(fs.readFileSync(from, "utf8")).updatePlan.taskIntent;
+      const result = rename(from, to);
+      if (taskIntent) throw new Error("task intent published before failure");
+      return result;
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("task intent published before failure");
+    fault.mockRestore();
+    const pending = loadAssetBackup(root, backup.id);
+    const staged = pending.updatePlan?.taskIntent?.stagedPath;
+    if (!staged) throw new Error("fixture requires the persisted task intent");
+    expect(fs.existsSync(path.join(root, staged))).toBe(true);
+    executeAssetUpdate(root, pending, "fixture-candidate", vi.fn());
+    expect(loadAssetBackup(root, backup.id).update).toBe("succeeded");
+  });
+
   it("resumes a publication interrupted before its after receipt using the original inode", () => {
     const backup = freeze([[workflow, "frozen workflow"]]);
     const rename = fs.renameSync.bind(fs);
@@ -228,6 +254,85 @@ describe("asset snapshots", () => {
     expect(read(workflow)).toBe("frozen workflow");
     executeAssetUpdate(root, pending, "fixture-candidate", vi.fn());
     expect(loadAssetBackup(root, backup.id).update).toBe("succeeded");
+  });
+
+  it("retains the prepared file when its intent was published but reporting failed", () => {
+    const backup = freeze([[workflow, "frozen workflow"]]);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      const intent =
+        to === manifest(backup.id) &&
+        JSON.parse(fs.readFileSync(from, "utf8")).updatePlan.steps[0].intent;
+      const result = rename(from, to);
+      if (intent) throw new Error("file intent published before failure");
+      return result;
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("file intent published before failure");
+    fault.mockRestore();
+    const pending = loadAssetBackup(root, backup.id);
+    const staged = pending.updatePlan?.steps[0].intent?.stagedPath;
+    if (!staged) throw new Error("fixture requires a persisted file intent");
+    expect(fs.existsSync(path.join(root, staged))).toBe(true);
+    expect(read(workflow)).toBe("original workflow");
+    executeAssetUpdate(root, pending, "fixture-candidate", vi.fn());
+    expect(loadAssetBackup(root, backup.id).update).toBe("succeeded");
+  });
+
+  it("does not recreate a published new file deleted before its after receipt", () => {
+    const backup = freeze([[added, "new skill"]]);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (
+        to === manifest(backup.id) &&
+        JSON.parse(fs.readFileSync(from, "utf8")).updatePlan.steps[0].complete
+      )
+        throw new Error("new file after receipt unavailable");
+      return rename(from, to);
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("new file after receipt unavailable");
+    fault.mockRestore();
+    fs.unlinkSync(path.join(root, added));
+    expect(() =>
+      executeAssetUpdate(
+        root,
+        loadAssetBackup(root, backup.id),
+        "fixture-candidate",
+        vi.fn(),
+      ),
+    ).toThrow("publication is unproven");
+    expect(fs.existsSync(path.join(root, added))).toBe(false);
+  });
+
+  it("retains an unrecorded planned staging file without treating matching bytes as publication proof", () => {
+    const backup = freeze([[workflow, "frozen workflow"]]);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (
+        to === manifest(backup.id) &&
+        JSON.parse(fs.readFileSync(from, "utf8")).updatePlan.steps[0].intent
+      )
+        throw new Error("intent storage failed before publication");
+      return rename(from, to);
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("intent storage failed before publication");
+    fault.mockRestore();
+    const pending = loadAssetBackup(root, backup.id);
+    const name = pending.updatePlan?.steps[0].stagingName;
+    if (!name) throw new Error("fixture requires a frozen temporary name");
+    const staged = path.join(root, ".trellis", name);
+    expect(read(path.relative(root, staged))).toBe("frozen workflow");
+    expect(pending.updatePlan?.steps[0].intent).toBeUndefined();
+    expect(() =>
+      executeAssetUpdate(root, pending, "fixture-candidate", vi.fn()),
+    ).toThrow("publication is unproven");
+    expect(read(workflow)).toBe("original workflow");
+    expect(fs.existsSync(staged)).toBe(true);
   });
 
   it("does not claim another writer's equal bytes after interrupted publication", () => {
@@ -308,6 +413,40 @@ describe("asset snapshots", () => {
       executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
     ).toThrow(added);
     expect(read(workflow)).toBe("original workflow");
+  });
+
+  it("guards excluded spec observations without storing their original bodies", () => {
+    const relative = ".trellis/spec/private.md";
+    const original = "# original private spec";
+    write(relative, original);
+    const before = fingerprintPath(path.join(root, relative));
+    if (before.kind !== "file")
+      throw new Error("fixture requires a regular spec");
+    const backup = createAssetBackup(root, "update", [workflow]);
+    const prepared = prepareAssetUpdate(
+      root,
+      backup.id,
+      "fixture-candidate",
+      [],
+      undefined,
+      [
+        {
+          path: relative,
+          before,
+        },
+      ],
+    );
+    expect(read(`.trellis/${backup.id}/update-plan.json`)).not.toContain(
+      original,
+    );
+    expect(prepared.entries.some((entry) => entry.path === relative)).toBe(
+      false,
+    );
+    write(relative, "# owner revised the spec");
+    expect(() =>
+      executeAssetUpdate(root, prepared, "fixture-candidate", vi.fn()),
+    ).toThrow(relative);
+    expect(loadAssetBackup(root, backup.id).update).toBe("pending");
   });
 
   it.each(["before", "after"])(
@@ -436,6 +575,50 @@ describe("asset snapshots", () => {
     executeAssetUpdate(root, pending, "fixture-candidate", vi.fn());
     expect(fs.existsSync(path.join(root, workflow))).toBe(false);
     expect(fs.existsSync(path.join(root, staged ?? ""))).toBe(false);
+    expect(loadAssetBackup(root, backup.id).update).toBe("succeeded");
+  });
+
+  it("uses the proven retirement of the original source when resuming its cache deletion", () => {
+    const script = ".trellis/scripts/retired.py";
+    const cache = ".trellis/scripts/__pycache__/retired.cpython-314.pyc";
+    write(script, "original retired script");
+    write(cache, "cached bytecode");
+    const scriptBefore = fingerprintPath(path.join(root, script));
+    const cacheBefore = fingerprintPath(path.join(root, cache));
+    if (scriptBefore.kind !== "file" || cacheBefore.kind !== "file")
+      throw new Error("fixture requires regular source and cache");
+    const snapshot = createAssetBackup(root, "update", [script, cache]);
+    const backup = prepareAssetUpdate(root, snapshot.id, "fixture-candidate", [
+      { path: script, before: scriptBefore, after: { kind: "absent" } },
+      {
+        path: cache,
+        before: cacheBefore,
+        after: { kind: "absent" },
+        cacheSource: { path: script, before: scriptBefore },
+      },
+    ]);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (
+        to === manifest(backup.id) &&
+        JSON.parse(fs.readFileSync(from, "utf8")).updatePlan.steps[0].complete
+      )
+        throw new Error("source retirement receipt unavailable");
+      return rename(from, to);
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("source retirement receipt unavailable");
+    fault.mockRestore();
+    expect(fs.existsSync(path.join(root, script))).toBe(false);
+    expect(read(cache)).toBe("cached bytecode");
+    executeAssetUpdate(
+      root,
+      loadAssetBackup(root, backup.id),
+      "fixture-candidate",
+      vi.fn(),
+    );
+    expect(fs.existsSync(path.join(root, cache))).toBe(false);
     expect(loadAssetBackup(root, backup.id).update).toBe("succeeded");
   });
 

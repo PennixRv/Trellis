@@ -135,6 +135,7 @@ export function applyMigrationTask(
   cwd: string,
   plan: MigrationTaskPlan,
   beforePublish?: (staging: string) => void,
+  stagingName?: string,
 ): string {
   const existing = findMigrationTask(cwd, plan.identity);
   if (plan.kind === "existing") {
@@ -147,6 +148,12 @@ export function applyMigrationTask(
       `Migration task appeared after preview: ${plan.identity}; preserve it and review the update`,
     );
   const directory = assertSafeManagedPath(cwd, plan.relativePath);
-  publishTaskSkeleton(directory, plan.record, plan.prd, beforePublish);
+  publishTaskSkeleton(
+    directory,
+    plan.record,
+    plan.prd,
+    beforePublish,
+    stagingName,
+  );
   return directory;
 }

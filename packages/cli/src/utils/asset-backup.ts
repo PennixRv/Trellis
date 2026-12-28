@@ -10,7 +10,7 @@ import {
 } from "../configurators/index.js";
 import { getAllMigrations } from "../migrations/index.js";
 import { computeHash, loadHashes, serializeHashes } from "./template-hash.js";
-import { writeFileAtomic } from "./atomic-write.js";
+import { writeFileAtomic, publishPreparedFile } from "./atomic-write.js";
 import {
   applyMigrationTask,
   findMigrationTask,
@@ -82,7 +82,15 @@ const updateStepSchema = z
     before: fingerprintSchema,
     after: fingerprintSchema,
     content: z.string().optional(),
+    stagingName: z.string().optional(),
     codexPrefix: z.literal(true).optional(),
+    cacheSource: z
+      .object({
+        path: z.string(),
+        before: fingerprintSchema,
+      })
+      .strict()
+      .optional(),
     intent: z
       .object({
         stagedPath: z.string(),
@@ -101,6 +109,12 @@ const entrySchema = z
     after: fingerprintSchema.optional(),
     afterBlock: z.string().optional(),
     codexPrefix: z.literal(true).optional(),
+  })
+  .strict();
+const specObservationSchema = z
+  .object({
+    path: z.string(),
+    before: fingerprintSchema,
   })
   .strict();
 const manifestSchema = z
@@ -126,7 +140,9 @@ const manifestSchema = z
         payload: fileSchema,
         steps: z.array(updateStepSchema),
         directories: z.array(updateDirectorySchema),
+        specObservations: z.array(specObservationSchema).default([]),
         task: migrationTaskPlanSchema.optional(),
+        taskStagingName: z.string().optional(),
         taskIntent: z
           .object({
             stagedPath: z.string(),
@@ -344,7 +360,9 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
         candidate: z.string(),
         steps: z.array(updateStepSchema),
         directories: z.array(updateDirectorySchema),
+        specObservations: z.array(specObservationSchema).default([]),
         task: migrationTaskPlanSchema.optional(),
+        taskStagingName: z.string().optional(),
       })
       .strict()
       .parse(JSON.parse(fs.readFileSync(payloadPath, "utf8")));
@@ -352,12 +370,25 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
       frozen.candidate !== result.updatePlan.candidate ||
       frozen.steps.length !== result.updatePlan.steps.length ||
       frozen.directories.length !== result.updatePlan.directories.length ||
-      JSON.stringify(frozen.task) !== JSON.stringify(result.updatePlan.task)
+      JSON.stringify(frozen.specObservations) !==
+        JSON.stringify(result.updatePlan.specObservations) ||
+      JSON.stringify(frozen.task) !== JSON.stringify(result.updatePlan.task) ||
+      frozen.taskStagingName !== result.updatePlan.taskStagingName
     )
       throw new Error(
         "Frozen update plan does not match its recovery control.",
       );
     const directoryPaths = new Set<string>();
+    const observedSpecs = new Set<string>();
+    for (const observation of result.updatePlan.specObservations) {
+      validateManagedRelativePath(observation.path);
+      if (
+        !observation.path.startsWith(".trellis/spec/") ||
+        observedSpecs.has(observation.path)
+      )
+        throw new Error(`Invalid spec observation: ${observation.path}`);
+      observedSpecs.add(observation.path);
+    }
     let directoryPending = false;
     for (const [index, directory] of result.updatePlan.directories.entries()) {
       const original = frozen.directories[index];
@@ -392,6 +423,14 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
     const steps = new Set<string>();
     let incomplete = false;
     for (const [index, step] of result.updatePlan.steps.entries()) {
+      validateManagedRelativePath(step.path);
+      if (
+        step.stagingName &&
+        (path.basename(step.stagingName) !== step.stagingName ||
+          step.stagingName.includes("\\") ||
+          !step.stagingName.startsWith(`.${path.posix.basename(step.path)}.`))
+      )
+        throw new Error(`Invalid frozen publication temporary: ${step.path}`);
       const original = frozen.steps[index];
       if (
         !original ||
@@ -407,7 +446,12 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
         );
       step.content = original.content;
       if (
-        !paths.has(step.path) ||
+        step.cacheSource &&
+        (step.after.kind !== "absent" || !assetPath(step.cacheSource.path))
+      )
+        throw new Error(`Invalid retired-script witness: ${step.path}`);
+      if (
+        (!paths.has(step.path) && !step.path.startsWith(".trellis/spec/")) ||
         steps.has(step.path) ||
         (step.codexPrefix && step.path !== CODEX_CONFIG_PATH) ||
         (step.after.kind === "file") !== (step.content !== undefined) ||
@@ -420,13 +464,25 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
         const target = safePath(root, step.path);
         const staged = safePath(root, step.intent.stagedPath, true);
         if (
-          path.dirname(staged) !== path.dirname(target) ||
+          fs.realpathSync(path.dirname(target)) !== path.dirname(staged) ||
+          (step.stagingName && path.basename(staged) !== step.stagingName) ||
           !path.basename(staged).startsWith(`.${path.basename(target)}.`)
         )
           throw new Error(`Invalid update publication intent: ${step.path}`);
       }
     }
-    const { task, taskIntent, taskComplete } = result.updatePlan;
+    const { task, taskIntent, taskComplete, taskStagingName } =
+      result.updatePlan;
+    if (
+      taskStagingName &&
+      (task?.kind !== "new" ||
+        path.basename(taskStagingName) !== taskStagingName ||
+        taskStagingName.includes("\\") ||
+        !taskStagingName.startsWith(
+          `.${path.posix.basename(task.relativePath)}.preparing-`,
+        ))
+    )
+      throw new Error("Invalid frozen native task staging name.");
     if (
       ((taskIntent || taskComplete) && task?.kind !== "new") ||
       (taskComplete && !taskIntent)
@@ -454,6 +510,7 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
         );
       if (
         fs.realpathSync(path.dirname(target)) !== path.dirname(staged) ||
+        (taskStagingName && path.basename(staged) !== taskStagingName) ||
         !path
           .basename(staged)
           .startsWith(`.${path.basename(target)}.preparing-`)
@@ -498,6 +555,7 @@ export function prepareAssetUpdate(
   candidate: string,
   steps: AssetUpdateStep[],
   task?: MigrationTaskPlan,
+  specObservations: { path: string; before: Fingerprint }[] = [],
 ): AssetBackup {
   root = canonicalProjectRoot(root);
   const backup = loadAssetBackup(root, id);
@@ -506,13 +564,36 @@ export function prepareAssetUpdate(
   for (const step of steps) {
     const entry = backup.entries.find((item) => item.path === step.path);
     if (
-      !entry ||
+      (!entry && !step.path.startsWith(".trellis/spec/")) ||
       step.intent ||
       step.complete ||
       !fingerprintsEqual(current(root, step.path), step.before) ||
-      (!entry.codexPrefix && !fingerprintsEqual(entry.before, step.before))
+      (entry &&
+        !entry.codexPrefix &&
+        !fingerprintsEqual(entry.before, step.before))
     )
       throw new Error(`Update changed before plan publication: ${step.path}`);
+    if (
+      step.cacheSource &&
+      !fingerprintsEqual(
+        current(root, step.cacheSource.path),
+        step.cacheSource.before,
+      )
+    )
+      throw new Error(
+        `Retired script changed before cache deletion: ${step.cacheSource.path}`,
+      );
+    if (step.after.kind === "file")
+      step.stagingName = `.${path.posix.basename(step.path)}.${process.pid}.${randomUUID()}.tmp`;
+  }
+  for (const observation of specObservations) {
+    validateManagedRelativePath(observation.path);
+    if (!observation.path.startsWith(".trellis/spec/"))
+      throw new Error(`Invalid spec observation: ${observation.path}`);
+    if (!fingerprintsEqual(current(root, observation.path), observation.before))
+      throw new Error(
+        `Spec changed before plan publication: ${observation.path}`,
+      );
   }
   const missing = new Set<string>();
   for (const relative of [
@@ -555,7 +636,11 @@ export function prepareAssetUpdate(
       mode,
     });
   }
-  const payload = `${JSON.stringify({ schema: 1, candidate, steps, directories, task })}\n`;
+  const taskStagingName =
+    task?.kind === "new"
+      ? `.${path.posix.basename(task.relativePath)}.preparing-${randomUUID()}`
+      : undefined;
+  const payload = `${JSON.stringify({ schema: 1, candidate, steps, directories, task, taskStagingName, specObservations })}\n`;
   const payloadPath = safePath(backupDir(root, id), "update-plan.json");
   writeFileAtomic(payloadPath, payload, 0o600, true);
   const payloadFingerprint = fingerprintPath(payloadPath);
@@ -576,6 +661,8 @@ export function prepareAssetUpdate(
     steps,
     directories,
     task,
+    taskStagingName,
+    specObservations,
     payload: payloadFingerprint,
   };
   save(root, backup);
@@ -613,6 +700,33 @@ export function executeAssetUpdate(
   ): boolean =>
     fingerprintsEqual(fingerprintPath(file), fingerprint) &&
     sameObject(objectIdentity(file), object);
+  const publicationMatches = (step: AssetUpdateStep): boolean => {
+    if (!step.intent) return false;
+    const target = safePath(root, step.path);
+    return step.after.kind === "file"
+      ? matches(target, step.after, step.intent.stagedObject)
+      : fingerprintPath(target).kind === "absent" &&
+          matches(
+            safePath(root, step.intent.stagedPath, true),
+            step.before,
+            step.intent.stagedObject,
+          );
+  };
+  const verifyCacheSource = (step: AssetUpdateStep): void => {
+    const source = step.cacheSource;
+    if (!source) return;
+    const earlier = plan.steps
+      .slice(0, plan.steps.indexOf(step))
+      .find((entry) => entry.path === source.path);
+    const expected =
+      earlier && (earlier.complete || publicationMatches(earlier))
+        ? earlier.after
+        : source.before;
+    if (!fingerprintsEqual(current(root, source.path), expected))
+      throw new Error(
+        `Retired script changed before cache deletion: ${source.path}`,
+      );
+  };
   const taskMatches = (directory: string): boolean => {
     const intent = plan.taskIntent;
     return (
@@ -638,6 +752,13 @@ export function executeAssetUpdate(
         throw new Error(
           `Migration task appeared after preview: ${task.identity}; preserve it and review the update`,
         );
+      if (plan.taskStagingName) {
+        const staged = assertSafeManagedPath(
+          root,
+          `${path.posix.dirname(task.relativePath)}/${plan.taskStagingName}`,
+        );
+        if (fs.lstatSync(staged, { throwIfNoEntry: false })) drift(staged);
+      }
       return;
     }
     if (existing === target && taskMatches(target)) return;
@@ -665,22 +786,27 @@ export function executeAssetUpdate(
         });
       }
     } else {
-      applyMigrationTask(root, task, (staged) => {
-        const object = objectIdentity(staged, true);
-        const fingerprint = fingerprintPath(staged);
-        if (!object || fingerprint.kind !== "directory")
-          return drift(task.relativePath);
-        plan.taskIntent = {
-          stagedPath: path
-            .relative(root, fs.realpathSync(staged))
-            .split(path.sep)
-            .join("/"),
-          object,
-          fingerprint,
-        };
-        save(root, backup);
-        if (!taskMatches(staged)) drift(task.relativePath);
-      });
+      applyMigrationTask(
+        root,
+        task,
+        (staged) => {
+          const object = objectIdentity(staged, true);
+          const fingerprint = fingerprintPath(staged);
+          if (!object || fingerprint.kind !== "directory")
+            return drift(task.relativePath);
+          plan.taskIntent = {
+            stagedPath: path
+              .relative(root, fs.realpathSync(staged))
+              .split(path.sep)
+              .join("/"),
+            object,
+            fingerprint,
+          };
+          save(root, backup);
+          if (!taskMatches(staged)) drift(task.relativePath);
+        },
+        plan.taskStagingName,
+      );
     }
     if (
       findMigrationTask(root, task.identity) !== target ||
@@ -717,6 +843,13 @@ export function executeAssetUpdate(
   }
   const changedPaths = new Set(plan.steps.map((step) => step.path));
   const verifyUnchanged = (): void => {
+    for (const observation of plan.specObservations) {
+      if (
+        !changedPaths.has(observation.path) &&
+        !fingerprintsEqual(current(root, observation.path), observation.before)
+      )
+        drift(observation.path);
+    }
     for (const entry of backup.entries) {
       if (changedPaths.has(entry.path)) continue;
       let actual = current(root, entry.path);
@@ -748,6 +881,7 @@ export function executeAssetUpdate(
   // Validate the whole frozen frontier before resuming any remaining write.
   for (const step of plan.steps) {
     const target = safePath(root, step.path);
+    verifyCacheSource(step);
     if (step.complete) {
       if (
         !step.intent ||
@@ -761,15 +895,24 @@ export function executeAssetUpdate(
     } else if (!step.intent) {
       if (!fingerprintsEqual(fingerprintPath(target), step.before))
         drift(step.path);
+      if (
+        step.stagingName &&
+        fs.lstatSync(path.join(path.dirname(target), step.stagingName), {
+          throwIfNoEntry: false,
+        })
+      )
+        drift(step.path);
     } else {
       const staged = safePath(root, step.intent.stagedPath, true);
-      const published =
-        step.after.kind === "file"
-          ? matches(target, step.after, step.intent.stagedObject)
-          : fingerprintPath(target).kind === "absent" &&
-            matches(staged, step.before, step.intent.stagedObject);
+      const published = publicationMatches(step);
       if (!published && !matches(target, step.before, step.intent.beforeObject))
         drift(step.path);
+      if (
+        !published &&
+        step.after.kind === "file" &&
+        !fs.lstatSync(staged, { throwIfNoEntry: false })
+      )
+        drift(step.intent.stagedPath);
       if (
         !published &&
         fs.lstatSync(staged, { throwIfNoEntry: false }) &&
@@ -799,6 +942,7 @@ export function executeAssetUpdate(
   }
   for (const step of plan.steps) {
     const target = safePath(root, step.path);
+    verifyCacheSource(step);
     if (step.complete) {
       cleanStaging(step);
       continue;
@@ -809,11 +953,7 @@ export function executeAssetUpdate(
     }
     if (step.intent) {
       const staged = safePath(root, step.intent.stagedPath, true);
-      const published =
-        step.after.kind === "file"
-          ? matches(target, step.after, step.intent.stagedObject)
-          : fingerprintPath(target).kind === "absent" &&
-            matches(staged, step.before, step.intent.stagedObject);
+      const published = publicationMatches(step);
       if (published) {
         step.complete = true;
         save(root, backup);
@@ -828,7 +968,7 @@ export function executeAssetUpdate(
           !matches(staged, step.after, step.intent.stagedObject)
         )
           drift(step.intent.stagedPath);
-        fs.renameSync(staged, target);
+        publishPreparedFile(staged, target, step.before.kind === "absent");
         if (!matches(target, step.after, step.intent.stagedObject))
           drift(step.path);
         step.complete = true;
@@ -897,6 +1037,7 @@ export function executeAssetUpdate(
           };
           save(root, backup);
         },
+        step.stagingName,
       );
       if (
         !step.intent ||
@@ -917,7 +1058,8 @@ export function executeAssetUpdate(
       !directoryMatches(assertSafeManagedPath(root, directory.path), directory)
     )
       drift(directory.path);
-  for (const step of plan.steps)
+  for (const step of plan.steps) {
+    verifyCacheSource(step);
     if (
       !step.complete ||
       !step.intent ||
@@ -928,6 +1070,7 @@ export function executeAssetUpdate(
       )
     )
       drift(step.path);
+  }
   bindAssetUpdate(root, backup.id);
 }
 
@@ -1292,7 +1435,7 @@ export function withAssetMaintenance<T>(
   },
 ): T {
   const run = (): T => {
-    if (loadAblationTransaction(root))
+    if (!readOnly && loadAblationTransaction(root))
       throw new Error(
         "An ablation transaction exists; use trellis restore first.",
       );
@@ -1316,7 +1459,7 @@ export function withAssetMaintenance<T>(
         }
       }
     }
-    assertNoAssetRecovery(root);
+    if (!readOnly) assertNoAssetRecovery(root);
     return operation();
   };
   if (readOnly) return pendingUpdate ? run() : operation();
@@ -1341,7 +1484,17 @@ function remainingCreatedArtifacts(root: string, id: string): string[] {
         ...plan.steps.flatMap((step) =>
           step.intent ? [step.intent.stagedPath] : [],
         ),
+        ...plan.steps.flatMap((step) =>
+          step.stagingName
+            ? [`${path.posix.dirname(step.path)}/${step.stagingName}`]
+            : [],
+        ),
         ...(plan.taskIntent ? [plan.taskIntent.stagedPath] : []),
+        ...(plan.task?.kind === "new" && plan.taskStagingName
+          ? [
+              `${path.posix.dirname(plan.task.relativePath)}/${plan.taskStagingName}`,
+            ]
+          : []),
       ].filter((relative) =>
         fs.lstatSync(assertSafeManagedPath(root, relative), {
           throwIfNoEntry: false,

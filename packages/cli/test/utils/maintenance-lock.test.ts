@@ -5,6 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getTransactionPaths,
   withAblationProjectLock,
+  saveUninstallRecovery,
+  canonicalProjectRoot,
+  projectKey,
 } from "../../src/utils/ablation-store.js";
 import { withAssetMaintenance } from "../../src/utils/asset-backup.js";
 
@@ -68,5 +71,34 @@ describe("shared project maintenance lock", () => {
     expect(JSON.parse(fs.readFileSync(paths.lockFile, "utf-8"))).toMatchObject({
       nonce: "replacement",
     });
+  });
+
+  it("keeps read-only update inspection available during native uninstall recovery", () => {
+    const project = path.join(root, "project");
+    const paths = getTransactionPaths(project);
+    withAblationProjectLock(paths, () =>
+      saveUninstallRecovery(project, {
+        schema: 1,
+        projectRoot: canonicalProjectRoot(project),
+        projectKey: projectKey(project),
+        stage: "tree",
+        hashes: {},
+        failures: [{ path: ".trellis", error: "pending cleanup" }],
+      }),
+    );
+    const resume = vi.fn(() => "pending update");
+    expect(
+      withAssetMaintenance(project, () => "preview", true, {
+        candidate: "current-candidate",
+        resume,
+      }),
+    ).toBe("preview");
+    expect(resume).not.toHaveBeenCalled();
+    expect(() =>
+      withAssetMaintenance(project, () => "write", false, {
+        candidate: "current-candidate",
+        resume,
+      }),
+    ).toThrow("unfinished uninstall");
   });
 });

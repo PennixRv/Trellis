@@ -665,6 +665,39 @@ describe("update() integration", () => {
     expect(readProjectFile(script)).toBe("# user-owned replacement\n");
   });
 
+  it("rechecks the original retired-script witness when resuming a cache deletion", async () => {
+    await setupProject();
+    const cache =
+      ".trellis/scripts/common/__pycache__/task_planning.cpython-314.pyc";
+    const script = ".trellis/scripts/common/task_planning.py";
+    writeProjectFile(cache, "cached bytecode");
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (
+        String(to).endsWith("/manifest.json") &&
+        JSON.parse(fs.readFileSync(from, "utf8")).updatePlan?.steps.some(
+          (step: { path: string; intent?: unknown }) =>
+            step.path === cache && step.intent,
+        )
+      )
+        throw new Error("cache intent publication interrupted");
+      return rename(from, to);
+    });
+    await expect(update({ force: true })).rejects.toThrow(
+      "cache intent publication interrupted",
+    );
+    fault.mockRestore();
+    writeProjectFile(script, "# user-owned replacement\n");
+    let failure: unknown;
+    try {
+      await update({ force: true });
+    } catch (error) {
+      failure = error;
+    }
+    expect(fs.existsSync(projectFile(cache))).toBe(true);
+    expect(String(failure)).toMatch(/script changed before cache deletion/);
+    expect(readProjectFile(script)).toBe("# user-owned replacement\n");
+  });
   it("#1 same version update is a true no-op (zero file changes, no backup)", async () => {
     await setupProject();
 
@@ -1890,6 +1923,68 @@ describe("update() integration", () => {
     expect(readHashesV2(hashFilePath())[specFile]).toBe(
       computeHash("# remote spec v1\n"),
     );
+  });
+
+  it("resumes a frozen registry spec without downloading a new candidate or copying its old body", async () => {
+    await setupProject();
+    const specFile = `${PATHS.SPEC}/index.md`;
+    const old = "# original private project spec\n";
+    const next = "# confirmed remote spec\n";
+    writeProjectFile(specFile, old);
+    writeProjectFile(
+      ".trellis/config.yaml",
+      `${readProjectFile(".trellis/config.yaml")}\nregistry:\n  spec:\n    source: gitlab:local/registry/spec\n`,
+    );
+    const hashes = readHashesV2(hashFilePath());
+    hashes[specFile] = computeHash(old);
+    writeHashesV2(hashFilePath(), hashes);
+    registryDownload.files.set("index.md", next);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ status: 404, ok: false })),
+    );
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (to === hashFilePath()) throw new Error("spec receipt unavailable");
+      return rename(from, to);
+    });
+    await expect(update({ force: true })).rejects.toThrow(
+      "spec receipt unavailable",
+    );
+    fault.mockRestore();
+    const backups = fs
+      .readdirSync(projectFile(".trellis"))
+      .filter((name) => name.startsWith(".backup-"));
+    expect(backups).toHaveLength(1);
+    const backup = loadAssetBackup(tmpDir, backups[0]);
+    expect(
+      backup.updatePlan?.steps.some((step) => step.path === specFile),
+    ).toBe(true);
+    expect(backup.entries.some((entry) => entry.path === specFile)).toBe(false);
+    expect(
+      fs.existsSync(projectFile(`.trellis/${backup.id}/files/${specFile}`)),
+    ).toBe(false);
+    expect(
+      readProjectFile(`.trellis/${backup.id}/update-plan.json`),
+    ).not.toContain(old.trim());
+    expect(readProjectFile(specFile)).toBe(next);
+    registryDownload.files.set("index.md", "# later unapproved source\n");
+    const network = vi.fn(async () => {
+      throw new Error("must not recollect");
+    });
+    vi.stubGlobal("fetch", network);
+    await update({ force: true });
+    expect(network).not.toHaveBeenCalled();
+    expect(readProjectFile(specFile)).toBe(next);
+    expect(readHashesV2(hashFilePath())[specFile]).toBe(computeHash(next));
+    expect(loadAssetBackup(tmpDir, backup.id).update).toBe("succeeded");
+    const restore = planAssetRestore(tmpDir, backup.id);
+    restoreAssetBackup(tmpDir, backup.id, {
+      yes: true,
+      review: restore.review,
+    });
+    expect(readProjectFile(specFile)).toBe(next);
+    expect(readHashesV2(hashFilePath())[specFile]).toBe(computeHash(next));
   });
 
   it("#14d registry-backed marketplace template spec is refreshed by update", async () => {

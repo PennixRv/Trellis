@@ -436,6 +436,32 @@ describe("renameTracesToJournal", () => {
       skipped: [],
     });
   });
+
+  it("preserves a dangling journal target instead of overwriting its link", () => {
+    const dev = path.join(ws, "alice");
+    const source = path.join(dev, "traces-1.md");
+    const target = path.join(dev, "journal-1.md");
+    fs.writeFileSync(source, "original trace");
+    fs.symlinkSync("unavailable-journal", target);
+    expect(renameTracesToJournal(ws)).toEqual({
+      renamed: 0,
+      skipped: [source],
+    });
+    expect(fs.lstatSync(target).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(source, "utf8")).toBe("original trace");
+  });
+
+  it("does not rename files through a linked developer workspace", () => {
+    const external = path.join(tmpDir, "external");
+    fs.mkdirSync(external);
+    fs.writeFileSync(path.join(external, "traces-1.md"), "external history");
+    fs.symlinkSync(external, path.join(ws, "linked-developer"));
+    renameTracesToJournal(ws);
+    expect(fs.readFileSync(path.join(external, "traces-1.md"), "utf8")).toBe(
+      "external history",
+    );
+    expect(fs.existsSync(path.join(external, "journal-1.md"))).toBe(false);
+  });
 });
 
 // =============================================================================

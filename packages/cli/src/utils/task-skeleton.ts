@@ -43,17 +43,30 @@ export function publishTaskSkeleton(
   task: TaskJson,
   prd: string,
   beforePublish?: (staging: string) => void,
+  stagingName?: string,
 ): void {
   let staging: string | undefined;
+  let stagingCreated = false;
   let retainedByUpdate = false;
   try {
     fs.mkdirSync(path.dirname(directory), { recursive: true });
-    staging = fs.mkdtempSync(
-      path.join(
-        path.dirname(directory),
-        `.${path.basename(directory)}.preparing-`,
-      ),
-    );
+    if (
+      stagingName &&
+      (path.basename(stagingName) !== stagingName ||
+        stagingName.includes("\\") ||
+        !stagingName.startsWith(`.${path.basename(directory)}.preparing-`))
+    )
+      throw new Error(`Invalid native task staging name: ${stagingName}`);
+    staging = stagingName
+      ? path.join(path.dirname(directory), stagingName)
+      : fs.mkdtempSync(
+          path.join(
+            path.dirname(directory),
+            `.${path.basename(directory)}.preparing-`,
+          ),
+        );
+    if (stagingName) fs.mkdirSync(staging, { mode: 0o700 });
+    stagingCreated = true;
     const json = JSON.stringify(task, null, 2);
     fs.writeFileSync(path.join(staging, FILE_NAMES.TASK_JSON), json, {
       encoding: "utf8",
@@ -76,12 +89,17 @@ export function publishTaskSkeleton(
       task.id,
       beforePublish &&
         ((prepared) => {
-          beforePublish(prepared);
           retainedByUpdate = true;
+          beforePublish(prepared);
         }),
     );
   } finally {
-    if (!retainedByUpdate && staging && fs.existsSync(staging))
+    if (
+      stagingCreated &&
+      !retainedByUpdate &&
+      staging &&
+      fs.existsSync(staging)
+    )
       fs.rmSync(staging, { recursive: true, force: true });
   }
 }
