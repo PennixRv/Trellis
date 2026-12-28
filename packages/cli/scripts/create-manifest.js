@@ -36,7 +36,7 @@
  *   X.Y.Z   → X.Y.(Z+1)-beta.0
  */
 
-import { execSync } from "node:child_process";
+import { npmVersionExists } from "./release-preflight.js";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
@@ -46,19 +46,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MANIFESTS_DIR = path.join(__dirname, "../src/migrations/manifests");
 const PACKAGE_NAME = "@pennixrv/trellis";
 
-/**
- * Check whether `version` is already published on npm. Returns false on network
- * error so we fail open (don't block dev flow when npm is unreachable); the
- * release-time continuity check is the authoritative gate.
- */
-function versionOnNpm(version) {
+function versionOnNpm(version, manifestPath) {
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(version))
+    throw new Error("Expected an exact manifest version");
   try {
-    const out = execSync(`npm view ${PACKAGE_NAME}@${version} version 2>/dev/null`, {
-      encoding: "utf-8",
-      timeout: 8_000,
-    }).trim();
-    return out === version;
-  } catch {
+    return npmVersionExists(PACKAGE_NAME, version);
+  } catch (error) {
+    if (fs.existsSync(manifestPath)) throw error;
+    console.error("Registry unavailable: drafting a new file only. Publication requires online verification.");
     return false;
   }
 }
@@ -70,7 +65,7 @@ function versionOnNpm(version) {
  */
 function guardAgainstPublishedManifest(version, manifestPath, allowOverwrite) {
   const exists = fs.existsSync(manifestPath);
-  const onNpm = versionOnNpm(version);
+  const onNpm = versionOnNpm(version, manifestPath);
 
   if (onNpm) {
     console.error(
@@ -89,6 +84,7 @@ function guardAgainstPublishedManifest(version, manifestPath, allowOverwrite) {
     );
     process.exit(1);
   }
+  return exists ? "w" : "wx";
 }
 
 function readPackageVersion() {
@@ -202,7 +198,7 @@ async function main() {
       process.exit(1);
     }
     const manifestPath = path.join(MANIFESTS_DIR, `${data.version}.json`);
-    guardAgainstPublishedManifest(data.version, manifestPath, data.force === true);
+    const flag = guardAgainstPublishedManifest(data.version, manifestPath, data.force === true);
     const manifest = {
       version: data.version,
       description: data.description,
@@ -214,7 +210,7 @@ async function main() {
       migrations: data.migrations ?? [],
       notes: data.notes ?? "No migration required.",
     };
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", { flag });
     console.log(`✅ Created: ${manifestPath}`);
     console.log(JSON.stringify(manifest, null, 2));
     return;
@@ -235,7 +231,7 @@ async function main() {
     }
     const version = versionArg || suggested;
     const manifestPath = path.join(MANIFESTS_DIR, `${version}.json`);
-    guardAgainstPublishedManifest(version, manifestPath, args.includes("--force"));
+    const flag = guardAgainstPublishedManifest(version, manifestPath, args.includes("--force"));
 
     const manifest = {
       version,
@@ -251,7 +247,7 @@ async function main() {
           : "No migration required."),
     };
 
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", { flag });
     console.log(`✅ Created: ${manifestPath}`);
     console.log(JSON.stringify(manifest, null, 2));
     return;
@@ -278,7 +274,8 @@ async function main() {
 
     // Check if manifest already exists (local) or is already on npm.
     const manifestPath = path.join(MANIFESTS_DIR, `${version}.json`);
-    if (versionOnNpm(version)) {
+    const exists = fs.existsSync(manifestPath);
+    if (versionOnNpm(version, manifestPath)) {
       console.error(
         `\n✗ Version ${version} is already published on npm.\n` +
         `  Rewriting its manifest would break \`trellis update\` for users\n` +
@@ -287,7 +284,7 @@ async function main() {
       rl.close();
       process.exit(1);
     }
-    if (fs.existsSync(manifestPath)) {
+    if (exists) {
       console.log(`\n⚠️  Manifest already exists: ${manifestPath}`);
       const overwrite = await askQuestion(rl, "Overwrite? (y/n)", "n");
       if (overwrite.toLowerCase() !== "y") {
@@ -351,7 +348,7 @@ async function main() {
     };
 
     // Write manifest
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", { flag: exists ? "w" : "wx" });
 
     console.log(`\n✅ Created: ${manifestPath}`);
     console.log("\nManifest content:");
@@ -368,4 +365,7 @@ async function main() {
   }
 }
 
-main().catch(console.error);
+main().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

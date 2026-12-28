@@ -4,7 +4,7 @@
  *
  * One source of truth for:
  *   1. Version match between `@pennixrv/trellis` and
- *      `@pennixrv/trellis-core` (and the current git tag when checked from
+ *      `@pennixrv/trellis-core`, the Paseo adapter (and the current git tag when checked from
  *      a tag context).
  *   2. The npm dist-tag derived from the shared version (`beta`, `rc`,
  *      `alpha`, or `latest`).
@@ -27,7 +27,7 @@
  *                                    on @pennixrv/trellis-core resolves
  *                                    to the exact shared version (not
  *                                    "workspace:*" or a loose range).
- *   verify-npm [--package all|core|cli]
+ *   verify-npm [--package all|core|cli|adapter]
  *                                    Verify the published package version and
  *                                    dist-tag are visible on the public npm
  *                                    registry. Used after CI publish so a
@@ -42,6 +42,7 @@
  */
 import { execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -91,7 +92,7 @@ function tagVersionFromEnv() {
   // GITHUB_REF for `push: tags: v*` looks like `refs/tags/v0.6.0-beta.12`.
   // GITHUB_REF_NAME on `release.published` is the tag name.
   const ref = process.env.GITHUB_REF_NAME || process.env.GITHUB_REF || "";
-  const m = ref.match(/(?:refs\/tags\/)?v(\d+\.\d+\.\d+(?:-[A-Za-z0-9.+-]+)?)$/);
+  const m = ref.match(/^(?:refs\/tags\/)?v(\d+\.\d+\.\d+(?:-[A-Za-z0-9.+-]+)?)$/);
   return m ? m[1] : null;
 }
 
@@ -119,29 +120,64 @@ export function npmVersionValue(value) {
   return Array.isArray(value) && value.length === 1 ? value[0] : value;
 }
 
-export function npmVersionExists(pkgName, version) {
-  try {
-    // npm returns the literal version string for an exact-version match,
-    // and an empty body for unknown versions.
-    return npmVersionValue(npmViewVersion(`${pkgName}@${version}`)) === version;
-  } catch (err) {
-    const stderr = err.stderr?.toString() ?? "";
-    if (stderr.includes("E404") || stderr.includes("not found")) return false;
-    // Any other npm failure (network, auth) should surface; don't pretend
-    // the version doesn't exist, because that would trigger a republish.
-    throw err;
-  }
+export const registry = "https://registry.npmjs.org/";
+
+export function npmVersions(pkgName) {
+  const result = npmView(pkgName, "versions");
+  const versions = Array.isArray(result) ? result : [result];
+  if (!versions.length || !versions.every(v => typeof v === "string" &&
+      /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?$/.test(v)))
+    throw new Error(`Unknown registry state for ${pkgName}`);
+  return versions;
 }
 
-function npmViewVersion(spec) {
-  if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+@[a-zA-Z0-9._+-]+$/.test(spec))
+export function npmVersionExists(pkgName, version) {
+  return npmVersions(pkgName).includes(version);
+}
+
+export function npmView(spec, field) {
+  if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+(?:@[a-zA-Z0-9._+-]+)?$/.test(spec))
     throw new Error("Invalid npm release spec");
-  const args = ["view", spec, "version", "--json", "--prefer-online", "--registry=https://registry.npmjs.org/"];
-  const options = { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], timeout: 15_000 };
+  return npmJson(["view", spec, field]);
+}
+
+function npmJson(args, cwd) {
+  args.push("--json", "--prefer-online", `--registry=${registry}`);
+  const options = { cwd, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], timeout: 30_000 };
   const out = (process.platform === "win32"
     ? execSync(`npm ${args.join(" ")}`, options)
     : execFileSync("npm", args, options)).trim();
   return out ? JSON.parse(out) : null;
+}
+
+export function withPublishedArchive(name, version, inspect) {
+  const spec = `${name}@${version}`;
+  const dist = npmVersionValue(npmView(spec, "dist"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-published-"));
+  try {
+    const packages = Object.values(npmJson(["pack", spec, "--ignore-scripts"], tmp));
+    const pkg = packages?.[0];
+    if (packages?.length !== 1 || pkg?.name !== name || pkg?.version !== version ||
+        pkg.filename !== `${name.slice(1).replace("/", "-")}-${version}.tgz` ||
+        dist?.tarball !== `${registry}${name}/-/${name.split("/")[1]}-${version}.tgz` ||
+        !pkg.integrity?.startsWith("sha512-") || pkg.integrity !== dist.integrity)
+      throw new Error(`Unverified npm artifact: ${name}@${version}`);
+    return inspect(path.join(tmp, pkg.filename), pkg, dist);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+function npmViewVersion(spec) {
+  return npmView(spec, "version");
+}
+
+async function checkManifest() {
+  const { cliVersion } = checkVersions({ requireTag: false });
+  const { getAllMigrationVersions } = await import("../dist/migrations/index.js");
+  if (!getAllMigrationVersions().includes(cliVersion))
+    fail(`Missing target migration manifest: ${cliVersion}`);
+  console.log(`Validated migration manifests through ${cliVersion}`);
 }
 
 async function sleep(ms) {
@@ -208,14 +244,44 @@ function checkVersions({ requireTag, quiet = false }) {
   }
   if (!quiet) {
     console.log(
-      `${GREEN}ok${RESET} versions match: ${v.coreName}@${v.coreVersion} = ${v.cliName}@${v.cliVersion}` +
+      `${GREEN}ok${RESET} versions match: ${v.coreName}@${v.coreVersion} = ${v.cliName}@${v.cliVersion} = ${v.adapterName}@${v.adapterVersion}` +
         (tagVersion ? ` = git tag v${tagVersion}` : ""),
     );
   }
   return { ...v, tagVersion };
 }
 
-function publishPlan({ output }) {
+async function verifyPublished(name, version, tag) {
+  const spec = `${name}@${version}`;
+  if (npmVersionValue(npmViewVersion(`${name}@${tag}`)) !== version)
+    throw new Error(`Unexpected ${tag} tag for ${spec}`);
+  const { dist, manifest } = withPublishedArchive(name, version, (archive, _, dist) => ({
+    dist,
+    manifest: JSON.parse(execFileSync("tar", ["-xOf", archive, "package/package.json"], { encoding: "utf8" })),
+  }));
+  const repo = "https://github.com/PennixRv/Trellis";
+  if (manifest.name !== name || manifest.version !== version || manifest.repository?.url !== `${repo}.git` ||
+      (name === "@pennixrv/trellis" && manifest.dependencies?.["@pennixrv/trellis-core"] !== version))
+    throw new Error(`Published package identity differs: ${spec}`);
+  const url = `${registry}-/npm/v1/attestations/${name.replace("/", "%2f")}@${version}`;
+  if (dist.attestations?.url !== url) throw new Error(`Missing registry provenance for ${spec}`);
+  const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000) });
+  if (!response.ok) throw new Error(`Cannot read provenance for ${spec}: ${response.status}`);
+  const evidence = (await response.json()).attestations?.find(a => a.predicateType === "https://slsa.dev/provenance/v1");
+  if (!evidence) throw new Error(`Missing SLSA provenance for ${spec}`);
+  const statement = JSON.parse(Buffer.from(evidence.bundle.dsseEnvelope.payload, "base64").toString("utf8"));
+  const source = statement.predicate?.buildDefinition?.resolvedDependencies?.find(
+    entry => entry.uri === `git+${repo}@refs/tags/v${version}`,
+  );
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+  const digest = Buffer.from(dist.integrity.slice("sha512-".length), "base64").toString("hex");
+  if (statement.predicateType !== evidence.predicateType || source?.digest?.gitCommit !== head ||
+      statement.subject?.length !== 1 || statement.subject[0].name !== `pkg:npm/${spec.replace("@", "%40")}` ||
+      statement.subject[0].digest?.sha512 !== digest)
+    throw new Error(`Published source or artifact differs from ${head}: ${spec}`);
+}
+
+async function publishPlan({ output }) {
   const v = checkVersions({ requireTag: false, quiet: output === "json" });
   const tag = computeNpmTag(v.cliVersion);
   const coreExists = npmVersionExists(v.coreName, v.coreVersion);
@@ -228,6 +294,9 @@ function publishPlan({ output }) {
     cli: { name: v.cliName, publish: !cliExists, alreadyOnNpm: cliExists },
     adapter: { name: v.adapterName, publish: !adapterExists, alreadyOnNpm: adapterExists },
   };
+  // Check every occupied version before exposing any publish decision to CI.
+  for (const pkg of [plan.core, plan.cli, plan.adapter])
+    if (pkg.alreadyOnNpm) await verifyPublished(pkg.name, plan.version, tag);
   if (output === "json") {
     process.stdout.write(JSON.stringify(plan, null, 2) + "\n");
     return plan;
@@ -315,7 +384,7 @@ async function verifyNpm({ packageFilter }) {
   ].filter((pkg) => packageFilter === "all" || pkg.key === packageFilter);
 
   for (const pkg of packages) {
-    await retry(`${pkg.name}@${v.cliVersion}`, () => {
+    await retry(`${pkg.name}@${v.cliVersion}`, async () => {
       const version = npmVersionValue(
         npmViewVersion(`${pkg.name}@${v.cliVersion}`),
       );
@@ -324,14 +393,7 @@ async function verifyNpm({ packageFilter }) {
           `${pkg.name}@${v.cliVersion} is not visible on the public npm registry.`,
         );
       }
-      const taggedVersion = npmVersionValue(
-        npmViewVersion(`${pkg.name}@${tag}`),
-      );
-      if (taggedVersion !== v.cliVersion) {
-        throw new Error(
-          `${pkg.name}@${tag} resolves to ${taggedVersion ?? "nothing"}, expected ${v.cliVersion}.`,
-        );
-      }
+      await verifyPublished(pkg.name, v.cliVersion, tag);
       console.log(
         `${GREEN}ok${RESET} ${pkg.name}@${v.cliVersion} visible on npm tag "${tag}".`,
       );
@@ -349,7 +411,8 @@ async function main() {
         `  npm-tag\n` +
         `  publish-plan [--json|--github]\n` +
         `  verify-packed-cli\n` +
-        `  verify-npm [--package all|core|cli]\n`,
+        `  check-manifest\n` +
+        `  verify-npm [--package all|core|cli|adapter]\n`,
     );
     return;
   }
@@ -357,6 +420,7 @@ async function main() {
     checkVersions({ requireTag: rest.includes("--require-tag") });
     return;
   }
+  if (cmd === "check-manifest") return checkManifest();
   if (cmd === "npm-tag") {
     const v = readVersions();
     process.stdout.write(computeNpmTag(v.cliVersion) + "\n");
@@ -368,7 +432,7 @@ async function main() {
       : rest.includes("--github")
         ? "github"
         : "text";
-    publishPlan({ output });
+    await publishPlan({ output });
     return;
   }
   if (cmd === "verify-packed-cli") {

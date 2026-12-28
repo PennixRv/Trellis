@@ -65,21 +65,16 @@ function main() {
   if (!fs.existsSync(enPath)) missing.push(path.relative(REPO_ROOT, enPath));
   if (!fs.existsSync(zhPath)) missing.push(path.relative(REPO_ROOT, zhPath));
 
-  // docs.json should list both as pages. We check by string presence —
-  // good enough to catch "forgot to wire the nav" without reimplementing
-  // Mintlify's schema.
   const docsJsonPath = path.join(DOCS_SITE, "docs.json");
-  if (fs.existsSync(docsJsonPath)) {
-    const docsJson = fs.readFileSync(docsJsonPath, "utf-8");
-    if (!docsJson.includes(`"changelog/v${target}"`)) {
-      missing.push(
-        `docs-site/docs.json (missing "changelog/v${target}" page entry)`,
-      );
-    }
-    if (!docsJson.includes(`"zh/changelog/v${target}"`)) {
-      missing.push(
-        `docs-site/docs.json (missing "zh/changelog/v${target}" page entry)`,
-      );
+  const docs = JSON.parse(fs.readFileSync(docsJsonPath, "utf-8"));
+  for (const language of ["en", "zh"]) {
+    const versions = docs.navigation?.languages?.find(item => item.language === language)?.versions;
+    const page = `${language === "zh" ? "zh/" : ""}changelog/v${target}`;
+    for (const version of type === "promote" ? ["Release"] : ["Release", type === "beta" ? "Beta" : "RC"]) {
+      const groups = versions?.find(item => item.version === version)?.groups;
+      const community = groups?.find(item => item.group === (language === "zh" ? "社区" : "Community"));
+      const changelog = community?.pages?.find(item => item.group === "Changelog");
+      if (!changelog?.pages?.includes(page)) missing.push(`docs-site/docs.json (${language}/${version}: ${page})`);
     }
   }
 

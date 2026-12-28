@@ -50,7 +50,9 @@ jobs:
         run: node packages/cli/scripts/release-preflight.js check-versions --require-tag
 
       - name: Verify release changelog assets
-        run: node packages/cli/scripts/check-docs-changelog.js --type beta --version "${GITHUB_REF_NAME#v}"
+        run: |
+          node docs-site/scripts/check-shared-groups.mjs
+          node packages/cli/scripts/check-docs-changelog.js --type beta --version "${GITHUB_REF_NAME#v}"
 
       - name: Typecheck (core + cli)
         run: pnpm typecheck
@@ -59,6 +61,11 @@ jobs:
       # bin/trellis.js, which imports dist/ and needs build output to exist.
       - name: Build (core then cli)
         run: pnpm build
+
+      - name: Verify target and published migration manifests
+        run: |
+          node packages/cli/scripts/release-preflight.js check-manifest
+          node packages/cli/scripts/check-manifest-continuity.js --strict
 
       - name: Test (core + cli)
         run: pnpm test

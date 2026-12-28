@@ -178,7 +178,7 @@ function main() {
 
   assertNextVersionManifest(type);
   checkSubmodules();
-  run("node scripts/check-manifest-continuity.js");
+  run("node scripts/check-manifest-continuity.js --strict");
   docsGuard(type);
   assertNoExcludedStagedChanges();
   run("pnpm build");
@@ -200,6 +200,7 @@ function main() {
 
   const version = output(`node scripts/bump-versions.js ${type}`);
   run("node scripts/release-preflight.js check-versions");
+  run("node scripts/release-preflight.js check-manifest");
   run(
     "git add package.json ../core/package.json ../paseo-adapter/package.json",
   );

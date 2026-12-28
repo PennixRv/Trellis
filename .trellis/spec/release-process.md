@@ -23,7 +23,7 @@ All three packages are version-locked and share the exact version and npm dist-t
 Official npm publishing must happen through `.github/workflows/publish.yml`.
 
 The workflow uses the repository's `NPM_TOKEN` secret and npm provenance. Do
-not publish either package from a local machine.
+not publish any package from a local machine.
 
 Do not run `npm publish` or `pnpm publish` locally for official Trellis packages. Local machines may run `pnpm pack`, `release-preflight`, tests, lint, typecheck, and dry-run checks, but not package publication.
 
@@ -36,11 +36,11 @@ If a CI publish looks partial or inconsistent:
    npm view @pennixrv/trellis-core@<version> version dist-tags --json --registry=https://registry.npmjs.org/
    ```
 3. Fix the workflow or release scripts.
-4. Re-run the CI path or move the tag after the fix when the same version is still the intended release artifact.
+4. Re-run CI only for the same exact tag and commit. Never move the tag or overwrite an existing version. Before any new publish, verify every existing package against the registry artifact, source provenance, and expected dist-tag. Stop if any identity differs or is unknown.
 
 Do not compensate by publishing one missing package locally. That creates a release artifact without CI provenance and hides the workflow failure from the next release.
 
-The publish workflow must verify both packages after publish with:
+The publish workflow must verify all three packages after publish with:
 
 ```bash
 node packages/cli/scripts/release-preflight.js verify-npm --package all
@@ -53,7 +53,7 @@ node packages/cli/scripts/release-preflight.js verify-npm --package all
 | Invariant | Rule |
 |---|---|
 | Shared version | `packages/cli/package.json` and `packages/core/package.json` must have the same `version`. |
-| Shared tag | Git tag `v<version>` must match both package versions. |
+| Shared tag | Git tag `v<version>` must match all three package versions. |
 | Shared npm dist-tag | `beta` for `-beta.N`, `rc` for `-rc.N`, `alpha` for `-alpha.N`, `latest` for GA. |
 | Source dependency | CLI source depends on core with `workspace:*`. |
 | Packed dependency | Published CLI package must depend on `@pennixrv/trellis-core` with the exact release version. |
@@ -64,6 +64,8 @@ Required gates:
 
 ```bash
 node packages/cli/scripts/release-preflight.js check-versions
+node packages/cli/scripts/release-preflight.js check-manifest
+node packages/cli/scripts/check-manifest-continuity.js --strict
 node packages/cli/scripts/release-preflight.js verify-packed-cli
 node packages/cli/scripts/release-preflight.js publish-plan
 ```
@@ -238,12 +240,12 @@ pnpm release:promote
 3. CLI build
 4. CLI tests
 5. pre-release commit excluding `docs-site` and `.trellis`
-6. `bump-versions.js <type>` to update both package versions together
+6. `bump-versions.js <type>` to update all three package versions together
 7. `release-preflight check-versions`
 8. version commit with the version string as the commit message
 9. git tag `v<version>`
 10. push HEAD to the fully qualified selected branch and the exact release tag
-11. GitHub Actions publish workflow builds, tests, packs, publishes, and verifies both packages
+11. GitHub Actions publish workflow builds, tests, packs, publishes, and verifies all three packages
 
 The release script does not publish locally. The pushed tag is what starts official npm publication.
 

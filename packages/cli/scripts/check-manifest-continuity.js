@@ -24,7 +24,8 @@
  *   The beta.10 incident (manifest deleted from repo AFTER being published
  *   to npm) motivated this gate — see .trellis/spec/cli/migrations.md.
  */
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { npmView, npmVersions, npmVersionValue, withPublishedArchive } from "./release-preflight.js";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -65,28 +66,31 @@ function readLocalManifestVersions() {
   );
 }
 
-function fetchNpmVersions() {
-  try {
-    const output = execSync(`npm view ${PACKAGE_NAME} versions --json`, {
-      encoding: "utf-8",
-      stdio: ["pipe", "pipe", "pipe"],
-      timeout: 15_000,
-    });
-    const parsed = JSON.parse(output);
-    // `npm view` returns a string for single version and array otherwise.
-    return Array.isArray(parsed) ? parsed : [parsed];
-  } catch (err) {
-    // First publish ever? Package doesn't exist on npm yet — nothing to sync.
-    const stderr = err.stderr?.toString() ?? "";
-    if (stderr.includes("E404") || stderr.includes("not found")) {
-      return [];
+function comparePublishedManifests(versions) {
+  const published = versions.filter(v => !KNOWN_GAPS.has(v));
+  const dates = npmVersionValue(npmView(PACKAGE_NAME, "time"));
+  if (!published.length || !published.every(v => Number.isFinite(Date.parse(dates?.[v]))))
+    throw new Error("Missing publication history for migration manifests");
+  // The most recent published CLI carries the entire historical chain.
+  const source = published.sort((a, b) => Date.parse(dates[b]) - Date.parse(dates[a]))[0];
+  withPublishedArchive(PACKAGE_NAME, source, (archive, pkg) => {
+    const entries = new Set(pkg.files.map(file => file.path));
+    for (const version of published) {
+      const member = `dist/migrations/manifests/${version}.json`;
+      if (!entries.has(member))
+        throw new Error(`Published ${source} lacks ${version}.json`);
+      const content = execFileSync("tar", ["-xOf", archive, `package/${member}`]);
+      if (!content.equals(fs.readFileSync(path.join(MANIFESTS_DIR, `${version}.json`))))
+        throw new Error(`Manifest ${version}.json differs from the published ${source} archive`);
     }
-    throw err;
-  }
+  });
+  console.log(`Historical manifests verified against ${PACKAGE_NAME}@${source}`);
 }
 
 function main() {
   if (process.env.SKIP_MANIFEST_CONTINUITY === "1") {
+    if (process.argv.includes("--strict") || process.env.GITHUB_REF_TYPE === "tag")
+      throw new Error("Cannot bypass continuity for publication");
     console.error(
       `${YELLOW}⚠  SKIP_MANIFEST_CONTINUITY=1 set — bypassing manifest/npm continuity check.${RESET}\n` +
       `${YELLOW}   Only use this for emergency re-rolls with explicit sign-off.${RESET}\n`,
@@ -95,9 +99,9 @@ function main() {
   }
 
   const localVersions = readLocalManifestVersions();
-  const npmVersions = fetchNpmVersions();
+  const versions = npmVersions(PACKAGE_NAME);
 
-  const newGaps = npmVersions.filter(
+  const newGaps = versions.filter(
     (v) => !localVersions.has(v) && !KNOWN_GAPS.has(v),
   );
 
@@ -127,9 +131,10 @@ function main() {
     process.exit(1);
   }
 
+  comparePublishedManifests(versions);
   console.log(
     `${GREEN}✓${RESET} Manifest continuity OK — ${localVersions.size} local, ` +
-    `${npmVersions.length} published (${KNOWN_GAPS.size} historical gaps whitelisted).`,
+    `${versions.length} published (${KNOWN_GAPS.size} historical gaps whitelisted).`,
   );
 }
 

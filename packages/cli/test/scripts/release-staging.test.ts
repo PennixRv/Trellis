@@ -32,30 +32,36 @@ describe("release pre-commit staging", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  it.each([false, true])("does not stage Trellis task or delegation artifacts (ignored: %s)", (ignored) => {
-    if (ignored) {
-      fs.appendFileSync(path.join(tmp, ".git", "info", "exclude"), "\n/.trellis-delegation/\n");
-    }
-    fs.writeFileSync(path.join(tmp, "README.md"), "release change\n");
-    const taskDir = path.join(tmp, ".trellis", "tasks", "active-task");
-    fs.mkdirSync(taskDir, { recursive: true });
-    fs.writeFileSync(path.join(taskDir, "prd.md"), "active task\n");
-    const reportDir = path.join(tmp, ".trellis-delegation", "attempt");
-    fs.mkdirSync(reportDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(reportDir, "result.json"),
-      '{"private":"report"}\n',
-    );
+  it.each([false, true])(
+    "does not stage Trellis task or delegation artifacts (ignored: %s)",
+    (ignored) => {
+      if (ignored) {
+        fs.appendFileSync(
+          path.join(tmp, ".git", "info", "exclude"),
+          "\n/.trellis-delegation/\n",
+        );
+      }
+      fs.writeFileSync(path.join(tmp, "README.md"), "release change\n");
+      const taskDir = path.join(tmp, ".trellis", "tasks", "active-task");
+      fs.mkdirSync(taskDir, { recursive: true });
+      fs.writeFileSync(path.join(taskDir, "prd.md"), "active task\n");
+      const reportDir = path.join(tmp, ".trellis-delegation", "attempt");
+      fs.mkdirSync(reportDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(reportDir, "result.json"),
+        '{"private":"report"}\n',
+      );
 
-    expect(fs.readFileSync(RELEASE_SCRIPT, "utf-8")).toContain(
-      "git add -A -- . ':!docs-site' ':(exclude,glob).trellis/**' ':(exclude,glob)**/.trellis-delegation/**'",
-    );
-    git(tmp, "add", "-A", "--", ...PRE_RELEASE_ADD_PATHS);
+      expect(fs.readFileSync(RELEASE_SCRIPT, "utf-8")).toContain(
+        "git add -A -- . ':!docs-site' ':(exclude,glob).trellis/**' ':(exclude,glob)**/.trellis-delegation/**'",
+      );
+      git(tmp, "add", "-A", "--", ...PRE_RELEASE_ADD_PATHS);
 
-    expect(git(tmp, "diff", "--cached", "--name-only").split("\n")).toEqual([
-      "README.md",
-    ]);
-  });
+      expect(git(tmp, "diff", "--cached", "--name-only").split("\n")).toEqual([
+        "README.md",
+      ]);
+    },
+  );
 
   it("ignores unstaged excluded changes when deciding whether a pre-commit exists", () => {
     git(tmp, "config", "user.email", "test@example.com");
@@ -126,6 +132,18 @@ describe("release pre-commit staging", () => {
     expect(release.indexOf("assertNextVersionManifest(type);")).toBeLessThan(
       release.indexOf("node scripts/check-manifest-continuity.js"),
     );
+  });
+
+  it("checks both manifests and continuity on direct tag publication before any package writes", () => {
+    const workflow = fs.readFileSync(
+      path.resolve(__dirname, "../../../../.github/workflows/publish.yml"),
+      "utf8",
+    );
+    const firstPublish = workflow.indexOf("run: pnpm publish");
+    expect(firstPublish).toBeGreaterThan(0);
+    const gate = workflow.slice(0, firstPublish);
+    expect(gate).toContain("check-manifest-continuity.js --strict");
+    expect(gate).toContain("release-preflight.js check-manifest");
   });
 
   it("pushes the exact release tag rather than every local tag", () => {
