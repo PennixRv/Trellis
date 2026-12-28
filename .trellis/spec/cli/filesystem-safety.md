@@ -230,3 +230,7 @@ replaced locks must remain. Release checks the owned inode and nonce. Atomic
 file replacement uses exclusive unique sibling temporaries with final modes
 set before rename. See asset-backup, maintenance-lock, atomic-write, and real
 update integration tests for failure and recovery contracts.
+
+普通资产前向更新在原备份中绑定不可变候选文件，manifest仅保存原步骤的进度和发布意图。现有`writeFileAtomic`可由该owner提供同步`beforePublish(stagedPath)`回调：暂存内容和最终mode就绪后、目标发布前持久意图，失败保留原目标。新调用方用原生dev／ino和预期指纹确认物理发布，不用相同字节推断本次写入。暂存路径逐段拒绝链接，不能沿alias删除别人的对象；普通资产原有合法项目内链接合同不由此改变。
+
+新目录和迁移Task同样绑定原生准备对象；Task依然通过完整骨架publisher发布，不由资产恢复器手写Task治理状态。暂存尚存时，清理不得先删除承载其证明的备份。普通资产恢复、完整迁移和spec独立结算的覆盖以`commands-update.md`及真实入口回归为准，不以存储接口存在宣称全部路径可恢复。

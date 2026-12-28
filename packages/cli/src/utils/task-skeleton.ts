@@ -42,8 +42,10 @@ export function publishTaskSkeleton(
   directory: string,
   task: TaskJson,
   prd: string,
+  beforePublish?: (staging: string) => void,
 ): void {
   let staging: string | undefined;
+  let retainedByUpdate = false;
   try {
     fs.mkdirSync(path.dirname(directory), { recursive: true });
     staging = fs.mkdtempSync(
@@ -68,16 +70,43 @@ export function publishTaskSkeleton(
     ) {
       throw new Error(`Task skeleton failed verification: ${task.id}`);
     }
-    assertCompleteTaskSkeleton(staging, task.id);
-    if (fs.lstatSync(directory, { throwIfNoEntry: false })) {
-      throw new Error(
-        `Task appeared before skeleton publication: ${directory}`,
-      );
-    }
-    fs.renameSync(staging, directory);
-    assertCompleteTaskSkeleton(directory, task.id);
+    publishPreparedTaskSkeleton(
+      staging,
+      directory,
+      task.id,
+      beforePublish &&
+        ((prepared) => {
+          beforePublish(prepared);
+          retainedByUpdate = true;
+        }),
+    );
   } finally {
-    if (staging && fs.existsSync(staging))
+    if (!retainedByUpdate && staging && fs.existsSync(staging))
       fs.rmSync(staging, { recursive: true, force: true });
   }
+}
+
+/** The update owner may resume only its already-proven native staging object. */
+export function publishPreparedTaskSkeleton(
+  staging: string,
+  directory: string,
+  identity: string,
+  beforePublish?: (staging: string) => void,
+): void {
+  if (
+    fs.realpathSync(path.dirname(staging)) !==
+      fs.realpathSync(path.dirname(directory)) ||
+    !path
+      .basename(staging)
+      .startsWith(`.${path.basename(directory)}.preparing-`)
+  )
+    throw new Error(`Invalid native task staging path: ${staging}`);
+  assertCompleteTaskSkeleton(staging, identity);
+  if (fs.lstatSync(directory, { throwIfNoEntry: false }))
+    throw new Error(`Task appeared before skeleton publication: ${directory}`);
+  beforePublish?.(staging);
+  if (fs.lstatSync(directory, { throwIfNoEntry: false }))
+    throw new Error(`Task appeared before skeleton publication: ${directory}`);
+  fs.renameSync(staging, directory);
+  assertCompleteTaskSkeleton(directory, identity);
 }

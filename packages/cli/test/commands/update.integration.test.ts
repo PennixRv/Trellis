@@ -1029,6 +1029,110 @@ describe("update() integration", () => {
     );
   });
 
+  it("finishes the same pending update after runtime writes make rollback incompatible", async () => {
+    await init({ yes: true, force: true, claude: true });
+    const runtime = ".trellis/scripts/common/task_workflow.py";
+    const packaged = readProjectFile(runtime);
+    const before = packaged + "\n# prior installed revision\n";
+    stageVersionedUpgradeProject({
+      fromVersion: "0.7.2-beta.72",
+      pristineTemplates: { [runtime]: before },
+    });
+    const rename = fs.renameSync.bind(fs);
+    const failure = vi
+      .spyOn(fs, "renameSync")
+      .mockImplementation((source, target) => {
+        if (target === hashFilePath())
+          throw new Error("simulated receipt publication failure");
+        return rename(source, target);
+      });
+    await expect(update({ force: true })).rejects.toThrow(
+      "simulated receipt publication failure",
+    );
+    failure.mockRestore();
+    const backups = fs
+      .readdirSync(projectFile(".trellis"))
+      .filter((name) => name.startsWith(".backup-"));
+    expect(backups).toHaveLength(1);
+    const id = backups[0];
+    expect(loadAssetBackup(tmpDir, id).update).toBe("pending");
+    expect(readProjectFile(runtime)).toBe(packaged);
+    expect(readProjectFile(".trellis/.version")).toBe("0.7.2-beta.72");
+    expect(() => planAssetRestore(tmpDir, id, true)).toThrow(
+      "runtime compatibility",
+    );
+
+    await expect(update({ force: true })).resolves.toBeUndefined();
+    expect(loadAssetBackup(tmpDir, id).update).toBe("succeeded");
+    expect(readProjectFile(runtime)).toBe(packaged);
+    expect(readProjectFile(".trellis/.version")).toBe(VERSION);
+    expect(
+      fs
+        .readdirSync(projectFile(".trellis"))
+        .filter((name) => name.startsWith(".backup-")),
+    ).toEqual([id]);
+    expect(
+      loadAssetBackup(tmpDir, id).entries.find(
+        (entry) => entry.path === runtime,
+      )?.before,
+    ).toMatchObject({
+      kind: "file",
+      sha256: computeHash(before),
+    });
+    const snapshot = fs.readFileSync(
+      projectFile(`.trellis/${id}/files/${runtime}`),
+      "utf8",
+    );
+    expect(snapshot).toBe(before);
+    await update({ force: true });
+    expect(
+      fs.readFileSync(projectFile(`.trellis/${id}/files/${runtime}`), "utf8"),
+    ).toBe(snapshot);
+  });
+
+  it("resumes its published native migration task instead of treating its directory as a new task", async () => {
+    await init({ yes: true, force: true, claude: true });
+    stageVersionedUpgradeProject({ fromVersion: "0.7.1-beta.5" });
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      const result = rename(from, to);
+      if (
+        path.dirname(String(to)) === projectFile(".trellis/tasks/planning") &&
+        path.basename(String(to)).includes(`migrate-to-${VERSION}`)
+      )
+        throw new Error("crash after native task publication");
+      return result;
+    });
+    await expect(update({ force: true })).rejects.toThrow(
+      "crash after native task publication",
+    );
+    fault.mockRestore();
+    expect(readProjectFile(".trellis/.version")).toBe("0.7.1-beta.5");
+    const backups = fs
+      .readdirSync(projectFile(".trellis"))
+      .filter((name) => name.startsWith(".backup-"));
+    expect(backups).toHaveLength(1);
+    const backup = loadAssetBackup(tmpDir, backups[0]);
+    const task = backup.updatePlan?.task;
+    if (task?.kind !== "new")
+      throw new Error("Expected the original frozen task");
+    expect(backup.updatePlan?.taskComplete).toBeUndefined();
+    await update({ force: true });
+    expect(loadAssetBackup(tmpDir, backup.id).update).toBe("succeeded");
+    expect(readProjectFile(".trellis/.version")).toBe(VERSION);
+    expect(readProjectFile(`${task.relativePath}/prd.md`)).toBe(task.prd);
+    expect(
+      fs
+        .readdirSync(projectFile(".trellis/tasks/planning"))
+        .filter((name) => name.includes(`migrate-to-${VERSION}`)),
+    ).toEqual([path.basename(task.relativePath)]);
+    expect(
+      fs
+        .readdirSync(projectFile(".trellis"))
+        .filter((name) => name.startsWith(".backup-")),
+    ).toEqual(backups);
+  });
+
   it("#2 dry run makes no file changes even when changes exist", async () => {
     await setupProject();
 

@@ -14,7 +14,14 @@ import {
   pruneAssetBackups,
   restoreAssetBackup,
   withAssetMaintenance,
+  prepareAssetUpdate,
+  executeAssetUpdate,
+  type AssetUpdateStep,
 } from "../../src/utils/asset-backup.js";
+import {
+  expectedFileFingerprint,
+  fingerprintPath,
+} from "../../src/utils/ablation-store.js";
 import {
   TRELLIS_BLOCK_START,
   TRELLIS_BLOCK_END,
@@ -26,6 +33,11 @@ import {
 } from "../../src/utils/template-hash.js";
 import { getConfigTemplate } from "../../src/templates/codex/index.js";
 import { registerBackupCommand } from "../../src/commands/backup.js";
+import { VERSION } from "../../src/constants/version.js";
+import {
+  prepareMigrationTask,
+  type MigrationTaskPlan,
+} from "../../src/utils/migration-task.js";
 
 describe("asset snapshots", () => {
   let base: string;
@@ -87,6 +99,420 @@ describe("asset snapshots", () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     fs.rmSync(base, { recursive: true, force: true });
+  });
+
+  const freeze = (
+    changes: [string, string | null][],
+    task?: MigrationTaskPlan,
+  ) => {
+    const steps: AssetUpdateStep[] = changes.map(([relative, content]) => {
+      const before = fingerprintPath(path.join(root, relative));
+      if (before.kind !== "file" && before.kind !== "absent")
+        throw new Error("fixture must be a file");
+      return {
+        path: relative,
+        before,
+        after:
+          content === null
+            ? { kind: "absent" }
+            : expectedFileFingerprint(
+                content,
+                before.kind === "file" ? before.mode : 0o644,
+              ),
+        ...(content === null ? {} : { content }),
+      };
+    });
+    const backup = createAssetBackup(
+      root,
+      "update",
+      steps.map((step) => step.path),
+    );
+    return prepareAssetUpdate(
+      root,
+      backup.id,
+      "fixture-candidate",
+      steps,
+      task,
+    );
+  };
+
+  it.each(["before", "after"])(
+    "resumes the original native migration skeleton after a failure %s publication",
+    (when) => {
+      const task = prepareMigrationTask(root, "0.7.1-beta.5", VERSION);
+      if (task?.kind !== "new")
+        throw new Error("fixture requires a migration task");
+      const backup = freeze([[workflow, "frozen workflow"]], task);
+      const target = path.join(root, task.relativePath);
+      const rename = fs.renameSync.bind(fs);
+      const fault = vi
+        .spyOn(fs, "renameSync")
+        .mockImplementation((from, to) => {
+          if (to === target && when === "before")
+            throw new Error("task publication interrupted");
+          const result = rename(from, to);
+          if (to === target && when === "after")
+            throw new Error("task publication interrupted");
+          return result;
+        });
+      expect(() =>
+        executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+      ).toThrow("task publication interrupted");
+      fault.mockRestore();
+      const pending = loadAssetBackup(root, backup.id);
+      expect(pending.updatePlan?.taskIntent).toBeDefined();
+      expect(pending.updatePlan?.taskComplete).toBeUndefined();
+      executeAssetUpdate(root, pending, "fixture-candidate", vi.fn());
+      expect(loadAssetBackup(root, backup.id).update).toBe("succeeded");
+      expect(fs.readFileSync(path.join(target, "prd.md"), "utf8")).toBe(
+        task.prd,
+      );
+      expect(
+        JSON.parse(fs.readFileSync(path.join(target, "task.json"), "utf8")),
+      ).toEqual(task.record);
+      expect(fs.readdirSync(path.dirname(target))).toEqual([
+        path.basename(target),
+      ]);
+    },
+  );
+
+  it("does not claim an independently replaced migration task with the same complete payload", () => {
+    const task = prepareMigrationTask(root, "0.7.1-beta.5", VERSION);
+    if (task?.kind !== "new")
+      throw new Error("fixture requires a migration task");
+    const backup = freeze([[workflow, "frozen workflow"]], task);
+    const target = path.join(root, task.relativePath);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      const result = rename(from, to);
+      if (to === target) throw new Error("crash after task publication");
+      return result;
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("crash after task publication");
+    fault.mockRestore();
+    const replacement = path.join(root, "independent-task");
+    fs.cpSync(target, replacement, { recursive: true });
+    fs.rmSync(target, { recursive: true });
+    fs.renameSync(replacement, target);
+    expect(() =>
+      executeAssetUpdate(
+        root,
+        loadAssetBackup(root, backup.id),
+        "fixture-candidate",
+        vi.fn(),
+      ),
+    ).toThrow("publication is unproven");
+    expect(loadAssetBackup(root, backup.id).update).toBe("pending");
+  });
+
+  it("resumes a publication interrupted before its after receipt using the original inode", () => {
+    const backup = freeze([[workflow, "frozen workflow"]]);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (
+        to === manifest(backup.id) &&
+        JSON.parse(fs.readFileSync(from, "utf8")).updatePlan.steps[0].complete
+      )
+        throw new Error("after receipt unavailable");
+      return rename(from, to);
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("after receipt unavailable");
+    fault.mockRestore();
+    const pending = loadAssetBackup(root, backup.id);
+    expect(pending.updatePlan?.steps[0].intent).toBeDefined();
+    expect(pending.updatePlan?.steps[0].complete).toBeUndefined();
+    expect(read(workflow)).toBe("frozen workflow");
+    executeAssetUpdate(root, pending, "fixture-candidate", vi.fn());
+    expect(loadAssetBackup(root, backup.id).update).toBe("succeeded");
+  });
+
+  it("does not claim another writer's equal bytes after interrupted publication", () => {
+    const backup = freeze([[workflow, "frozen workflow"]]);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      const result = rename(from, to);
+      if (to === path.join(root, workflow))
+        throw new Error("crash after publication");
+      return result;
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("crash after publication");
+    fault.mockRestore();
+    write("replacement.txt", "frozen workflow");
+    fs.chmodSync(
+      path.join(root, "replacement.txt"),
+      fs.statSync(path.join(root, workflow)).mode,
+    );
+    fs.renameSync(
+      path.join(root, "replacement.txt"),
+      path.join(root, workflow),
+    );
+    expect(() =>
+      executeAssetUpdate(
+        root,
+        loadAssetBackup(root, backup.id),
+        "fixture-candidate",
+        vi.fn(),
+      ),
+    ).toThrow("publication is unproven");
+    expect(loadAssetBackup(root, backup.id).update).toBe("pending");
+  });
+
+  it("does not follow a staging alias to delete another writer's hardlink", () => {
+    const backup = freeze([[workflow, "frozen workflow"]]);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      const result = rename(from, to);
+      if (to === path.join(root, workflow))
+        throw new Error("crash after publication");
+      return result;
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("crash after publication");
+    fault.mockRestore();
+    const pending = loadAssetBackup(root, backup.id);
+    const staged = pending.updatePlan?.steps[0].intent?.stagedPath;
+    if (!staged) throw new Error("fixture requires a saved staging intent");
+    const ownedCopy = path.join(
+      root,
+      path.dirname(workflow),
+      ".workflow.md.owner-preserved",
+    );
+    fs.linkSync(path.join(root, workflow), ownedCopy);
+    fs.symlinkSync(ownedCopy, path.join(root, staged));
+    let failure: unknown;
+    try {
+      executeAssetUpdate(root, pending, "fixture-candidate", vi.fn());
+    } catch (error) {
+      failure = error;
+    }
+    expect(fs.existsSync(ownedCopy)).toBe(true);
+    expect(String(failure)).toMatch(/staging/);
+    expect(fs.readFileSync(ownedCopy, "utf8")).toBe("frozen workflow");
+  });
+
+  it("checks the whole pending frontier before writing an earlier unaffected step", () => {
+    write(added, "original skill");
+    const backup = freeze([
+      [workflow, "frozen workflow"],
+      [added, "frozen skill"],
+    ]);
+    write(added, "owner changed the skill");
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow(added);
+    expect(read(workflow)).toBe("original workflow");
+  });
+
+  it.each(["before", "after"])(
+    "resumes the original nested directory object after failure %s publication",
+    (when) => {
+      const backup = freeze([[added, "new skill"]]);
+      const directory = backup.updatePlan?.directories[0];
+      if (!directory) throw new Error("fixture requires a new directory");
+      const target = path.join(root, directory.path);
+      const rename = fs.renameSync.bind(fs);
+      const fault = vi
+        .spyOn(fs, "renameSync")
+        .mockImplementation((from, to) => {
+          if (to === target && when === "before")
+            throw new Error("directory publication interrupted");
+          const result = rename(from, to);
+          if (to === target && when === "after")
+            throw new Error("directory publication interrupted");
+          return result;
+        });
+      expect(() =>
+        executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+      ).toThrow("directory publication interrupted");
+      fault.mockRestore();
+      const pending = loadAssetBackup(root, backup.id);
+      const control = fs.readFileSync(manifest(backup.id), "utf8");
+      executeAssetUpdate(root, pending, "fixture-candidate", vi.fn(), true);
+      expect(fs.readFileSync(manifest(backup.id), "utf8")).toBe(control);
+      executeAssetUpdate(root, pending, "fixture-candidate", vi.fn());
+      const completed = loadAssetBackup(root, backup.id);
+      expect(completed.update).toBe("succeeded");
+      expect(
+        completed.updatePlan?.directories.every((entry) => entry.complete),
+      ).toBe(true);
+      for (const entry of completed.updatePlan?.directories ?? [])
+        expect(fs.existsSync(path.join(root, entry.stagedPath))).toBe(false);
+      expect(read(added)).toBe("new skill");
+    },
+  );
+
+  it("does not adopt an equal empty directory created by another writer", () => {
+    const backup = freeze([[added, "new skill"]]);
+    const directory = backup.updatePlan?.directories[0];
+    if (!directory) throw new Error("fixture requires a new directory");
+    const target = path.join(root, directory.path);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      const result = rename(from, to);
+      if (to === target) throw new Error("directory publication interrupted");
+      return result;
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("directory publication interrupted");
+    fault.mockRestore();
+    const replacement = path.join(root, "independent-empty-directory");
+    fs.mkdirSync(replacement, { mode: directory.mode });
+    fs.rmdirSync(target);
+    fs.renameSync(replacement, target);
+    expect(() =>
+      executeAssetUpdate(
+        root,
+        loadAssetBackup(root, backup.id),
+        "fixture-candidate",
+        vi.fn(),
+      ),
+    ).toThrow("publication is unproven");
+    expect(fs.readdirSync(target)).toEqual([]);
+  });
+
+  it("does not publish prepared directories before discovering a later frozen file conflict", () => {
+    const backup = freeze([
+      [added, "new skill"],
+      [workflow, "new workflow"],
+    ]);
+    write(workflow, "owner changed workflow");
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow(workflow);
+    expect(fs.existsSync(path.join(root, ".agents"))).toBe(false);
+    expect(
+      loadAssetBackup(root, backup.id).updatePlan?.directories.some(
+        (entry) => entry.complete,
+      ),
+    ).toBe(false);
+  });
+
+  it("protects a damaged frozen candidate instead of starting a replacement update", () => {
+    const backup = freeze([[workflow, "new workflow"]]);
+    fs.appendFileSync(
+      path.join(root, ".trellis", backup.id, "update-plan.json"),
+      "changed",
+    );
+    expect(() => loadAssetBackup(root, backup.id)).toThrow(
+      "Frozen update plan integrity failure",
+    );
+    expect(() =>
+      withAssetMaintenance(root, vi.fn(), false, {
+        candidate: "fixture-candidate",
+        resume: vi.fn(),
+      }),
+    ).toThrow("Frozen update plan integrity failure");
+    expect(
+      listAssetBackups(root).find((item) => item.id === backup.id),
+    ).toMatchObject({ kind: "protected", unresolved: true });
+    expect(read(workflow)).toBe("original workflow");
+  });
+
+  it("resumes deletion from its recorded moved object, not from absence alone", () => {
+    const backup = freeze([[workflow, null]]);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      const result = rename(from, to);
+      if (from === path.join(root, workflow))
+        throw new Error("crash after retirement move");
+      return result;
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("crash after retirement move");
+    fault.mockRestore();
+    const pending = loadAssetBackup(root, backup.id);
+    const staged = pending.updatePlan?.steps[0].intent?.stagedPath;
+    expect(staged).toBeDefined();
+    expect(read(staged ?? "")).toBe("original workflow");
+    executeAssetUpdate(root, pending, "fixture-candidate", vi.fn());
+    expect(fs.existsSync(path.join(root, workflow))).toBe(false);
+    expect(fs.existsSync(path.join(root, staged ?? ""))).toBe(false);
+    expect(loadAssetBackup(root, backup.id).update).toBe("succeeded");
+  });
+
+  it("retains a delete intent when both the source and its staged object are missing", () => {
+    const backup = freeze([[workflow, null]]);
+    const rename = fs.renameSync.bind(fs);
+    const fault = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (from === path.join(root, workflow)) {
+        fs.unlinkSync(from);
+        throw new Error("source disappeared without publication proof");
+      }
+      return rename(from, to);
+    });
+    expect(() =>
+      executeAssetUpdate(root, backup, "fixture-candidate", vi.fn()),
+    ).toThrow("source disappeared");
+    fault.mockRestore();
+    expect(() =>
+      executeAssetUpdate(
+        root,
+        loadAssetBackup(root, backup.id),
+        "fixture-candidate",
+        vi.fn(),
+      ),
+    ).toThrow("publication is unproven");
+    expect(loadAssetBackup(root, backup.id).update).toBe("pending");
+  });
+
+  it("admits only the same pending candidate and keeps ordinary maintenance fenced", () => {
+    const backup = freeze([[workflow, "frozen workflow"]]);
+    const resume = vi.fn(() => "original plan");
+    expect(() => withAssetMaintenance(root, () => "new operation")).toThrow(
+      "Unresolved asset recovery",
+    );
+    expect(() =>
+      withAssetMaintenance(root, () => "new operation", false, {
+        candidate: "different-candidate",
+        resume,
+      }),
+    ).toThrow("Unresolved asset recovery");
+    expect(resume).not.toHaveBeenCalled();
+    expect(
+      withAssetMaintenance(root, () => "new operation", false, {
+        candidate: "fixture-candidate",
+        resume,
+      }),
+    ).toBe("original plan");
+    expect(resume.mock.calls[0][0].id).toBe(backup.id);
+  });
+
+  it("freezes only the owned Codex prefix, leaving the private suffix outside recovery storage", () => {
+    const relative = ".codex/config.toml";
+    const prefix = getConfigTemplate().content;
+    const next = prefix.replace("enabled = false", "enabled = true");
+    const suffix = '\n[mcp_servers.private]\ncommand = "private-owner-value"\n';
+    write(relative, prefix + suffix);
+    saveHashes(root, { [relative]: computeHash(prefix) });
+    const before = fingerprintPath(path.join(root, relative));
+    if (before.kind !== "file") throw new Error("fixture must be a file");
+    const snapshot = createAssetBackup(root, "update", [relative]);
+    const backup = prepareAssetUpdate(root, snapshot.id, "fixture-candidate", [
+      {
+        path: relative,
+        before,
+        after: expectedFileFingerprint(next + suffix, before.mode),
+        content: next,
+        codexPrefix: true,
+      },
+    ]);
+    expect(fs.readFileSync(manifest(backup.id), "utf8")).not.toContain(
+      "private-owner-value",
+    );
+    expect(read(`.trellis/${backup.id}/update-plan.json`)).not.toContain(
+      "private-owner-value",
+    );
+    executeAssetUpdate(root, backup, "fixture-candidate", vi.fn());
+    expect(read(relative)).toBe(next + suffix);
   });
 
   it.each([null, "manual policy  \r\n"])(

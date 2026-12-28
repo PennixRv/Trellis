@@ -378,6 +378,16 @@ platform detections and unsafe update/uninstall plans.
 
 ---
 
+## 同一普通资产计划的中断续接
+
+不执行`--migrate`且没有受保护spec写入的更新，先解决本轮冲突选择，再在原资产备份中保存不变的`update-plan.json`。计划包括准确候选、顺序写入／删除、混合配置、`.new`、所有新父目录、原生迁移Task骨架、最终receipt和版本；动态manifest只记录原计划的完整性依赖及进度。Codex只保存受管prefix，不复制私有suffix。目录和Task暂存仍由原生发布接口创建；不在资产快照中复制Task、spec或workspace。
+
+原生`update`在同项目维护锁内先识别唯一同项目／同源码候选pending，再作普通维护拒绝。同一候选直接读取原计划，不重新收集远端候选、不重建旧前态；`--dry-run`展示原步骤并核当前冲突，不写入进度。无原计划、候选不同、备份或计划损坏及用户漂移均保留并报告准确阻断。其他维护入口不能借此续接权限绕过pending，原runtime兼容性回滚保护保留。
+
+每步发布前记录准确暂存路径、dev／ino及预期前后态，发布后核实再持久完成事实。删除先移动原对象、保存完成事实，再删除准确暂存；仅缺失不算完成。新父目录绑定准备好的物理对象，Task完整骨架沿原publisher发布。相同字节的独立替换、同貌新目录和暂存链接均不能获得原操作归属。恢复先核完整边界，最终结算前再核所有发布对象；版本不早于运行树核验和迁移Task结算。
+
+当前`--migrate`及受保护spec仍走独立旧路径，不能把普通资产续接覆盖扩大为这些路径已支持前向恢复；继续实施完整迁移计划时须同步本节和实际入口回归。
+
 ## Test Conventions
 
 Integration tests live in `test/commands/update.integration.test.ts` (numbered cases `#1 .. #27` plus named cases like `workflow-md-r4`). The fixture pattern:

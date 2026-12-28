@@ -17,6 +17,7 @@ export function writeFileAtomic(
   data: string | Uint8Array,
   mode?: number,
   createOnly = false,
+  beforePublish?: (stagedPath: string) => void,
 ): void {
   const dir = path.dirname(filePath);
   const tmp = path.join(
@@ -27,6 +28,7 @@ export function writeFileAtomic(
     fs.writeFileSync(tmp, data, { flag: "wx", mode });
     if (mode !== undefined && process.platform !== "win32")
       fs.chmodSync(tmp, mode);
+    beforePublish?.(tmp);
     if (createOnly) {
       fs.linkSync(tmp, filePath);
       fs.unlinkSync(tmp);

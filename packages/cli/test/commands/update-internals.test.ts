@@ -653,4 +653,201 @@ describe("classifyMigrations rename-dir ownership gate", () => {
     );
     expect(fs.lstatSync(path.join(tmpDir, source)).isSymbolicLink()).toBe(true);
   });
+
+  it.each(["file", "directory"])(
+    "executes the complete declared %s migration chain when the intermediate source is initially absent",
+    async (kind) => {
+      const source = ".windsurf/workflows/chain/old.md";
+      const intermediate = ".devin/workflows/chain/old.md";
+      const final = ".devin/workflows/final.md";
+      fs.mkdirSync(path.dirname(path.join(tmpDir, source)), {
+        recursive: true,
+      });
+      fs.writeFileSync(path.join(tmpDir, source), "original chain payload");
+      fs.mkdirSync(path.join(tmpDir, ".trellis"));
+      const hashes = { [source]: computeHash("original chain payload") };
+      saveHashes(tmpDir, hashes);
+      const migrations: MigrationItem[] = [
+        kind === "directory"
+          ? {
+              type: "rename-dir",
+              from: ".windsurf/workflows/chain",
+              to: ".devin/workflows/chain",
+            }
+          : { type: "rename", from: source, to: intermediate },
+        { type: "rename", from: intermediate, to: final },
+      ];
+      const templates = new Map([[final, "current template"]]);
+      const classified = classifyMigrations(
+        migrations,
+        tmpDir,
+        hashes,
+        templates,
+      );
+      const result = await executeMigrations(
+        classified,
+        tmpDir,
+        { force: true },
+        templates,
+      );
+      expect(result.renamed).toBe(2);
+      expect(fs.readFileSync(path.join(tmpDir, final), "utf8")).toBe(
+        "original chain payload",
+      );
+      expect(fs.existsSync(path.join(tmpDir, intermediate))).toBe(false);
+      expect(fs.existsSync(path.join(tmpDir, source))).toBe(false);
+      expect(
+        JSON.parse(
+          fs.readFileSync(
+            path.join(tmpDir, ".trellis/.template-hashes.json"),
+            "utf8",
+          ),
+        ).hashes,
+      ).toEqual({
+        [final]: computeHash("original chain payload"),
+      });
+    },
+  );
+
+  it("consumes repeated declarations once and follows all three hops without adopting an unrelated newly appeared source", async () => {
+    fs.mkdirSync(path.join(tmpDir, ".trellis"));
+    const source = ".windsurf/workflows/a.md";
+    const second = ".windsurf/workflows/b.md";
+    const third = ".windsurf/workflows/c.md";
+    const final = ".windsurf/workflows/d.md";
+    const unrelated = ".windsurf/workflows/unrelated.md";
+    fs.writeFileSync(path.join(tmpDir, source), "chain payload");
+    const hashes = { [source]: computeHash("chain payload") };
+    saveHashes(tmpDir, hashes);
+    const first: MigrationItem = { type: "rename", from: source, to: second };
+    const migrations: MigrationItem[] = [
+      first,
+      { ...first },
+      { type: "rename", from: second, to: third },
+      { type: "rename", from: third, to: final },
+      { type: "delete", from: unrelated },
+    ];
+    const templates = new Map([[final, "current template"]]);
+    const classified = classifyMigrations(
+      migrations,
+      tmpDir,
+      hashes,
+      templates,
+    );
+    fs.writeFileSync(path.join(tmpDir, unrelated), "appeared after preview");
+    const result = await executeMigrations(
+      classified,
+      tmpDir,
+      { force: true },
+      templates,
+    );
+    expect(result.renamed).toBe(3);
+    expect(result.skipped).toBe(1);
+    expect(fs.readFileSync(path.join(tmpDir, final), "utf8")).toBe(
+      "chain payload",
+    );
+    expect(fs.readFileSync(path.join(tmpDir, unrelated), "utf8")).toBe(
+      "appeared after preview",
+    );
+    expect(fs.existsSync(path.join(tmpDir, third))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, second))).toBe(false);
+  });
+
+  it("does not inspect protected destination history for an unrelated absent migration source", () => {
+    const history = path.join(tmpDir, ".trellis/workspace/dev/journal-1.md");
+    fs.mkdirSync(path.dirname(history), { recursive: true });
+    fs.writeFileSync(history, "private history outside this migration's work");
+    const read = vi.spyOn(fs, "readFileSync");
+    try {
+      const result = classifyMigrations(
+        [
+          {
+            type: "rename-dir",
+            from: ".trellis/agent-traces",
+            to: ".trellis/workspace",
+          },
+        ],
+        tmpDir,
+        {},
+        new Map(),
+      );
+      expect(result.skip).toHaveLength(1);
+      expect(
+        read.mock.calls.some(([target]) => String(target) === history),
+      ).toBe(false);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it("rejects a changed future-hop destination before the first move", async () => {
+    fs.mkdirSync(path.join(tmpDir, ".trellis"));
+    const source = ".windsurf/workflows/a.md";
+    const intermediate = ".windsurf/workflows/b.md";
+    const final = ".windsurf/workflows/c.md";
+    fs.writeFileSync(path.join(tmpDir, source), "original source");
+    const hashes = { [source]: computeHash("original source") };
+    saveHashes(tmpDir, hashes);
+    const templates = new Map([[final, "current template"]]);
+    const plan = classifyMigrations(
+      [
+        { type: "rename", from: source, to: intermediate },
+        { type: "rename", from: intermediate, to: final },
+      ],
+      tmpDir,
+      hashes,
+      templates,
+    );
+    fs.writeFileSync(path.join(tmpDir, final), "new user destination");
+    await expect(
+      executeMigrations(plan, tmpDir, { force: true }, templates),
+    ).rejects.toThrow(/migration.*changed/i);
+    expect(fs.readFileSync(path.join(tmpDir, source), "utf8")).toBe(
+      "original source",
+    );
+    expect(fs.existsSync(path.join(tmpDir, intermediate))).toBe(false);
+    expect(fs.readFileSync(path.join(tmpDir, final), "utf8")).toBe(
+      "new user destination",
+    );
+  });
+
+  it("does not impose future-hop write checks when skip-all declines the producing move", async () => {
+    fs.mkdirSync(path.join(tmpDir, ".trellis"));
+    const source = ".windsurf/workflows/a.md";
+    const intermediate = ".windsurf/workflows/b.md";
+    const final = ".windsurf/workflows/c.md";
+    fs.writeFileSync(path.join(tmpDir, source), "user-customized source");
+    const hashes = { [source]: computeHash("original installed source") };
+    saveHashes(tmpDir, hashes);
+    const templates = new Map([[final, "current template"]]);
+    const plan = classifyMigrations(
+      [
+        { type: "rename", from: source, to: intermediate },
+        { type: "rename", from: intermediate, to: final },
+      ],
+      tmpDir,
+      hashes,
+      templates,
+    );
+    expect(plan.confirm).toHaveLength(1);
+    fs.writeFileSync(
+      path.join(tmpDir, final),
+      "new unrelated user destination",
+    );
+    const result = await executeMigrations(
+      plan,
+      tmpDir,
+      { skipAll: true },
+      templates,
+    );
+    expect(result.renamed).toBe(0);
+    expect(result.skipped).toBe(2);
+    expect(fs.readFileSync(path.join(tmpDir, source), "utf8")).toBe(
+      "user-customized source",
+    );
+    expect(fs.readFileSync(path.join(tmpDir, final), "utf8")).toBe(
+      "new unrelated user destination",
+    );
+    expect(fs.existsSync(path.join(tmpDir, intermediate))).toBe(false);
+  });
 });

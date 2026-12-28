@@ -12,6 +12,14 @@ import { getAllMigrations } from "../migrations/index.js";
 import { computeHash, loadHashes, serializeHashes } from "./template-hash.js";
 import { writeFileAtomic } from "./atomic-write.js";
 import {
+  applyMigrationTask,
+  findMigrationTask,
+  migrationTaskPlanSchema,
+  type MigrationTaskPlan,
+} from "./migration-task.js";
+import { publishPreparedTaskSkeleton } from "./task-skeleton.js";
+import { assertSafeManagedPath } from "./managed-removal.js";
+import {
   TRELLIS_BLOCK_START,
   TRELLIS_BLOCK_END,
   isProtectedAssetPath,
@@ -29,6 +37,7 @@ import {
   projectKey,
   fingerprintPath,
   fingerprintsEqual,
+  expectedFileFingerprint,
   getTransactionPaths,
   loadAblationTransaction,
   loadUninstallRecovery,
@@ -48,6 +57,43 @@ const fingerprintSchema = z.union([
   fileSchema,
   z.object({ kind: z.literal("absent") }).strict(),
 ]);
+const objectSchema = z
+  .object({ dev: z.string().regex(/^\d+$/), ino: z.string().regex(/^\d+$/) })
+  .strict();
+const directorySchema = z
+  .object({
+    kind: z.literal("directory"),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    mode: z.number().int().min(0).max(0o7777),
+  })
+  .strict();
+const updateDirectorySchema = z
+  .object({
+    path: z.string(),
+    stagedPath: z.string(),
+    object: objectSchema,
+    mode: z.number().int().min(0).max(0o7777),
+    complete: z.literal(true).optional(),
+  })
+  .strict();
+const updateStepSchema = z
+  .object({
+    path: z.string(),
+    before: fingerprintSchema,
+    after: fingerprintSchema,
+    content: z.string().optional(),
+    codexPrefix: z.literal(true).optional(),
+    intent: z
+      .object({
+        stagedPath: z.string(),
+        stagedObject: objectSchema,
+        beforeObject: objectSchema.optional(),
+      })
+      .strict()
+      .optional(),
+    complete: z.literal(true).optional(),
+  })
+  .strict();
 const entrySchema = z
   .object({
     path: z.string(),
@@ -73,6 +119,26 @@ const manifestSchema = z
     reason: z.enum(["manual", "update", "restore-recovery"]),
     update: z.enum(["pending", "succeeded", "restored", "not-applicable"]),
     entries: z.array(entrySchema),
+    updatePlan: z
+      .object({
+        schema: z.literal(1),
+        candidate: z.string(),
+        payload: fileSchema,
+        steps: z.array(updateStepSchema),
+        directories: z.array(updateDirectorySchema),
+        task: migrationTaskPlanSchema.optional(),
+        taskIntent: z
+          .object({
+            stagedPath: z.string(),
+            object: objectSchema,
+            fingerprint: directorySchema,
+          })
+          .strict()
+          .optional(),
+        taskComplete: z.literal(true).optional(),
+      })
+      .strict()
+      .optional(),
     restore: z
       .object({
         status: z.enum(["restoring", "complete"]),
@@ -94,6 +160,8 @@ const manifestSchema = z
   .strict();
 export type AssetBackup = z.infer<typeof manifestSchema>;
 type Fingerprint = z.infer<typeof fingerprintSchema>;
+export type AssetUpdateStep = z.infer<typeof updateStepSchema>;
+type ObjectIdentity = z.infer<typeof objectSchema>;
 const BACKUP_ID = /^\.backup-\d{4}-\d{2}-\d{2}T[\d-]+Z-[a-f0-9-]{36}$/;
 const LEGACY_ID = /^\.backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3}Z)?$/;
 const META = [".trellis/.version", ".trellis/.template-hashes.json"];
@@ -103,7 +171,7 @@ const RUNTIME = [
 ];
 
 /** Asset aliases may not enter protected data; backup storage is never aliased. */
-function safePath(root: string, relative: string): string {
+function safePath(root: string, relative: string, literal = false): string {
   validateManagedRelativePath(relative);
   root = canonicalProjectRoot(root);
   if (relative === "AGENTS.md") readManagedMarkdown(path.join(root, relative));
@@ -117,6 +185,8 @@ function safePath(root: string, relative: string): string {
     cursor = path.join(cursor, part);
     try {
       const stat = fs.lstatSync(cursor);
+      if (literal && stat.isSymbolicLink())
+        throw new Error(`Symlink in update staging: ${relative}`);
       if (
         stat.isSymbolicLink() &&
         (part.startsWith(".backup-") ||
@@ -197,7 +267,20 @@ function save(root: string, backup: AssetBackup): void {
   const file = safePath(dir, "manifest.json");
   writeFileAtomic(
     file,
-    `${JSON.stringify(manifestSchema.parse(backup), null, 2)}\n`,
+    `${JSON.stringify(
+      manifestSchema.parse({
+        ...backup,
+        updatePlan: backup.updatePlan && {
+          ...backup.updatePlan,
+          steps: backup.updatePlan.steps.map((step) => ({
+            ...step,
+            content: undefined,
+          })),
+        },
+      }),
+      null,
+      2,
+    )}\n`,
     0o600,
   );
 }
@@ -237,17 +320,615 @@ export function loadAssetBackup(root: string, id: string): AssetBackup {
   if (result.restore) {
     if (result.restore.entries.length !== result.entries.length)
       throw new Error("Invalid restore scope.");
+    const restorePaths = new Set(paths);
     for (const entry of result.restore.entries)
-      if (!paths.delete(entry.path)) throw new Error("Invalid restore path.");
+      if (!restorePaths.delete(entry.path))
+        throw new Error("Invalid restore path.");
+  }
+  if (result.updatePlan) {
+    if (result.reason !== "update")
+      throw new Error("Invalid forward update recovery.");
+    const payloadPath = safePath(dir, "update-plan.json");
+    if (
+      !fingerprintsEqual(
+        fingerprintPath(payloadPath),
+        result.updatePlan.payload,
+      )
+    )
+      throw new Error(
+        "Frozen update plan integrity failure; retain the original backup.",
+      );
+    const frozen = z
+      .object({
+        schema: z.literal(1),
+        candidate: z.string(),
+        steps: z.array(updateStepSchema),
+        directories: z.array(updateDirectorySchema),
+        task: migrationTaskPlanSchema.optional(),
+      })
+      .strict()
+      .parse(JSON.parse(fs.readFileSync(payloadPath, "utf8")));
+    if (
+      frozen.candidate !== result.updatePlan.candidate ||
+      frozen.steps.length !== result.updatePlan.steps.length ||
+      frozen.directories.length !== result.updatePlan.directories.length ||
+      JSON.stringify(frozen.task) !== JSON.stringify(result.updatePlan.task)
+    )
+      throw new Error(
+        "Frozen update plan does not match its recovery control.",
+      );
+    const directoryPaths = new Set<string>();
+    let directoryPending = false;
+    for (const [index, directory] of result.updatePlan.directories.entries()) {
+      const original = frozen.directories[index];
+      if (
+        !original ||
+        original.complete ||
+        JSON.stringify({ ...directory, complete: undefined }) !==
+          JSON.stringify(original) ||
+        directoryPaths.has(directory.path) ||
+        (directoryPending && directory.complete)
+      )
+        throw new Error(`Invalid update directory intent: ${directory.path}`);
+      directoryPaths.add(directory.path);
+      if (!directory.complete) directoryPending = true;
+      const target = assertSafeManagedPath(root, directory.path);
+      const staged = safePath(root, directory.stagedPath, true);
+      if (
+        !path.basename(staged).startsWith(`.${path.basename(target)}.update-`)
+      )
+        throw new Error(
+          `Invalid update directory staging object: ${directory.path}`,
+        );
+    }
+    if (
+      directoryPending &&
+      (result.updatePlan.steps.some((step) => step.intent) ||
+        result.updatePlan.taskIntent)
+    )
+      throw new Error(
+        "Update writes precede their directory publication facts.",
+      );
+    const steps = new Set<string>();
+    let incomplete = false;
+    for (const [index, step] of result.updatePlan.steps.entries()) {
+      const original = frozen.steps[index];
+      if (
+        !original ||
+        original.intent ||
+        original.complete ||
+        step.content !== undefined ||
+        JSON.stringify({ ...step, intent: undefined, complete: undefined }) !==
+          JSON.stringify({ ...original, content: undefined }) ||
+        (incomplete && step.intent)
+      )
+        throw new Error(
+          `Frozen update step differs from its original input: ${step.path}`,
+        );
+      step.content = original.content;
+      if (
+        !paths.has(step.path) ||
+        steps.has(step.path) ||
+        (step.codexPrefix && step.path !== CODEX_CONFIG_PATH) ||
+        (step.after.kind === "file") !== (step.content !== undefined) ||
+        (step.complete && (!step.intent || incomplete))
+      )
+        throw new Error(`Invalid forward update step: ${step.path}`);
+      if (!step.complete) incomplete = true;
+      steps.add(step.path);
+      if (step.intent) {
+        const target = safePath(root, step.path);
+        const staged = safePath(root, step.intent.stagedPath, true);
+        if (
+          path.dirname(staged) !== path.dirname(target) ||
+          !path.basename(staged).startsWith(`.${path.basename(target)}.`)
+        )
+          throw new Error(`Invalid update publication intent: ${step.path}`);
+      }
+    }
+    const { task, taskIntent, taskComplete } = result.updatePlan;
+    if (
+      ((taskIntent || taskComplete) && task?.kind !== "new") ||
+      (taskComplete && !taskIntent)
+    )
+      throw new Error("Invalid migration task publication state.");
+    if (
+      task?.kind === "new" &&
+      (task.identity !== `migrate-to-${result.version}` ||
+        task.record.id !== task.identity ||
+        task.record.name !== task.identity ||
+        task.record.status !== "planning" ||
+        !/^\d{2}-\d{2}$/.test(
+          path.posix.basename(task.relativePath).slice(0, 5),
+        ) ||
+        task.relativePath !==
+          `.trellis/tasks/planning/${path.posix.basename(task.relativePath).slice(0, 5)}-${task.identity}`)
+    )
+      throw new Error("Invalid native migration task plan.");
+    if (task?.kind === "new" && taskIntent) {
+      const target = assertSafeManagedPath(root, task.relativePath);
+      const staged = safePath(root, taskIntent.stagedPath, true);
+      if (!fs.existsSync(path.dirname(target)))
+        throw new Error(
+          `Migration task publication parent disappeared: ${task.relativePath}`,
+        );
+      if (
+        fs.realpathSync(path.dirname(target)) !== path.dirname(staged) ||
+        !path
+          .basename(staged)
+          .startsWith(`.${path.basename(target)}.preparing-`)
+      )
+        throw new Error("Invalid migration task staging intent.");
+    }
   }
   if (
     treeSize(dir).files !==
-    1 + result.entries.filter((entry) => entry.before.kind === "file").length
+    1 +
+      (result.updatePlan ? 1 : 0) +
+      result.entries.filter((entry) => entry.before.kind === "file").length
   )
     throw new Error(
       "Unexpected files in asset backup; retained for inspection.",
     );
   return result;
+}
+
+function objectIdentity(
+  file: string,
+  directory = false,
+): ObjectIdentity | undefined {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!(directory ? stat.isDirectory() : stat.isFile()))
+    throw new Error(`Update object has an unexpected type: ${file}`);
+  return { dev: stat.dev.toString(), ino: stat.ino.toString() };
+}
+
+function sameObject(
+  actual: ObjectIdentity | undefined,
+  expected: ObjectIdentity | undefined,
+): boolean {
+  return actual?.dev === expected?.dev && actual?.ino === expected?.ino;
+}
+
+/** Freeze confirmed bytes in the original private snapshot before asset writes. */
+export function prepareAssetUpdate(
+  root: string,
+  id: string,
+  candidate: string,
+  steps: AssetUpdateStep[],
+  task?: MigrationTaskPlan,
+): AssetBackup {
+  root = canonicalProjectRoot(root);
+  const backup = loadAssetBackup(root, id);
+  if (backup.update !== "pending" || backup.updatePlan)
+    throw new Error("The original asset update plan cannot be replaced.");
+  for (const step of steps) {
+    const entry = backup.entries.find((item) => item.path === step.path);
+    if (
+      !entry ||
+      step.intent ||
+      step.complete ||
+      !fingerprintsEqual(current(root, step.path), step.before) ||
+      (!entry.codexPrefix && !fingerprintsEqual(entry.before, step.before))
+    )
+      throw new Error(`Update changed before plan publication: ${step.path}`);
+  }
+  const missing = new Set<string>();
+  for (const relative of [
+    ...steps.map((step) => step.path),
+    ...(task?.kind === "new" ? [task.relativePath] : []),
+  ]) {
+    let parent = path.posix.dirname(relative);
+    while (parent !== ".") {
+      const absolute = assertSafeManagedPath(root, parent);
+      const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
+      if (stat) {
+        if (!fs.statSync(absolute).isDirectory())
+          throw new Error(`Invalid update parent directory: ${parent}`);
+        break;
+      }
+      missing.add(parent);
+      parent = path.posix.dirname(parent);
+    }
+  }
+  const directories: z.infer<typeof updateDirectorySchema>[] = [];
+  for (const relative of [...missing].sort(
+    (a, b) => a.split("/").length - b.split("/").length,
+  )) {
+    const target = assertSafeManagedPath(root, relative);
+    let parent = path.dirname(target);
+    while (!fs.existsSync(parent)) parent = path.dirname(parent);
+    parent = fs.realpathSync(parent);
+    const staged = fs.mkdtempSync(
+      path.join(parent, `.${path.basename(target)}.update-`),
+    );
+    const mode = process.platform === "win32" ? 0 : 0o777 & ~process.umask();
+    if (process.platform !== "win32") fs.chmodSync(staged, mode);
+    const object = objectIdentity(staged, true);
+    if (!object)
+      throw new Error(`Update directory staging disappeared: ${relative}`);
+    directories.push({
+      path: relative,
+      stagedPath: path.relative(root, staged).split(path.sep).join("/"),
+      object,
+      mode,
+    });
+  }
+  const payload = `${JSON.stringify({ schema: 1, candidate, steps, directories, task })}\n`;
+  const payloadPath = safePath(backupDir(root, id), "update-plan.json");
+  writeFileAtomic(payloadPath, payload, 0o600, true);
+  const payloadFingerprint = fingerprintPath(payloadPath);
+  if (
+    payloadFingerprint.kind !== "file" ||
+    !fingerprintsEqual(
+      payloadFingerprint,
+      expectedFileFingerprint(
+        payload,
+        process.platform === "win32" ? 0 : 0o600,
+      ),
+    )
+  )
+    throw new Error("Frozen update plan failed publication verification.");
+  backup.updatePlan = {
+    schema: 1,
+    candidate,
+    steps,
+    directories,
+    task,
+    payload: payloadFingerprint,
+  };
+  save(root, backup);
+  return loadAssetBackup(root, id);
+}
+
+/** Resume only publications backed by the original intent and physical object. */
+export function executeAssetUpdate(
+  root: string,
+  backup: AssetBackup,
+  candidate: string,
+  verify: () => void,
+  readOnly = false,
+): void {
+  root = canonicalProjectRoot(root);
+  backup = loadAssetBackup(root, backup.id);
+  const plan = backup.updatePlan;
+  if (
+    plan?.candidate !== candidate ||
+    backup.version !== VERSION ||
+    backup.update !== "pending"
+  )
+    throw new Error(
+      `Original update candidate unavailable: ${backup.id}; use its original CLI and frozen plan, or inspect the protected backup.`,
+    );
+  const drift = (relative: string): never => {
+    throw new Error(
+      `Pending update object changed or publication is unproven: ${relative}; preserve the original intent and both objects before recovery.`,
+    );
+  };
+  const matches = (
+    file: string,
+    fingerprint: Fingerprint,
+    object: ObjectIdentity | undefined,
+  ): boolean =>
+    fingerprintsEqual(fingerprintPath(file), fingerprint) &&
+    sameObject(objectIdentity(file), object);
+  const taskMatches = (directory: string): boolean => {
+    const intent = plan.taskIntent;
+    return (
+      !!intent &&
+      sameObject(objectIdentity(directory, true), intent.object) &&
+      fingerprintsEqual(fingerprintPath(directory), intent.fingerprint)
+    );
+  };
+  const inspectTask = (): void => {
+    const task = plan.task;
+    if (!task) return;
+    const existing = findMigrationTask(root, task.identity);
+    if (task.kind === "existing") {
+      if (!existing)
+        throw new Error(
+          `Required migration task disappeared: ${task.identity}`,
+        );
+      return;
+    }
+    const target = assertSafeManagedPath(root, task.relativePath);
+    if (!plan.taskIntent) {
+      if (existing || fs.lstatSync(target, { throwIfNoEntry: false }))
+        throw new Error(
+          `Migration task appeared after preview: ${task.identity}; preserve it and review the update`,
+        );
+      return;
+    }
+    if (existing === target && taskMatches(target)) return;
+    const staged = safePath(root, plan.taskIntent.stagedPath, true);
+    if (
+      !plan.taskComplete &&
+      !existing &&
+      !fs.lstatSync(target, { throwIfNoEntry: false }) &&
+      taskMatches(staged)
+    )
+      return;
+    drift(task.relativePath);
+  };
+  const publishTask = (): void => {
+    const task = plan.task;
+    if (!task) return;
+    inspectTask();
+    if (task.kind === "existing" || plan.taskComplete) return;
+    const target = assertSafeManagedPath(root, task.relativePath);
+    if (plan.taskIntent) {
+      if (!taskMatches(target)) {
+        const staged = safePath(root, plan.taskIntent.stagedPath, true);
+        publishPreparedTaskSkeleton(staged, target, task.identity, () => {
+          if (!taskMatches(staged)) drift(task.relativePath);
+        });
+      }
+    } else {
+      applyMigrationTask(root, task, (staged) => {
+        const object = objectIdentity(staged, true);
+        const fingerprint = fingerprintPath(staged);
+        if (!object || fingerprint.kind !== "directory")
+          return drift(task.relativePath);
+        plan.taskIntent = {
+          stagedPath: path
+            .relative(root, fs.realpathSync(staged))
+            .split(path.sep)
+            .join("/"),
+          object,
+          fingerprint,
+        };
+        save(root, backup);
+        if (!taskMatches(staged)) drift(task.relativePath);
+      });
+    }
+    if (
+      findMigrationTask(root, task.identity) !== target ||
+      !taskMatches(target)
+    )
+      drift(task.relativePath);
+    plan.taskComplete = true;
+    save(root, backup);
+  };
+  inspectTask();
+  const directoryMatches = (
+    file: string,
+    directory: z.infer<typeof updateDirectorySchema>,
+  ): boolean => {
+    const actual = fs.lstatSync(file, { throwIfNoEntry: false });
+    return (
+      !!actual?.isDirectory() &&
+      sameObject(objectIdentity(file, true), directory.object) &&
+      (process.platform === "win32" ? 0 : actual.mode & 0o7777) ===
+        directory.mode
+    );
+  };
+  for (const directory of plan.directories) {
+    const target = assertSafeManagedPath(root, directory.path);
+    const staged = safePath(root, directory.stagedPath, true);
+    if (directoryMatches(target, directory)) continue;
+    if (
+      directory.complete ||
+      fs.lstatSync(target, { throwIfNoEntry: false }) ||
+      !directoryMatches(staged, directory) ||
+      fs.readdirSync(staged).length !== 0
+    )
+      drift(directory.path);
+  }
+  const changedPaths = new Set(plan.steps.map((step) => step.path));
+  const verifyUnchanged = (): void => {
+    for (const entry of backup.entries) {
+      if (changedPaths.has(entry.path)) continue;
+      let actual = current(root, entry.path);
+      if (entry.codexPrefix && actual.kind === "file") {
+        const content = readCodexConfig(path.join(root, entry.path));
+        const prefix =
+          typeof content === "string" && splitCodexConfig(content)?.prefix;
+        if (typeof prefix !== "string") return drift(entry.path);
+        actual = expectedFileFingerprint(prefix, actual.mode);
+      }
+      if (!fingerprintsEqual(actual, entry.before)) drift(entry.path);
+    }
+  };
+  verifyUnchanged();
+  const cleanStaging = (step: AssetUpdateStep): void => {
+    if (!step.intent) return;
+    const staged = safePath(root, step.intent.stagedPath, true);
+    if (!fs.lstatSync(staged, { throwIfNoEntry: false })) return;
+    if (
+      !matches(
+        staged,
+        step.after.kind === "absent" ? step.before : step.after,
+        step.intent.stagedObject,
+      )
+    )
+      drift(step.path);
+    fs.unlinkSync(staged);
+  };
+  // Validate the whole frozen frontier before resuming any remaining write.
+  for (const step of plan.steps) {
+    const target = safePath(root, step.path);
+    if (step.complete) {
+      if (
+        !step.intent ||
+        !matches(
+          target,
+          step.after,
+          step.after.kind === "absent" ? undefined : step.intent.stagedObject,
+        )
+      )
+        drift(step.path);
+    } else if (!step.intent) {
+      if (!fingerprintsEqual(fingerprintPath(target), step.before))
+        drift(step.path);
+    } else {
+      const staged = safePath(root, step.intent.stagedPath, true);
+      const published =
+        step.after.kind === "file"
+          ? matches(target, step.after, step.intent.stagedObject)
+          : fingerprintPath(target).kind === "absent" &&
+            matches(staged, step.before, step.intent.stagedObject);
+      if (!published && !matches(target, step.before, step.intent.beforeObject))
+        drift(step.path);
+      if (
+        !published &&
+        fs.lstatSync(staged, { throwIfNoEntry: false }) &&
+        (step.after.kind !== "file" ||
+          !matches(staged, step.after, step.intent.stagedObject))
+      )
+        drift(step.intent.stagedPath);
+    }
+  }
+  if (readOnly) return;
+  for (const directory of plan.directories) {
+    if (directory.complete) continue;
+    const target = assertSafeManagedPath(root, directory.path);
+    const staged = safePath(root, directory.stagedPath, true);
+    if (!directoryMatches(target, directory)) {
+      if (
+        fs.lstatSync(target, { throwIfNoEntry: false }) ||
+        !directoryMatches(staged, directory) ||
+        fs.readdirSync(staged).length !== 0
+      )
+        drift(directory.path);
+      fs.renameSync(staged, target);
+      if (!directoryMatches(target, directory)) drift(directory.path);
+    }
+    directory.complete = true;
+    save(root, backup);
+  }
+  for (const step of plan.steps) {
+    const target = safePath(root, step.path);
+    if (step.complete) {
+      cleanStaging(step);
+      continue;
+    }
+    if (step.path === ".trellis/.version") {
+      publishTask();
+      verify();
+    }
+    if (step.intent) {
+      const staged = safePath(root, step.intent.stagedPath, true);
+      const published =
+        step.after.kind === "file"
+          ? matches(target, step.after, step.intent.stagedObject)
+          : fingerprintPath(target).kind === "absent" &&
+            matches(staged, step.before, step.intent.stagedObject);
+      if (published) {
+        step.complete = true;
+        save(root, backup);
+        cleanStaging(step);
+        continue;
+      }
+      if (!matches(target, step.before, step.intent.beforeObject))
+        drift(step.path);
+      if (fs.lstatSync(staged, { throwIfNoEntry: false })) {
+        if (
+          step.after.kind !== "file" ||
+          !matches(staged, step.after, step.intent.stagedObject)
+        )
+          drift(step.intent.stagedPath);
+        fs.renameSync(staged, target);
+        if (!matches(target, step.after, step.intent.stagedObject))
+          drift(step.path);
+        step.complete = true;
+        save(root, backup);
+        cleanStaging(step);
+        continue;
+      }
+    } else if (!fingerprintsEqual(fingerprintPath(target), step.before)) {
+      drift(step.path);
+    }
+    const beforeObject = objectIdentity(target);
+    if (step.after.kind === "absent") {
+      if (step.before.kind !== "file" || !beforeObject) return drift(step.path);
+      const staged = path.join(
+        path.dirname(target),
+        `.${path.basename(target)}.update-${randomUUID()}.removed`,
+      );
+      step.intent = {
+        stagedPath: path.relative(root, staged).split(path.sep).join("/"),
+        stagedObject: beforeObject,
+        beforeObject,
+      };
+      save(root, backup);
+      if (!matches(target, step.before, beforeObject)) drift(step.path);
+      fs.renameSync(target, staged);
+      if (
+        fingerprintPath(target).kind !== "absent" ||
+        !matches(staged, step.before, beforeObject)
+      )
+        drift(step.path);
+    } else {
+      let content = step.content;
+      if (content === undefined) return drift(step.path);
+      if (step.codexPrefix) {
+        const existing = readCodexConfig(target);
+        const suffix =
+          typeof existing === "string"
+            ? splitCodexConfig(existing)?.suffix
+            : "";
+        if (suffix === undefined) return drift(step.path);
+        content += suffix;
+      }
+      if (
+        !fingerprintsEqual(
+          expectedFileFingerprint(content, step.after.mode),
+          step.after,
+        )
+      )
+        drift(step.path);
+      writeFileAtomic(
+        target,
+        content,
+        step.after.mode,
+        step.before.kind === "absent",
+        (staged) => {
+          const stagedObject = objectIdentity(staged);
+          if (!stagedObject || !matches(target, step.before, beforeObject))
+            return drift(step.path);
+          step.intent = {
+            stagedPath: path
+              .relative(root, fs.realpathSync(staged))
+              .split(path.sep)
+              .join("/"),
+            stagedObject,
+            ...(beforeObject ? { beforeObject } : {}),
+          };
+          save(root, backup);
+        },
+      );
+      if (
+        !step.intent ||
+        !matches(target, step.after, step.intent.stagedObject)
+      )
+        drift(step.path);
+    }
+    step.complete = true;
+    save(root, backup);
+    cleanStaging(step);
+  }
+  publishTask();
+  verify();
+  inspectTask();
+  verifyUnchanged();
+  for (const directory of plan.directories)
+    if (
+      !directoryMatches(assertSafeManagedPath(root, directory.path), directory)
+    )
+      drift(directory.path);
+  for (const step of plan.steps)
+    if (
+      !step.complete ||
+      !step.intent ||
+      !matches(
+        safePath(root, step.path),
+        step.after,
+        step.after.kind === "absent" ? undefined : step.intent.stagedObject,
+      )
+    )
+      drift(step.path);
+  bindAssetUpdate(root, backup.id);
 }
 
 export function assetBackupScope(
@@ -370,6 +1051,14 @@ export function createAssetBackup(
 
 export function bindAssetUpdate(root: string, id: string): void {
   const backup = loadAssetBackup(root, id);
+  if (
+    backup.updatePlan &&
+    (backup.updatePlan.directories.some((entry) => !entry.complete) ||
+      backup.updatePlan.steps.some((step) => !step.complete) ||
+      (backup.updatePlan.task?.kind === "new" &&
+        !backup.updatePlan.taskComplete))
+  )
+    throw new Error("Frozen update publications are not fully settled.");
   for (const entry of backup.entries) {
     entry.after = current(root, entry.path);
     if (entry.path === "AGENTS.md" && entry.after.kind === "file") {
@@ -597,21 +1286,47 @@ export function withAssetMaintenance<T>(
   root: string,
   operation: () => T,
   readOnly = false,
+  pendingUpdate?: {
+    candidate: string;
+    resume: (backup: AssetBackup) => T;
+  },
 ): T {
-  if (readOnly) return operation();
-  return withAblationProjectLock(getTransactionPaths(root), () => {
+  const run = (): T => {
     if (loadAblationTransaction(root))
       throw new Error(
         "An ablation transaction exists; use trellis restore first.",
       );
+    if (pendingUpdate && !loadUninstallRecovery(root)) {
+      const active = listAssetBackups(root).filter((item) => item.unresolved);
+      if (active.length === 1) {
+        const backup = loadAssetBackup(root, active[0].id);
+        if (backup.update === "pending" && !backup.restore) {
+          if (!backup.updatePlan)
+            throw new Error(
+              `Unresolved asset recovery: ${backup.id}. No frozen publication plan exists, so forward recovery cannot prove the original writes. Preserve the snapshot and inspect trellis backup list --json; restore remains subject to runtime compatibility.`,
+            );
+          if (
+            backup.version !== VERSION ||
+            backup.updatePlan.candidate !== pendingUpdate.candidate
+          )
+            throw new Error(
+              `Unresolved asset recovery: ${backup.id}. Original update candidate unavailable; use the original CLI ${backup.version} and its frozen update-plan.json, not a replacement snapshot.`,
+            );
+          return pendingUpdate.resume(backup);
+        }
+      }
+    }
     assertNoAssetRecovery(root);
     return operation();
-  });
+  };
+  if (readOnly) return pendingUpdate ? run() : operation();
+  return withAblationProjectLock(getTransactionPaths(root), run);
 }
 
-function remainingCreatedSidecars(root: string, id: string): string[] {
-  return loadAssetBackup(root, id)
-    .entries.filter(
+function remainingCreatedArtifacts(root: string, id: string): string[] {
+  const backup = loadAssetBackup(root, id);
+  const sidecars = backup.entries
+    .filter(
       (entry) =>
         entry.path.endsWith(".backup") &&
         entry.before.kind === "absent" &&
@@ -619,6 +1334,21 @@ function remainingCreatedSidecars(root: string, id: string): string[] {
         fs.lstatSync(safePath(root, entry.path), { throwIfNoEntry: false }),
     )
     .map((entry) => entry.path);
+  const plan = backup.updatePlan;
+  const staging = plan
+    ? [
+        ...plan.directories.map((entry) => entry.stagedPath),
+        ...plan.steps.flatMap((step) =>
+          step.intent ? [step.intent.stagedPath] : [],
+        ),
+        ...(plan.taskIntent ? [plan.taskIntent.stagedPath] : []),
+      ].filter((relative) =>
+        fs.lstatSync(assertSafeManagedPath(root, relative), {
+          throwIfNoEntry: false,
+        }),
+      )
+    : [];
+  return [...new Set([...sidecars, ...staging])];
 }
 
 export function pruneAssetBackups(
@@ -661,11 +1391,11 @@ export function pruneAssetBackups(
   const selected = candidates.filter((item) => {
     if (item.kind !== "complete") return true;
     try {
-      const dependencies = remainingCreatedSidecars(root, item.id);
+      const dependencies = remainingCreatedArtifacts(root, item.id);
       if (dependencies.every((relative) => selectedPaths.has(relative)))
         return true;
       item.problem =
-        "Retained backup: its created sidecars are outside the cleanup selection.";
+        "Retained backup: its created sidecars or update staging are outside the cleanup selection.";
     } catch (error) {
       item.problem = error instanceof Error ? error.message : String(error);
     }
@@ -695,9 +1425,11 @@ export function pruneAssetBackups(
         throw new Error("Backup changed since cleanup preflight.");
       if (
         item.kind === "complete" &&
-        remainingCreatedSidecars(root, item.id).length
+        remainingCreatedArtifacts(root, item.id).length
       ) {
-        throw new Error("Retained backup: a created sidecar was not deleted.");
+        throw new Error(
+          "Retained backup: a created sidecar or update staging was not deleted.",
+        );
       }
       const location = safePath(root, item.path);
       treeSize(location);

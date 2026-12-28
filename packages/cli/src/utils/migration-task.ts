@@ -1,26 +1,35 @@
 import fs from "node:fs";
 import path from "node:path";
+import { z } from "zod";
+import { taskRecordSchema } from "@pennixrv/trellis-core/task";
 import { PATHS } from "../constants/paths.js";
 import { getMigrationMetadata } from "../migrations/index.js";
 import { assertSafeManagedPath, lstatIfPresent } from "./managed-removal.js";
 import { readManagedMarkdown } from "./managed-markdown.js";
-import { emptyTaskJson, type TaskJson } from "./task-json.js";
+import { emptyTaskJson } from "./task-json.js";
 import {
   assertCompleteTaskSkeleton,
   publishTaskSkeleton,
 } from "./task-skeleton.js";
 
-export type MigrationTaskPlan =
-  | { kind: "existing"; identity: string }
-  | {
-      kind: "new";
-      identity: string;
-      relativePath: string;
-      record: TaskJson;
-      prd: string;
-    };
+export const migrationTaskPlanSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("existing"), identity: z.string() }).strict(),
+  z
+    .object({
+      kind: z.literal("new"),
+      identity: z.string(),
+      relativePath: z.string(),
+      record: z.unknown().transform((value) => taskRecordSchema.parse(value)),
+      prd: z.string(),
+    })
+    .strict(),
+]);
+export type MigrationTaskPlan = z.infer<typeof migrationTaskPlanSchema>;
 
-function findMigrationTask(cwd: string, identity: string): string | undefined {
+export function findMigrationTask(
+  cwd: string,
+  identity: string,
+): string | undefined {
   if (
     lstatIfPresent(
       assertSafeManagedPath(
@@ -125,6 +134,7 @@ export function prepareMigrationTask(
 export function applyMigrationTask(
   cwd: string,
   plan: MigrationTaskPlan,
+  beforePublish?: (staging: string) => void,
 ): string {
   const existing = findMigrationTask(cwd, plan.identity);
   if (plan.kind === "existing") {
@@ -137,6 +147,6 @@ export function applyMigrationTask(
       `Migration task appeared after preview: ${plan.identity}; preserve it and review the update`,
     );
   const directory = assertSafeManagedPath(cwd, plan.relativePath);
-  publishTaskSkeleton(directory, plan.record, plan.prd);
+  publishTaskSkeleton(directory, plan.record, plan.prd, beforePublish);
   return directory;
 }

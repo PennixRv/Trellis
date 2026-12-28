@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import chalk from "chalk";
 import inquirer from "inquirer";
 import {
@@ -12,6 +14,7 @@ import { writeFileAtomic } from "../utils/atomic-write.js";
 import {
   fingerprintPath,
   fingerprintsEqual,
+  expectedFileFingerprint,
   type PathFingerprint,
 } from "../utils/ablation-store.js";
 import {
@@ -56,6 +59,7 @@ import {
   removeHash,
   renameHash,
   computeHash,
+  serializeHashes,
   shouldExcludeFromHash,
 } from "../utils/template-hash.js";
 import { compareVersions } from "../utils/compare-versions.js";
@@ -70,6 +74,9 @@ import {
   bindAssetUpdate,
   createAssetBackup,
   withAssetMaintenance,
+  prepareAssetUpdate,
+  executeAssetUpdate,
+  type AssetUpdateStep,
 } from "../utils/asset-backup.js";
 
 // Import templates for comparison
@@ -1766,8 +1773,12 @@ export function classifyMigrations(
     skip: [],
     fileSnapshots,
   };
+  const seen = new Set<string>();
 
   for (const item of migrations) {
+    const key = JSON.stringify([item.type, item.from, item.to ?? null]);
+    if (seen.has(key)) continue;
+    seen.add(key);
     // safe-file-delete handled separately (not via --migrate)
     if (item.type === "safe-file-delete") continue;
 
@@ -1793,6 +1804,26 @@ export function classifyMigrations(
 
     if (!oldExists) {
       // Old file doesn't exist, nothing to migrate
+      const producedByPlan = [
+        ...result.auto,
+        ...result.confirm,
+        ...result.skip.filter((previous) => fileSnapshots.has(previous)),
+      ].some(
+        (previous) =>
+          previous.to &&
+          (previous.type === "rename" || previous.type === "rename-dir") &&
+          (item.from === previous.to ||
+            (previous.type === "rename-dir" &&
+              item.from.startsWith(previous.to.replace(/\/+$/, "") + "/"))),
+      );
+      if (producedByPlan) {
+        fileSnapshots.set(item, {
+          source: { kind: "absent" },
+          ...(item.to
+            ? { target: fingerprintPath(assertSafeManagedPath(cwd, item.to)) }
+            : {}),
+        });
+      }
       result.skip.push(item);
       continue;
     }
@@ -1917,6 +1948,39 @@ function assertMigrationFileSnapshot(
       `Migration changed after preview: ${item.from}; preserve both sides and preview again`,
     );
   }
+}
+
+/** Follow declared missing sources only, not files that appeared independently. */
+function followingMigrations(
+  classified: ClassifiedMigrationPlan,
+  moves: MigrationResult["renamedPaths"],
+): MigrationItem[] {
+  const following: MigrationItem[] = [];
+  const reachable = [...moves];
+  for (const move of reachable) {
+    for (const item of classified.skip) {
+      if (
+        following.includes(item) ||
+        isProtectedPath(item.from) ||
+        classified.fileSnapshots?.get(item)?.source.kind !== "absent" ||
+        !(
+          item.from === move.to ||
+          (move.directory &&
+            item.from.startsWith(move.to.replace(/\/+$/, "") + "/"))
+        )
+      )
+        continue;
+      following.push(item);
+      if (item.to && (item.type === "rename" || item.type === "rename-dir")) {
+        reachable.push({
+          from: item.from,
+          to: item.to,
+          directory: item.type === "rename-dir",
+        });
+      }
+    }
+  }
+  return following;
 }
 
 /**
@@ -2112,9 +2176,31 @@ export async function executeMigrations(
     skipped: 0,
     conflicts: classified.conflict.length,
   };
+  const admitted = [
+    ...classified.auto,
+    ...(options.skipAll ? [] : classified.confirm),
+  ];
+  const potentialMoves = admitted.flatMap((item) =>
+    item.to && (item.type === "rename" || item.type === "rename-dir")
+      ? [
+          {
+            from: item.from,
+            to: item.to,
+            directory: item.type === "rename-dir",
+          },
+        ]
+      : [],
+  );
+  for (const item of [
+    ...admitted,
+    ...followingMigrations(classified, potentialMoves),
+  ]) {
+    assertMigrationFileSnapshot(cwd, item, classified.fileSnapshots);
+  }
 
   // Sort migrations for safe execution order
   const sortedAuto = sortMigrationsForExecution(classified.auto);
+  const produced = new Map<string, PathFingerprint>();
 
   // 1. Execute auto migrations (unmodified files and directories)
   for (const item of sortedAuto) {
@@ -2122,6 +2208,7 @@ export async function executeMigrations(
     if (item.type === "rename" && item.to) {
       const oldPath = path.join(cwd, item.from);
       const newPath = path.join(cwd, item.to);
+      const before = fingerprintPath(oldPath);
 
       // Ensure target directory exists
       fs.mkdirSync(path.dirname(newPath), { recursive: true });
@@ -2134,6 +2221,15 @@ export async function executeMigrations(
       if (item.to.endsWith(".sh") || item.to.endsWith(".py")) {
         fs.chmodSync(newPath, "755");
       }
+      const expected =
+        before.kind === "file" &&
+        process.platform !== "win32" &&
+        (item.to.endsWith(".sh") || item.to.endsWith(".py"))
+          ? { ...before, mode: 0o755 }
+          : before;
+      if (!fingerprintsEqual(fingerprintPath(newPath), expected))
+        throw new Error(`Migration failed verification: ${item.to}`);
+      produced.set(item.to, expected);
 
       // Clean up empty source directory
       cleanupEmptyDirs(cwd, path.dirname(item.from));
@@ -2147,6 +2243,7 @@ export async function executeMigrations(
     } else if (item.type === "rename-dir" && item.to) {
       const oldPath = path.join(cwd, item.from);
       const newPath = path.join(cwd, item.to);
+      const before = fingerprintPath(oldPath);
       const oldPrefix = item.from.endsWith("/") ? item.from : item.from + "/";
       const newPrefix = item.to.endsWith("/") ? item.to : item.to + "/";
       const hashes = loadHashes(cwd);
@@ -2199,6 +2296,9 @@ export async function executeMigrations(
 
       // Rename the entire directory (includes all user files)
       fs.renameSync(oldPath, newPath);
+      if (!fingerprintsEqual(fingerprintPath(newPath), before))
+        throw new Error(`Migration failed verification: ${item.to}`);
+      produced.set(item.to, before);
 
       // Batch update hash tracking for all files in the directory
       const updatedHashes: TemplateHashes = {};
@@ -2268,6 +2368,7 @@ export async function executeMigrations(
     if (item.type === "rename" && item.to) {
       const oldPath = path.join(cwd, item.from);
       const newPath = path.join(cwd, item.to);
+      const before = fingerprintPath(oldPath);
 
       fs.mkdirSync(path.dirname(newPath), { recursive: true });
 
@@ -2287,6 +2388,15 @@ export async function executeMigrations(
       if (item.to.endsWith(".sh") || item.to.endsWith(".py")) {
         fs.chmodSync(newPath, "755");
       }
+      const expected =
+        before.kind === "file" &&
+        process.platform !== "win32" &&
+        (item.to.endsWith(".sh") || item.to.endsWith(".py"))
+          ? { ...before, mode: 0o755 }
+          : before;
+      if (!fingerprintsEqual(fingerprintPath(newPath), expected))
+        throw new Error(`Migration failed verification: ${item.to}`);
+      produced.set(item.to, expected);
 
       // Clean up empty source directory
       cleanupEmptyDirs(cwd, path.dirname(item.from));
@@ -2320,8 +2430,51 @@ export async function executeMigrations(
     }
   }
 
-  // 3. Skip count already tracked (old files not found)
-  result.skipped += classified.skip.length;
+  // Only our verified moves may expose an initially absent source.
+  const following = followingMigrations(classified, result.renamedPaths);
+  for (const item of following) {
+    for (const [target, expected] of produced) {
+      if (
+        (item.from === target ||
+          item.from.startsWith(target.replace(/\/+$/, "") + "/")) &&
+        !fingerprintsEqual(
+          fingerprintPath(assertSafeManagedPath(cwd, target)),
+          expected,
+        )
+      ) {
+        throw new Error(
+          `Migration changed before the next declared hop: ${target}`,
+        );
+      }
+    }
+    const target = classified.fileSnapshots?.get(item)?.target;
+    if (
+      item.to &&
+      target &&
+      !fingerprintsEqual(
+        fingerprintPath(assertSafeManagedPath(cwd, item.to)),
+        target,
+      )
+    ) {
+      throw new Error(
+        `Migration target changed before the next declared hop: ${item.to}`,
+      );
+    }
+  }
+  if (following.length > 0) {
+    const next = await executeMigrations(
+      classifyMigrations(following, cwd, loadHashes(cwd), templates),
+      cwd,
+      options,
+      templates,
+    );
+    result.renamed += next.renamed;
+    result.deleted += next.deleted;
+    result.skipped += next.skipped;
+    result.conflicts += next.conflicts;
+    result.renamedPaths.push(...next.renamedPaths);
+  }
+  result.skipped += classified.skip.length - following.length;
 
   return result;
 }
@@ -2392,8 +2545,209 @@ export function renameTracesToJournal(workspaceDir: string): {
 /**
  * Main update command
  */
+function updateCandidate(): string {
+  const source = fileURLToPath(import.meta.url);
+  const extension = path.extname(source);
+  const digest = createHash("sha256");
+  for (const file of [
+    source,
+    path.resolve(path.dirname(source), `../utils/asset-backup${extension}`),
+    path.resolve(path.dirname(source), `../utils/atomic-write${extension}`),
+    path.resolve(path.dirname(source), `../utils/migration-task${extension}`),
+    path.resolve(path.dirname(source), `../utils/task-skeleton${extension}`),
+    path.resolve(path.dirname(source), `../utils/ablation-store${extension}`),
+  ])
+    digest.update(fs.readFileSync(file));
+  return digest.digest("hex");
+}
+
+/** Resolve choices and combine same-file edits before publishing any asset. */
+async function prepareTemplateUpdate(
+  cwd: string,
+  changes: ChangeAnalysis,
+  options: UpdateOptions,
+  hashes: TemplateHashes,
+  templates: Map<string, string>,
+  repairs: Map<string, string>,
+  mixedBaselines: Map<string, string>,
+  discardMixedCodexReceipt: boolean,
+  configSections: ConfigSectionAdded[],
+  deleted: { path: string; before: PathFingerprint }[],
+  metadataSnapshots: Map<string, string | null>,
+): Promise<AssetUpdateStep[]> {
+  const writes = new Map<string, string>();
+  const expectedContent = new Map(metadataSnapshots);
+  const baselines = new Map<string, string>(repairs);
+  const applyToAll: { action: ConflictAction | null } = { action: null };
+  const stage = (file: FileChange, receipt: string): void => {
+    const actual =
+      file.relativePath === CODEX_CONFIG_PATH
+        ? readCodexConfig(file.path)
+        : readManagedMarkdown(file.path);
+    if (
+      actual !== file.previousContent &&
+      file.relativePath === CODEX_CONFIG_PATH
+    ) {
+      console.log(
+        chalk.yellow(
+          "  ○ Preserved shared Codex configuration: changed after preview",
+        ),
+      );
+      return;
+    }
+    if (actual !== file.previousContent)
+      throw new Error(
+        `Managed asset changed before write: ${file.relativePath}`,
+      );
+    if (file.previousContent === undefined)
+      throw new Error(`Missing update snapshot: ${file.relativePath}`);
+    expectedContent.set(file.relativePath, file.previousContent);
+    writes.set(file.relativePath, file.newContent);
+    if (file.relativePath !== `${DIR_NAMES.WORKFLOW}/.gitignore`)
+      baselines.set(file.relativePath, receipt);
+  };
+  for (const file of [...changes.newFiles, ...changes.autoUpdateFiles])
+    stage(file, file.templateContent ?? file.newContent);
+  for (const file of changes.changedFiles) {
+    const action = await promptConflictResolution(file, options, applyToAll);
+    if (action === "overwrite") stage(file, file.newContent);
+    else if (action === "create-new") {
+      const relative = `${file.relativePath}.new`;
+      if (lstatIfPresent(assertSafeManagedPath(cwd, relative)))
+        throw new Error(
+          `Existing update conflict copy must be preserved: ${relative}`,
+        );
+      writes.set(relative, file.newContent);
+      expectedContent.set(relative, null);
+    } else if (readManagedMarkdown(file.path) === file.newContent) {
+      baselines.set(file.relativePath, file.newContent);
+    }
+  }
+  const attributesBefore = readManagedMarkdown(
+    path.join(cwd, ".gitattributes"),
+  );
+  const attributes = planGitattributes(cwd);
+  if (attributes !== undefined) {
+    if (
+      readManagedMarkdown(path.join(cwd, ".gitattributes")) !== attributesBefore
+    )
+      throw new Error("Shared .gitattributes changed during update planning.");
+    expectedContent.set(".gitattributes", attributesBefore);
+    writes.set(".gitattributes", attributes);
+  }
+  const seen = new Set<string>();
+  for (const entry of configSections) {
+    const key = `${entry.file}::${entry.sentinel}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const content =
+      writes.get(entry.file) ??
+      readManagedMarkdown(assertSafeManagedPath(cwd, entry.file));
+    if (content === null || content.includes(entry.sentinel)) continue;
+    if (!expectedContent.has(entry.file))
+      expectedContent.set(entry.file, content);
+    const template =
+      entry.file === ".trellis/config.yaml"
+        ? configYamlTemplate
+        : templates.get(entry.file);
+    const section =
+      template && extractConfigSection(template, entry.sectionHeading);
+    if (!section) continue;
+    const newline = content.includes("\r\n") ? "\r\n" : "\n";
+    const separator = content.endsWith("\n") ? newline : newline + newline;
+    const next =
+      content + separator + section.replaceAll("\n", newline) + newline;
+    if (entry.file === ".trellis/config.yaml") parseProjectConfig(next);
+    writes.set(entry.file, next);
+  }
+  const removed = new Set(deleted.map((entry) => entry.path));
+  const finalHashes = Object.fromEntries(
+    Object.entries(hashes).filter(
+      ([relative]) =>
+        !removed.has(relative) &&
+        !(discardMixedCodexReceipt && relative === CODEX_CONFIG_PATH),
+    ),
+  );
+  for (const [relative, content] of [...baselines, ...mixedBaselines])
+    finalHashes[relative] = computeHash(content);
+  writes.set(".trellis/.template-hashes.json", serializeHashes(finalHashes));
+  writes.set(".trellis/.version", VERSION);
+
+  for (const file of [
+    ...changes.newFiles,
+    ...changes.unchangedFiles,
+    ...changes.autoUpdateFiles,
+    ...changes.changedFiles,
+    ...changes.userDeletedFiles,
+  ]) {
+    if (file.relativePath === CODEX_CONFIG_PATH) continue;
+    if (readManagedMarkdown(file.path) !== file.previousContent)
+      throw new Error(
+        `Managed asset changed before plan publication: ${file.relativePath}`,
+      );
+  }
+  const steps: AssetUpdateStep[] = [];
+  for (const entry of deleted) {
+    if (removed.delete(entry.path)) {
+      if (writes.has(entry.path))
+        throw new Error(`Conflicting update write and deletion: ${entry.path}`);
+      if (entry.before.kind !== "file")
+        throw new Error(`Invalid update deletion snapshot: ${entry.path}`);
+      steps.push({
+        path: entry.path,
+        before: entry.before,
+        after: { kind: "absent" },
+      });
+    }
+  }
+  for (const [relative, content] of writes) {
+    const before = fingerprintPath(assertSafeManagedPath(cwd, relative));
+    if (before.kind !== "file" && before.kind !== "absent")
+      throw new Error(`Update target is not a regular file: ${relative}`);
+    const expected = expectedContent.get(relative);
+    if (
+      expected !== undefined &&
+      !fingerprintsEqual(
+        before,
+        expected === null
+          ? { kind: "absent" }
+          : expectedFileFingerprint(
+              expected,
+              before.kind === "file" ? before.mode : 0,
+            ),
+      )
+    )
+      throw new Error(
+        `Managed asset changed before plan publication: ${relative}`,
+      );
+    const mode =
+      process.platform === "win32"
+        ? 0
+        : relative.endsWith(".sh") || relative.endsWith(".py")
+          ? 0o755
+          : before.kind === "file"
+            ? before.mode
+            : 0o666 & ~process.umask();
+    const after = expectedFileFingerprint(content, mode);
+    if (fingerprintsEqual(before, after)) continue;
+    const codex = relative === CODEX_CONFIG_PATH;
+    const prefix = codex ? splitCodexConfig(content)?.prefix : undefined;
+    if (codex && prefix === undefined)
+      throw new Error("Invalid frozen Codex configuration prefix");
+    steps.push({
+      path: relative,
+      before,
+      after,
+      content: prefix ?? content,
+      ...(codex ? { codexPrefix: true as const } : {}),
+    });
+  }
+  return steps;
+}
+
 export async function update(options: UpdateOptions): Promise<void> {
   const cwd = process.cwd();
+  const candidate = updateCandidate();
   return withAssetMaintenance(
     cwd,
     async () => {
@@ -2416,6 +2770,15 @@ export async function update(options: UpdateOptions): Promise<void> {
 
       // Get versions
       const projectVersion = getInstalledVersion(cwd);
+      const metadataSnapshots = new Map(
+        [".trellis/.version", ".trellis/.template-hashes.json"].map(
+          (relative) =>
+            [
+              relative,
+              readManagedMarkdown(assertSafeManagedPath(cwd, relative)),
+            ] as const,
+        ),
+      );
       const cliVersion = VERSION;
       const latestNpmVersion = await getLatestNpmVersion();
 
@@ -2953,6 +3316,85 @@ export async function update(options: UpdateOptions): Promise<void> {
         }
       }
 
+      if (!options.migrate && ![...templates.keys()].some(isProtectedPath)) {
+        const deleted: { path: string; before: PathFingerprint }[] = [];
+        for (const entry of nativeRetirement.deletions) {
+          const absolute = assertSafeManagedPath(cwd, entry.path);
+          const before = fingerprintPath(absolute);
+          if (
+            before.kind !== "file" ||
+            computeHash(fs.readFileSync(absolute, "utf8")) !== entry.hash
+          )
+            throw new Error(
+              `Retired asset changed after preflight: ${entry.path}`,
+            );
+          deleted.push({ path: entry.path, before });
+        }
+        for (const entry of safeFileDeletes.filter(
+          (item) => item.action === "delete",
+        )) {
+          const absolute = assertSafeManagedPath(cwd, entry.item.from);
+          const before = fingerprintPath(absolute);
+          if (before.kind === "absent") continue;
+          if (
+            entry.cacheSource &&
+            !fingerprintsEqual(
+              fingerprintPath(
+                assertSafeManagedPath(cwd, entry.cacheSource.path),
+              ),
+              entry.cacheSource.before,
+            )
+          )
+            throw new Error(
+              `Retired script changed before cache deletion: ${entry.cacheSource.path}`,
+            );
+          if (!entry.before || !fingerprintsEqual(before, entry.before))
+            throw new Error(
+              `Deprecated asset changed before deletion: ${entry.item.from}`,
+            );
+          deleted.push({ path: entry.item.from, before });
+        }
+        const steps = await prepareTemplateUpdate(
+          cwd,
+          changes,
+          options,
+          hashes,
+          templates,
+          unchangedFileHashRepairs,
+          mixedBaselines,
+          discardMixedCodexReceipt,
+          cliVsProject > 0 && projectVersion !== "unknown"
+            ? getConfigSectionsAddedBetween(projectVersion, cliVersion)
+            : [],
+          deleted,
+          metadataSnapshots,
+        );
+        const backupDir = createFullBackup(cwd, [
+          ...templates.keys(),
+          ...steps.map((step) => step.path),
+        ]);
+        const backup = prepareAssetUpdate(
+          cwd,
+          path.basename(backupDir),
+          candidate,
+          steps,
+          migrationTask,
+        );
+        console.log(
+          chalk.gray(`\nBackup created: ${path.relative(cwd, backupDir)}/`),
+        );
+        executeAssetUpdate(cwd, backup, candidate, () =>
+          assertCurrentExecutionTree(cwd),
+        );
+        console.log(
+          chalk.green(
+            `\n✅ Update complete! (${projectVersion} → ${cliVersion})`,
+          ),
+        );
+        if (zcodeConfigured) printZcodeSetupHint();
+        return;
+      }
+
       const assetMigrations =
         options.migrate && classifiedMigrations
           ? [
@@ -3384,5 +3826,38 @@ export async function update(options: UpdateOptions): Promise<void> {
       }
     },
     options.dryRun,
+    {
+      candidate,
+      resume: async (backup) => {
+        console.log(chalk.cyan(`Resuming original update: ${backup.id}`));
+        if (options.dryRun) {
+          for (const step of backup.updatePlan?.steps ?? [])
+            console.log(
+              `  ${step.complete ? "Completed" : "Pending"}: ${step.path}`,
+            );
+          executeAssetUpdate(
+            cwd,
+            backup,
+            candidate,
+            () => assertCurrentExecutionTree(cwd),
+            true,
+          );
+          console.log(
+            chalk.gray(
+              "[Dry run] Original frozen plan verified; no changes made.",
+            ),
+          );
+          return;
+        }
+        executeAssetUpdate(cwd, backup, candidate, () =>
+          assertCurrentExecutionTree(cwd),
+        );
+        console.log(
+          chalk.green(
+            `\n✅ Update complete! (${backup.sourceVersion} → ${VERSION})`,
+          ),
+        );
+      },
+    },
   );
 }

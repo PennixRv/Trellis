@@ -36,6 +36,24 @@ describe("writeFileAtomic", () => {
     expect(fs.readdirSync(dir)).toEqual(["a.json"]);
   });
 
+  it("records the staged object before publishing and preserves the target when recording fails", () => {
+    const target = path.join(dir, "record.json");
+    writeFileAtomic(target, "before");
+    let staged: fs.BigIntStats | undefined;
+    writeFileAtomic(target, "after", 0o600, false, (temporary) => {
+      expect(fs.readFileSync(target, "utf8")).toBe("before");
+      staged = fs.lstatSync(temporary, { bigint: true });
+    });
+    expect(fs.lstatSync(target, { bigint: true }).ino).toBe(staged?.ino);
+    expect(() =>
+      writeFileAtomic(target, "unpublished", undefined, false, () => {
+        throw new Error("intent was not saved");
+      }),
+    ).toThrow("intent was not saved");
+    expect(fs.readFileSync(target, "utf8")).toBe("after");
+    expect(fs.readdirSync(dir)).toEqual(["record.json"]);
+  });
+
   it("preserves the original file when the write fails", () => {
     const f = path.join(dir, "keep.json");
     writeFileAtomic(f, "original");
