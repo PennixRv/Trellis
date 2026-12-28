@@ -25,6 +25,9 @@ Budget
 from __future__ import annotations
 
 import hashlib
+import os
+import shlex
+import subprocess
 import sys
 from typing import Any, Sequence
 
@@ -258,6 +261,7 @@ def assemble_payload(
     max_total_chars: int,
     win_seconds: int,
     match_files: dict[str, str] | None = None,
+    edited_files: Sequence[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Assemble the additionalContext payload from the matched specs.
 
@@ -274,6 +278,12 @@ def assemble_payload(
     ``edited_rel`` behavior.
     """
     blocks: list[str] = []
+    affected_files = list(dict.fromkeys(edited_files or list((match_files or {}).values()) or [edited_rel]))
+    commands: list[str] = []
+    for file in affected_files:
+        argv = ["python3", "./.trellis/scripts/get_context.py", "--mode", "spec", "--file", file]
+        commands.append(subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv))
+    pull_commands = "; ".join(commands)
 
     def file_for(match: SpecMatch) -> str:
         return (match_files or {}).get(match.rel_path, edited_rel)
@@ -295,8 +305,7 @@ def assemble_payload(
     _all_index_lines = [_index_line(m) for m in matches]
     _summary_upper = (
         f"- (+{len(matches)} more governing specs over budget — run "
-        f"python3 ./.trellis/scripts/get_context.py --mode spec "
-        f"--file {edited_rel} to list them)"
+        f"{pull_commands} to list them)"
     )
     _summary_reserve = len("\n\n" + _index_block([_summary_upper]))
 
@@ -409,8 +418,7 @@ def assemble_payload(
                 noun = "spec" if dropped == 1 else "specs"
                 summary = (
                     f"- (+{dropped} more governing {noun} over budget — run "
-                    f"python3 ./.trellis/scripts/get_context.py --mode spec "
-                    f"--file {edited_rel} to list them)"
+                    f"{pull_commands} to list them)"
                 )
                 if fits(_index_block([*chosen, summary])):
                     chosen.append(summary)
@@ -418,7 +426,7 @@ def assemble_payload(
                 if not chosen:
                     _warn(
                         f"spec index summary for {edited_rel} dropped — "
-                        f"per-event budget exhausted"
+                        f"per-event budget exhausted; retrieve all affected files: {pull_commands}"
                     )
                     break
                 chosen.pop()
@@ -431,7 +439,10 @@ def assemble_payload(
             matching_file, spec_rel, sha256_hex[:12], stateless
         )
         if not fits(ticket):
-            _warn(f"ticket for {spec_rel} dropped — per-event budget exhausted")
+            _warn(
+                f"ticket for {spec_rel} dropped — per-event budget exhausted; "
+                f"retrieve all affected files: {pull_commands}"
+            )
             continue
         blocks.append(ticket)
         records.append(make_record(spec_rel, sha256_hex, "ticket", clock))

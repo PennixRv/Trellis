@@ -692,6 +692,34 @@ for g in ["/abs/path.ts", "a/../b.ts", "src\\\\win.ts", "", "src/app.ts"]:
       expect(r.stderr).toContain("'paths' must be a list of globs");
     });
 
+    it.each(["broad-first", "exact-first"])(
+      "uses the best matching glob per spec rather than the first listed glob: %s",
+      (order) => {
+        const globs =
+          order === "broad-first"
+            ? ["src/**", "src/app.ts"]
+            : ["src/app.ts", "src/**"];
+        writeSpec(
+          tmp,
+          "z-mixed.md",
+          `---\npaths:\n${globs.map((glob) => `  - ${glob}`).join("\n")}\n---\nExact rule\n`,
+        );
+        writeSpec(
+          tmp,
+          "a-narrow.md",
+          "---\npaths:\n  - src/*.ts\n---\nNarrow rule\n",
+        );
+        const result = runMatch(tmp, "src/app.ts");
+        expect(result.status, result.stderr).toBe(0);
+        expect(
+          result.stdout
+            .trim()
+            .split("\n")
+            .map((line) => line.split("|")[0]),
+        ).toEqual([".trellis/spec/z-mixed.md", ".trellis/spec/a-narrow.md"]);
+      },
+    );
+
     it("still treats an inline-scalar `paths:` as malformed (warn + skip); siblings match", () => {
       writeSpec(tmp, "bad.md", "---\npaths: src/**\n---\nBody\n");
       writeSpec(tmp, "good.md", "---\npaths:\n  - src/**\n---\nBody\n");
@@ -947,6 +975,34 @@ print("notice=%s" % truncation_notice("a/b.md", 10).strip())
         "at-len=50",
         "notice=[Trellis: truncated at 10 characters — read a/b.md for the full content]",
       ]);
+    });
+
+    it("keeps a complete retrieval route outside an exactly exhausted ticket budget", () => {
+      const result = runInjectProbe(
+        tmp,
+        `
+import hashlib, json
+specs = []
+for name in ("first", "second"):
+    rel = f".trellis/spec/{name}.md"
+    target = REPO_ROOT / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("rule", encoding="utf-8")
+    specs.append(Cand(target, rel, name))
+digest = hashlib.sha256(b"rule").hexdigest()
+first = render_ticket("src/first.ts", specs[0].rel_path, digest[:12], True)
+payload, records = assemble_payload(
+    "src/first.ts", specs, True, {}, {"ts": 1.0}, 0, len(first), 2700,
+    match_files={specs[0].rel_path: "src/first.ts", specs[1].rel_path: "src/second.ts"},
+    edited_files=["src/first.ts", "src/second.ts"],
+)
+print(json.dumps({"exact": len(payload) == len(first), "records": len(records)}))
+`,
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({ exact: true, records: 1 });
+      expect(result.stderr).toContain("--file src/first.ts");
+      expect(result.stderr).toContain("--file src/second.ts");
     });
 
     it("assemble_payload never exceeds max_total_chars, at any budget (hard ceiling)", () => {
@@ -1506,6 +1562,51 @@ print(f"v={rec['v']} version={STATE_VERSION} reset={rec['reset']}")
         expect(ctx).toContain("- .trellis/spec/bb.md — second spec");
         expect(ctx).toContain("</spec-index>");
       });
+
+      it.each([1, 2000])(
+        "names every affected patch path in its complete retrieval route when the %i-character budget drops rules",
+        (budget) => {
+          for (let index = 0; index < 20; index++) {
+            const area = index < 10 ? "first" : "second";
+            writeSpec(
+              tmp,
+              `many-${index}.md`,
+              `---\ndescription: ${"detail ".repeat(65)}\npaths:\n  - src/${area}/**\n---\n${"X".repeat(1000)}`,
+            );
+          }
+          writeConfig(tmp, [
+            "spec_injection:",
+            "  max_spec_chars: 0",
+            `  max_total_chars: ${budget}`,
+          ]);
+          const result = runHook(
+            tmp,
+            buildCodexPatchPayload(
+              tmp,
+              [
+                "*** Begin Patch",
+                "*** Update File: src/first/file one.ts",
+                "@@",
+                "-old",
+                "+new",
+                "*** Update File: src/second/file two.ts",
+                "@@",
+                "-old",
+                "+new",
+                "*** End Patch",
+              ].join("\n"),
+            ),
+          );
+          expect(result.status, result.stderr).toBe(0);
+          const context = result.stdout.trim()
+            ? hookOutput(result.stdout).additionalContext
+            : "";
+          expect([...context].length).toBeLessThanOrEqual(budget);
+          const retrieval = context + result.stderr;
+          expect(retrieval).toContain("--file 'src/first/file one.ts'");
+          expect(retrieval).toContain("--file 'src/second/file two.ts'");
+        },
+      );
 
       it("holds the hard ceiling under pathological fan-out and collapses the rest into (+N more)", () => {
         // Many specs matching one file must not push additionalContext past the

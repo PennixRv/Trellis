@@ -182,9 +182,8 @@ Contract:
 4. Unreadable file → stderr warn, skip. Malformed frontmatter (bad `paths:`
    or an unterminated block) → stderr warn, skip. No frontmatter or no/empty
    `paths` → skip silently.
-5. **First matching glob per spec wins** (`break`): each spec appears at most
-   once per event regardless of how many of its globs match. That glob also
-   supplies the spec's ordering score.
+5. 每份spec使用其所有已匹配glob中的最佳既有specificity评分，不因frontmatter中
+   宽泛glob排在前面而掩盖精确规则。每份spec仍只出现一次，不发明新的优先级算法。
 6. Results are sorted by matching-glob specificity: exact paths before
    patterns, then more literal path segments, fewer wildcard characters, and
    more literal characters. `rel_path` is the final deterministic tie-break.
@@ -366,6 +365,8 @@ python3 ./.trellis/scripts/get_context.py --mode spec --file <edited rel>
 to list them)`. The summary is budget-checked like everything else; if even
 the summary cannot fit, it is dropped with a stderr warning — the ceiling
 always wins.
+
+多文件patch的省略提示为每个受影响路径给出完整pull命令，路径使用宿主对应的标准引用规则，不能仅列首文件。命令及提示仍计入原字符预算；预算连完整提示都容不下时，沿既有stderr诊断提供全部命令，不截断命令来挤入正文。恰好用尽预算后遗漏的ticket也走同一路线。普通单文件调用及其返回结构不变。
 
 ### Decision engine (ticket-refresh)
 

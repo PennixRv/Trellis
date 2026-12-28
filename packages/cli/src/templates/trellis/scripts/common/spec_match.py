@@ -370,20 +370,22 @@ def match_specs_for_file(repo_root: Path, file_path: str | Path) -> list[SpecMat
                         "*" not in segment and "?" not in segment
                         for segment in segments
                     )
-                    specificity[spec_rel] = (
+                    score = (
                         0 if wildcard_count == 0 else 1,
                         -literal_segments,
                         wildcard_count,
                         -(len(scored_glob) - wildcard_count),
                     )
-                    matches.append(
-                        SpecMatch(
-                            spec_path=spec_file,
-                            rel_path=spec_rel,
-                            description=frontmatter.description,
-                        )
+                    if spec_rel not in specificity or score < specificity[spec_rel]:
+                        specificity[spec_rel] = score
+            if spec_rel in specificity:
+                matches.append(
+                    SpecMatch(
+                        spec_path=spec_file,
+                        rel_path=spec_rel,
+                        description=frontmatter.description,
                     )
-                    break
+                )
 
         # Payload assembly spends its budget in this order. Exact and narrowly
         # scoped matches must therefore outrank broad tree globs; alphabetic

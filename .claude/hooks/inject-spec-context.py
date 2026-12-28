@@ -770,6 +770,7 @@ def main() -> int:
             max_total_chars,
             win_seconds,
             match_files=match_files,
+            edited_files=file_paths,
         )
         if fd is not None and records:
             records_persisted = append_records(fd, records)
