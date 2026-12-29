@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.76",
+  "description": "Legacy Teamwork capacity retirement",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "A direct session in the original project can retire one verified legacy reservation without claiming a provider exit or adopting a report.",
+  "migrations": [],
+  "notes": "Wait for active work to finish, keep the optional Paseo adapter on the same version and preview project updates. After historical capacity retirement, do not downgrade to a reader that does not recognize historical_capacity_retired."
+}
