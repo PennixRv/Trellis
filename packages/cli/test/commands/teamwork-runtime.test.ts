@@ -54,6 +54,7 @@ function publishClaim(
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.resetAllMocks();
   for (const root of temporary.splice(0))
     fs.rmSync(root, { recursive: true, force: true });
@@ -158,9 +159,13 @@ describe("CLI Teamwork coordinator runtime", () => {
     });
     const runtime = createCliCoordinatorRuntime("/tmp", taskRoot);
 
+    // Keep setup time out of the deadline check, then expire the original window.
+    const deadline = Date.parse(context.plan.deadline);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(deadline - 40);
     await runtime.dispatch(context);
     const firstPrompt = stdin.join("");
     expect(firstPrompt).not.toBe("");
+    clock.mockReturnValue(deadline);
     expect(await runtime.wait(context)).toMatchObject({ kind: "timeout" });
     expect(await runtime.continue(context)).toMatchObject({ kind: "timeout" });
     expect(spawnMock).toHaveBeenCalledTimes(1);

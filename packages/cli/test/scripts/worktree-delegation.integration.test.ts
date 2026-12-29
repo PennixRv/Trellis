@@ -12,4 +12,4 @@ it("enforces real independent-worktree binding, bounded reports and unknown-outc
     { encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"] },
   );
   expect(result).toBe("");
-});
+}, 35_000);
