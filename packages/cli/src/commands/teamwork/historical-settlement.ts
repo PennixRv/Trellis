@@ -29,6 +29,7 @@ import { clearForegroundWait, hasForegroundWait } from "./foreground-wait.js";
 import { withLock } from "./store/lock.js";
 import {
   matchingTaskRelocationHold,
+  terminalTaskDirectory,
   withHistoricalTeamworkOwner,
 } from "./task-relocation.js";
 
@@ -108,10 +109,11 @@ export async function settleHistoricalTeamwork(input: {
     projectKey,
     cwd,
   };
-  return withLock(
-    path.join(taskRoot, "teammates", `${plan.batchId}.review.lock`),
-    () =>
-      withHistoricalTeamworkOwner(taskRoot, plan, async (ownerGeneration) => {
+  const settle = (): Promise<TeamworkReceipt | Record<string, unknown>> =>
+    withHistoricalTeamworkOwner(
+      taskRoot,
+      plan,
+      async (ownerGeneration, terminalTask, session) => {
         if (
           validateTeamworkPlan(readPlanFile(planFile), taskRoot, undefined, {
             allowExpired: true,
@@ -140,12 +142,25 @@ export async function settleHistoricalTeamwork(input: {
           ...ref,
           throughSeq: baseSeq,
         });
-        if (!baseSeq || projection.batches[0]?.state !== "AWAITING_REVIEW")
+        const state = projection.batches[0]?.state;
+        const cleanupOnly =
+          !!terminalTask &&
+          !settled &&
+          (state === "ALL_ACCEPTED" || state === "SETTLED_WITH_FAILURE");
+        if (!baseSeq || (state !== "AWAITING_REVIEW" && !cleanupOnly))
           throw new Error(
             "Historical settlement requires a collected batch awaiting review",
           );
-        const receipt = terminalReceiptFromProjection(plan, projection, true);
-        if (!matchingTaskRelocationHold(taskRoot, plan) && !settled)
+        const receipt = terminalReceiptFromProjection(
+          plan,
+          projection,
+          !cleanupOnly,
+        );
+        if (
+          !matchingTaskRelocationHold(taskRoot, plan) &&
+          !settled &&
+          !terminalTask
+        )
           throw new Error(
             "Historical batch has no matching task relocation hold",
           );
@@ -170,7 +185,34 @@ export async function settleHistoricalTeamwork(input: {
             throw new Error(
               `Historical attempt '${attempt.attemptId}' lacks durable termination evidence`,
             );
-          return { ...attempt, terminalSeq: terminal.seq };
+          const births = facts.filter(
+            (event) => event.action === "process_started",
+          );
+          const exits = facts.filter(
+            (event) => event.action === "process_exited",
+          );
+          const birth = births[0];
+          const exit = exits[0];
+          if (
+            births.length !== exits.length ||
+            births.length > 1 ||
+            (birth &&
+              (!exit ||
+                !Number.isSafeInteger(birth.payload?.pid) ||
+                exit.payload?.pid !== birth.payload?.pid ||
+                exit.payload?.processScope !== birth.payload?.processScope ||
+                exit.payload?.processScopeBoot !==
+                  birth.payload?.processScopeBoot ||
+                exit.seq <= birth.seq ||
+                exit.seq >= terminal.seq)) ||
+            (!birth &&
+              attempt.state === "REPORT_SUBMITTED" &&
+              plan.schemaVersion === 2)
+          )
+            throw new Error(
+              `Historical attempt '${attempt.attemptId}' lacks verified legacy process-exit evidence or has conflicting process facts`,
+            );
+          return { ...attempt, terminalSeq: terminal.seq, exitSeq: exit?.seq };
         });
         const reports = projection.assignments.flatMap((work) => {
           const attempt = attempts.find(
@@ -211,29 +253,10 @@ export async function settleHistoricalTeamwork(input: {
             );
           const submittedDigest = delivery.payload?.reportSha256;
           if (submittedDigest === undefined) {
-            const birth = originalEvents.find(
-              (event) =>
-                event.entity === "attempt" &&
-                event.action === "process_started" &&
-                event.attemptId === attempt.attemptId &&
-                event.teammateId === attempt.teammateId,
-            );
-            const exit = originalEvents.find(
-              (event) =>
-                event.entity === "attempt" &&
-                event.action === "process_exited" &&
-                event.attemptId === attempt.attemptId &&
-                event.teammateId === attempt.teammateId &&
-                birth &&
-                event.seq > birth.seq &&
-                event.seq < attempt.terminalSeq &&
-                typeof birth.payload?.pid === "number" &&
-                event.payload?.pid === birth.payload.pid,
-            );
             if (
               plan.schemaVersion !== 2 ||
               plan.ownerGeneration !== undefined ||
-              !exit
+              !attempt.exitSeq
             )
               throw new Error(
                 "Historical report lacks a delivery digest or verified legacy process-exit evidence",
@@ -317,6 +340,37 @@ export async function settleHistoricalTeamwork(input: {
           throw new Error(
             "Historical batch contains an unmatched submitted report",
           );
+        const release = async (): Promise<TeamworkReceipt> => {
+          await assertTeamworkReceiptDurable(plan, receipt, cwd);
+          clearForegroundWait(cwd, plan);
+          if (hasForegroundWait(cwd, plan))
+            throw new Error(
+              "Original foreground wait cannot be verified and cleared; preserve the relocation hold",
+            );
+          input.removeReservation();
+          const hold = matchingTaskRelocationHold(taskRoot, plan);
+          if (hold) fs.unlinkSync(hold);
+          return receipt;
+        };
+        if (cleanupOnly) {
+          if (
+            input.execute &&
+            reason &&
+            reason.length <= 4096 &&
+            input.retainReports === undefined
+          )
+            return release();
+          if (input.execute)
+            throw new Error(
+              "Terminal reservation cleanup requires --reason without a new review",
+            );
+          await assertTeamworkReceiptDurable(plan, receipt, cwd);
+          return {
+            ...receipt,
+            historical: true,
+            disposition: "reservation_only",
+          };
+        }
         const snapshot = {
           taskRoot,
           taskId: plan.taskId,
@@ -324,18 +378,26 @@ export async function settleHistoricalTeamwork(input: {
           planHash: plan.planHash,
           planPath: path.relative(taskRoot, planFile),
           originalGeneration: plan.ownerGeneration ?? 0,
-          ownerGeneration,
+          ...(terminalTask ? { terminalTask } : { ownerGeneration }),
           phaseId: plan.phaseId,
           taskRouteRevision: plan.taskRouteRevision,
           inputRevision: plan.inputRevision,
           baseSeq,
           attempts: attempts.map(
-            ({ attemptId, assignmentId, teammateId, state, terminalSeq }) => ({
+            ({
               attemptId,
               assignmentId,
               teammateId,
               state,
               terminalSeq,
+              exitSeq,
+            }) => ({
+              attemptId,
+              assignmentId,
+              teammateId,
+              state,
+              terminalSeq,
+              ...(terminalTask && exitSeq ? { exitSeq } : {}),
             }),
           ),
           reports,
@@ -363,7 +425,13 @@ export async function settleHistoricalTeamwork(input: {
         const needsDecision = pending.some(
           (report) => report.decision === "not_adopted",
         );
-        const payload = { snapshot, previewSha256, baseSeq, pending, receipt };
+        const payload = {
+          snapshot,
+          previewSha256,
+          baseSeq,
+          pending,
+          receipt,
+        };
         if (settled && !isDeepStrictEqual(settled.payload, payload))
           throw new Error(
             "Historical receipt no longer matches the original evidence",
@@ -398,7 +466,7 @@ export async function settleHistoricalTeamwork(input: {
           );
         await recordCoordinationEvent({
           ...ref,
-          by: "main",
+          by: session ?? "main",
           entity: "batch",
           action: "historical_settled",
           planHash: plan.planHash,
@@ -407,16 +475,14 @@ export async function settleHistoricalTeamwork(input: {
           reason,
           payload,
         });
-        await assertTeamworkReceiptDurable(plan, receipt, cwd);
-        clearForegroundWait(cwd, plan);
-        if (hasForegroundWait(cwd, plan))
-          throw new Error(
-            "Original foreground wait cannot be verified and cleared; preserve the relocation hold",
-          );
-        input.removeReservation();
-        const hold = matchingTaskRelocationHold(taskRoot, plan);
-        if (hold) fs.unlinkSync(hold);
-        return receipt;
-      }),
-  );
+        return release();
+      },
+    );
+  // Terminal tasks have no live reviewer. Do not recreate a moved task to take a review lock.
+  return terminalTaskDirectory(taskRoot)
+    ? settle()
+    : withLock(
+        path.join(taskRoot, "teammates", `${plan.batchId}.review.lock`),
+        settle,
+      );
 }

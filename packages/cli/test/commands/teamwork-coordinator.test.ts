@@ -410,7 +410,8 @@ async function recordReportExit(
     context.assignment.provider === "codex"
   ) {
     const threadId =
-      context.reuse?.threadId ?? expectedThreadId ??
+      context.reuse?.threadId ??
+      expectedThreadId ??
       `fixture-thread-${context.attemptId.replaceAll(".", "-")}`;
     await appendEvent(context.plan.sessionId, {
       kind: "session_bound",
@@ -2730,6 +2731,119 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(projection.attempts).toHaveLength(0);
   });
 
+  it("ends a rejected handshake without RUNNING and advances the queue", async () => {
+    const wait = vi.fn();
+    const raw = createPlan(env.taskRoot, ["work-a", "work-b"], 0);
+    delete raw.task_location;
+    raw.plan_hash = computeTeamworkPlanHash(raw);
+    const receipt = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        async dispatch(context) {
+          for (const action of ["process_started", "process_exited"] as const)
+            await recordCoordinationEvent({
+              sessionId: context.plan.sessionId,
+              cwd: env.projectDir,
+              by: "main",
+              batchId: context.plan.batchId,
+              entity: "attempt",
+              action,
+              attemptId: context.attemptId,
+              teammateId: context.teammateId,
+              payload: { pid: 3000 },
+            });
+          return {
+            result: {
+              kind: "failed",
+              terminal: true,
+              reason: "session/new rejected",
+            },
+          };
+        },
+        wait,
+        continue: vi.fn(),
+      },
+    });
+    expect(receipt.status).toBe("SETTLED_WITH_FAILURE");
+    expect(wait).not.toHaveBeenCalled();
+    const projection = await readCoordinationState({
+      sessionId: "parallel",
+      cwd: env.projectDir,
+    });
+    expect(projection.leases).toHaveLength(0);
+    expect(projection.attempts.map((a) => a.state)).toEqual([
+      "FINAL_FAILED",
+      "FINAL_FAILED",
+    ]);
+    const events = await readTeamworkEvents({
+      sessionId: "parallel",
+      cwd: env.projectDir,
+    });
+    expect(
+      events.filter(
+        (e) =>
+          e.kind === "coordination" &&
+          e.entity !== "batch" &&
+          (e.state === "RUNNING" || e.action === "execution_started"),
+      ),
+    ).toEqual([]);
+    if (process.platform === "win32") return;
+    const terminal = path.join(
+      env.projectDir,
+      ".trellis/tasks/cancelled/task-1",
+    );
+    fs.mkdirSync(path.dirname(terminal), { recursive: true });
+    fs.renameSync(env.taskRoot, terminal);
+    const task = path.join(terminal, "task.json");
+    const planFile = path.join(terminal, "plan.json");
+    fs.writeFileSync(
+      task,
+      JSON.stringify({
+        ...JSON.parse(fs.readFileSync(task, "utf8")),
+        status: "cancelled",
+      }),
+    );
+    fs.writeFileSync(planFile, JSON.stringify(raw));
+    fs.mkdirSync(path.join(env.projectDir, ".trellis/.runtime"), {
+      recursive: true,
+    });
+    vi.stubEnv("TRELLIS_CONTEXT_ID", "later-session");
+    const bucket = projectDir(projectKey(env.projectDir));
+    const reservation = batchReservationPath(
+      bucket,
+      raw.session_id,
+      raw.batch_id,
+    );
+    writeBatchReservation(bucket, {
+      schemaVersion: 1,
+      sessionId: raw.session_id,
+      batchId: raw.batch_id,
+      planHash: raw.plan_hash,
+      capacity: 1,
+      ownerPid: 2147483646,
+    });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    await teamworkReconcile(planFile, { task: terminal });
+    expect(JSON.parse(String(log.mock.calls.at(-1)?.[0])).disposition).toBe(
+      "reservation_only",
+    );
+    expect(fs.existsSync(reservation)).toBe(true);
+    await teamworkReconcile(planFile, {
+      task: terminal,
+      execute: true,
+      reason: "Verify original receipt",
+    });
+    expect(fs.existsSync(reservation)).toBe(false);
+    expect(
+      await readTeamworkEvents({ sessionId: "parallel", cwd: env.projectDir }),
+    ).toEqual(events);
+  });
+
   it("reads historical schema-1 plans but never dispatches them as new work", async () => {
     const plan = createPlan(env.taskRoot, ["legacy"], 0, true);
     expect(
@@ -3667,9 +3781,11 @@ describe("TeamworkSession teammate coordinator", () => {
     });
   });
 
-  it.skipIf(process.platform === "win32")(
-    "settles a historical review after native handoff and lets native complete preserve the accepted no-go",
-    async () => {
+  it
+    .skipIf(process.platform === "win32")
+    .each(["completed", "cancelled", "handoff"])(
+    "settles a historical review without changing the task outcome: %s",
+    async (mode) => {
       const currentTask = path.join(
         env.projectDir,
         ".trellis/tasks/in_progress/task-1",
@@ -3774,6 +3890,7 @@ describe("TeamworkSession teammate coordinator", () => {
       const workflow = JSON.parse(fs.readFileSync(taskFile, "utf8")).meta
         .task_workflow;
       raw.input_revision = workflow.input_revision;
+      if (mode === "cancelled") delete raw.task_location;
       raw.plan_hash = computeTeamworkPlanHash(raw);
       const plan = validateTeamworkPlan(raw, env.taskRoot);
       const planFile = path.join(env.taskRoot, "plan.json");
@@ -3882,6 +3999,79 @@ describe("TeamworkSession teammate coordinator", () => {
         "disposition.json",
       );
       const originalDisposition = fs.readFileSync(dispositionFile);
+      if (mode !== "handoff") {
+        const terminal = path.join(
+          env.projectDir,
+          ".trellis/tasks",
+          mode === "completed" ? "completed/2026-11" : mode,
+          "task-1",
+        );
+        const record = {
+          ...JSON.parse(fs.readFileSync(taskFile, "utf8")),
+          status: mode,
+        };
+        fs.writeFileSync(taskFile, JSON.stringify(record));
+        fs.mkdirSync(path.dirname(terminal), { recursive: true });
+        fs.renameSync(env.taskRoot, terminal);
+        const archivedPlan = path.join(terminal, "plan.json");
+        const options = { task: terminal };
+        vi.stubEnv("TRELLIS_CONTEXT_ID", "later-session");
+        const log = vi
+          .spyOn(console, "log")
+          .mockImplementation(() => undefined);
+        writeEvents(
+          legacyEvents.map((event) =>
+            event.action === "process_exited" &&
+            event.attemptId === "work-b.attempt.0"
+              ? { ...event, payload: { pid: 3001 } }
+              : event,
+          ),
+        );
+        await expect(teamworkReconcile(archivedPlan, options)).rejects.toThrow(
+          /conflicting process facts/,
+        );
+        writeEvents(legacyEvents);
+        await teamworkReconcile(archivedPlan, options);
+        const preview = JSON.parse(log.mock.calls.at(-1)?.[0] as string);
+        expect(preview).toMatchObject({
+          historical: true,
+          disposition: "explicit_retention_required",
+        });
+        const execute = {
+          ...options,
+          execute: true,
+          reason: "Retain original reports",
+          retainHistoricalReports: preview.previewSha256,
+        };
+        await expect(
+          teamworkReconcile(archivedPlan, {
+            ...execute,
+            retainHistoricalReports: "0".repeat(64),
+          }),
+        ).rejects.toThrow(/preview changed/);
+        await Promise.all([
+          teamworkReconcile(archivedPlan, execute),
+          teamworkReconcile(archivedPlan, execute),
+        ]);
+        expect(
+          fs
+            .readFileSync(eventFile, "utf8")
+            .split("\n")
+            .filter((line) => line.includes('"action":"historical_settled"')),
+        ).toHaveLength(1);
+        expect(JSON.parse(log.mock.calls.at(-1)?.[0] as string).status).toBe(
+          "HISTORICAL_SETTLED",
+        );
+        expect(
+          JSON.parse(fs.readFileSync(path.join(terminal, "task.json"), "utf8")),
+        ).toEqual(record);
+        expect(
+          fs.readFileSync(
+            path.join(terminal, path.relative(env.taskRoot, dispositionFile)),
+          ),
+        ).toEqual(originalDisposition);
+        return;
+      }
       fs.writeFileSync(
         path.join(env.projectDir, ".gitignore"),
         ".trellis/.runtime/\n",
@@ -5121,45 +5311,91 @@ describe("TeamworkSession teammate coordinator", () => {
     async (condition) => {
       installTeammateAssets(env.projectDir);
       const raw = constructTeamworkPlan({
-        cwd: env.projectDir, taskRoot: env.taskRoot,
-        output: path.join(env.taskRoot, "guard-plan.json"), host,
+        cwd: env.projectDir,
+        taskRoot: env.taskRoot,
+        output: path.join(env.taskRoot, "guard-plan.json"),
+        host,
         draft: {
-          schema_version: 3, task_id: "task-1", batch_id: "guard-batch", session_id: "parallel",
-          phase_id: "decision_space_construction_and_merging", task_route_revision: "1", input_revision: "1",
+          schema_version: 3,
+          task_id: "task-1",
+          batch_id: "guard-batch",
+          session_id: "parallel",
+          phase_id: "decision_space_construction_and_merging",
+          task_route_revision: "1",
+          input_revision: "1",
           plan_summary: "Recover only the original provider lease",
-          assignments: [{
-            assignment_id: "work", summary: "Review", scope: "fixture", input: "Report one finding",
-            selection_reason: "Fixed fixture", source_digest: sourceDigest,
-            acceptance: ["Cite a source"], max_retries: 0,
-          }],
+          assignments: [
+            {
+              assignment_id: "work",
+              summary: "Review",
+              scope: "fixture",
+              input: "Report one finding",
+              selection_reason: "Fixed fixture",
+              source_digest: sourceDigest,
+              acceptance: ["Cite a source"],
+              max_retries: 0,
+            },
+          ],
         },
       });
       const token = crypto.randomUUID();
       const threadId = "orphan-native-thread";
       await runTeamworkCoordinator({
-        plan: raw, taskRoot: env.taskRoot, cwd: env.projectDir, host, guard, config,
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
         runtime: {
           async dispatch(context) {
-            if (!context.claim) throw new Error("fixture requires its native claim");
-            const held = await acquireProviderSessionGuard(threadId, {
-              kind: "managed", project: fs.realpathSync(env.projectDir),
-              sessionId: context.plan.sessionId, workerId: context.teammateId,
-              batchId: context.plan.batchId, attemptId: context.attemptId,
-              planHash: context.plan.planHash, claimSha256: context.claim.sha256,
-            }, token);
+            if (!context.claim)
+              throw new Error("fixture requires its native claim");
+            const held = await acquireProviderSessionGuard(
+              threadId,
+              {
+                kind: "managed",
+                project: fs.realpathSync(env.projectDir),
+                sessionId: context.plan.sessionId,
+                workerId: context.teammateId,
+                batchId: context.plan.batchId,
+                attemptId: context.attemptId,
+                planHash: context.plan.planHash,
+                claimSha256: context.claim.sha256,
+              },
+              token,
+            );
             fs.closeSync(held.handle.fd);
             held.handle.closed = true;
-            fs.writeFileSync(held.file, JSON.stringify({
-              ...held.record, ownerPid: 2147000000,
-              ownerIdentity: "2147000000:00000000-0000-4000-8000-000000000000:1",
-              ...(condition === "changed-token" ? { token: crypto.randomUUID() } : {}),
-            }) + "\n");
+            fs.writeFileSync(
+              held.file,
+              JSON.stringify({
+                ...held.record,
+                ownerPid: 2147000000,
+                ownerIdentity:
+                  "2147000000:00000000-0000-4000-8000-000000000000:1",
+                ...(condition === "changed-token"
+                  ? { token: crypto.randomUUID() }
+                  : {}),
+              }) + "\n",
+            );
             writeReport(env.taskRoot, context);
-            await recordReportExit(env.taskRoot, context, true, token, false, threadId);
+            await recordReportExit(
+              env.taskRoot,
+              context,
+              true,
+              token,
+              false,
+              threadId,
+            );
             if (condition === "unbound") return undefined;
             await appendEvent(context.plan.sessionId, {
-              kind: "session_bound", by: context.teammateId, worker: context.teammateId,
-              batchId: context.plan.batchId, attemptId: context.attemptId, sessionId: threadId,
+              kind: "session_bound",
+              by: context.teammateId,
+              worker: context.teammateId,
+              batchId: context.plan.batchId,
+              attemptId: context.attemptId,
+              sessionId: threadId,
             });
             return { providerSessionId: threadId };
           },
@@ -5171,14 +5407,21 @@ describe("TeamworkSession teammate coordinator", () => {
         throw Object.assign(new Error("gone"), { code: "ESRCH" });
       });
       const request = {
-        plan: validateTeamworkPlan(raw, env.taskRoot), cwd: env.projectDir,
-        taskRoot: env.taskRoot, execute: true, reason: "Verified original scope exit and guard owner",
+        plan: validateTeamworkPlan(raw, env.taskRoot),
+        cwd: env.projectDir,
+        taskRoot: env.taskRoot,
+        execute: true,
+        reason: "Verified original scope exit and guard owner",
       };
       if (condition === "changed-token") {
-        await expect(reconcileTeamworkBatch(request)).rejects.toThrow("token does not match");
+        await expect(reconcileTeamworkBatch(request)).rejects.toThrow(
+          "token does not match",
+        );
         expect(fs.existsSync(providerSessionGuardPath(threadId))).toBe(true);
       } else {
-        expect((await reconcileTeamworkBatch(request)).status).toBe("AWAITING_REVIEW");
+        expect((await reconcileTeamworkBatch(request)).status).toBe(
+          "AWAITING_REVIEW",
+        );
         expect(fs.existsSync(providerSessionGuardPath(threadId))).toBe(false);
       }
     },

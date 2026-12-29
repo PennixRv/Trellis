@@ -122,6 +122,8 @@ Codex新线程首条输入前，使用同一连接的`thread/start`回执核对�
 `thread/turns/list limit=1 itemsView=notLoaded`及有界`thread/items/list`核对尾轮和未决工具。
 两条路径均在配置核验前后通过`thread/read includeTurns=false`核对线程身份和状态，
 并核对实际配置、`config/read`、完整MCP目录及加载指令来源。
+目录解析允许协议定义的状态和空值；只有连接成功或明确禁用且发现无错误才能发出输入。仅 `starting` 复查同一注册集合，检查和复查共享 30 秒上限，服从更早的取消或期限。握手或准入拒绝直接从 `ASSIGNED` 结束，不写队员或尝试的 `RUNNING`，不计执行时间。只有提供方确认启动才记录执行；发送或退出不明时保留占用并核验。
+
 Codex 0.180 的 `thread/start` 不返回 `collaborationMode`。恢复时仅将模型及推理
 强度一致、无额外指令或其他字段的 `default` 模式视为等价；其他模式和覆盖仍参与核验。
 不加载完整对话，不以model/list代替有效配置。原生页循环、超过100页、未知状态、
@@ -542,9 +544,9 @@ settlement; all other malformed reservation failures remain errors.
 
 `reconcile` 自动路径以持久化进程终止事实或可核验进程出生身份为依据；身份未知或进程仍存活时保持 fail closed 并保留租约。用户只有通过原生 `reconcile --execute --reason ... --confirm-unknown-process-exit` 明确确认后，才能对身份未知的 attempt 释放租约；该确认与理由必须写入持久 reconciliation 事件。该确认不覆盖已核实仍存活的进程，也不绕过协调器 reservation 活跃检查。`retry` 只从已终结失败批次选取失败 assignment，生成带原计划关联的新冻结计划，复用原执行和输入合同，不重做已接受成员。
 
-交接已消费且原批次仍为 `AWAITING_REVIEW` 时，现所有者在 POSIX 环境用原计划和任务目录运行 `reconcile` 只读预览。写入须同时提供 `--execute --retain-historical-reports <previewSha256> --reason <text>`，不接受未知退出确认。旧 schema-2 计划未记录代次或送达摘要时，仅在原尝试有匹配的进程启动、退出、终止及报告提交记录后，校验原报告并以 `legacy_preview` 标记本次冻结的摘要；该摘要不证明历史字节未变。
+交接已消费且原批次仍为 `AWAITING_REVIEW` 时，现所有者在 POSIX 环境用原计划和任务目录运行 `reconcile` 只读预览。已完成或已取消的任务由同项目后续直接会话在现归档路径处理，不接管执行权；在布局锁内绑定任务身份、终态和任务记录摘要，不要求旧迁移占用仍在。写入须同时提供 `--execute --retain-historical-reports <previewSha256> --reason <text>`，不接受未知退出确认。旧 schema-2 计划未记录代次或送达摘要时，仅在原尝试有匹配的进程启动、退出、终止及报告提交记录后，校验原报告并以 `legacy_preview` 标记本次冻结的摘要；该摘要不证明历史字节未变。
 
-历史结清依次持有项目 worker 锁、批次 review 锁和 Task CLI 的布局锁，用同一文件描述锁住所有权与迁移。单条 `historical_settled` 事件一并记录原裁决或保留未采纳、理由及 `HISTORICAL_SETTLED` 回执；同步事件日志并回读后才解除匹配的占用。原报告、已有裁决、任务接受结果和未结的其他批次不变。历史终态不是当前接受或失败重试依据，自动或显式证据清理不得借该终态删除原报告。
+历史结清持有项目 worker 锁和 Task CLI 布局锁；仍可审查的交接任务在两者之间另取批次 review 锁。单条 `historical_settled` 事件一并记录原裁决或保留未采纳、理由及 `HISTORICAL_SETTLED` 回执；同步事件日志并回读后才解除匹配的占用。已结批次仅余预留时，核对原尝试退出、报告和持久回执，使用 `--execute --reason <text>` 清理，不再裁决。原报告、已有裁决、任务接受结果和未结的其他批次不变。历史终态不是当前接受或失败重试依据，自动或显式证据清理不得借该终态删除原报告。
 
 Codex 前台等待投影由 CLI 写入，在受支持的 PreToolUse 工具面阻止无关动作，允许原等待续接及有界原生恢复。Skill 要求静默续接同一宿主句柄。该组合不承诺阻止普通模型消息、未接入 Hook 的工具或宿主唤醒，也不把主代理变成 FIFO 调度者。
 

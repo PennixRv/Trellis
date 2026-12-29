@@ -24,6 +24,23 @@ export function teamworkTaskProject(taskRoot: string): string | undefined {
   return undefined;
 }
 
+/** Route only; the native layout lock verifies the terminal task before settlement. */
+export function terminalTaskDirectory(taskRoot: string): boolean {
+  const root = teamworkTaskProject(taskRoot);
+  return (
+    !!root &&
+    /^(?:completed\/\d{4}-\d{2}|cancelled)\/[^/]+$/.test(
+      path
+        .relative(
+          path.join(root, ".trellis", "tasks"),
+          fs.realpathSync(taskRoot),
+        )
+        .split(path.sep)
+        .join("/"),
+    )
+  );
+}
+
 /** Read the native ownership fence; the CLI does not interpret or write its records. */
 export function teamworkOwnerGeneration(
   taskRoot: string,
@@ -70,7 +87,11 @@ export function teamworkOwnerGeneration(
 export async function withHistoricalTeamworkOwner<T>(
   taskRoot: string,
   plan: TeamworkPlan,
-  run: (generation: number) => Promise<T>,
+  run: (
+    generation: number,
+    terminal?: { status: string; taskDigest: string },
+    session?: string,
+  ) => Promise<T>,
 ): Promise<T> {
   const root = teamworkTaskProject(taskRoot);
   if (!root || process.platform === "win32")
@@ -112,7 +133,19 @@ export async function withHistoricalTeamworkOwner<T>(
           (result.stderr?.trim() ||
             "Cannot lock and verify the current native task owner"),
       );
-    const { generation } = JSON.parse(result.stdout);
+    const { generation, terminal, session } = JSON.parse(result.stdout);
+    if (terminalTaskDirectory(taskRoot)) {
+      if (
+        !terminal ||
+        !["completed", "cancelled"].includes(terminal.status) ||
+        !/^[a-f0-9]{64}$/.test(terminal.taskDigest) ||
+        !session
+      )
+        throw new Error(
+          "Cannot verify the terminal task for historical settlement",
+        );
+      return await run(plan.ownerGeneration ?? 0, terminal, session);
+    }
     if (
       !Number.isSafeInteger(generation) ||
       generation <= (plan.ownerGeneration ?? 0)

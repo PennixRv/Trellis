@@ -102,6 +102,7 @@ export interface WorkerAdapter<Ctx = AdapterCtx> {
     ctx: Ctx,
     previousTurnId?: string,
     interrupted?: boolean,
+    signal?: AbortSignal,
   ): Promise<CodexSessionState>;
   /** Build the CLI args used to start the teammate process. */
   buildArgs(view: SupervisorView): string[];
@@ -206,6 +207,7 @@ async function codexRequest(
   ctx: CodexRpcContext,
   method: string,
   params: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const frame = encodeCodexRequest(
     ctx,
@@ -217,7 +219,7 @@ async function codexRequest(
       ? method
       : "other",
   );
-  return waitCodexFrame(child, ctx, frame, method);
+  return waitCodexFrame(child, ctx, frame, method, signal);
 }
 
 function waitCodexFrame(
@@ -225,9 +227,16 @@ function waitCodexFrame(
   ctx: CodexRpcContext,
   frame: { id: number; line: string },
   method: string,
+  signal?: AbortSignal,
 ): Promise<unknown> {
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
+    const abort = (): void => {
+      cleanup();
+      reject(new Error(`Codex ${method} admission cancelled or timed out`));
+    };
     const cleanup = (): void => {
+      signal?.removeEventListener("abort", abort);
       clearTimeout(timer);
       child.off("exit", fail);
       ctx.waiters.delete(frame.id);
@@ -242,6 +251,7 @@ function waitCodexFrame(
       reject(new Error(`Codex ${method} timed out after 30s`));
     }, 30_000);
     child.once("exit", fail);
+    signal?.addEventListener("abort", abort, { once: true });
     ctx.waiters.set(frame.id, {
       resolve: (value) => {
         cleanup();
@@ -404,7 +414,7 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
   sessionIdentity(ctx) {
     return ctx.threadId;
   },
-  async inspectSession(ctx, previousTurnId, interrupted) {
+  async inspectSession(ctx, previousTurnId, interrupted, signal) {
     const { child, view, threadId } = ctx;
     if (!child || !view || !threadId)
       throw new Error(
@@ -412,7 +422,9 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
       );
     if (previousTurnId) ctx.retiredTurns.add(previousTurnId);
     return inspectCodexSession({
-      request: (method, params) => codexRequest(child, ctx, method, params),
+      request: (method, params, deadline) =>
+        codexRequest(child, ctx, method, params, deadline),
+      signal,
       initialized: ctx.initialized,
       effective: ctx.effective,
       threadId,

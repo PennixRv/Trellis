@@ -67,6 +67,7 @@ import {
   releaseTaskRelocation,
   teamworkTaskProject,
   teamworkOwnerGeneration,
+  terminalTaskDirectory,
 } from "./task-relocation.js";
 import { readProcessIdentity } from "./process-identity.js";
 import { settleHistoricalTeamwork } from "./historical-settlement.js";
@@ -486,7 +487,25 @@ export async function teamworkReconcile(
     undefined,
     { allowExpired: true, historical: true },
   );
-  if (plan.taskLocation && fs.realpathSync(options.task) !== plan.taskLocation)
+  const terminal = terminalTaskDirectory(options.task);
+  if (terminal && options.confirmUnknownProcessExit)
+    throw new Error(
+      "Historical settlement requires durable exit evidence, not manual confirmation",
+    );
+  if (
+    plan.taskLocation &&
+    fs.realpathSync(options.task) !== plan.taskLocation &&
+    !(
+      terminal &&
+      path.basename(plan.taskLocation) === path.basename(options.task) &&
+      /^(?:planning|in_progress)\/[^/]+$/.test(
+        path
+          .relative(path.join(cwd, ".trellis", "tasks"), plan.taskLocation)
+          .split(path.sep)
+          .join("/"),
+      )
+    )
+  )
     throw new Error(
       "Teamwork plan belongs to a different physical task directory",
     );
@@ -536,7 +555,7 @@ export async function teamworkReconcile(
       batch?.state === "AWAITING_REVIEW" ||
       batch?.state === "HISTORICAL_SETTLED";
     let changedOwner = false;
-    if (options.execute || historicalCandidate) {
+    if (!terminal && (options.execute || historicalCandidate)) {
       try {
         changedOwner =
           teamworkOwnerGeneration(path.resolve(options.task), plan.taskId) !==
@@ -545,7 +564,15 @@ export async function teamworkReconcile(
         if (options.execute) throw error;
       }
     }
-    if (changedOwner && historicalCandidate) {
+    const terminalCleanup =
+      terminal &&
+      !!record &&
+      (batch?.state === "ALL_ACCEPTED" ||
+        batch?.state === "SETTLED_WITH_FAILURE");
+    if (
+      ((changedOwner || terminal) && historicalCandidate) ||
+      terminalCleanup
+    ) {
       if (options.confirmUnknownProcessExit)
         throw new Error(
           "Historical settlement requires durable exit evidence, not manual confirmation",
@@ -562,13 +589,23 @@ export async function teamworkReconcile(
             reason: options.reason,
             retainReports: options.retainHistoricalReports,
             removeReservation: () => {
-              if (record) fs.unlinkSync(record.file);
+              if (record) {
+                fs.unlinkSync(record.file);
+                if (findBatchReservation(bucket, plan.sessionId, plan.batchId))
+                  throw new Error(
+                    "Historical reservation still exists after settlement",
+                  );
+              }
             },
           }),
         ),
       );
       return;
     }
+    if (terminal && options.execute)
+      throw new Error(
+        "Terminal task requires a verified historical settlement; preserve unresolved capacity",
+      );
     if (
       options.retainHistoricalReports !== undefined ||
       (options.execute && changedOwner)

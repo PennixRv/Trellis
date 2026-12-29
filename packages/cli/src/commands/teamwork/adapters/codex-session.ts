@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { createHash } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 
 import { canonicalJson } from "../canonical-json.js";
@@ -42,6 +43,7 @@ export interface CodexSessionState {
 export type CodexSessionRequest = (
   method: string,
   params: Record<string, unknown>,
+  signal?: AbortSignal,
 ) => Promise<unknown>;
 
 function instructionSource(file: string): { path: string; sha256: string } {
@@ -189,6 +191,7 @@ async function assertTerminalItems(
 /** Metadata and bounded native tail only; never hydrate the full conversation. */
 export async function inspectCodexSession(input: {
   request: CodexSessionRequest;
+  signal?: AbortSignal;
   initialized: unknown;
   effective: unknown;
   threadId: string;
@@ -200,6 +203,14 @@ export async function inspectCodexSession(input: {
   previousTurnId?: string;
   interrupted?: boolean;
 }): Promise<CodexSessionState> {
+  const signal = AbortSignal.any([
+    AbortSignal.timeout(30_000),
+    ...(input.signal ? [input.signal] : []),
+  ]);
+  const request: CodexSessionRequest = (method, params) => {
+    signal.throwIfAborted();
+    return input.request(method, params, signal);
+  };
   const initialized = initialization.parse(input.initialized);
   const actual = effective.parse(input.effective);
   // Codex 0.180 omits the mode on start but reports it on resume. Only
@@ -235,7 +246,7 @@ export async function inspectCodexSession(input: {
     );
   const assertIdle = async (): Promise<void> => {
     const { thread } = z.object({ thread: nativeThread }).parse(
-      await input.request("thread/read", {
+      await request("thread/read", {
         threadId: input.threadId,
         includeTurns: false,
       }),
@@ -266,90 +277,133 @@ export async function inspectCodexSession(input: {
   await assertIdle();
   const tail = input.fresh
     ? undefined
-    : await readTail(input.request, input.threadId, input.interrupted);
+    : await readTail(request, input.threadId, input.interrupted);
   if (tail !== input.previousTurnId)
     throw new Error(
       "Codex native tail does not match the last authorized completed turn",
     );
-  if (tail) await assertTerminalItems(input.request, input.threadId, tail);
-  const config = z
-    .object({
-      config: object,
-      layers: z.array(object),
-      origins: object,
-    })
-    .parse(
-      await input.request("config/read", {
-        cwd: input.cwd,
-        includeLayers: true,
-      }),
-    );
+  if (tail) await assertTerminalItems(request, input.threadId, tail);
+  const readConfig = async (): Promise<unknown> =>
+    z
+      .object({
+        config: object,
+        layers: z.array(object),
+        origins: object,
+      })
+      .parse(
+        await request("config/read", {
+          cwd: input.cwd,
+          includeLayers: true,
+        }),
+      );
+  const config = await readConfig();
   const servers: {
     name: string;
     environmentId?: string | null;
     pluginId?: string | null;
   }[] = [];
-  const registrations = new Set<string>();
-  let next: string | undefined;
-  const seen = new Set<string>();
-  for (let page = 0; ; page++) {
-    if (page === 100)
-      throw new Error("Codex MCP catalogue exceeds 100 native pages");
-    const response = z
-      .object({
-        data: z
-          .array(
-            z.object({
-              name: text,
-              environmentId: text.nullable().optional(),
-              pluginId: text.nullable().optional(),
-              httpOrigin: text.nullable().optional(),
-              serverInfo: object.nullable().optional(),
-              serverCapabilities: z.unknown().optional(),
-              authStatus: text,
-              tools: object,
-              resources: z.array(z.unknown()),
-              resourceTemplates: z.array(z.unknown()),
-              runtimeStatus: z.enum(["connected", "disabled"]),
-              toolsError: z.null().optional(),
-            }),
-          )
-          .max(100),
-        nextCursor: cursor,
-      })
-      .parse(
-        await input.request("mcpServerStatus/list", {
-          threadId: input.threadId,
-          limit: 100,
-          ...(next ? { cursor: next } : {}),
-        }),
-      );
-    for (const server of response.data) {
-      const registration = JSON.stringify([
-        server.name,
-        server.environmentId ?? null,
-        server.pluginId ?? null,
-      ]);
-      if (registrations.has(registration))
-        throw new Error("Codex MCP catalogue repeated a native registration");
-      registrations.add(registration);
-      servers.push(server);
+  let previous: string | undefined;
+  for (;;) {
+    servers.length = 0;
+    let starting = false;
+    const registrations = new Set<string>();
+    let next: string | undefined;
+    const seen = new Set<string>();
+    for (let page = 0; ; page++) {
+      if (page === 100)
+        throw new Error("Codex MCP catalogue exceeds 100 native pages");
+      const response = z
+        .object({
+          data: z
+            .array(
+              z.object({
+                name: text,
+                environmentId: text.nullable().optional(),
+                pluginId: text.nullable().optional(),
+                httpOrigin: text.nullable().optional(),
+                serverInfo: object.nullable().optional(),
+                serverCapabilities: z.unknown().optional(),
+                authStatus: text,
+                tools: object,
+                resources: z.array(z.unknown()),
+                resourceTemplates: z.array(z.unknown()),
+                runtimeStatus: z
+                  .enum([
+                    "notStarted",
+                    "starting",
+                    "connected",
+                    "authenticationRequired",
+                    "failed",
+                    "cancelled",
+                    "disabled",
+                  ])
+                  .nullable(),
+                toolsError: z.string().nullable().optional(),
+              }),
+            )
+            .max(100),
+          nextCursor: cursor,
+        })
+        .parse(
+          await request("mcpServerStatus/list", {
+            threadId: input.threadId,
+            limit: 100,
+            ...(next ? { cursor: next } : {}),
+          }),
+        );
+      for (const server of response.data) {
+        const registration = JSON.stringify([
+          server.name,
+          server.environmentId ?? null,
+          server.pluginId ?? null,
+        ]);
+        if (registrations.has(registration))
+          throw new Error("Codex MCP catalogue repeated a native registration");
+        registrations.add(registration);
+        const name = /^[\w.-]{1,80}$/.test(server.name)
+          ? server.name
+          : "<invalid name>";
+        if (server.runtimeStatus === "starting") {
+          starting = true;
+        } else if (
+          server.toolsError != null ||
+          !["connected", "disabled"].includes(server.runtimeStatus ?? "")
+        ) {
+          throw new Error(
+            `Codex MCP ${name}: ${server.runtimeStatus ?? "unknown"}${server.toolsError != null ? " (tool discovery failed)" : ""}`,
+          );
+        }
+        servers.push({
+          name: server.name,
+          environmentId: server.environmentId,
+          pluginId: server.pluginId,
+        });
+      }
+      if (!response.nextCursor) break;
+      if (seen.has(response.nextCursor))
+        throw new Error("Codex MCP catalogue repeated its cursor");
+      seen.add(response.nextCursor);
+      next = response.nextCursor;
     }
-    if (!response.nextCursor) break;
-    if (seen.has(response.nextCursor))
-      throw new Error("Codex MCP catalogue repeated its cursor");
-    seen.add(response.nextCursor);
-    next = response.nextCursor;
+    const identity = JSON.stringify([...registrations].sort());
+    if (previous !== undefined && identity !== previous)
+      throw new Error("Codex MCP registrations changed during startup");
+    if (!starting) break;
+    previous = identity;
+    await sleep(200, undefined, { signal });
   }
+  if (canonicalJson(await readConfig()) !== canonicalJson(config))
+    throw new Error("Codex configuration changed during admission inspection");
   const instructionSources = actual.instructionSources
     .map(instructionSource)
     .sort((a, b) => a.path.localeCompare(b.path));
   await assertIdle();
   if (
     !input.fresh &&
-    (await readTail(input.request, input.threadId, input.interrupted)) !== tail
+    (await readTail(request, input.threadId, input.interrupted)) !== tail
   )
     throw new Error("Codex native tail changed during admission inspection");
+  signal.throwIfAborted();
   // Persist only the original configuration integrity digest, not config or credential values.
   return {
     threadId: input.threadId,

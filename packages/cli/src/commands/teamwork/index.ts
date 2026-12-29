@@ -656,7 +656,7 @@ export function registerTeamworkCommand(program: Command): void {
     )
     .option(
       "--retain-historical-reports <previewSha256>",
-      "preserve undecided reports without adopting them after task handoff; use the read-only preview digest with --execute and --reason",
+      "preserve undecided reports without adopting them after task handoff or task completion/cancellation; use the read-only preview digest with --execute and --reason",
     )
     .action(teamworkReconcile);
 

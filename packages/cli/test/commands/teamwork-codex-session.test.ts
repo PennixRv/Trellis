@@ -282,11 +282,65 @@ it("does not treat a repeated native item cursor as complete inspection", async 
   ).rejects.toThrow("repeated");
 });
 
-it("does not accept an MCP catalogue with unknown runtime status", async () => {
+it("rechecks the same starting registration before admitting a healthy catalogue", async () => {
   const f = fixture();
+  const request = f.input.request;
   f.mcpStatus("starting");
+  f.input.request = async (method, params) => {
+    const response = await request(method, params);
+    if (method === "mcpServerStatus/list") f.mcpStatus("connected");
+    return response;
+  };
+  await expect(inspectCodexSession(f.input)).resolves.toMatchObject({
+    threadId: "thread-1",
+  });
+  expect(
+    f.calls.filter((call) => call.method === "mcpServerStatus/list").length,
+  ).toBeGreaterThan(1);
+});
+
+it.each([
+  "failed",
+  "authenticationRequired",
+  "cancelled",
+  "notStarted",
+  "unknown",
+])("rejects a non-ready MCP registration: %s", async (status) => {
+  const f = fixture();
+  f.mcpStatus(status);
   await expect(inspectCodexSession(f.input)).rejects.toThrow();
 });
+
+it.each(["null", "toolsError", "registration", "config", "cancel"])(
+  "never admits a cached or changing catalogue: %s",
+  async (condition) => {
+    const f = fixture();
+    const request = f.input.request;
+    const abort = new AbortController();
+    let seen = false;
+    f.input.request = async (method, params) => {
+      const response = await request(method, params);
+      if (method === "config/read" && seen && condition === "config")
+        return { config: { model: "changed" }, origins: {}, layers: [] };
+      if (method !== "mcpServerStatus/list") return response;
+      const server = (response as { data: Record<string, unknown>[] }).data[0];
+      server.tools = { cached: {} };
+      if (condition === "null") server.runtimeStatus = null;
+      if (condition === "toolsError") server.toolsError = "private diagnostic";
+      if (condition === "registration" && seen) server.name = "different";
+      if (condition === "cancel") abort.abort();
+      if (!seen && ["registration", "config", "cancel"].includes(condition))
+        server.runtimeStatus = "starting";
+      seen = true;
+      return response;
+    };
+    await expect(
+      inspectCodexSession({ ...f.input, signal: abort.signal }),
+    ).rejects.toThrow(
+      /unknown|tool discovery failed|registrations changed|configuration changed|abort/i,
+    );
+  },
+);
 
 it.each(["changed-environment", "duplicate-registration"])(
   "preserves actual MCP registration identity: %s",

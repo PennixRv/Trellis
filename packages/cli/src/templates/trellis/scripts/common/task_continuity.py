@@ -883,10 +883,23 @@ def task_mutation_allowed(repo_root: Path, task_dir: Path, data: dict) -> bool:
     return record["status"] == "consumed" and active.context_key == record["target_session_id"] and active.task_path == task_path
 
 
-def historical_teamwork_owner(root: Path, task_path: str, task_id: str, original_generation: int) -> int:
+def historical_teamwork_owner(root: Path, task_path: str, task_id: str, original_generation: int) -> dict:
     from .task_move import require_settled_layout
+    from .paths import get_tasks_dir
+    from .task_layout import task_status_dir
 
     require_settled_layout(root)
+    directory = root / task_path
+    status = task_status_dir(directory, get_tasks_dir(root))
+    if status in {"completed", "cancelled"}:
+        file = directory / FILE_TASK_JSON
+        data, _ = read_json_checked(file)
+        if (os.environ.get("TRELLIS_DELEGATION_CONTEXT") or file.is_symlink()
+                or data is None or data.get("status") != status
+                or (data.get("id") or data.get("name")) != task_id):
+            raise ContinuityError("TASK_TRANSFER_WITHHELD", "historical settlement requires the exact terminal task")
+        session, _ = _direct_pointer(root)
+        return {"terminal": {"status": status, "taskDigest": _digest(data)}, "session": session}
     directory, data, actual_id, current_session = _task(root, task_path)
     record = _load_owner(_ownership_path(root, task_path))
     if (os.environ.get("TRELLIS_DELEGATION_CONTEXT") or actual_id != task_id
@@ -895,4 +908,4 @@ def historical_teamwork_owner(root: Path, task_path: str, task_id: str, original
             or record["status"] != "consumed" or record["target_session_id"] != current_session
             or record["generation"] <= original_generation):
         raise ContinuityError("TASK_TRANSFER_WITHHELD", "historical settlement requires the current consumed owner of the original task")
-    return record["generation"]
+    return {"generation": record["generation"]}

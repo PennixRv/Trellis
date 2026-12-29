@@ -541,32 +541,69 @@ describe("real provider transport contracts", () => {
       const fixture = wire((frame, reply) => {
         if (frame.method === "initialize")
           reply({ protocolVersion: 1, agentCapabilities: {}, authMethods: [] });
-        if (frame.method === "session/new") reply({ sessionId: "session-1", configOptions: [] });
+        if (frame.method === "session/new")
+          reply({ sessionId: "session-1", configOptions: [] });
         if (frame.method === "session/prompt") completePrompt = reply;
       });
       const adapter = createAcpAdapter(provider);
       const ctx = adapter.createCtx();
       const results: ParseResult[] = [];
-      const lines = createInterface({ input: adapter.output?.(fixture.child, ctx) });
+      const lines = createInterface({
+        input: adapter.output?.(fixture.child, ctx),
+      });
       lines.on("line", (line) => results.push(adapter.parseLine(line, ctx)));
-      disposers.push(() => { ctx.connection?.close(); lines.close(); });
-      await adapter.handshake?.({ child: fixture.child, ctx, view: { cwd: "/project" } });
+      disposers.push(() => {
+        ctx.connection?.close();
+        lines.close();
+      });
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: { cwd: "/project" },
+      });
       await adapter.deliverMessage?.("review", ctx, false);
       await until(() => !!completePrompt);
-      const notify = (update: unknown): void => fixture.send({ jsonrpc: "2.0", method: "session/update",
-        params: { sessionId: "session-1", update } });
-      notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Checking the code." } });
-      notify({ sessionUpdate: "tool_call", toolCallId: "read-1", title: "Read source", kind: "read", status: "in_progress" });
-      notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: '{"answer":' } });
-      notify({ sessionUpdate: "tool_call_update", toolCallId: "read-1", status: "completed" });
-      notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: '"reviewed"}' } });
+      const notify = (update: unknown): void =>
+        fixture.send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: "session-1", update },
+        });
+      notify({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Checking the code." },
+      });
+      notify({
+        sessionUpdate: "tool_call",
+        toolCallId: "read-1",
+        title: "Read source",
+        kind: "read",
+        status: "in_progress",
+      });
+      notify({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: '{"answer":' },
+      });
+      notify({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "read-1",
+        status: "completed",
+      });
+      notify({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: '"reviewed"}' },
+      });
       completePrompt?.({ stopReason: "end_turn" });
-      await until(() => results.some((r) => r.events.some((e) => e.kind === "done")));
+      await until(() =>
+        results.some((r) => r.events.some((e) => e.kind === "done")),
+      );
       const events = results.flatMap((r) => r.events);
       expect(events.filter((e) => e.kind === "message")).toEqual([
         { kind: "message", payload: { text: '{"answer":"reviewed"}' } },
       ]);
-      expect(JSON.stringify(events.filter((e) => e.kind === "progress"))).toContain("Checking the code.");
+      expect(
+        JSON.stringify(events.filter((e) => e.kind === "progress")),
+      ).toContain("Checking the code.");
     },
   );
 
@@ -765,6 +802,41 @@ describe("real provider transport contracts", () => {
     },
   );
 
+  it.each(["claude-sonnet-5.5", "gpt-6.1-sol", "claude-opus-5.5"])(
+    "preserves the Copilot session/new rejection of %s without prompting",
+    async (model) => {
+      const fixture = wire((frame, reply) => {
+        if (frame.method === "initialize")
+          reply({ protocolVersion: 1, agentCapabilities: {}, authMethods: [] });
+        if (frame.method === "session/new")
+          fixture.send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            error: {
+              code: -32603,
+              message: `Request session.create failed with message: session construction failed: Model "${model}" is not available.`,
+            },
+          });
+      });
+      const adapter = createAcpAdapter("copilot");
+      const ctx = adapter.createCtx();
+      adapter.output?.(fixture.child, ctx).resume();
+      disposers.push(() => ctx.connection?.close());
+      await expect(
+        adapter.handshake?.({
+          child: fixture.child,
+          ctx,
+          view: { cwd: "/project", systemPrompt: "role", model },
+        }),
+      ).rejects.toThrow(`Copilot rejected model '${model}' at session/new`);
+      expect(adapter.isReady(ctx)).toBe(false);
+      expect(fixture.frames.map((frame) => frame.method)).toEqual([
+        "initialize",
+        "session/new",
+      ]);
+    },
+  );
+
   it("rejects unavailable ACP configuration before accepting task input", async () => {
     const fixture = wire((frame, reply) => {
       if (frame.method === "initialize")
@@ -846,9 +918,18 @@ describe("real provider transport contracts", () => {
       ).toHaveLength(1);
       if (status === "completed")
         fixture.send({
-          jsonrpc: "2.0", method: "item/completed",
-          params: { threadId: "thread-1", turnId: "turn-1",
-            item: { id: "answer-1", type: "agentMessage", text: "confirmed answer", phase: "final_answer" } },
+          jsonrpc: "2.0",
+          method: "item/completed",
+          params: {
+            threadId: "thread-1",
+            turnId: "turn-1",
+            item: {
+              id: "answer-1",
+              type: "agentMessage",
+              text: "confirmed answer",
+              phase: "final_answer",
+            },
+          },
         });
       fixture.send({
         jsonrpc: "2.0",

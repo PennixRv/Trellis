@@ -86,7 +86,9 @@ describe("CLI Teamwork coordinator runtime", () => {
       profile: { provider: "claude", options: {} },
       launch: { instructions: "Read-only review." },
     } as unknown as TeammateDispatchContext;
-    await runtime.dispatch(context);
+    expect(await runtime.dispatch(context)).toMatchObject({
+      result: { kind: "failed", terminal: true },
+    });
     expect(await runtime.wait(context)).toMatchObject({
       kind: "failed",
       terminal: true,

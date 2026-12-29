@@ -165,29 +165,36 @@ export function createCliCoordinatorRuntime(
         [...active.values()].map((process) => process.cancel(reason)),
       );
     },
-    async dispatch(context, signal): Promise<undefined> {
+    async dispatch(
+      context,
+      signal,
+      onStarted,
+    ): Promise<undefined | { result: AttemptWaitResult }> {
       if (active.has(context.attemptId)) {
         throw new Error(
           "This attempt already entered dispatch; use its existing wait or continuation",
         );
       }
-      const failBeforeStart = (error: unknown): void => {
+      const failBeforeStart = (
+        error: unknown,
+      ): { result: AttemptWaitResult } => {
+        const result: AttemptWaitResult = {
+          kind: "failed",
+          terminal: true,
+          reason: `provider not started: ${error instanceof Error ? error.message : String(error)}`,
+        };
         active.set(context.attemptId, {
-          result: Promise.resolve({
-            kind: "failed",
-            terminal: true,
-            reason: `provider not started: ${error instanceof Error ? error.message : String(error)}`,
-          }),
+          result: Promise.resolve(result),
           cancel: async () => undefined,
         });
+        return { result };
       };
       try {
         signal?.throwIfAborted();
         if (aborted) throw new Error("batch runtime has been cancelled");
         runtime.prepare?.(context);
       } catch (error) {
-        failBeforeStart(error);
-        return;
+        return failBeforeStart(error);
       }
       let adapter: ReturnType<typeof getAdapter>;
       let ctx: ReturnType<typeof adapter.createCtx>;
@@ -284,8 +291,7 @@ export function createCliCoordinatorRuntime(
           throw new Error("deadline elapsed before provider start");
         invocation = scopedProviderCommand(executable.command, args, scope);
       } catch (error) {
-        failBeforeStart(error);
-        return;
+        return failBeforeStart(error);
       }
       const claim = context.claim;
       if (!claim)
@@ -345,8 +351,7 @@ export function createCliCoordinatorRuntime(
         }) as WorkerChild;
       } catch (error) {
         if (sessionGuard) releaseProviderSessionGuard(sessionGuard);
-        failBeforeStart(error);
-        return;
+        return failBeforeStart(error);
       }
       let closed = false;
       let resolveClosed: () => void = () => undefined;
@@ -409,6 +414,7 @@ export function createCliCoordinatorRuntime(
       let startLimit: ReturnType<typeof setTimeout> | undefined;
       let executionLimit: ReturnType<typeof setTimeout> | undefined;
       let inputSent = false;
+      let submitted = false;
       let startedAt: number | undefined;
       let starting: Promise<unknown> | undefined;
       let finishing: Promise<void> | undefined;
@@ -422,6 +428,10 @@ export function createCliCoordinatorRuntime(
             resolve(outcome);
           }
         };
+      });
+      let resolveStarted: () => void = () => undefined;
+      const started = new Promise<undefined>((resolve) => {
+        resolveStarted = () => resolve(undefined);
       });
       const finish = (outcome: AttemptWaitResult): Promise<void> =>
         (finishing ??= finishOnce(outcome));
@@ -589,6 +599,11 @@ export function createCliCoordinatorRuntime(
             return;
           }
         }
+        if (connectionId && submitted && !nativeTurnRecorded && !starting)
+          outcome = {
+            kind: "reconciliation",
+            reason: "Codex input delivery is unconfirmed",
+          };
         settle(
           confirmed
             ? {
@@ -606,21 +621,25 @@ export function createCliCoordinatorRuntime(
         clearTimeout(startLimit);
         startedAt = performance.now();
         const confirmedAt = Date.now();
-        starting = recordCoordinationEvent({
-          sessionId: context.plan.sessionId,
-          cwd,
-          projectKey,
-          by: "main",
-          batchId: context.plan.batchId,
-          entity: "attempt",
-          action: "execution_started",
-          assignmentId: context.assignment.assignmentId,
-          attemptId: context.attemptId,
-          teammateId: context.teammateId,
-          planHash: context.plan.planHash,
-          payload: { confirmedAt, remainingMs: remaining },
-          idempotencyKey: `${context.plan.batchId}:execution:${context.attemptId}`,
-        });
+        starting = (async () => {
+          await onStarted?.();
+          await recordCoordinationEvent({
+            sessionId: context.plan.sessionId,
+            cwd,
+            projectKey,
+            by: "main",
+            batchId: context.plan.batchId,
+            entity: "attempt",
+            action: "execution_started",
+            assignmentId: context.assignment.assignmentId,
+            attemptId: context.attemptId,
+            teammateId: context.teammateId,
+            planHash: context.plan.planHash,
+            payload: { confirmedAt, remainingMs: remaining },
+            idempotencyKey: `${context.plan.batchId}:execution:${context.attemptId}`,
+          });
+          resolveStarted();
+        })();
         void starting.catch(() =>
           finish({
             kind: "reconciliation",
@@ -805,7 +824,7 @@ export function createCliCoordinatorRuntime(
             if (timer) clearTimeout(timer);
           }
         }
-        if (closed) return;
+        if (closed || finishing) return { result: await result };
         if (adapter.provider === "codex" && !sessionGuard) {
           const identity = adapter.sessionIdentity?.(ctx);
           if (!identity || !providerGuardToken)
@@ -895,7 +914,7 @@ export function createCliCoordinatorRuntime(
         if (remaining !== undefined && remaining <= 0)
           throw new Error("member execution budget already spent");
         if (!connectionId) armExecutionStart();
-        inputSent = true;
+        inputSent = adapter.provider !== "codex";
         if (adapter.deliverMessage) {
           await adapter.deliverMessage(
             input,
@@ -909,7 +928,10 @@ export function createCliCoordinatorRuntime(
                         "Native Codex thread has no admission guard",
                       );
                     assertProviderSessionGuard(sessionGuard);
-                    if (!connectionId) return;
+                    if (!connectionId) {
+                      inputSent = true;
+                      return;
+                    }
                     let original:
                       | ReturnType<typeof assertTeamworkReuseChain>
                       | undefined;
@@ -925,6 +947,18 @@ export function createCliCoordinatorRuntime(
                         ctx,
                         context.reuse?.turnId ?? recovery?.turnId,
                         recovery?.interrupted,
+                        AbortSignal.any([
+                          ...(signal ? [signal] : []),
+                          AbortSignal.timeout(
+                            Math.max(
+                              0,
+                              Math.min(
+                                30_000,
+                                batchDeadline(context.plan) - Date.now(),
+                              ),
+                            ),
+                          ),
+                        ]),
                       );
                       if (state?.threadId !== request.threadId)
                         throw new Error(
@@ -987,11 +1021,17 @@ export function createCliCoordinatorRuntime(
                     });
                     assertProviderSessionGuard(sessionGuard);
                     signal?.throwIfAborted();
+                    if (batchDeadline(context.plan) <= Date.now())
+                      throw new Error(
+                        "deadline elapsed before provider delivery",
+                      );
                     if (finishing || closed)
                       throw new Error(
                         "Provider stopped before its original input write",
                       );
                     armExecutionStart();
+                    submitted = true;
+                    inputSent = true;
                   },
                 }
               : undefined,
@@ -1005,7 +1045,11 @@ export function createCliCoordinatorRuntime(
           reason: error instanceof Error ? error.message : String(error),
         });
       }
-      return undefined;
+      if (remaining === undefined && !finishing) return undefined;
+      return Promise.race([
+        started,
+        result.then((outcome) => ({ result: outcome })),
+      ]);
     },
     async wait(context): Promise<AttemptWaitResult> {
       const process = active.get(context.attemptId);

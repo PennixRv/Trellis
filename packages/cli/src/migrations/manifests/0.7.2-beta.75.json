@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.75",
+  "description": "Verified Teamwork startup and historical settlement",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "Codex checks the complete MCP catalogue before sending work. Rejected launches no longer start execution timing. A direct session in the same project can settle historical reports for completed or cancelled tasks without reopening the task.",
+  "migrations": [],
+  "notes": "Wait for active work to finish before changing the installation. Keep the optional Paseo adapter on the same version. Preview project updates and resume pending updates with the original CLI version. Preserve reservations when process exit is unverified."
+}

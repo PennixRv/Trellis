@@ -14,7 +14,7 @@ if __name__ == "__main__":
         task_path, task_id, generation = sys.argv[1:]
         with layout_lock(root, inherited_fd=3):
             owner = historical_teamwork_owner(root, task_path, task_id, int(generation))
-            print(json.dumps({"generation": owner}))
+            print(json.dumps(owner))
     except (ContinuityError, OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)

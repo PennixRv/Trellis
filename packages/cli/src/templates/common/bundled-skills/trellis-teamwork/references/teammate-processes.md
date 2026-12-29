@@ -11,6 +11,12 @@ Managed schema-3/4 plans start an execution clock only at provider-confirmed
 input, after queue, launch and handshake. Expiry drains that member and
 returns its slot after verified exit; it does not cancel other members. A
 permitted mechanical retry cannot replenish execution time already spent.
+An admission failure before input ends the assignment without marking the
+attempt or teammate running. For Codex, check the entire MCP directory within
+one 30-second window, shortened by cancellation or an earlier deadline.
+Recheck only a starting registration. A cached tool list cannot establish
+readiness. For an unavailable Copilot model, check `/model` in the same account
+against the frozen profile; do not switch models automatically.
 Legacy schema-2 plans still stop admission and cancel active attempts at
 their frozen batch deadline. A `blocked` report with evidence stays available for the main
 agent's review after the attempt ends and does not stop later FIFO work.
@@ -209,9 +215,11 @@ from RUNNING without writing a transition; explicit execute reuses the existing
 reconciliation bridge. A live or unverifiable owner cannot be taken over.
 `--wait` cannot be combined with execute, reason or unknown-exit confirmation.
 
-If a consumed task handoff leaves an older batch in `AWAITING_REVIEW`, the
-current task owner can preview that exact batch with the original `reconcile`
-command on Linux or macOS, including WSL. Check the original reports, per-attempt
+For a consumed handoff, the current task owner can preview the older batch.
+For a completed or cancelled task, a later direct session in the same project
+can settle the original batch without reopening the task or claiming ownership.
+Use `reconcile` with the original plan in its current task directory on Linux
+or macOS, including WSL. Check the original reports, per-attempt
 exit evidence and any existing dispositions. A `legacy_preview` digest identifies
 the report read now, not a digest recorded when the old report arrived.
 
@@ -225,6 +233,8 @@ trellis teamwork reconcile <original-plan> --task <task-dir> \
 
 Do not use unknown-exit confirmation for a historical batch. If the evidence
 changes, preview again; after an interruption, retry the same digest and reason.
+For `reservation_only`, the original verdict already stands. Use `--execute
+--reason <text>` without a retention digest to release only the verified hold.
 `HISTORICAL_SETTLED` is a durable historical disposition, not current-phase
 acceptance. It preserves the reports and any original decisions and removes
 only that batch's relocation hold. Run `task.py complete` separately if the

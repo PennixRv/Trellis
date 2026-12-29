@@ -59,6 +59,7 @@ import { withLock } from "./store/lock.js";
 import {
   releaseTaskRelocation,
   teamworkOwnerGeneration,
+  terminalTaskDirectory,
   teamworkTaskProject,
 } from "./task-relocation.js";
 import { isCleanupEligibleState } from "./cleanup-policy.js";
@@ -161,7 +162,10 @@ export interface CoordinatorRuntime {
   dispatch(
     context: TeammateDispatchContext,
     signal?: AbortSignal,
-  ): Promise<undefined | { providerSessionId?: string }>;
+    onStarted?: () => Promise<void>,
+  ): Promise<
+    undefined | { providerSessionId?: string } | { result: AttemptWaitResult }
+  >;
   wait(context: TeammateDispatchContext): Promise<AttemptWaitResult>;
   continue(context: TeammateDispatchContext): Promise<AttemptWaitResult>;
   cancel?(context: TeammateDispatchContext): Promise<AttemptWaitResult>;
@@ -1844,9 +1848,14 @@ export async function runTeamworkCoordinator(
             input.signal
               ? AbortSignal.any([input.signal, launchAbort.signal])
               : launchAbort.signal,
+            () => confirmLaunch(activeWork, undefined),
           );
         })
-        .then((launched) => ({ slot, launched }))
+        .then((launched) =>
+          launched && "result" in launched
+            ? { slot, result: launched.result }
+            : { slot, launched },
+        )
         .catch((error: unknown) => ({
           slot,
           result: {
@@ -1862,6 +1871,7 @@ export async function runTeamworkCoordinator(
     launchReceipt: undefined | { providerSessionId?: string },
   ): Promise<void> {
     const { slot, assignment, context, retryCount } = activeWork;
+    if (!activeWork.launch) return;
     const { attemptId, teammateId } = context;
     activeWork.launch = undefined;
     if (launchReceipt?.providerSessionId)
@@ -1918,6 +1928,12 @@ export async function runTeamworkCoordinator(
         ? { providerSessionId: context.providerSessionId }
         : {}),
     });
+  }
+
+  function waitForLaunchResult(
+    slot: number,
+    context: TeammateDispatchContext,
+  ): void {
     waits.set(
       slot,
       Promise.resolve()
@@ -2675,6 +2691,7 @@ export async function runTeamworkCoordinator(
         return cancelAndDrain("batch deadline elapsed");
       try {
         await confirmLaunch(current, next.launched);
+        waitForLaunchResult(next.slot, current.context);
       } catch (error) {
         return reconcile(
           error instanceof Error ? error.message : String(error),
@@ -3894,6 +3911,10 @@ export async function reviewTeamworkReport(input: {
   by?: string;
 }): Promise<TeamworkReceipt> {
   const { plan, taskRoot } = input;
+  if (terminalTaskDirectory(taskRoot))
+    throw new Error(
+      "Use reconcile for historical settlement of a terminal task",
+    );
   const cwd = teamworkTaskProject(taskRoot) ?? input.cwd;
   if (plan.taskLocation && fs.realpathSync(taskRoot) !== plan.taskLocation)
     throw new Error(

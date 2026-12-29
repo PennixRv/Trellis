@@ -318,14 +318,28 @@ export function createAcpAdapter(
               stopWaitingOnCancel: true,
             },
           )
-        : await connection.agent.request<NewSessionResponse>(
-            "session/new",
-            { cwd: view.cwd, mcpServers: [] },
-            {
-              cancellationSignal: AbortSignal.timeout(30_000),
-              stopWaitingOnCancel: true,
-            },
-          );
+        : await connection.agent
+            .request<NewSessionResponse>(
+              "session/new",
+              { cwd: view.cwd, mcpServers: [] },
+              {
+                cancellationSignal: AbortSignal.timeout(30_000),
+                stopWaitingOnCancel: true,
+              },
+            )
+            .catch((error: unknown) => {
+              if (
+                provider === "copilot" &&
+                view.model &&
+                error instanceof Error &&
+                /Model .+ is not available\b/i.test(error.message)
+              ) {
+                throw new Error(
+                  `Copilot rejected model '${view.model}' at session/new; check /model in the same Copilot account and the frozen Teamwork profile`,
+                );
+              }
+              throw error;
+            });
       ctx.sessionId = view.resume ?? (session as NewSessionResponse).sessionId;
       if (!ctx.sessionId) throw new Error("ACP session did not return an id");
       ctx.instructions = view.systemPrompt;
