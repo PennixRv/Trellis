@@ -15,6 +15,7 @@ import { createCoordinationIdentityGuard } from "./coordination-identity.js";
 export interface CoordinationBatchProjection {
   batchId: string;
   state: CoordinationBatchState;
+  capacityRetired?: true;
   planHash?: string;
   requestedCapacity?: number;
   effectiveCapacity?: number;
@@ -244,6 +245,10 @@ export function reduceCoordinationState(
       continue;
     }
     if (!isCoordinationEvent(event)) continue;
+    if (batches.get(event.batchId)?.capacityRetired) {
+      issues.push(`${event.seq}: coordination after historical capacity retirement`);
+      continue;
+    }
     const priorSeq = batchSequences.get(event.batchId);
     batchSequences.set(event.batchId, event.seq);
     if (!isCoordinationAction(event.action)) {
@@ -266,6 +271,37 @@ export function reduceCoordinationState(
     if (event.action === "receipt_recorded") {
       if (event.receiptId && !receipts.includes(event.receiptId))
         receipts.push(event.receiptId);
+      continue;
+    }
+    if (event.action === "historical_capacity_retired") {
+      const batch = batches.get(event.batchId);
+      const lease = event.leaseId && leases.get(scopedId(event.batchId, event.leaseId));
+      const attempt = event.attemptId && attempts.get(scopedId(event.batchId, event.attemptId));
+      if (
+        event.entity !== "batch" ||
+        batch?.state !== "RECONCILIATION_REQUIRED" ||
+        batch.planHash !== event.planHash || !event.planHash ||
+        !reconciliations.has(event.batchId) || priorSeq !== event.payload?.baseSeq ||
+        event.receiptId !== `${event.batchId}:historical_capacity_retired` ||
+        event.idempotencyKey !== event.receiptId || !event.reason?.trim() ||
+        !lease || !lease.protected || !attempt || attempt.terminal ||
+        attempt.state !== "RUNNING" || attempt.assignmentId !== event.assignmentId ||
+        attempt.teammateId !== event.teammateId ||
+        lease.leaseId !== `${event.batchId}:${attempt.attemptId}` ||
+        [...leases.values()].filter(entry => entry.batchId === event.batchId).length !== 1 ||
+        [...attempts.values()].filter(entry => entry.batchId === event.batchId).length !== 1 ||
+        event.payload?.result !== "UNKNOWN" || event.payload.leaseId !== lease.leaseId ||
+        event.payload.attemptId !== attempt.attemptId || event.payload.planHash !== batch.planHash ||
+        typeof event.payload.previewSha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(event.payload.previewSha256)
+      ) {
+        issues.push(`${event.seq}: invalid historical capacity retirement`);
+        continue;
+      }
+      leases.delete(scopedId(event.batchId, lease.leaseId));
+      reconciliations.delete(event.batchId);
+      receipts.push(event.receiptId);
+      batches.set(event.batchId, { ...batch, capacityRetired: true, lastSeq: event.seq });
       continue;
     }
     if (event.action === "historical_settled") {

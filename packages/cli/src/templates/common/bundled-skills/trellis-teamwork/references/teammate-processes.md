@@ -240,6 +240,16 @@ acceptance. It preserves the reports and any original decisions and removes
 only that batch's relocation hold. Run `task.py complete` separately if the
 task's accepted closeout and remaining blockers allow it.
 
+For an expired schema-2 batch with one unresolved local Codex slot in a
+terminal task, `reconcile PLAN --task TASK_DIR --retire-legacy-capacity`
+previews capacity retirement only. Verify the original project, reservation,
+dispatch, report, recovery receipt and ended Linux boot. Use the same command
+with `--retire-legacy-capacity DIGEST --execute --reason TEXT` only for a
+matching preview. Retry an interrupted cleanup with the same digest and reason.
+`CAPACITY_RETIRED` leaves the result `UNKNOWN`; it does not confirm exit,
+adopt a report or permit a retry. Never downgrade to a reader that cannot
+recognize `historical_capacity_retired`.
+
 After a durable failed settlement and explicit bounded retry approval, construct
 `teamwork retry <original-plan> --task <task-dir> --output <new-plan> --batch <new-id>
 --assignments <failed-id,...> --approval-ref <approval>`. Add

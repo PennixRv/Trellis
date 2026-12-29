@@ -658,6 +658,10 @@ export function registerTeamworkCommand(program: Command): void {
       "--retain-historical-reports <previewSha256>",
       "preserve undecided reports without adopting them after task handoff or task completion/cancellation; use the read-only preview digest with --execute and --reason",
     )
+    .option(
+      "--retire-legacy-capacity [previewSha256]",
+      "preview an orphaned legacy reservation without confirming exit; use its digest with --execute and --reason to retire capacity only",
+    )
     .action(teamworkReconcile);
 
   teamwork

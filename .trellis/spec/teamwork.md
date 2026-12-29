@@ -548,6 +548,8 @@ settlement; all other malformed reservation failures remain errors.
 
 历史结清持有项目 worker 锁和 Task CLI 布局锁；仍可审查的交接任务在两者之间另取批次 review 锁。单条 `historical_settled` 事件一并记录原裁决或保留未采纳、理由及 `HISTORICAL_SETTLED` 回执；同步事件日志并回读后才解除匹配的占用。已结批次仅余预留时，核对原尝试退出、报告和持久回执，使用 `--execute --reason <text>` 清理，不再裁决。原报告、已有裁决、任务接受结果和未结的其他批次不变。历史终态不是当前接受或失败重试依据，自动或显式证据清理不得借该终态删除原报告。
 
+旧容量核销与报告结算分开。已完成或已取消任务的过期 schema 2 批次，只有唯一旧预留、单次本地 Codex 派发、原报告、未决回执、原租约和唯一已结束的 Linux 启动区间相互印证时，才可用 `reconcile PLAN --task TASK_DIR --retire-legacy-capacity` 预览。执行须同时提供预览摘要、`--execute` 和 `--reason`。`historical_capacity_retired` 在事件锁内核对原序列，持久回读后才清除匹配预留。保留 `UNKNOWN`、原报告及事件；不得将其作为退出、采纳、重试或删除证据的依据。中断时沿相同摘要和理由恢复，不降级到不识别该事件的版本。
+
 Codex 前台等待投影由 CLI 写入，在受支持的 PreToolUse 工具面阻止无关动作，允许原等待续接及有界原生恢复。Skill 要求静默续接同一宿主句柄。该组合不承诺阻止普通模型消息、未接入 Hook 的工具或宿主唤醒，也不把主代理变成 FIFO 调度者。
 
 - Update Core exports, CLI consumers, templates, tests, and this spec together when changing a public Teamwork contract. Keep `packages/cli/src/templates/trellis/scripts/` in parity with `.trellis/scripts/` where the same runtime script is shipped in both locations.

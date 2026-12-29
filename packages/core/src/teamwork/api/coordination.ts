@@ -7,6 +7,7 @@ import {
   type CoordinationTeamworkEvent,
   type CoordinationEntity,
   type CoordinationState,
+  type TeamworkEvent,
 } from "../internal/store/events.js";
 import {
   reduceCoordinationState,
@@ -120,7 +121,17 @@ export async function recordCoordinationEvent(
     ...(input.outcome ? { outcome: input.outcome } : {}),
     ...(input.payload ? { payload: input.payload } : {}),
   };
-  return (await appendEvent(input.sessionId, partial, ref.project)) as CoordinationTeamworkEvent;
+  const check = input.action === "historical_capacity_retired"
+    ? (events: readonly TeamworkEvent[]): void => {
+        const projection = reduceCoordinationState(events);
+        if (projection.invalidHistory.length || projection.lastSeq !== input.payload?.baseSeq)
+          throw new Error("Historical capacity preview changed before append");
+        const proposed = { ...partial, seq: projection.lastSeq + 1, ts: new Date().toISOString() } as CoordinationTeamworkEvent;
+        if (reduceCoordinationState([...events, proposed]).invalidHistory.length)
+          throw new Error("Historical capacity retirement does not match the original lease");
+      }
+    : undefined;
+  return (await appendEvent(input.sessionId, partial, ref.project, check)) as CoordinationTeamworkEvent;
 }
 
 export interface ReadCoordinationStateInput {

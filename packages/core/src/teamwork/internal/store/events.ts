@@ -367,6 +367,7 @@ const COORDINATION_ACTIONS = [
   "command_issued",
   "receipt_recorded",
   "historical_settled",
+  "historical_capacity_retired",
   "lease_acquired",
   "lease_released",
   "reconciliation_required",
@@ -601,7 +602,8 @@ export async function appendEvent(
       if (!prior) throw new Error("Teamwork event log changed before replay");
       if (
         existing.kind === "coordination" &&
-        existing.action === "historical_settled"
+        (existing.action === "historical_settled" ||
+          existing.action === "historical_capacity_retired")
       )
         await syncHistoricalSettlement(jsonl);
       assertSessionDirectory(dir, identity);
@@ -663,7 +665,8 @@ export async function appendEvent(
       assertEventFile(jsonl, written);
       if (
         event.kind === "coordination" &&
-        event.action === "historical_settled"
+        (event.action === "historical_settled" ||
+          event.action === "historical_capacity_retired")
       )
         await handle.sync();
     } finally {

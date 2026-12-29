@@ -632,7 +632,7 @@ async function recordRecoveryReconciliation(input: {
   return receipt;
 }
 
-function assertObservedBatchPrefix(
+export function assertObservedBatchPrefix(
   plan: TeamworkPlan,
   taskRoot: string,
   projection: Awaited<ReturnType<typeof readCoordinationState>>,
@@ -1076,6 +1076,10 @@ async function recoverExistingBatch(input: {
     (batch) => batch.batchId === input.plan.batchId,
   );
   if (!existing) return undefined;
+  if (existing.capacityRetired)
+    throw new Error(
+      "Historical capacity was retired; the original batch cannot resume",
+    );
   if (existing.planHash !== input.plan.planHash) {
     throw new Error("batch id already exists with a different plan hash");
   }
@@ -3143,6 +3147,10 @@ export async function reconcileTeamworkBatch(input: {
   );
   if (batch?.planHash !== plan.planHash)
     throw new Error("Batch does not match the frozen plan");
+  if (batch.capacityRetired)
+    throw new Error(
+      "Historical capacity was retired; the original batch cannot resume",
+    );
   const events = await readTeamworkEvents({
     sessionId: plan.sessionId,
     projectKey,

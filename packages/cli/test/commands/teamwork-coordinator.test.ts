@@ -5,6 +5,8 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import childProcess from "node:child_process";
+import { readTeamworkActivity } from "../../src/commands/teamwork/activity.js";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -3780,6 +3782,313 @@ describe("TeamworkSession teammate coordinator", () => {
       report_sha256: review.reportSha256,
     });
   });
+
+  it.skipIf(process.platform !== "linux")(
+    "retires one legacy slot without inventing an exit or adopting a report",
+    async () => {
+      const raw = createPlan(env.taskRoot, ["work-a", "work-b"]);
+      delete raw.task_location;
+      raw.requested_capacity = 1;
+      raw.session_id = "legacy-slot";
+      raw.plan_hash = computeTeamworkPlanHash(raw);
+      const plan = validateTeamworkPlan(raw, env.taskRoot);
+      const ref = {
+        sessionId: plan.sessionId,
+        cwd: env.projectDir,
+        batchId: plan.batchId,
+      };
+      await createTeamworkSession(plan.sessionId, {
+        cwd: env.projectDir,
+        task: ".trellis/tasks/in_progress/task-1",
+        ownerSession: "legacy-reviewer",
+        by: "main",
+        origin: "batch",
+        quiet: true,
+      });
+      const input = {
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        config,
+        guard,
+        runtime: {
+          async dispatch(context: TeammateDispatchContext) {
+            writeReport(env.taskRoot, context);
+            throw new Error("lost coordinator");
+          },
+          wait: vi.fn(),
+          continue: vi.fn(),
+        },
+      };
+      await runTeamworkCoordinator(input);
+      const bucket = projectDir();
+      const file = path.join(
+        bucket,
+        `.${plan.sessionId}.${plan.batchId}.batch-reservation.json`,
+      );
+      const reservation = {
+        schemaVersion: 1,
+        sessionId: plan.sessionId,
+        batchId: plan.batchId,
+        planHash: plan.planHash,
+        capacity: 1,
+        ownerPid: 2147483647,
+      };
+      fs.writeFileSync(file, JSON.stringify(reservation));
+      const birth = fs.statSync(file).birthtimeMs;
+      const original = await readTeamworkEvents(ref);
+      const prefix = original.slice(
+        0,
+        original.findIndex(
+          (e) => e.kind === "coordination" && e.action === "command_issued",
+        ) + 1,
+      );
+      const attemptId = "work-a.attempt.0";
+      const teammateId = "work-a.teammate.0";
+      const identity = {
+        kind: "coordination",
+        by: "main",
+        batchId: plan.batchId,
+      };
+      const transition = { ...identity, action: "state_transition" };
+      const history = [
+        ...prefix,
+        {
+          ...transition,
+          entity: "attempt",
+          attemptId,
+          teammateId,
+          assignmentId: "work-a",
+          state: "RUNNING",
+        },
+        {
+          ...transition,
+          entity: "teammate",
+          attemptId,
+          teammateId,
+          state: "RUNNING",
+        },
+        {
+          ...transition,
+          entity: "assignment",
+          attemptId,
+          teammateId,
+          assignmentId: "work-a",
+          state: "EXECUTING",
+          slot: 0,
+        },
+        {
+          ...transition,
+          entity: "batch",
+          state: "RECONCILIATION_REQUIRED",
+          planHash: plan.planHash,
+          payload: { recoveredAfterRestart: true },
+        },
+        { ...identity, entity: "batch", action: "reconciliation_required" },
+        {
+          ...identity,
+          entity: "batch",
+          action: "receipt_recorded",
+          receiptId: `${plan.batchId}:RECONCILIATION_REQUIRED`,
+          payload: {
+            schemaVersion: 1,
+            batchId: plan.batchId,
+            capacity: 1,
+            status: "RECONCILIATION_REQUIRED",
+            assignments: plan.assignments.map((a) => ({
+              assignmentId: a.assignmentId,
+              status: "UNKNOWN",
+            })),
+          },
+        },
+      ].map((e, i) => ({
+        ...e,
+        seq: i + 1,
+        ts: new Date(birth + (i - prefix.length) * 1000).toISOString(),
+      }));
+      const events = eventsPath(plan.sessionId);
+      fs.writeFileSync(
+        events,
+        history.map((e) => JSON.stringify(e)).join("\n") + "\n",
+      );
+      const terminal = path.join(
+        env.projectDir,
+        ".trellis/tasks/completed/2026-11/task-1",
+      );
+      fs.mkdirSync(path.dirname(terminal), { recursive: true });
+      fs.renameSync(env.taskRoot, terminal);
+      const task = path.join(terminal, "task.json");
+      fs.writeFileSync(
+        task,
+        JSON.stringify({ id: "task-1", name: "task-1", status: "completed" }),
+      );
+      const planFile = path.join(terminal, "plan.json");
+      fs.writeFileSync(planFile, JSON.stringify(raw));
+      fs.mkdirSync(path.join(env.projectDir, ".trellis/.runtime"), {
+        recursive: true,
+      });
+      execFileSync("git", ["init", "-q"], { cwd: env.projectDir });
+      vi.stubEnv("TRELLIS_CONTEXT_ID", "legacy-reviewer");
+      const now = fs
+        .readFileSync("/proc/sys/kernel/random/boot_id", "utf8")
+        .trim()
+        .replaceAll("-", "");
+      const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const opts = { task: terminal, retireLegacyCapacity: true as const };
+      vi.setSystemTime(Date.now() + 7200000);
+      const terminalBytes = fs.readFileSync(task);
+      fs.writeFileSync(
+        task,
+        JSON.stringify({ id: "task-1", status: "in_progress" }),
+      );
+      await expect(teamworkReconcile(planFile, opts)).rejects.toThrow(
+        /terminal task/,
+      );
+      fs.writeFileSync(task, terminalBytes);
+      const originalBytes = fs.readFileSync(events);
+      const conflict = history.map((e) =>
+        e.seq === prefix.length
+          ? {
+              ...e,
+              action: "lease_acquired",
+              leaseId: "other-slot",
+              protected: true,
+            }
+          : e,
+      );
+      fs.writeFileSync(
+        events,
+        conflict.map((e) => JSON.stringify(e)).join("\n") + "\n",
+      );
+      await expect(teamworkReconcile(planFile, opts)).rejects.toThrow(
+        /original local dispatch/,
+      );
+      fs.writeFileSync(events, originalBytes);
+      const active = vi.spyOn(process, "kill").mockReturnValue(true);
+      await expect(teamworkReconcile(planFile, opts)).rejects.toThrow(
+        /still alive|Cannot verify the original coordinator/,
+      );
+      active.mockRestore();
+      const boots = vi.spyOn(childProcess, "execFileSync");
+      const boot = {
+        index: 0,
+        boot_id: now,
+        first_entry: (birth - 60000) * 1000,
+        last_entry: (birth + 60000) * 1000,
+      };
+      boots.mockReturnValueOnce(JSON.stringify([boot]));
+      await expect(teamworkReconcile(planFile, opts)).rejects.toThrow(
+        /ended local boot/,
+      );
+      boots.mockReturnValueOnce("[]");
+      await expect(teamworkReconcile(planFile, opts)).rejects.toThrow(
+        /ended local boot/,
+      );
+      boots.mockReturnValue(
+        JSON.stringify([
+          { ...boot, index: -1, boot_id: "a".repeat(32) },
+          { ...boot, first_entry: (birth + 120000) * 1000 },
+        ]),
+      );
+      await teamworkReconcile(planFile, opts);
+      const preview = JSON.parse(log.mock.lastCall?.[0] as string);
+      expect(preview).toMatchObject({
+        status: "preview",
+        result: "UNKNOWN",
+        remaining: 1,
+      });
+      const commit = {
+        task: terminal,
+        retireLegacyCapacity: preview.previewSha256,
+        execute: true,
+        reason: "Capacity only",
+      };
+      await expect(
+        teamworkReconcile(planFile, {
+          ...commit,
+          retireLegacyCapacity: "0".repeat(64),
+        }),
+      ).rejects.toThrow(/preview changed/);
+      const report = path.join(
+        terminal,
+        "teammates",
+        plan.batchId,
+        "work-a",
+        "attempts",
+        attemptId,
+        "report.json",
+      );
+      const bytes = fs.readFileSync(report);
+      fs.appendFileSync(report, "\n");
+      await expect(teamworkReconcile(planFile, commit)).rejects.toThrow(
+        /preview changed/,
+      );
+      fs.writeFileSync(report, bytes);
+      const unlink = fs.unlinkSync.bind(fs);
+      const fail = vi.spyOn(fs, "unlinkSync").mockImplementation((name) => {
+        if (name === file) throw new Error("interrupted cleanup");
+        unlink(name);
+      });
+      await expect(teamworkReconcile(planFile, commit)).rejects.toThrow(
+        /interrupted cleanup/,
+      );
+      fail.mockRestore();
+      expect(readBatchReservations(bucket)).toHaveLength(1);
+      await teamworkReconcile(planFile, opts);
+      expect(JSON.parse(log.mock.lastCall?.[0] as string).status).toBe(
+        "cleanup_pending",
+      );
+      await Promise.all([
+        teamworkReconcile(planFile, commit),
+        teamworkReconcile(planFile, commit),
+      ]);
+      expect(readBatchReservations(bucket)).toHaveLength(0);
+      expect(
+        (await readTeamworkEvents(ref))
+          .map((e) => e.kind === "coordination" && e.action)
+          .filter((a) => a === "historical_capacity_retired"),
+      ).toHaveLength(1);
+      const state = await readCoordinationState(ref);
+      expect(state.batches[0]).toMatchObject({ capacityRetired: true });
+      expect(state.leases).toEqual([]);
+      expect(state.issues).toEqual([]);
+      expect(state.attempts[0]?.terminal).toBeUndefined();
+      expect(fs.readFileSync(report)).toEqual(bytes);
+      expect(JSON.parse(fs.readFileSync(task, "utf8")).status).toBe(
+        "completed",
+      );
+      const activity = readTeamworkActivity(
+        env.projectDir,
+        "legacy-reviewer",
+        2,
+      );
+      expect(
+        activity.rows
+          .filter((r) => r.batch === plan.batchId)
+          .map((r) => r.state),
+      ).toEqual(["settled", "settled"]);
+      expect(activity.history).toContainEqual(
+        expect.objectContaining({
+          batch: plan.batchId,
+          attempt: attemptId,
+          capacityRetired: true,
+          report: "unknown",
+        }),
+      );
+      await expect(
+        teamworkReconcile(planFile, { ...commit, reason: "new decision" }),
+      ).rejects.toThrow(/differs/);
+      await expect(
+        reconcileTeamworkBatch({
+          plan,
+          cwd: env.projectDir,
+          taskRoot: terminal,
+        }),
+      ).rejects.toThrow(/cannot resume/);
+      vi.useRealTimers();
+    },
+  );
 
   it
     .skipIf(process.platform === "win32")

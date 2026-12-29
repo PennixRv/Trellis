@@ -64,6 +64,7 @@ interface Row {
   codexSessionId?: string;
   resumedFrom?: { batch: string; attempt: string };
   report?: "missing" | "invalid" | "awaiting_review" | "accepted" | "unknown";
+  capacityRetired?: true;
   failure?: string;
   termination?: "execution_budget_elapsed";
   endedAt?: number;
@@ -519,6 +520,31 @@ export function readTeamworkActivity(
                 }
               for (const item of coordination.assignments) {
                 const { batchId, assignmentId, teammateId } = item;
+                const retired = coordination.batches.find(
+                  (batch) => batch.batchId === batchId,
+                )?.capacityRetired;
+                if (
+                  retired &&
+                  version === 2 &&
+                  reservations &&
+                  !reservations.some(
+                    (entry) =>
+                      entry.batchId === batchId && entry.sessionId === name,
+                  )
+                ) {
+                  found.push({
+                    ...base,
+                    batch: batchId,
+                    assignment: assignmentId,
+                    member: teammateId ?? null,
+                    state: "settled",
+                    capacityRetired: true,
+                    ...(item.attemptId
+                      ? { attempt: item.attemptId, report: "unknown" }
+                      : {}),
+                  });
+                  continue;
+                }
                 const batchState = batches.get(batchId);
                 const state = assignmentStatus[item.state];
                 const failureEvent = dispositions.get(
@@ -650,6 +676,14 @@ export function readTeamworkActivity(
                     });
                 }
                 for (const batch of coordination.batches) {
+                  if (
+                    batch.capacityRetired &&
+                    reservations &&
+                    !channelReservations.some(
+                      (entry) => entry.batchId === batch.batchId,
+                    )
+                  )
+                    continue;
                   let state: Status = unresolved.has(batch.batchId)
                     ? "needs_reconciliation"
                     : batchActivity[batch.state];

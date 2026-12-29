@@ -62,6 +62,7 @@ import {
   writeBatchReservation,
 } from "./batch-reservation.js";
 import { isCleanupEligibleState } from "./cleanup-policy.js";
+import { retireLegacyCapacity } from "./legacy-capacity.js";
 import {
   holdTaskRelocation,
   releaseTaskRelocation,
@@ -454,8 +455,24 @@ export async function teamworkReconcile(
     confirmUnknownProcessExit?: boolean;
     wait?: string;
     retainHistoricalReports?: string;
+    retireLegacyCapacity?: true | string;
   },
 ): Promise<void> {
+  const retire = options.retireLegacyCapacity;
+  if (
+    retire !== undefined &&
+    (options.wait !== undefined ||
+      options.confirmUnknownProcessExit ||
+      options.retainHistoricalReports !== undefined ||
+      (options.execute
+        ? typeof retire !== "string" ||
+          !/^[a-f0-9]{64}$/.test(retire) ||
+          !options.reason?.trim()
+        : retire !== true || options.reason !== undefined))
+  )
+    throw new Error(
+      "Preview legacy capacity separately; execution requires its digest and a reason",
+    );
   if (
     options.wait !== undefined &&
     (options.execute ||
@@ -551,6 +568,28 @@ export async function teamworkReconcile(
       cwd,
     });
     const batch = state.batches.find((entry) => entry.batchId === plan.batchId);
+    if (retire !== undefined || batch?.capacityRetired) {
+      if (!terminal || (options.execute && retire === undefined))
+        throw new Error(
+          "Historical capacity retirement requires a terminal task and explicit disposition",
+        );
+      console.log(
+        JSON.stringify(
+          await retireLegacyCapacity({
+            plan,
+            planPath,
+            taskRoot: path.resolve(options.task),
+            cwd,
+            projectKey: ref.project,
+            bucket,
+            record,
+            digest: typeof retire === "string" ? retire : undefined,
+            reason: options.reason?.trim(),
+          }),
+        ),
+      );
+      return;
+    }
     const historicalCandidate =
       batch?.state === "AWAITING_REVIEW" ||
       batch?.state === "HISTORICAL_SETTLED";
