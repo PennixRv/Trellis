@@ -193,6 +193,24 @@ export async function settleHistoricalTeamwork(input: {
           );
           const birth = births[0];
           const exit = exits[0];
+          // Legacy cancellation could record a final failure before the exit callback.
+          // This ordering cannot establish report delivery or authorize recovery.
+          const lateFailureExit =
+            terminalTask &&
+            plan.schemaVersion === 2 &&
+            plan.ownerGeneration === undefined &&
+            terminal.state === "FAILED" &&
+            attempt.state === "FINAL_FAILED" &&
+            birth?.planHash === plan.planHash &&
+            exit?.planHash === plan.planHash &&
+            birth.seq < terminal.seq &&
+            facts.some(
+              (event) =>
+                event.action === "state_transition" &&
+                event.state === "FINAL_FAILED" &&
+                event.seq > terminal.seq &&
+                event.seq < exit.seq,
+            );
           if (
             births.length !== exits.length ||
             births.length > 1 ||
@@ -204,7 +222,7 @@ export async function settleHistoricalTeamwork(input: {
                 exit.payload?.processScopeBoot !==
                   birth.payload?.processScopeBoot ||
                 exit.seq <= birth.seq ||
-                exit.seq >= terminal.seq)) ||
+                (exit.seq >= terminal.seq && !lateFailureExit))) ||
             (!birth &&
               attempt.state === "REPORT_SUBMITTED" &&
               plan.schemaVersion === 2)

@@ -222,6 +222,9 @@ Use `reconcile` with the original plan in its current task directory on Linux
 or macOS, including WSL. Check the original reports, per-attempt
 exit evidence and any existing dispositions. A `legacy_preview` digest identifies
 the report read now, not a digest recorded when the old report arrived.
+For a terminal task with a schema-2 plan lacking an owner generation, a
+matching exit may follow `FINAL_FAILED` for a failed attempt. The failure
+stands. A submitted report still requires exit before termination.
 
 To keep undecided reports without adopting them, or to finish a matching
 existing disposition, use the preview's `previewSha256`:

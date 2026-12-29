@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.77",
+  "description": "Historical settlement after a delayed worker exit",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "A terminal task with a legacy schema-2 plan can retain submitted reports when a failed worker's verified exit was recorded after FINAL_FAILED.",
+  "migrations": [],
+  "notes": "Keep the optional Paseo adapter on the same version and preview project updates. Preserve existing failure decisions and do not downgrade to a reader that lacks historical_capacity_retired."
+}

@@ -546,6 +546,8 @@ settlement; all other malformed reservation failures remain errors.
 
 交接已消费且原批次仍为 `AWAITING_REVIEW` 时，现所有者在 POSIX 环境用原计划和任务目录运行 `reconcile` 只读预览。已完成或已取消的任务由同项目后续直接会话在现归档路径处理，不接管执行权；在布局锁内绑定任务身份、终态和任务记录摘要，不要求旧迁移占用仍在。写入须同时提供 `--execute --retain-historical-reports <previewSha256> --reason <text>`，不接受未知退出确认。旧 schema-2 计划未记录代次或送达摘要时，仅在原尝试有匹配的进程启动、退出、终止及报告提交记录后，校验原报告并以 `legacy_preview` 标记本次冻结的摘要；该摘要不证明历史字节未变。
 
+终态任务的旧 schema 2 批次没有所有者代次时，已失败的尝试可能在 `FINAL_FAILED` 后才记录退出。须核对原计划、尝试、队员及唯一匹配的进程启动和退出，保留失败结论。已提交报告仍要求退出先于终止。
+
 历史结清持有项目 worker 锁和 Task CLI 布局锁；仍可审查的交接任务在两者之间另取批次 review 锁。单条 `historical_settled` 事件一并记录原裁决或保留未采纳、理由及 `HISTORICAL_SETTLED` 回执；同步事件日志并回读后才解除匹配的占用。已结批次仅余预留时，核对原尝试退出、报告和持久回执，使用 `--execute --reason <text>` 清理，不再裁决。原报告、已有裁决、任务接受结果和未结的其他批次不变。历史终态不是当前接受或失败重试依据，自动或显式证据清理不得借该终态删除原报告。
 
 旧容量核销与报告结算分开。已完成或已取消任务的过期 schema 2 批次，只有唯一旧预留、单次本地 Codex 派发、原报告、未决回执、原租约和唯一已结束的 Linux 启动区间相互印证时，才可用 `reconcile PLAN --task TASK_DIR --retire-legacy-capacity` 预览。执行须同时提供预览摘要、`--execute` 和 `--reason`。`historical_capacity_retired` 在事件锁内核对原序列，持久回读后才清除匹配预留。保留 `UNKNOWN`、原报告及事件；不得将其作为退出、采纳、重试或删除证据的依据。中断时沿相同摘要和理由恢复，不降级到不识别该事件的版本。

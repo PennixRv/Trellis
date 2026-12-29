@@ -4195,7 +4195,11 @@ describe("TeamworkSession teammate coordinator", () => {
         "user-message:requirements-approved",
       );
       native(source, "start", "task-1");
-      const raw = createPlan(env.taskRoot, ["work-a", "work-b"]);
+      const lateExit = mode === "cancelled";
+      const raw = createPlan(
+        env.taskRoot,
+        lateExit ? ["work-a", "work-b", "work-c"] : ["work-a", "work-b"],
+      );
       const workflow = JSON.parse(fs.readFileSync(taskFile, "utf8")).meta
         .task_workflow;
       raw.input_revision = workflow.input_revision;
@@ -4217,7 +4221,10 @@ describe("TeamworkSession teammate coordinator", () => {
           action,
           attemptId: context.attemptId,
           teammateId: context.teammateId,
-          payload: { pid: 3000 },
+          planHash: plan.planHash,
+          payload: {
+            pid: context.assignment.assignmentId === "work-c" ? 3002 : 3000,
+          },
         });
       const collected = await runTeamworkCoordinator({
         plan: raw,
@@ -4229,10 +4236,17 @@ describe("TeamworkSession teammate coordinator", () => {
         runtime: {
           async dispatch(context) {
             await processFact(context, "process_started");
-            writeReport(env.taskRoot, context);
+            if (context.assignment.assignmentId !== "work-c")
+              writeReport(env.taskRoot, context);
           },
           async wait(context) {
             await processFact(context, "process_exited");
+            if (context.assignment.assignmentId === "work-c")
+              return {
+                kind: "failed",
+                terminal: true,
+                reason: "batch deadline elapsed",
+              };
             return { kind: "report", terminal: true };
           },
           async continue() {
@@ -4254,6 +4268,19 @@ describe("TeamworkSession teammate coordinator", () => {
         .trimEnd()
         .split("\n")
         .map((line) => JSON.parse(line));
+      if (lateExit) {
+        // The old runtime could flush a failed worker's exit after the batch receipt.
+        const index = legacyEvents.findIndex(
+          (event) =>
+            event.action === "process_exited" &&
+            event.attemptId === "work-c.attempt.0",
+        );
+        expect(index).toBeGreaterThan(0);
+        legacyEvents.push(...legacyEvents.splice(index, 1));
+        legacyEvents.forEach((event, i) => {
+          event.seq = i + 1;
+        });
+      }
       const legacyDelivery = legacyEvents.find(
         (event) =>
           event.entity === "attempt" &&
@@ -4346,6 +4373,43 @@ describe("TeamworkSession teammate coordinator", () => {
           historical: true,
           disposition: "explicit_retention_required",
         });
+        if (lateExit) {
+          expect(preview.attempts).toContainEqual(
+            expect.objectContaining({
+              assignmentId: "work-c",
+              state: "FINAL_FAILED",
+              exitSeq: legacyEvents.length,
+            }),
+          );
+          expect(preview.reports).toHaveLength(2);
+          const delivered = legacyEvents.find(
+            (event) =>
+              event.action === "process_exited" &&
+              event.attemptId === "work-a.attempt.0",
+          );
+          writeEvents(
+            [
+              ...legacyEvents.filter((event) => event !== delivered),
+              delivered,
+            ].map((event, i) => ({ ...event, seq: i + 1 })),
+          );
+          await expect(
+            teamworkReconcile(archivedPlan, options),
+          ).rejects.toThrow(/conflicting process facts/);
+          const missingExit = legacyEvents.slice(0, -1);
+          writeEvents(missingExit);
+          await expect(
+            teamworkReconcile(archivedPlan, options),
+          ).rejects.toThrow(/conflicting process facts/);
+          writeEvents([
+            ...missingExit,
+            { ...legacyEvents.at(-1), payload: { pid: 3003 } },
+          ]);
+          await expect(
+            teamworkReconcile(archivedPlan, options),
+          ).rejects.toThrow(/conflicting process facts/);
+          writeEvents(legacyEvents);
+        }
         const execute = {
           ...options,
           execute: true,
