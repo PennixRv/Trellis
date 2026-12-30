@@ -528,6 +528,68 @@ class Delegation(unittest.TestCase):
         self.assertEqual(record["dependency_heads"], [])
         self.assertEqual(record["dependency_commits"], [])
 
+    def test_current_dependency_tree_rejects_reverts_but_keeps_authorized_consumer_changes(self):
+        record, upstream, child, commit = self.dependency_fixture()
+        integration = contract.integration_snapshot(upstream, upstream["closure_evidence"]["owner_result"])
+        upstream["owner_acceptance"]["integration"] = integration
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+        d.save(d.runtime_path(self.root, child.name), upstream)
+        d.package_admission(self.root, self.child, record, path)
+        self.assertEqual(record["dependency_deliveries"][0]["integration"], integration)
+        (self.target / "source.py").write_text("value = 'authorized downstream update'\n")
+        self.git("add", "source.py")
+        self.git("commit", "-m", "downstream update")
+        d.package_admission(self.root, self.child, record, path)
+        self.assertEqual(record["dependency_heads"], [commit])
+        fresh = {**record, "dependency_deliveries": None}
+        fresh.pop("dependency_deliveries")
+        with self.assertRaisesRegex(TaskWorkflowError, "no longer preserves"):
+            d.package_admission(self.root, self.child, fresh, path)
+        record["requirements"]["allowed_paths"] = ["another.py"]
+        with self.assertRaisesRegex(TaskWorkflowError, "authorized paths"):
+            d.package_admission(self.root, self.child, record, path)
+
+    def test_integration_tree_requires_explicit_review_for_changed_tree_or_resolved_paths(self):
+        record = self.record()
+        tree = Path(record["worktree_path"])
+        (tree / "source.py").write_text("value = 'delivered'\n")
+        self.git("add", "source.py", cwd=tree)
+        self.git("commit", "-m", "source delivery", cwd=tree)
+        source = self.report(record)
+        head = source["head_commit"]
+        self.git("merge", "--ff-only", head)
+        snapshot = contract.integration_snapshot(record, source)
+        contract.require_integration_review(record, source, snapshot, None)
+        record["owner_acceptance"] = {"integration": snapshot}
+        for invalid in ({}, [], {"head_commit": head, "tree": "not-a-tree"}):
+            record["owner_acceptance"]["integration"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(TaskWorkflowError, "identity is malformed"):
+                contract.verify_integrated_delivery(record, source)
+        record["owner_acceptance"]["integration"] = snapshot
+        (self.target / "independent.md").write_text("Unrelated integration change\n")
+        self.git("add", "independent.md")
+        self.git("commit", "-m", "unrelated successor")
+        contract.verify_integrated_delivery(record, source)
+        snapshot = contract.integration_snapshot(record, source)
+        self.assertEqual(snapshot["different_source_paths"], [])
+        with self.assertRaisesRegex(TaskWorkflowError, "passing integration checks required"):
+            contract.require_integration_review(record, source, snapshot, None)
+        check = {"name": "native integration check", "status": "passed"}
+        contract.require_integration_review(record, source, snapshot, {"resolutions": {}, "checks": [check]})
+        (self.target / "source.py").write_text("value = 1\n")
+        self.git("add", "source.py")
+        self.git("commit", "-m", "partial revert with ancestry retained")
+        self.git("merge-base", "--is-ancestor", head, "refs/heads/main")
+        with self.assertRaisesRegex(TaskWorkflowError, "no longer preserves"):
+            contract.verify_integrated_delivery(record, source)
+        snapshot = contract.integration_snapshot(record, source)
+        self.assertEqual(snapshot["different_source_paths"], ["source.py"])
+        with self.assertRaisesRegex(TaskWorkflowError, "resolve every differing"):
+            contract.require_integration_review(record, source, snapshot, {"resolutions": {}, "checks": [check]})
+        contract.require_integration_review(record, source, snapshot, {
+            "resolutions": {"source.py": "Explicitly reviewed integration adaptation"}, "checks": [check]})
+
     def test_dependency_identity_does_not_match_another_attachment_route_or_child(self):
         record, upstream, child, _ = self.dependency_fixture()
         path = d.runtime_path(self.root, self.child.name)
@@ -1483,7 +1545,8 @@ class Delegation(unittest.TestCase):
         acceptance = {"version": 1, "attempt_id": record["attempt_id"],
                       "binding_revision": record["binding"]["binding_revision"],
                       "head_commit": result["head_commit"], "result_revision": d.digest(result),
-                      "input_candidates_revision": d.digest(d._validated_input_candidates(record, path))}
+                      "input_candidates_revision": d.digest(d._validated_input_candidates(record, path)),
+                      "integration": contract.integration_snapshot(record, result)}
         d.save(self.child / "accept.json", acceptance)
         (self.child / "writer.md").write_text("No external writer.")
         args = argparse.Namespace(command="delegate-reconcile", child_task=str(self.child),
@@ -1625,7 +1688,8 @@ class Delegation(unittest.TestCase):
             "version": 1, "attempt_id": record["attempt_id"],
             "binding_revision": record["binding"]["binding_revision"],
             "head_commit": result["head_commit"], "result_revision": d.digest(result),
-            "input_candidates_revision": d.digest(d._validated_input_candidates(record, path))})
+            "input_candidates_revision": d.digest(d._validated_input_candidates(record, path)),
+            "integration": contract.integration_snapshot(record, result)})
         args = argparse.Namespace(command="delegate-reconcile", child_task=str(self.child),
                                   recover=False, disposition="integrated", execute=False,
                                   acceptance_ref="accept.json", reason="reviewed recovery",

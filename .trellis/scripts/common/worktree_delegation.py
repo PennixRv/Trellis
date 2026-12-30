@@ -848,6 +848,9 @@ def run(args):
                             "version", "attempt_id", "binding_revision", "head_commit", "result_revision")}
                         if "input_candidates_revision" in expected:
                             selected["input_candidates_revision"] = expected["input_candidates_revision"]
+                        for key in ("integration", "integration_review"):
+                            if key in expected:
+                                selected[key] = expected[key]
                         if read(file_ref(child_dir, args.acceptance_ref)) != selected:
                             fail("owner acceptance changed; preserve the pending retirement")
                     _finish_retirement(record, path)
@@ -968,7 +971,10 @@ def run(args):
                     evidence["acceptance_candidate"] = {"version": 1, "attempt_id": record["attempt_id"],
                                                         "binding_revision": b["binding_revision"],
                                                         "head_commit": result["head_commit"], "result_revision": digest(result),
-                                                        "input_candidates_revision": digest(input_candidates)}
+                                                        "input_candidates_revision": digest(input_candidates),
+                                                        "integration": contract.integration_snapshot(record, result)}
+                    evidence["integration_review_required"] = contract.integration_review_required(
+                        record, result, evidence["acceptance_candidate"]["integration"])
                 if not args.execute:
                     if b.get("format_version") == 3:
                         assert preview_closed is not None
@@ -986,7 +992,8 @@ def run(args):
                         if result:
                             prospective_evidence["input_candidates_revision"] = digest(input_candidates)
                         _retirement_projection(prospective, path, retirement_request, prospective_evidence)
-                    print(json.dumps({"status": "ready", "evidence": evidence}, ensure_ascii=False)); return 0
+                    status = "review_required" if evidence.get("integration_review_required") else "ready"
+                    print(json.dumps({"status": status, "evidence": evidence}, ensure_ascii=False)); return 0
                 if not args.reason or not args.approval_ref or not args.writer_evidence_ref:
                     fail("reason, approval-ref and controller-owned writer-evidence-ref required; idle/cancel alone do not prove background writers stopped")
                 if b.get("format_version") == 2:
@@ -1004,6 +1011,10 @@ def run(args):
                         acceptance_ref = getattr(args, "acceptance_ref", None)
                         acceptance = read(file_ref(child_dir, acceptance_ref))
                         expected = evidence["acceptance_candidate"]
+                        if "integration_review" in acceptance:
+                            expected = {**expected, "integration_review": acceptance["integration_review"]}
+                        contract.require_integration_review(record, result, expected["integration"],
+                                                            acceptance.get("integration_review"))
                         if acceptance != expected:
                             fail("owner acceptance must identify the exact current result candidate")
                         owner_acceptance = {**expected, "source_commits": result["source_commits"],
@@ -1029,6 +1040,9 @@ def run(args):
                         clean_result(record, result, path)
                         git(Path(b["target_locator"]), "merge-base", "--is-ancestor",
                             result["head_commit"], contract.integration_branch_ref(b))
+                        assert expected is not None
+                        if contract.integration_snapshot(record, result) != expected["integration"]:
+                            fail("integration tip or tree changed during native closure; review the current tree again")
                     if tree.exists() and identity(tree)["common_dir"] != record["target_identity"]["common_dir"]:
                         fail("checkout changed during native observation; preserve the native mapping")
                     contract.verify_writer_evidence(child_dir, evidence)
@@ -1149,6 +1163,7 @@ def _recheck_pending_retirement(record: dict, path: Path, child_dir: Path, *, rp
         clean_result(record, result, path)
         git(Path(record["binding"]["target_locator"]), "merge-base", "--is-ancestor",
             result["head_commit"], contract.integration_branch_ref(record["binding"]))
+        contract.verify_integrated_delivery(record, result)
     if evidence.get("writer_evidence_revision"):
         contract.verify_writer_evidence(child_dir, evidence)
 

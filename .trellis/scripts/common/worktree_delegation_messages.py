@@ -794,6 +794,13 @@ def owner_takeover(root: Path, record: dict, path: Path, child_dir: Path, args, 
         binding = record["binding"]
         git(Path(binding["target_locator"]), "merge-base", "--is-ancestor",
             source["head_commit"], contract.integration_branch_ref(binding))
+        integration = contract.integration_snapshot(record, source)
+        review = source.get("integration_review")
+        review_required = contract.integration_review_required(record, source, integration)
+        if review is not None or args.execute:
+            if review_required and source.get("integration") != integration:
+                fail("owner integration review must identify the exact integration tip and tree")
+            contract.require_integration_review(record, source, integration, review)
         if args.execute and (not args.reason or not args.approval_ref or not args.writer_evidence_ref):
             fail("owner takeover requires reason, approval and current external-writer evidence")
         if args.execute and writers is None:
@@ -805,7 +812,8 @@ def owner_takeover(root: Path, record: dict, path: Path, child_dir: Path, args, 
         accepted = {**record, "retained_evidence": closure,
                     "owner_acceptance": {"version": 1, "origin": "owner_takeover", "head_commit": source["head_commit"],
                         "source_commits": source["source_commits"], "result_revision": digest(source),
-                        "acceptance_ref": args.owner_result_ref, **expected},
+                        "acceptance_ref": args.owner_result_ref, "integration": integration,
+                        **({"integration_review": review} if review is not None else {}), **expected},
                     "closure_evidence": {**closure, "disposition": "integrated",
                         "owner_result": source, "reason": args.reason, "approval_ref": args.approval_ref,
                         "head_commit": source["head_commit"], "source_state": "present",
@@ -816,7 +824,8 @@ def owner_takeover(root: Path, record: dict, path: Path, child_dir: Path, args, 
             accepted["closure_evidence"]["native_closure"] = native_closure
         contract.check_json_size(path, accepted)
         if not args.execute:
-            return {"status": "ready", "owner_result": source}
+            return {"status": "review_required" if review_required and review is None else "ready",
+                    "owner_result": source, "integration": integration}
         record.update(accepted)
         save(path, record)
     return record

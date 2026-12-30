@@ -94,6 +94,83 @@ def integration_branch_ref(binding: dict) -> str:
     return ref if ref.startswith("refs/heads/") else f"refs/heads/{ref}"
 
 
+def integration_snapshot(record: dict, result: dict) -> dict:
+    tree = Path(record["binding"]["target_locator"])
+    tip = git(tree, "rev-parse", "--verify", f"{integration_branch_ref(record['binding'])}^{{commit}}")
+    source = result["head_commit"]
+    paths = git_paths(tree, "diff", "--name-only", record["binding"]["base_commit"], source)
+    different = [name for name in paths if
+                 git(tree, "--literal-pathspecs", "ls-tree", "-z", source, "--", name, raw=True)
+                 != git(tree, "--literal-pathspecs", "ls-tree", "-z", tip, "--", name, raw=True)]
+    return {"head_commit": tip, "tree": git(tree, "rev-parse", f"{tip}^{{tree}}"),
+            "different_source_paths": different}
+
+
+def integration_review_required(record: dict, result: dict, snapshot: dict) -> bool:
+    return snapshot["tree"] != git(Path(record["binding"]["target_locator"]),
+                                   "rev-parse", f"{result['head_commit']}^{{tree}}")
+
+
+def require_integration_review(record: dict, result: dict, snapshot: dict, review: dict | None) -> None:
+    if review is None and not integration_review_required(record, result, snapshot):
+        return
+    if not isinstance(review, dict):
+        fail("integration tree differs from the tested source; exact path resolutions and passing integration checks required")
+    resolutions, checks = review.get("resolutions"), review.get("checks")
+    if (not isinstance(resolutions, dict) or set(resolutions) != set(snapshot["different_source_paths"])
+            or any(not isinstance(reason, str) or not reason.strip() for reason in resolutions.values())
+            or not isinstance(checks, list) or not checks
+            or any(not isinstance(check, dict) or check.get("status") != "passed"
+                   or not any(isinstance(check.get(key), str) and check[key].strip() for key in ("name", "command"))
+                   for check in checks)):
+        fail("integration review must resolve every differing source path and identify passing checks on this tree")
+    require_package_checks(record, review)
+
+
+def verify_integrated_delivery(record: dict, result: dict, *, consumer: dict | None = None) -> None:
+    tree = Path(record["binding"]["target_locator"])
+    accepted = record.get("owner_acceptance", {}).get("integration")
+    if accepted is not None and (not isinstance(accepted, dict)
+            or any(not isinstance(accepted.get(key), str)
+                   or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", accepted[key])
+                   for key in ("head_commit", "tree"))):
+        fail("accepted integration identity is malformed")
+    baseline = accepted["head_commit"] if isinstance(accepted, dict) else result["head_commit"]
+    tip = git(tree, "rev-parse", "--verify", f"{integration_branch_ref(record['binding'])}^{{commit}}")
+    git(tree, "merge-base", "--is-ancestor", result["head_commit"], baseline)
+    git(tree, "merge-base", "--is-ancestor", baseline, tip)
+    if accepted and git(tree, "rev-parse", f"{baseline}^{{tree}}") != accepted.get("tree"):
+        fail("accepted integration tree identity changed")
+    paths = git_paths(tree, "diff", "--name-only", record["binding"]["base_commit"], result["head_commit"])
+    changed = [name for name in paths if
+               git(tree, "--literal-pathspecs", "ls-tree", "-z", baseline, "--", name, raw=True)
+               != git(tree, "--literal-pathspecs", "ls-tree", "-z", tip, "--", name, raw=True)]
+    if not changed:
+        return
+    consumer_paths = set()
+    delivery = {"package_id": record["binding"].get("package_id"), "attempt_id": record["attempt_id"],
+                "binding_revision": record["binding"]["binding_revision"],
+                "head_commit": result["head_commit"], "result_revision": digest(result)}
+    frozen = consumer.get("dependency_deliveries", []) if consumer else []
+    if consumer and any(all(item.get(key) == value for key, value in delivery.items()) for item in frozen):
+        consumer_tree = assert_worktree(consumer)
+        if identity(consumer_tree)["common_dir"] == identity(tree)["common_dir"]:
+            base = consumer["binding"]["base_commit"]
+            head = git(consumer_tree, "rev-parse", "HEAD")
+            git(tree, "merge-base", "--is-ancestor", base, head)
+            original_tree_preserved = all(
+                git(tree, "--literal-pathspecs", "ls-tree", "-z", baseline, "--", name, raw=True)
+                == git(tree, "--literal-pathspecs", "ls-tree", "-z", result["head_commit"], "--", name, raw=True)
+                for name in paths)
+            anchor = result["head_commit"] if original_tree_preserved else baseline
+            git(tree, "merge-base", "--is-ancestor", anchor, head)
+            consumer_paths = set(git_paths(consumer_tree, "diff", "--name-only", anchor, head))
+            validate_source_scope(consumer, head, list(consumer_paths),
+                                  git(consumer_tree, "rev-list", f"{base}..{head}").splitlines())
+    if any(name not in consumer_paths for name in changed):
+        fail("current integration tree no longer preserves the accepted source paths")
+
+
 def branch_name(root: Path, value: str) -> str:
     name = value.removeprefix("refs/heads/")
     if name.startswith("refs/") or git(root, "check-ref-format", "--branch", name) != name:
@@ -403,7 +480,7 @@ def accepted_package(parent_dir: Path, state: dict, frozen: dict, package_ref: s
     return frozen
 
 
-def dependency_delivery(root: Path, producer: dict, child_dir: Path) -> dict:
+def dependency_delivery(root: Path, producer: dict, child_dir: Path, *, consumer: dict | None = None) -> dict:
     from .task_workflow import _assert_delegated_record_closed
     from .worktree_delegation_messages import candidate, input_candidates
     _assert_delegated_record_closed(child_dir.name, producer)
@@ -434,6 +511,9 @@ def dependency_delivery(root: Path, producer: dict, child_dir: Path) -> dict:
             fail("business dependency owner result changed after acceptance")
     else:
         expected["input_candidates_revision"] = closure.get("input_candidates_revision")
+        for key in ("integration", "integration_review"):
+            if key in acceptance:
+                expected[key] = acceptance[key]
         if acceptance.get("input_candidates_revision") != expected["input_candidates_revision"]:
             fail("business dependency acceptance does not bind its complete input candidates")
         for item in producer.get("inputs", []):
@@ -445,8 +525,12 @@ def dependency_delivery(root: Path, producer: dict, child_dir: Path) -> dict:
                 or candidate(producer, "result", current_head=False, reports=reports) != source
                 or accepted != expected):
             fail("business dependency input or acceptance evidence changed")
-    return {"package_id": binding["package_id"], "child_task_name": child_dir.name,
-            **{key: expected[key] for key in ("attempt_id", "binding_revision", "head_commit", "result_revision")}}
+    verify_integrated_delivery(producer, source, consumer=consumer)
+    delivery = {"package_id": binding["package_id"], "child_task_name": child_dir.name,
+                **{key: expected[key] for key in ("attempt_id", "binding_revision", "head_commit", "result_revision")}}
+    if "integration" in acceptance:
+        delivery["integration"] = acceptance["integration"]
+    return delivery
 
 
 def package_admission(root: Path, child_dir: Path, record: dict, path: Path, *, allocate=False, authority=None):
@@ -506,7 +590,7 @@ def package_admission(root: Path, child_dir: Path, record: dict, path: Path, *, 
         if len(matches) != 1:
             fail("business dependency has no exact owner-accepted delivery")
         producer = matches[0]
-        delivery = dependency_delivery(root, producer, producer_child)
+        delivery = dependency_delivery(root, producer, producer_child, consumer=record)
         if prior is not None and prior != delivery:
             fail("business dependency delivery was replaced; do not silently consume another version")
         deliveries.append(delivery)
@@ -521,7 +605,8 @@ def package_admission(root: Path, child_dir: Path, record: dict, path: Path, *, 
     if original is not None and original != deliveries:
         fail("business dependency set changed after its original admission")
     record["dependency_deliveries"] = deliveries
-    record["dependency_heads"] = [item["head_commit"] for item in dependencies]
+    record["dependency_heads"] = [(item.get("integration") or {}).get("head_commit") or item["head_commit"]
+                                  for item in dependencies]
     record["dependency_commits"] = sorted({commit for item in dependencies for commit in item["source_commits"]})
     if allocate:
         active = [item for item in siblings if item.get("status") not in {"bound", "retired"}]

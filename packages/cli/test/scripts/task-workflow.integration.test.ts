@@ -1862,6 +1862,26 @@ assert _progression_steps(task, "contract.md") == {}
       "--acceptance-ref",
       "accepted-result.json",
     );
+    fs.writeFileSync(path.join(root, "source.txt"), "partially reverted integration\n");
+    execFileSync("git", ["add", "source.txt"], { cwd: root });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "partial integration revert"], { cwd: root });
+    const revertedPreview = run("delegate-reconcile", childId);
+    expect(revertedPreview.status, revertedPreview.stderr).toBe(0);
+    expect(JSON.parse(revertedPreview.stdout).status).toBe("review_required");
+    expect(JSON.parse(revertedPreview.stdout).evidence.acceptance_candidate.integration.different_source_paths)
+      .toEqual(["source.txt"]);
+    const incompleteIntegration = close();
+    expect(incompleteIntegration.status).toBe(1);
+    expect(incompleteIntegration.stderr).toContain("integration tree differs from the tested source");
+    expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).status).not.toBe("retired");
+    fs.writeFileSync(path.join(root, "source.txt"), "real source result\n");
+    execFileSync("git", ["add", "source.txt"], { cwd: root });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "restore reviewed integration"], { cwd: root });
+    const restoredPreview = run("delegate-reconcile", childId);
+    expect(restoredPreview.status, restoredPreview.stderr).toBe(0);
+    expect(JSON.parse(restoredPreview.stdout).status).toBe("ready");
+    fs.writeFileSync(path.join(childDir, "accepted-result.json"),
+      JSON.stringify(JSON.parse(restoredPreview.stdout).evidence.acceptance_candidate));
     const resultPath = path.join(resultDir, "result.json");
     const originalResult = fs.readFileSync(resultPath, "utf8");
     const changed = JSON.parse(originalResult);

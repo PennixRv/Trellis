@@ -141,6 +141,10 @@ post-closure check and owner takeover. Legacy bindings qualify their explicit
 branch as `refs/heads/<branch>`; a same-named tag is never an integration target.
 Missing branches and unmerged candidates remain failures.
 
+新普通接受另固定`integration`中的真实tip、tree及与源码交付不同的路径。集成树与已测试源码树不同时，预览为`review_required`，不能只复制候选即接受；主控在接受文件补`integration_review`，逐项说明全部`different_source_paths`的取舍，并记录该集成树实际通过的检查。不同树但无源码路径差异时仍须该树检查，`resolutions`为空；相同树可复用已核源码检查。检查正文是owner审阅证据，CLI不执行候选中的命令，也不能从Git证明全部语义。关闭观察后重核相同tip／tree，变化须重新审阅。
+
+下游准入和pending恢复另核当前集成仍保留原接受源码路径；原tip仍为祖先但部分回退不得自动通过，无关路径的后继提交保持可用。已经冻结准确上游交付的同仓消费者可在自己已批准范围内继续修改这些路径：须确证其历史已包含该原交付，核准确base、真实全部提交与自身写集；这不是把当前其他修改追认为上游新版本。新交付标识另冻结实际接受的`integration`，继承内容以该接受树为准，原源码提交清单仍保持准确，不给其他集成提交整段豁免。未冻结的首次消费、越界改动或另一仓库不能借此豁免。owner接手的不同集成树也须在owner result中固定准确`integration`和同样的取舍／检查，不混成原Agent结果。
+
 Retained source is not accepted source. Normal acceptance pins the current
 result revision and verifies every input batch and source commit. Owner takeover
 uses an independent owner result after preservation, without inventing Agent

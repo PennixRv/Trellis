@@ -87,10 +87,12 @@ Paseo 的取消和关闭只按 Agent ID 定位，可能误停随后开始的新�
 对新格式正常结果，在子任务写入准确接受文件，通过 acceptance-ref 引用：
 
 ```json
-{"version":1,"attempt_id":"当前 attempt","binding_revision":"当前绑定","head_commit":"当前交付 HEAD","result_revision":"规范化排序 JSON 候选的 SHA-256"}
+{"version":1,"attempt_id":"当前 attempt","binding_revision":"当前绑定","head_commit":"当前交付 HEAD","result_revision":"预览中的准确值","input_candidates_revision":"预览中的准确值","integration":{"head_commit":"实际集成 tip","tree":"实际集成 tree","different_source_paths":[]}}
 ```
 
 预览的 evidence.acceptance_candidate 已给出这些准确字段；审查当前源码与候选后再保存为接受文件，不自行重算或把预览当作接受。
+
+预览为`review_required`时，集成树不同于已经测试的源码树。先核全部`different_source_paths`的合并取舍，并在该集成树运行实际检查，再在接受文件补`integration_review: {"resolutions": {"准确路径": "本路径的取舍及依据"}, "checks": [{"name": "实际检查名称", "status": "passed"}]}`；无路径差异时`resolutions`为空，不能省略该树检查。CLI不执行这些命令，不把祖先关系当成果仍在；观察期间tip／tree变化须重新审阅。不同集成树的owner接手同样在owner result中补准确`integration`及review。原接受之后的下游准入另核源码路径保留；消费者从已冻结的准确上游基线作自己批准范围内的修改，不等于上游原交付失效或已重新发布。
 
 `delegate-reconcile --disposition integrated` 先预览，再用 `--execute --reason ... --approval-ref ... --writer-evidence-ref <当前外部 writer 证据> --acceptance-ref <准确接受文件>` 核销。所有应完成的输入均须确证已消费并有对应候选。普通核销只观察已关闭的 Agent，确认无活动回合、排队输入和后台写入；工作树工作区还须确认初始化已结束，普通目录无需此检查。确需主动停止时，先确认目标和可能中止的工作，再运行获准的 `delegate-interrupt`。停止不代表成果已接受。
 
