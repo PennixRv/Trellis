@@ -143,6 +143,7 @@ export function registerTaskProgressCommand(program: Command): void {
     .requiredOption("--thread <thread>", "Codex controller thread")
     .requiredOption("--server-id <id>", "Paseo daemon identity")
     .option("--activity", "read the version 2 controller activity projection")
+    .option("--history-page <number>", "read one activity history page")
     .option("--task <id>", "retired archive input; use the native Paseo menu")
     .option("--archive <attempt>", "retired input; no archive will be sent")
     .action(
@@ -152,10 +153,23 @@ export function registerTaskProgressCommand(program: Command): void {
         activity?: boolean;
         task?: string;
         archive?: string;
+        historyPage?: string;
       }) => {
         if (opts.task || opts.archive)
           throw new Error(
             "Archive input is retired; use the native Paseo menu. No archive was sent.",
+          );
+        const historyPage =
+          opts.historyPage === undefined ? undefined : Number(opts.historyPage);
+        if (
+          historyPage !== undefined &&
+          (!opts.activity ||
+            !Number.isSafeInteger(historyPage) ||
+            historyPage < 1 ||
+            historyPage > 10_000)
+        )
+          throw new Error(
+            "--history-page requires --activity and a page from 1 to 10000",
           );
         try {
           if (
@@ -178,6 +192,11 @@ export function registerTaskProgressCommand(program: Command): void {
                     coverage: "complete",
                     more: false,
                     rows: [],
+                    activeCoverage: "complete",
+                    historyCoverage: "complete",
+                    currentMore: false,
+                    historyMore: false,
+                    ...(historyPage === undefined ? {} : { historyPage }),
                   }
                 : { version: 1, rows: [] },
             ),
@@ -200,6 +219,9 @@ export function registerTaskProgressCommand(program: Command): void {
               "--server-id",
               opts.serverId,
               ...(opts.activity ? ["--view-version", "2"] : []),
+              ...(historyPage === undefined
+                ? []
+                : ["--history-page", String(historyPage)]),
             ],
             {
               encoding: "utf8",

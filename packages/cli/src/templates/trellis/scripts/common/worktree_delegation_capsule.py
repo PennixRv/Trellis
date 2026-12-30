@@ -1,7 +1,7 @@
 """Bounded controller projection for user-owned native session actions."""
 from __future__ import annotations
 
-import itertools
+import heapq
 import time
 from pathlib import Path
 
@@ -197,10 +197,17 @@ def _capsule_snapshot(args, observe):
     root = get_repo_root().resolve()
     active_input = {"session_id": args.thread}
     version = getattr(args, "view_version", 1)
-    def projected(controller, rows, coverage, more=False):
+    history_page = getattr(args, "history_page", None)
+    if history_page is not None and (version != 2 or type(history_page) is not int or not 1 <= history_page <= 10000):
+        fail("history page requires activity version 2 and a page from 1 to 10000")
+    def projected(controller, rows, coverage, more=False, *, active_coverage="complete",
+                  history_coverage="complete", current_more=False, history_more=False):
         return {"version": 2, "owner": args.thread, "serverId": args.server_id,
                 "controller": controller, "observedAt": time.time_ns() // 1_000_000,
-                "coverage": coverage, "rows": rows, "more": more}
+                "coverage": coverage, "rows": rows, "more": more,
+                "activeCoverage": active_coverage, "historyCoverage": history_coverage,
+                "currentMore": current_more, "historyMore": history_more,
+                **({"historyPage": history_page} if history_page is not None else {})}
 
     # An explicit, server-resolved thread never borrows another window's active task.
     with layout_lock(root):
@@ -220,15 +227,23 @@ def _capsule_snapshot(args, observe):
         if version == 1:
             return {"version": 1, "rows": [_project(root, child_dir, child, record, args.server_id, observe)
                                           for child_dir, child, record in _rows(root, parent_dir, parent, args.server_id)]}
-        rows, current, coverage, more = [], [], "complete", False
+        rows, current, coverage = [], [], "complete"
         invalid = []
+        def keyed(child, record, row):
+            native = record.get("daemon_identity") or {}
+            binding = record["binding"]
+            package = binding.get("package_id")
+            if package is not None and (not isinstance(package, str) or not package):
+                fail("delegation package identity is invalid")
+            return {**row, "childId": child["id"], "control": record["control_project_id"],
+                    "binding": binding["binding_revision"], "serverId": native.get("server_id"),
+                    "reconciling": bool(record.get("pending_retirement") or record.get("closure_recheck_pending")
+                                        or record.get("safety_intent") or record.get("intent")),
+                    **({"packageId": package} if package is not None else {})}
         try:
             current = sorted(_rows(root, parent_dir, parent, args.server_id, invalid),
                              key=lambda entry: entry[2].get("status") == "retired")
             for child_dir, child, record in current:
-                if len(rows) == 128:
-                    more = True
-                    break
                 try:
                     row = _project(root, child_dir, child, record, args.server_id, observe)
                     if row["stage"] == "running":
@@ -237,51 +252,78 @@ def _capsule_snapshot(args, observe):
                         if (latest.get("stage") in {"execute", "followup"} and latest.get("foreign_input") is False
                                 and isinstance(turn, str) and 0 < len(turn) <= 512):
                             row["executionTurnId"] = turn
-                    native = record.get("daemon_identity") or {}
-                    rows.append({**row, "childId": child["id"], "control": record["control_project_id"],
-                                 "binding": record["binding"]["binding_revision"],
-                                 "serverId": native.get("server_id"),
-                                 "reconciling": bool(record.get("pending_retirement")
-                                                     or record.get("closure_recheck_pending")
-                                                     or record.get("safety_intent")
-                                                     or record.get("intent"))})
+                    rows.append(keyed(child, record, row))
                 except (TaskWorkflowError, OSError, AttributeError, TypeError, KeyError):
                     coverage = "partial"
         except (TaskWorkflowError, OSError):
             coverage = "partial"
         if invalid:
             coverage = "partial"
-        # Old attempts remain distinguishable without reusing the current row's Agent address.
-        try:
-            seen_history = 0
+        terminal = lambda row: row["stage"] in {"integrated", "retained"} and not row["reconciling"]
+        active_rows = [row for row in rows if not terminal(row)]
+        history_coverage = coverage
+        def history_rows():
+            nonlocal history_coverage
+            seen = set()
+            remaining = 8 * 1024 * 1024
+            def unique(row):
+                key = (row["childId"], row["binding"], row["attempt"])
+                if key in seen:
+                    return False
+                seen.add(key)
+                return True
+            for row in rows:
+                if terminal(row) and unique(row):
+                    yield row
             for child_dir, child, record in current:
-                if more:
-                    break
                 path = runtime_path(root, child_dir.name)
-                for historical in itertools.islice(path.parent.glob("retired-*.json"), 129 - seen_history):
-                    seen_history += 1
-                    if len(rows) >= 128 or seen_history > 128:
-                        more = True
-                        break
-                    try:
-                        previous = read(historical)
-                        binding = previous.get("binding") or {}
-                        if (binding.get("format_version") != 3 or previous.get("status") != "retired"
-                                or not previous.get("attempt_id")):
-                            continue
-                        if (binding.get("child_task_id") != child["id"] or binding.get("parent_task_id") != parent["id"]
-                                or previous.get("control_project_id") != record["control_project_id"]
-                                or binding.get("binding_revision") != digest({k: v for k, v in binding.items() if k != "binding_revision"})):
-                            fail("retired attempt does not match the controller")
-                        row = _project(root, child_dir, child, {**previous, "agent_id": None}, args.server_id)
-                        if _closed_accepted_attempt(previous):
-                            row["stage"] = "integrated"
-                        rows.append({**row, "childId": child["id"], "control": previous["control_project_id"],
-                                     "binding": binding["binding_revision"], "serverId": None, "reconciling": False})
-                    except (TaskWorkflowError, OSError, AttributeError, TypeError, KeyError):
-                        coverage = "partial"
-                if more:
-                    break
-        except (TaskWorkflowError, OSError):
-            coverage = "partial"
-        return projected(parent["id"], rows, coverage, more)
+                try:
+                    entries = path.parent.glob("retired-*.json")
+                    for historical in entries:
+                        try:
+                            size = historical.lstat().st_size
+                            if size > remaining:
+                                history_coverage = "partial"
+                                return
+                            remaining -= size
+                            previous = read(historical)
+                            binding = previous.get("binding") or {}
+                            if (binding.get("format_version") != 3 or previous.get("status") != "retired"
+                                    or not previous.get("attempt_id")):
+                                continue
+                            if (binding.get("child_task_id") != child["id"] or binding.get("parent_task_id") != parent["id"]
+                                    or previous.get("control_project_id") != record["control_project_id"]
+                                    or binding.get("binding_revision") != digest({k: v for k, v in binding.items() if k != "binding_revision"})):
+                                fail("retired attempt does not match the controller")
+                            native = previous.get("daemon_identity") or {}
+                            if native.get("server_id") not in {None, args.server_id}:
+                                continue
+                            row = _project(root, child_dir, child, {**previous, "agent_id": None}, args.server_id)
+                            if _closed_accepted_attempt(previous):
+                                row["stage"] = "integrated"
+                            row = keyed(child, previous, row)
+                            row["reconciling"] = False
+                            if unique(row):
+                                yield row
+                        except (TaskWorkflowError, OSError, AttributeError, TypeError, KeyError):
+                            history_coverage = "partial"
+                except OSError:
+                    history_coverage = "partial"
+        offset = ((history_page or 1) - 1) * 128
+        past = heapq.nsmallest(offset + 129, history_rows(), key=lambda row: (
+            row["childId"], row.get("packageId", ""), row["binding"], row["attempt"] or ""))
+        current_more = len(active_rows) > 128
+        active_coverage = "partial" if current_more else coverage
+        if history_page is not None:
+            visible = past[offset:offset + 128]
+            history_more = len(past) > offset + 128
+            return projected(parent["id"], visible, history_coverage, history_more,
+                             active_coverage=active_coverage, history_coverage=history_coverage,
+                             current_more=current_more, history_more=history_more)
+        visible = active_rows[:128]
+        available = 128 - len(visible)
+        history_more = len(past) > available
+        visible.extend(past[:available])
+        return projected(parent["id"], visible, "partial" if "partial" in (active_coverage, history_coverage) else "complete",
+                         current_more or history_more, active_coverage=active_coverage,
+                         history_coverage=history_coverage, current_more=current_more, history_more=history_more)

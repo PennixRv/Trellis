@@ -186,6 +186,72 @@ class Delegation(unittest.TestCase):
         self.assertTrue(result["more"])
         self.assertEqual(len(result["rows"]), 128)
         self.assertEqual(result["rows"][0]["childId"], "child-128")
+        self.assertEqual(result["activeCoverage"], "complete")
+        self.assertFalse(result["currentMore"])
+        self.assertTrue(result["historyMore"])
+
+    def test_capsule_pages_201_history_rows_without_obscuring_current_activity(self):
+        record = self.modern_record()
+        children = []
+        for i in range(202):
+            child = self.child.with_name(f"child-{i:03}")
+            binding = {**record["binding"], "child_task_id": child.name, "package_id": f"package-{i:03}"}
+            binding["binding_revision"] = d.digest({k: v for k, v in binding.items() if k != "binding_revision"})
+            children.append((child, {"id": child.name}, {**record, "binding": binding,
+                "status": "running" if i == 201 else "retired", "attempt_id": f"{i:032x}"}))
+        active = SimpleNamespace(error=None, stale=False, task_path=str(self.child))
+        view = SimpleNamespace(thread="controller", server_id="same-host", archive=None, view_version=2)
+        with patch.object(capsule, "get_repo_root", return_value=self.root), \
+                patch.object(capsule, "_task_dir", return_value=self.child), \
+                patch.object(capsule, "_load", return_value=({"id": "parent"}, {})), \
+                patch.object(capsule, "resolve_active_task", return_value=active), \
+                patch.object(capsule, "_rows", return_value=children):
+            current = capsule.capsule(view)
+            first = capsule.capsule(SimpleNamespace(**vars(view), history_page=1))
+            second = capsule.capsule(SimpleNamespace(**vars(view), history_page=2))
+            self.assertEqual(current["activeCoverage"], "complete")
+            self.assertFalse(current["currentMore"])
+            self.assertEqual(current["rows"][0]["packageId"], "package-201")
+            self.assertEqual((len(first["rows"]), first["historyMore"], first["historyPage"]), (128, True, 1))
+            self.assertEqual((len(second["rows"]), second["historyMore"], second["historyPage"]), (73, False, 2))
+            self.assertTrue(all(row["stage"] == "retained" for row in first["rows"] + second["rows"]))
+            self.assertEqual(len({row["packageId"] for row in first["rows"] + second["rows"]}), 201)
+            for page in (0, 10001, True):
+                with self.assertRaisesRegex(TaskWorkflowError, "history page"):
+                    capsule.capsule(SimpleNamespace(**vars(view), history_page=page))
+            for child, meta, current_record in children:
+                current_record["status"] = "running"
+            current = capsule.capsule(view)
+            self.assertEqual((len(current["rows"]), current["activeCoverage"], current["currentMore"]),
+                             (128, "partial", True))
+
+    def test_capsule_history_scopes_hosts_and_keeps_history_budget_failure_out_of_current_coverage(self):
+        record = self.modern_record()
+        record["daemon_identity"] = {"server_id": "same-host"}
+        binding = {**record["binding"], "package_id": "old-package"}
+        binding["binding_revision"] = d.digest({k: v for k, v in binding.items() if k != "binding_revision"})
+        previous = {**record, "status": "retired", "binding": binding, "attempt_id": "b" * 32}
+        location = d.runtime_path(self.root, self.child.name).with_name("retired-" + "b" * 32 + ".json")
+        d.save(location, {**previous, "daemon_identity": {"server_id": "another-host"}})
+        active = SimpleNamespace(error=None, stale=False, task_path=str(self.child))
+        view = SimpleNamespace(thread="controller", server_id="same-host", archive=None, view_version=2)
+        with patch.object(capsule, "get_repo_root", return_value=self.root), \
+                patch.object(capsule, "_task_dir", return_value=self.child), \
+                patch.object(capsule, "_load", return_value=({"id": "parent"}, {})), \
+                patch.object(capsule, "resolve_active_task", return_value=active), \
+                patch.object(capsule, "_rows", return_value=[(self.child, {"id": "child"}, record)]):
+            self.assertEqual(capsule.capsule(SimpleNamespace(**vars(view), history_page=1))["rows"], [])
+            d.save(location, previous)
+            matching = capsule.capsule(SimpleNamespace(**vars(view), history_page=1))
+            self.assertEqual(matching["rows"][0]["packageId"], "old-package")
+            self.assertEqual(matching["rows"][0]["serverId"], "same-host")
+            self.assertIsNone(matching["rows"][0]["agentId"])
+            with location.open("wb") as stream:
+                stream.truncate(8 * 1024 * 1024 + 1)
+            current = capsule.capsule(view)
+            self.assertEqual(current["activeCoverage"], "complete")
+            self.assertEqual(current["historyCoverage"], "partial")
+            self.assertEqual(len(current["rows"]), 1)
 
     def test_capsule_projects_current_native_state_and_leaves_archive_to_the_user(self):
         record = self.modern_record()

@@ -20,6 +20,8 @@ candidates, never controller turn-exit records. See the native turn contract in
 
 只读胶囊按统一record解析器读取runtime和旧Task metadata；旧未闭合记录不能被过滤成完整零。新候选的待审投影核当前只读父授权、准确HEAD、实时输入字节、原冻结依赖及每个实际输入候选；过期仍保留摘要，但显示待处理，不代替接受。未决原生intent优先标为待核对，不能被已生成的旧候选覆盖。执行许可和已消费输入只提供主控依据，插件仍须核原生同一受控turn实际运行；idle、error、异轮和不可读不当作执行中，投影不回写业务状态。
 
+活动v2默认保留至多128条混合`rows`，兼容原消费者；新增`activeCoverage`／`currentMore`与`historyCoverage`／`historyMore`分别说明当前及历史窗口，历史溢出不降低已核当前活动。`task delegation --activity --history-page <n>`经原生`delegate-capsule --view-version 2 --history-page <n>`只返回该页历史，页号1–10000、每页128条，并回传实际`historyPage`。分页按准确子任务／工作包／绑定／尝试身份稳定排序，各页独立重核、不累计拼接跨轮询结果；历史源文件单次扫描预算8 MiB，超预算或损坏只令历史覆盖partial，不认证完整零或全历史总数。当前和历史都排除已知异主机来源；`packageId`只取原绑定真实`package_id`，旧记录缺项不补造。兼容归档参数始终拒绝，指向Paseo原生菜单，不发送归档。
+
 ## Approval, target and input contracts
 
 New bindings use format 3. The parent must have a current accepted implementation

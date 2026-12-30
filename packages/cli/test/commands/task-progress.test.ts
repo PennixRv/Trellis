@@ -18,6 +18,7 @@ afterEach(() => {
     fs.rmSync(directory, { recursive: true, force: true });
   }
   vi.restoreAllMocks();
+  vi.clearAllMocks();
 });
 
 function makeProject(): string {
@@ -39,6 +40,55 @@ function writeTask(directory: string, status: string): void {
 }
 
 describe("task progress", () => {
+  it("forwards activity history pages to the native Task owner", async () => {
+    const project = makeProject();
+    vi.spyOn(process, "cwd").mockReturnValue(project);
+    vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    vi.mocked(execFileSync).mockReturnValue('{"version":2,"rows":[]}');
+    const program = new Command();
+    registerTaskProgressCommand(program);
+    await program.parseAsync([
+      "node",
+      "trellis",
+      "task",
+      "delegation",
+      "--thread",
+      "controller",
+      "--server-id",
+      "daemon",
+      "--activity",
+      "--history-page",
+      "2",
+    ]);
+    expect(vi.mocked(execFileSync).mock.calls[0]?.[1]).toEqual(
+      expect.arrayContaining(["--view-version", "2", "--history-page", "2"]),
+    );
+  });
+
+  it.each(["0", "10001", "1.2", "unknown"])(
+    "rejects invalid history page %s before native execution",
+    async (page) => {
+      const program = new Command();
+      registerTaskProgressCommand(program);
+      await expect(
+        program.parseAsync([
+          "node",
+          "trellis",
+          "task",
+          "delegation",
+          "--thread",
+          "controller",
+          "--server-id",
+          "daemon",
+          "--activity",
+          "--history-page",
+          page,
+        ]),
+      ).rejects.toThrow("--history-page requires");
+      expect(execFileSync).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ["--task", "child"],
     ["--archive", "attempt"],

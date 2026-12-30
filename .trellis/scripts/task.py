@@ -852,6 +852,7 @@ def main() -> int:
     p_capsule.add_argument("--thread", required=True)
     p_capsule.add_argument("--server-id", required=True)
     p_capsule.add_argument("--view-version", type=int, choices=(1, 2), default=1)
+    p_capsule.add_argument("--history-page", type=int, help="Read one version 2 history page")
     p_capsule.add_argument("--task")
     p_capsule.add_argument("--archive", help="Retired option; archive manually from the native Paseo menu")
     p_delegate = subparsers.add_parser("delegate-start", help="Start an authorized child task in a Paseo worktree")
