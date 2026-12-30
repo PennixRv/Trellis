@@ -157,19 +157,36 @@ export function ensureBucketMarker(project: string): void {
   }
 }
 
-export function listProjects(): string[] {
+export function listProjects(opts: { strict?: boolean } = {}): string[] {
   const root = teamworkRoot();
-  if (!fs.existsSync(root)) return [];
+  if (opts.strict) {
+    try {
+      fs.statSync(root);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+  } else if (!fs.existsSync(root)) return [];
   const out: string[] = [];
   for (const entry of fs.readdirSync(root)) {
     const dir = path.join(root, entry);
     try {
       if (!fs.statSync(dir).isDirectory()) continue;
-    } catch {
+    } catch (error) {
+      if (opts.strict) throw error;
       continue;
     }
+    let marker = false;
+    if (opts.strict) {
+      try {
+        fs.statSync(path.join(dir, BUCKET_MARKER));
+        marker = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
     if (
-      fs.existsSync(path.join(dir, BUCKET_MARKER)) ||
+      (opts.strict ? marker : fs.existsSync(path.join(dir, BUCKET_MARKER))) ||
       entry === GLOBAL_PROJECT_KEY
     ) {
       out.push(entry);

@@ -56,6 +56,8 @@ export interface ListOptions {
   allProjects?: boolean;
   scope?: string;
   ownerSession?: string;
+  /** Reject incomplete discovery instead of silently omitting unknown sessions. */
+  strict?: boolean;
 }
 
 export async function teamworkSessionList(
@@ -68,31 +70,50 @@ export async function teamworkSessionList(
     !process.env.TRELLIS_TEAMWORK_PROJECT
       ? process.cwd()
       : undefined;
+  const knownProjects =
+    scope !== "global" && (opts.strict || opts.allProjects)
+      ? listProjects({ strict: opts.strict })
+      : [];
   const projects =
     scope === "global"
       ? [GLOBAL_PROJECT_KEY]
       : opts.allProjects
-        ? listProjects().filter((project) => project !== GLOBAL_PROJECT_KEY)
+        ? [
+            ...new Set([
+              ...knownProjects,
+              ...(opts.strict ? currentProjectBuckets() : []),
+            ]),
+          ].filter((project) => project !== GLOBAL_PROJECT_KEY)
         : currentProjectBuckets();
 
   const summaries: TeamworkSessionSummary[] = [];
   for (const project of projects) {
     const dir = projectDir(project);
-    if (!fs.existsSync(dir)) continue;
+    if (opts.strict) {
+      try {
+        fs.statSync(dir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+    } else if (!fs.existsSync(dir)) continue;
     let names: string[];
     try {
       names = fs.readdirSync(dir).filter((n) => {
         if (!isSafeName(n)) return false;
         try {
           return fs.statSync(path.join(dir, n)).isDirectory();
-        } catch {
+        } catch (error) {
+          if (opts.strict) throw error;
           return false;
         }
       });
-    } catch {
+    } catch (error) {
+      if (opts.strict) throw error;
       continue;
     }
     for (const name of names) {
+      const checked = opts.strict ? await summarize(name, project, true) : null;
       if (
         scope !== "global" &&
         !opts.allProjects &&
@@ -100,7 +121,7 @@ export async function teamworkSessionList(
         !isTeamworkSessionInProject(name, project, cwd)
       )
         continue;
-      const s = await summarize(name, project);
+      const s = checked ?? (await summarize(name, project));
       if (s) summaries.push(s);
     }
   }
@@ -154,10 +175,11 @@ export async function teamworkSessionList(
 async function summarize(
   name: string,
   project: string,
+  strict = false,
 ): Promise<TeamworkSessionSummary | null> {
   const dir = sessionDir(name, project);
   const eventsFile = path.join(dir, "events.jsonl");
-  if (!fs.existsSync(eventsFile)) return null;
+  if (!fs.existsSync(eventsFile) && !strict) return null;
 
   let firstEvent: CreateTeamworkEvent | null = null;
   let lastEvent: TeamworkEvent | null = null;
@@ -169,6 +191,10 @@ async function summarize(
     firstEvent = isCreateEvent(first) ? first : null;
     lastEvent = events[events.length - 1];
   }
+  if (strict && !firstEvent)
+    throw new Error(
+      "Incomplete Teamwork session summary: missing create event",
+    );
 
   // Worker counts: scan *.pid files in dir, probe each pid.
   let workersAlive = 0;
@@ -182,7 +208,8 @@ async function summarize(
       const pid = Number(fs.readFileSync(pidFile, "utf-8").trim());
       if (pid && pidAlive(pid)) workersAlive++;
     }
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     // ignore
   }
 

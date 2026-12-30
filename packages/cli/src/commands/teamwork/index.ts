@@ -1090,6 +1090,14 @@ export function registerTeamworkCommand(program: Command): void {
     .option("--scope <scope>", "project | global")
     .option("--project-key <key>", "exact project bucket")
     .option("--include-terminal", "include terminal teammates")
+    .option(
+      "--owner-session <id>",
+      "require the exact owner in the worker snapshot",
+    )
+    .option(
+      "--expected-created-at <timestamp>",
+      "require the listed creation record",
+    )
     .option("--json", "emit JSON")
     .action(
       async (
@@ -1099,6 +1107,8 @@ export function registerTeamworkCommand(program: Command): void {
           projectKey?: string;
           includeTerminal?: boolean;
           json?: boolean;
+          ownerSession?: string;
+          expectedCreatedAt?: string;
         },
       ) => {
         try {
@@ -1140,6 +1150,7 @@ export function registerTeamworkCommand(program: Command): void {
     )
     .option("--scope <scope>", "Teamwork session scope: project | global")
     .option("--json", "emit JSON instead of a formatted table")
+    .option("--strict", "reject incomplete session discovery")
     .option("--owner-session <id>", "filter exact main session owner")
     .option(
       "--project <slug>",
@@ -1161,6 +1172,7 @@ export function registerTeamworkCommand(program: Command): void {
         allProjects?: boolean;
         scope?: string;
         ownerSession?: string;
+        strict?: boolean;
       };
       try {
         await teamworkSessionList(opts);

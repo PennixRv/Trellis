@@ -3,6 +3,7 @@ import {
   readTeamworkEvents,
   reduceCoordinationState,
   reduceWorkerRegistry,
+  isCreateEvent,
 } from "@pennixrv/trellis-core/teamwork";
 
 /** Public telemetry view; Core reducers retain lifecycle and coordination ownership. */
@@ -13,6 +14,8 @@ export async function teamworkWorkers(
     projectKey?: string;
     includeTerminal?: boolean;
     json?: boolean;
+    ownerSession?: string;
+    expectedCreatedAt?: string;
   },
 ): Promise<void> {
   const events = await readTeamworkEvents({
@@ -20,6 +23,18 @@ export async function teamworkWorkers(
     scope: parseTeamworkSessionScope(opts.scope),
     ...(opts.projectKey ? { projectKey: opts.projectKey } : {}),
   });
+  if (opts.ownerSession !== undefined || opts.expectedCreatedAt !== undefined) {
+    const created = events[0];
+    if (
+      !created ||
+      !isCreateEvent(created) ||
+      (opts.ownerSession !== undefined &&
+        created.ownerSessionId !== opts.ownerSession) ||
+      (opts.expectedCreatedAt !== undefined &&
+        created.ts !== opts.expectedCreatedAt)
+    )
+      throw new Error("Teamwork session owner or creation record changed");
+  }
   const bindings = (
     worker: string,
     batchId?: string,

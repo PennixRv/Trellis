@@ -10,10 +10,12 @@ import {
 import { createTeamworkSession } from "../../src/commands/teamwork/create.js";
 import { teamworkSessionMessages } from "../../src/commands/teamwork/messages.js";
 import { teamworkSessionList } from "../../src/commands/teamwork/list.js";
+import { teamworkWorkers } from "../../src/commands/teamwork/workers.js";
 import { teamworkSessionPrune } from "../../src/commands/teamwork/rm.js";
 import {
   ensureBucketMarker,
   eventsPath,
+  listProjects,
   projectKey,
 } from "../../src/commands/teamwork/store/paths.js";
 
@@ -65,6 +67,99 @@ describe("CLI and SDK project identity", () => {
     await expect(teamworkSessionList({ json: true })).rejects.toThrow(
       "event log",
     );
+    expect(logs).toEqual([]);
+  });
+
+  it("strict discovery rejects a missing log while ordinary list retains its historical omission", async () => {
+    await createTeamworkSession("missing-log", {
+      ownerSession: "owner",
+      quiet: true,
+    });
+    fs.unlinkSync(eventsPath("missing-log"));
+    await teamworkSessionList({ json: true, allProjects: true });
+    expect(JSON.parse(logs.pop() ?? "null")).toEqual([]);
+    await expect(
+      teamworkSessionList({ json: true, allProjects: true, strict: true }),
+    ).rejects.toThrow("missing create event");
+    expect(logs).toEqual([]);
+  });
+
+  it("strict project discovery reports inaccessible entries instead of certifying an empty scope", async () => {
+    await createTeamworkSession("inaccessible", {
+      ownerSession: "owner",
+      quiet: true,
+    });
+    const bucket = path.dirname(path.dirname(eventsPath("inaccessible")));
+    const original = fs.statSync.bind(fs);
+    vi.spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike) => {
+      if (String(file) === bucket)
+        throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return original(file);
+    }) as typeof fs.statSync);
+    expect(listProjects()).toEqual([]);
+    expect(() => listProjects({ strict: true })).toThrow("denied");
+  });
+
+  it("worker telemetry binds owner and creation to the same validated event snapshot", async () => {
+    await createTeamworkSession("telemetry", {
+      ownerSession: "owner",
+      quiet: true,
+    });
+    await teamworkSessionList({
+      json: true,
+      allProjects: true,
+      strict: true,
+      ownerSession: "owner",
+    });
+    const [listed] = JSON.parse(logs.pop() ?? "[]") as {
+      createdAt: string;
+      project: string;
+    }[];
+    await teamworkWorkers("telemetry", {
+      ownerSession: "owner",
+      expectedCreatedAt: listed.createdAt,
+      projectKey: listed.project,
+      json: true,
+    });
+    expect(JSON.parse(logs.pop() ?? "null")).toEqual([]);
+    const file = eventsPath("telemetry");
+    const created = JSON.parse(fs.readFileSync(file, "utf8").trim()) as Record<
+      string,
+      unknown
+    >;
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ ...created, ownerSessionId: "other" }) + "\n",
+    );
+    await expect(
+      teamworkWorkers("telemetry", {
+        ownerSession: "owner",
+        expectedCreatedAt: listed.createdAt,
+        projectKey: listed.project,
+        json: true,
+      }),
+    ).rejects.toThrow("owner or creation record changed");
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ ...created, ts: "2026-01-01T00:00:00Z" }) + "\n",
+    );
+    await expect(
+      teamworkWorkers("telemetry", {
+        ownerSession: "owner",
+        expectedCreatedAt: listed.createdAt,
+        projectKey: listed.project,
+        json: true,
+      }),
+    ).rejects.toThrow("owner or creation record changed");
+    fs.unlinkSync(file);
+    await expect(
+      teamworkWorkers("telemetry", {
+        ownerSession: "owner",
+        expectedCreatedAt: listed.createdAt,
+        projectKey: listed.project,
+        json: true,
+      }),
+    ).rejects.toThrow("owner or creation record changed");
     expect(logs).toEqual([]);
   });
 
@@ -244,5 +339,10 @@ describe("CLI and SDK project identity", () => {
     expect(
       (await readTeamworkEvents({ sessionId: "old", cwd: root }))[0]?.by,
     ).toBe("old");
+    logs.length = 0;
+    await teamworkSessionList({ json: true, allProjects: true, strict: true });
+    expect(
+      (JSON.parse(logs.join("\n")) as { name: string }[]).map((s) => s.name),
+    ).toEqual(["old"]);
   });
 });
