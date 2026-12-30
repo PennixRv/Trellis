@@ -74,6 +74,8 @@ Business followups retain their existing contract.
 
 静止业务followup要求前一准确消费批次的result／blocked、同一HEAD、源码干净及完整逐提交范围，不能用base祖先关系或旧ready替代；冻结该前序候选摘要与HEAD。运行中及已有队列仍沿原生队列接收，记录前序输入ID，不把排队回执当成消费证明。
 
+节点用原生active turn与完整timeline／queue识别实际批次及末项路径，独立投影当前许可；后分配但尚未消费的输入不成为当前任务。`UserPromptSubmit`在新输入消费边界复核准确base或前一消费批次的result／blocked、HEAD、干净源码和逐提交范围；合入本轮的输入不要求彼此先有报告。普通节点查询仍核身份／消费但不重做本轮开始前的干净检查，保留当前合法编辑；无活动turn不给业务许可。节点仅在内存副本观察，不持久化主控记录，未证实消费不伪造准入。
+
 新输入在原runtime内记录实际prompt和input context字节摘要。节点用明确control_root重核父子关系、完整accepted包、三项当前准入及原输入；不取得主控所有权，也不能把无效节点回退为普通主控。业务execute／followup前按节点方法中的准确observations结构检查Git、设置和每个required规则／Skill／工具来源；缺项仍停准备，自报探测不等于独立宿主证明。pending_retirement只允许观察和收尾，wait不得自动execute。
 
 ## Authority and closure

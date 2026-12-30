@@ -13,8 +13,10 @@ beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-delegated-hooks-"));
   env = { ...process.env, HOME: root, TRELLIS_DEVELOPER: "fixture", TRELLIS_CONTEXT_ID: "codex_fixture",
     TRELLIS_DELEGATION_CONTEXT: "", PASEO_AGENT_ID: "", TRELLIS_HOOKS: "1",
-    TRELLIS_DISABLE_HOOKS: "0" };
-  fs.cpSync(path.join(templates, "trellis/scripts"), path.join(root, ".trellis/scripts"), { recursive: true });
+    TRELLIS_DISABLE_HOOKS: "0", PYTHONDONTWRITEBYTECODE: "1" };
+  fs.cpSync(path.join(templates, "trellis/scripts"), path.join(root, ".trellis/scripts"), {
+    recursive: true, filter: (source) => !source.split(path.sep).includes("__pycache__"),
+  });
   fs.cpSync(path.join(templates, "trellis/agents"), path.join(root, ".trellis/agents"), { recursive: true });
 });
 
@@ -120,6 +122,8 @@ it.each([
   if (initialized) {
     fs.cpSync(path.join(root, ".trellis/scripts"), path.join(target, ".trellis/scripts"), { recursive: true });
     installHooks(target);
+    run("git", ["add", ".trellis/scripts", ".codex/hooks"], target);
+    run("git", ["-c", "commit.gpgsign=false", "commit", "-m", "existing project assets"], target);
   }
   // Model the controller's saved native identity; no provider runs in this fixture.
   const locator = run("python3", ["-c", `
@@ -169,6 +173,39 @@ print(d.projection(root, child, r, p))
   const before = fs.readdirSync(sessions).map((file) => [file, fs.readFileSync(path.join(sessions, file), "utf8")]);
   env.TRELLIS_DELEGATION_CONTEXT = locator;
   env.PASEO_AGENT_ID = "11111111-1111-4111-8111-111111111111";
+  const context = JSON.parse(fs.readFileSync(JSON.parse(fs.readFileSync(locator, "utf8")).context_ref, "utf8"));
+  const record = JSON.parse(fs.readFileSync(context.record_ref, "utf8"));
+  const nodeFixture = path.join(root, "node-native.json");
+  const agent = { id: record.agent_id, workspaceId: record.workspace_id, cwd: target,
+    status: "running", activeTurn: { id: "native-turn" }, labels: {
+      "trellis.attempt": record.attempt_id, "trellis.control": record.control_project_id,
+      "trellis.child": record.binding.child_task_id,
+    } };
+  fs.writeFileSync(nodeFixture, JSON.stringify({
+    inspect: { agents: [agent], workspaces: [{ id: record.workspace_id, workspaceDirectory: target }],
+      lifecycle: { autoArchiveAfterMerge: false } },
+    observe: { agent }, queue: { held: false, items: [] },
+    timeline: { epoch: "fixture", reset: false, gap: false, stale_cursor: false,
+      has_older: false, has_newer: false, end_cursor: { epoch: "fixture", seq: 1 },
+      entries: [{ kind: "user_message", message_ids: ["first"], turn_id: "native-turn", seq_start: 1 }] },
+  }));
+  const bin = path.join(root, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "trellis-paseo-adapter"), `#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+request = json.load(sys.stdin)
+observations = json.loads(Path(os.environ["PASEO_NODE_FIXTURE"]).read_text())[request["operation"]]
+print(json.dumps({**{key: request[key] for key in ("version", "operation", "attempt_id", "binding_revision")},
+                  "ok": True, "observations": observations}))
+`, { mode: 0o755 });
+  env.PASEO_NODE_FIXTURE = nodeFixture;
+  env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+  run("python3", ["-c", `import sys
+sys.path.insert(0, ${JSON.stringify(path.join(initialized ? target : root, ".trellis/scripts"))})
+from common.worktree_delegation import node_context
+assert node_context(input_boundary=True)["input_ids"] == ["first"]
+`], target);
   const installed = initialized ? target : root;
   expect(hook(installed, "turn-guard.py", target)).toEqual({});
   expect(hook(installed, "turn-guard.py", target, undefined, "Stop")).toEqual({});
@@ -185,7 +222,14 @@ print(d.projection(root, child, r, p))
   expect(fs.readdirSync(sessions).map((file) => [file, fs.readFileSync(path.join(sessions, file), "utf8")])).toEqual(before);
   expect(fs.existsSync(path.join(target, ".trellis/.runtime"))).toBe(false);
 
-  const context = JSON.parse(fs.readFileSync(JSON.parse(fs.readFileSync(locator, "utf8")).context_ref, "utf8"));
+  expect(JSON.parse(fs.readFileSync(context.record_ref, "utf8"))).toEqual(record);
+  const originalSource = fs.readFileSync(path.join(target, "source.py"));
+  fs.appendFileSync(path.join(target, "source.py"), "# unpreserved boundary\n");
+  expect(hook(installed, "inject-workflow-state.py", target)
+    .hookSpecificOutput.additionalContext).toContain("blocked");
+  expect(JSON.parse(run("python3", [path.join(root, ".trellis/scripts/task.py"),
+    "current", "--json"], target)).source).toBe("delegated_node");
+  fs.writeFileSync(path.join(target, "source.py"), originalSource);
   const gitDir = run("git", ["rev-parse", "--absolute-git-dir"], target);
   const claimPath = path.join(gitDir, "trellis-delegation-owner.json");
   const originalClaim = fs.readFileSync(claimPath, "utf8");

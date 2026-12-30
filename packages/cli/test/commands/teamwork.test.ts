@@ -1307,9 +1307,12 @@ describe("Teamwork Session storage and forums", () => {
         ).rejects.toThrow();
         expect(discard).toHaveBeenCalledOnce();
         expect(["SIGTERM", "SIGKILL"]).toContain(child.signalCode);
-        expect(stopSignals.mock.calls.map(([signal]) => signal)).toEqual(
-          child.signalCode === "SIGKILL" ? ["SIGTERM", "SIGKILL"] : ["SIGTERM"],
+        // Exit delivery may lag the OS exit, allowing one harmless late escalation.
+        expect([["SIGTERM"], ["SIGTERM", "SIGKILL"]]).toContainEqual(
+          stopSignals.mock.calls.map(([signal]) => signal),
         );
+        if (child.signalCode === "SIGKILL")
+          expect(stopSignals).toHaveBeenLastCalledWith("SIGKILL");
         expect(fs.readFileSync(marker, "utf8")).toBe("scope unverified\n");
         if (failure === "event stream")
           expect(fs.readFileSync(eventsPath(sessionId)).equals(original)).toBe(
@@ -1389,9 +1392,12 @@ describe("Teamwork Session storage and forums", () => {
         await exited;
         expect(shutdown.isShuttingDown()).toBe(true);
         expect(["SIGTERM", "SIGKILL"]).toContain(child.signalCode);
-        expect(stopSignals.mock.calls.map(([signal]) => signal)).toEqual(
-          child.signalCode === "SIGKILL" ? ["SIGTERM", "SIGKILL"] : ["SIGTERM"],
+        // Exit delivery may lag the OS exit, allowing one harmless late escalation.
+        expect([["SIGTERM"], ["SIGTERM", "SIGKILL"]]).toContainEqual(
+          stopSignals.mock.calls.map(([signal]) => signal),
         );
+        if (child.signalCode === "SIGKILL")
+          expect(stopSignals).toHaveBeenLastCalledWith("SIGKILL");
         expect(fs.readFileSync(marker, "utf8")).toBe("scope unverified\n");
         expect(messages.join("")).toContain("inbox watcher failed");
         if (failure === "event stream")

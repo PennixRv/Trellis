@@ -3207,6 +3207,111 @@ print('second safety finished before first RPC returned')
             with self.assertRaises(TaskWorkflowError):
                 d.node_context()
 
+    def test_node_uses_the_active_consumed_batch_not_the_latest_queued_input(self):
+        record = self.modern_record()
+        record["execution_permission"] = "implementation"
+        record["inputs"] = [{"id": key, "stage": stage, "delivery": "unknown"}
+                            for key, stage in (("preparation", "prepare"), ("business", "execute"))]
+        for item in record["inputs"]:
+            self.modern_report(record, item, "ready" if item["stage"] == "prepare" else "result")
+            context_file = Path(item["context_ref"])
+            frozen = d.read(context_file)
+            frozen.update(d.contract.candidate_paths(record, item["id"]))
+            d.save(context_file, frozen)
+            item["context_sha256"] = d.digest(context_file.read_bytes())
+        record["inputs"].append({"id": "queued", "stage": "followup", "delivery": "queued"})
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+        original = path.read_bytes()
+        turn = {"value": "prepare-turn"}
+        def native(_record, operation, _payload):
+            agent = {**self.agent_binding(record), "activeTurn": {"id": turn["value"]}, "status": "running"}
+            if operation == "inspect":
+                return {**self.native_inspection(record), "agents": [agent]}
+            if operation == "observe":
+                return {"agent": agent}
+            if operation == "queue":
+                return {"held": False, "items": [{"id": "queued"}]}
+            if operation == "timeline":
+                return {"epoch": "epoch", "reset": False, "gap": False, "stale_cursor": False,
+                        "has_older": False, "has_newer": False, "end_cursor": {"epoch": "epoch", "seq": 2},
+                        "entries": [{"kind": "user_message", "message_ids": [key], "turn_id": native_turn,
+                                     "seq_start": seq} for key, native_turn, seq in
+                                    (("preparation", "prepare-turn", 1), ("business", "business-turn", 2))]}
+            raise AssertionError(operation)
+        prepared = messages.node_input(copy.deepcopy(record), path, input_boundary=True, rpc=native)
+        self.assertEqual(prepared["input_ids"], ["preparation"])
+        self.assertEqual(prepared["execution_permission"], "preparation")
+        self.assertEqual(prepared["input_id"], "preparation")
+        turn["value"] = "business-turn"
+        dirty = self.target / "source.py"
+        dirty.write_text("legitimate current turn writes\n")
+        current = messages.node_input(copy.deepcopy(record), path, input_boundary=False, rpc=native)
+        self.assertEqual(current["input_ids"], ["business"])
+        self.assertEqual(current["execution_permission"], "implementation")
+        with self.assertRaisesRegex(TaskWorkflowError, "unpreserved"):
+            messages.node_input(copy.deepcopy(record), path, input_boundary=True, rpc=native)
+        record["execution_permission"] = "none"
+        with self.assertRaisesRegex(TaskWorkflowError, "no business permission"):
+            messages.node_input(copy.deepcopy(record), path, input_boundary=False, rpc=native)
+        turn["value"] = None
+        idle = messages.node_input(copy.deepcopy(record), path, input_boundary=False, rpc=native)
+        self.assertEqual(idle["execution_permission"], "none")
+        self.assertEqual(idle["input_ids"], [])
+        with self.assertRaisesRegex(TaskWorkflowError, "no active native turn"):
+            messages.node_input(copy.deepcopy(record), path, input_boundary=True, rpc=native)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_consumed_busy_followup_rechecks_the_preceding_head_and_clean_boundary(self):
+        record = self.modern_record()
+        record["execution_permission"] = "implementation"
+        record["inputs"] = [{"id": "business", "stage": "execute", "delivery": "unknown"},
+                            {"id": "next", "stage": "followup", "delivery": "unknown",
+                             "after_input_ids": ["business"], "predecessor": None},
+                            {"id": "merged", "stage": "followup", "delivery": "unknown",
+                             "after_input_ids": ["business", "next"], "predecessor": None}]
+        for item in record["inputs"]:
+            self.modern_report(record, item, "result")
+            context_file = Path(item["context_ref"])
+            frozen = d.read(context_file)
+            frozen.update(d.contract.candidate_paths(record, item["id"]))
+            d.save(context_file, frozen)
+            item["context_sha256"] = d.digest(context_file.read_bytes())
+        for key in ("next", "merged"):
+            Path(d.contract.candidate_paths(record, key)["result_path"]).unlink()
+        path = d.runtime_path(self.root, self.child.name)
+        state = {"foreign": False, "replacement": False}
+        def native(_record, operation, _payload):
+            agent = {**self.agent_binding(record), "status": "running", "activeTurn": {"id": "next-turn"}}
+            if operation == "inspect":
+                return {**self.native_inspection(record), "agents": [agent]}
+            if operation == "observe":
+                return {"agent": {**agent, **({"activeTurn": {"id": "replacement"}} if state["replacement"] else {})}}
+            if operation == "queue":
+                return {"held": False, "items": []}
+            if operation == "timeline":
+                return {"epoch": "epoch", "reset": False, "gap": False, "stale_cursor": False,
+                        "has_older": False, "has_newer": False, "end_cursor": {"epoch": "epoch", "seq": 2},
+                        "entries": [{"kind": "user_message", "message_ids": ["business"],
+                                     "turn_id": "prior-turn", "seq_start": 1},
+                                    {"kind": "user_message", "message_ids": ["next", "merged"] +
+                                     (["foreign"] if state["foreign"] else []), "turn_id": "next-turn", "seq_start": 2}]}
+            raise AssertionError(operation)
+        current = messages.node_input(copy.deepcopy(record), path, input_boundary=True, rpc=native)
+        self.assertEqual(current["input_ids"], ["next", "merged"])
+        self.assertEqual(current["input_id"], "merged")
+        for field in ("foreign", "replacement"):
+            state[field] = True
+            with self.subTest(field=field), self.assertRaises(TaskWorkflowError):
+                messages.node_input(copy.deepcopy(record), path, input_boundary=True, rpc=native)
+            state[field] = False
+        self.git("commit", "--allow-empty", "-m", "unapproved boundary")
+        with self.assertRaisesRegex(TaskWorkflowError, "preceding consumed business outcome"):
+            messages.node_input(copy.deepcopy(record), path, input_boundary=True, rpc=native)
+        Path(d.contract.candidate_paths(record, "business")["result_path"]).unlink()
+        with self.assertRaisesRegex(TaskWorkflowError, "preceding consumed business outcome"):
+            messages.node_input(copy.deepcopy(record), path, input_boundary=True, rpc=native)
+
     def test_revoked_authorization_allows_only_bound_safety_controls(self):
         record = self.record()
         record["execution_permission"] = "implementation"

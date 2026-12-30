@@ -17,6 +17,8 @@ description: Shared preparation, execution and recovery method for delegated nod
 
 原生SDK可在首条输入前建立Agent。此时合法准备投影的`inputs`为空，只供核对身份；不得从包级locator猜报告路径、启动实施或补造候选，等待实际分配的输入。
 
+节点只读查询按当前原生active turn及完整timeline／queue识别`input_ids`、`current_input_refs`和末项路径，不选派发数组的最后一项；尚在队列中的execute不能提升当前prepare的许可。无活动turn只返回无业务许可的身份视图。新输入的原生UserPromptSubmit注入另核消费边界：首轮仍是准确base与干净源码；排队followup须有前一实际消费批次的result／blocked及准确HEAD、干净源码与完整提交范围。同turn合批不要求其中每条先有独立结果；进入当前轮之后的普通查询不重复要求干净树，以免把本轮合法编辑误判成旧脏态。原生观察不完整或发生换轮时报告阻断，不写控制运行记录或猜消费。
+
 binding format 3 使用候选 version 2。候选目录为本树 `.trellis-delegation/<attempt_id>/<input_id>/`，准确位置取本次 input context 的 `ready_path`、`result_path` 和 `blocked_path`。只写这三个普通 JSON 文件，每个不超过 256 KiB，不含链接；不要提交运行报告。
 
 包级稳定locator不指定某个原生回合的候选路径；只认本次消息冻结的input context。写入前复查候选根、attempt、input目录及目标文件均未重定向，不沿现存链接创建或覆盖文件。完整写入候选目录父目录中的独占临时文件后原子发布；成功或失败后只回收自己本次的临时文件。发布前重查祖先与目标，不能确认归属或安全发布时返回阻断，不先写到树外再验证。主控的发布前检查不构成写期间的强隔离，也不授权覆盖历史报告。

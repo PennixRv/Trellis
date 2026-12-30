@@ -50,6 +50,7 @@ from .worktree_delegation_messages import (
     close_native as close_native,
     closure_inputs_resolved,
     native_lifecycle as native_lifecycle,
+    node_input,
     owner_takeover as owner_takeover,
     projection as projection,
     prove_workspace_setup_closed,
@@ -1124,7 +1125,7 @@ def _finish_retirement(record: dict, path: Path) -> None:
     save(path, record)
 
 
-def node_context() -> dict | None:
+def node_context(*, input_boundary: bool = False) -> dict | None:
     raw = os.environ.get("TRELLIS_DELEGATION_CONTEXT")
     if not raw:
         return None
@@ -1134,7 +1135,7 @@ def node_context() -> dict | None:
             fail("stable agent locator does not match the native agent")
         context = read(Path(context["context_ref"]))
     record = read(Path(context["record_ref"]))
-    if context.get("version") not in {1, 2} or record.get("status") == "retired" or record.get("cancel_requested") or record.get("quarantined") or context.get("attempt_id") != record.get("attempt_id") or context.get("binding_revision") != record.get("binding", {}).get("binding_revision") or context.get("agent_id") != os.environ.get("PASEO_AGENT_ID") or not context.get("agent_id") or git(Path.cwd(), "rev-parse", "--show-toplevel") != str(Path(context.get("target", "")).resolve()):
+    if context.get("version") not in {1, 2} or record.get("status") == "retired" or record.get("pending_retirement") or record.get("cancel_requested") or record.get("quarantined") or context.get("attempt_id") != record.get("attempt_id") or context.get("binding_revision") != record.get("binding", {}).get("binding_revision") or context.get("agent_id") != os.environ.get("PASEO_AGENT_ID") or not context.get("agent_id") or git(Path.cwd(), "rev-parse", "--show-toplevel") != str(Path(context.get("target", "")).resolve()):
         fail("delegated context/resource/cwd is missing, stale or mismatched; do not enter ordinary controller workflow")
     assert_worktree(record)
     if record["binding"].get("format_version") == 3:
@@ -1198,13 +1199,10 @@ def node_context() -> dict | None:
     if context.get("requirements") != record["requirements"] or context.get("settings") != record["settings"]:
         fail("delegated inline inputs are stale")
     if b["format_version"] == 3:
-        latest = next(reversed(record.get("inputs", [])), None)
-        if latest is None:
+        if not record.get("inputs"):
             if record.get("execution_permission") != "preparation":
                 fail("delegated implementation has no frozen assigned input")
             return context
-        assigned = contract.frozen_input(record, Path(context["record_ref"]), latest)
-        paths = contract.candidate_paths(record, latest["id"])
-        if any(assigned.get(key) != value for key, value in paths.items()):
-            fail("assigned candidate paths differ from the original checked input")
+        context = {**context, **node_input(copy.deepcopy(record), Path(context["record_ref"]),
+                                          input_boundary=input_boundary, rpc=adapter)}
     return context

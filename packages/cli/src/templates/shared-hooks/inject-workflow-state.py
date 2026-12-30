@@ -430,7 +430,7 @@ def main() -> int:
 
             data = _load_hook_input()
             os.chdir(str(data.get("cwd") or os.getcwd()))
-            context = node_context()
+            context = node_context(input_boundary=True)
             message = json.dumps({"delegated_node": context,
                                   "instruction": "Read node_method_ref and the current contract; do not enter controller phases or task/turn governance."},
                                  ensure_ascii=False)

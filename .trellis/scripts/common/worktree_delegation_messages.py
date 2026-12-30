@@ -111,7 +111,7 @@ def native_lifecycle(record: dict, *, require_setup: bool = False, rpc=None):
     return observed
 
 
-def refresh_delivery(record: dict, path: Path, *, rpc=None):
+def refresh_delivery(record: dict, path: Path, *, rpc=None, persist: bool = True):
     """Public projected user messages associate our message IDs with native turns."""
     rpc = rpc or adapter
     inputs = {item["id"]: item for item in record.get("inputs", [])}
@@ -247,8 +247,90 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
         "unresolved_input_ids": [key for key, item in inputs.items()
                                  if item.get("delivery") not in {"queued", "consumed", "withdrawn"}],
     }
-    save(path, record)
+    if persist:
+        save(path, record)
     return queue
+
+
+def node_input(record: dict, path: Path, *, input_boundary: bool, rpc=None) -> dict:
+    """Observe the running batch without letting the node write controller state."""
+    rpc = rpc or adapter
+    observed = native_lifecycle(record, rpc=rpc)["agents"][0]
+    turn = (observed.get("activeTurn") or {}).get("id")
+    refresh_delivery(record, path, rpc=rpc, persist=False)
+    current = rpc(record, "observe", agent_payload(record)).get("agent") or {}
+    target = business_target(record)
+    if (current.get("id") != record["agent_id"] or current.get("workspaceId") != target["workspace_id"]
+            or any((current.get("labels") or {}).get(key) != value for key, value in target["labels"].items())
+            or (current.get("activeTurn") or {}).get("id") != turn):
+        fail("native turn or package changed during node observation")
+    if not isinstance(turn, str) or not turn:
+        if input_boundary:
+            fail("new delegated input has no active native turn")
+        return {"execution_permission": "none", "input_ids": [], "current_input_refs": []}
+    batch = [item for item in record["inputs"] if item.get("turn_id") == turn
+             and item.get("delivery") == "consumed"]
+    queue = record["queue_evidence"]
+    controlled = {item["id"] for item in record["inputs"]}
+    if (not batch or record.get("independent_foreign_turns") or record.get("unresolved_foreign_inputs")
+            or any(item.get("foreign_input") for item in batch)
+            or queue["held"] or any(item.get("id") not in controlled or item.get("held") for item in queue["items"])):
+        fail("current native batch is unknown, contaminated or held")
+    positions = [(item.get("consumption") or {}).get("position") or {} for item in batch]
+    if (any(type(position.get("seq")) is not int or type(position.get("index")) is not int for position in positions)
+            or len({(position["seq"], position["index"]) for position in positions}) != len(batch)):
+        fail("current native batch order is unverified")
+    batch.sort(key=lambda item: (item["consumption"]["position"]["seq"], item["consumption"]["position"]["index"]))
+    preparation = all(item["stage"] == "prepare" for item in batch)
+    if not preparation and any(item["stage"] == "prepare" for item in batch):
+        fail("native batch mixes preparation and implementation")
+    if (record.get("execution_permission") not in {"preparation", "implementation"}
+            or not preparation and record["execution_permission"] != "implementation"):
+        fail("current consumed input has no business permission")
+    assigned = []
+    for item in batch:
+        frozen = contract.frozen_input(record, path, item)
+        if any(frozen.get(key) != value for key, value in contract.candidate_paths(record, item["id"]).items()):
+            fail("assigned candidate paths differ from the actual native input")
+        assigned.append(frozen)
+    if input_boundary:
+        tree = assert_worktree(record)
+        head = git(tree, "rev-parse", "HEAD")
+        if preparation or any(item["stage"] == "execute" for item in batch):
+            if head != record["binding"]["base_commit"]:
+                fail("first consumed business input requires the exact approved HEAD")
+        else:
+            ids = {item["id"] for item in batch}
+            preceding = set(batch[0].get("after_input_ids", [])) - ids
+            previous = [item for item in record["inputs"] if item["id"] in preceding]
+            if (not previous or len(previous) != len(preceding)
+                    or any(item.get("delivery") != "consumed" or item.get("foreign_input") for item in previous)):
+                fail("queued followup has no resolved preceding business batch")
+            previous_positions = [(item.get("consumption") or {}).get("position") or {} for item in previous]
+            first_position = batch[0]["consumption"]["position"]
+            if any(type(position.get("seq")) is not int or type(position.get("index")) is not int
+                   or (position["seq"], position["index"]) >= (first_position["seq"], first_position["index"])
+                   for position in previous_positions):
+                fail("queued followup predecessor order is unverified")
+            prior = max(previous, key=lambda item: (
+                item["consumption"]["position"]["seq"], item["consumption"]["position"]["index"]))
+            for item in previous:
+                contract.frozen_input(record, path, item)
+            outcome = input_candidates(record).get(prior["id"])
+            if not outcome or outcome["kind"] not in {"result", "blocked"} or outcome.get("head_commit") != head:
+                fail("queued followup HEAD differs from its preceding consumed business outcome")
+            predecessor = batch[0].get("predecessor")
+            if predecessor and predecessor != {"input_ids": outcome["input_ids"], "head_commit": head,
+                                              "candidate_revision": digest(outcome)}:
+                fail("queued followup predecessor changed after dispatch")
+            base = record["binding"]["base_commit"]
+            contract.validate_source_scope(record, head, contract.git_paths(tree, "diff", "--name-only", base, head),
+                                           git(tree, "rev-list", f"{base}..{head}").splitlines())
+        contract.source_clean(record, path)
+    return {**{key: assigned[-1][key] for key in ("input_id", "stage", "ready_path", "result_path", "blocked_path")},
+            "execution_permission": "preparation" if preparation else "implementation",
+            "input_ids": [item["id"] for item in batch],
+            "current_input_refs": [item["context_ref"] for item in batch]}
 
 
 def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str, instructions: str = "", *, rpc=None):
