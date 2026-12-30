@@ -64,6 +64,25 @@ export function verifyReadyDaemonInstance(expected, actual, sameInstance) {
       || ['serverId', 'listen', 'hostname', 'uid', 'bootId'].some(field => actual[field] !== expected[field]))
     refuse('identity_mismatch');
 }
+export function localOwnerEndpoint(home, instance, run = spawnSync) {
+  const result = run('paseo', ['status', '--home', home, '--json'],
+    { encoding: 'utf8', timeout: 15000, maxBuffer: 256 * 1024 });
+  if (result.error?.code === 'ENOENT') return;
+  if (result.error) refuse('unavailable');
+  if (result.status !== 0) {
+    let code;
+    try { code = JSON.parse(result.stdout)?.error?.code; } catch {}
+    refuse(['AUTH_REQUIRED', 'AUTH_FAILED', 'PAIRING_REQUIRED', 'ACCOUNT_REVOKED'].includes(code) ? 'unauthorized' : 'unavailable');
+  }
+  let status;
+  try { status = JSON.parse(result.stdout); } catch { refuse('invalid_response'); }
+  if (status.home !== home || ['pid', 'startedAt', 'serverId', 'listen', 'hostname']
+    .some(key => status[key] !== instance[key])) refuse('identity_mismatch');
+  if (status.localDaemon !== 'running' || status.connectedDaemon !== 'reachable') refuse('unavailable');
+  if (status.ownerEndpoint === undefined) return;
+  if (typeof status.ownerEndpoint !== 'string' || !isAbsolute(status.ownerEndpoint)) refuse('unsupported');
+  return status.ownerEndpoint;
+}
 export function verifyLocalTarget(target) {
   if (target.kind !== 'socket') refuse('unsupported');
   if (target.socketPath && isAbsolute(target.socketPath)) return;
@@ -148,7 +167,7 @@ export async function backgroundInventory(ref, client) {
   return { items, evidence: 'native_inventory' };
 }
 function hasClosedEmptyInventory(snapshot, info) {
-  return ['0.19.1', '0.20.3', '0.21.1', '0.21.3', '0.22.4'].includes(info?.version) && info.features?.agentBackgroundWork === true
+  return ['0.19.1', '0.20.3', '0.21.1', '0.21.3', '0.22.4', '0.23.2'].includes(info?.version) && info.features?.agentBackgroundWork === true
     && snapshot?.status === 'closed' && snapshot.internal !== true && !snapshot.activeTurn && snapshot.archivedAt === null
     && snapshot.backgroundWork === undefined;
 }
@@ -564,9 +583,11 @@ export async function dispatch(input) {
   const instance = await waitForDaemonReady(home, { timeoutMs: 15000, instance: original });
   if (process.env.PASEO_HOST && process.env.PASEO_HOST !== instance.listen) refuse('identity_mismatch');
   if (!isSameDaemonInstance(original, instance) || instance.hostname !== hostname() || !instance.serverId || (request.daemon_selector?.server_id && request.daemon_selector.server_id !== instance.serverId)) refuse('identity_mismatch');
-  const target = parseHostTarget(instance.listen);
+  const endpoint = localOwnerEndpoint(home, instance) ?? instance.listen;
+  const target = parseHostTarget(endpoint);
   verifyLocalTarget(target);
-  const client = createHostClient(instance.listen, { clientId: `trellis-${randomUUID()}`, clientType: 'cli', appVersion: 'trellis-adapter-v1', localCredential: () => readLocalCredentialForTarget(home, instance.listen) ?? undefined, connectTimeoutMs: 15000, reconnect: { enabled: false } });
+  const credential = endpoint === instance.listen ? readLocalCredentialForTarget(home, instance.listen) : undefined;
+  const client = createHostClient(endpoint, { clientId: `trellis-${randomUUID()}`, clientType: 'cli', appVersion: 'trellis-adapter-v1', localCredential: () => credential, connectTimeoutMs: 15000, reconnect: { enabled: false } });
   let api;
   try {
     await client.connect();
@@ -574,7 +595,7 @@ export async function dispatch(input) {
     verifyReadyDaemonInstance(instance, await readDaemonInstance(home), isSameDaemonInstance);
     api = createPaseoApi(client);
     const observations = await perform(request, api, client, { server_id: instance.serverId, home, pid: instance.pid, started_at: instance.startedAt },
-      nativeTools(target, readLocalCredentialForTarget(home, instance.listen), client.getLastServerInfoMessage().version));
+      nativeTools(target, credential, client.getLastServerInfoMessage().version));
     verifyReadyDaemonInstance(instance, await readDaemonInstance(home), isSameDaemonInstance);
     return policy ? { ...observations, lifecycle_policy: policy } : observations;
   } finally { if (api) await api.dispose(); await client.close(); }

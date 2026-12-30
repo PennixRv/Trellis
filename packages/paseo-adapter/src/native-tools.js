@@ -65,7 +65,7 @@ async function callNativeTool(target, credential, route, method, params) {
 
 export function nativeTools(target, credential, daemonVersion) {
   // 0.22.4 separates local Agent tools from the independently enabled external MCP service.
-  const route = daemonVersion === '0.22.4' ? '/_internal/mcp/agents' : '/mcp/agents';
+  const route = ['0.22.4', '0.23.2'].includes(daemonVersion) ? '/_internal/mcp/agents' : '/mcp/agents';
   return {
     async canClose() {
       const result = await callNativeTool(target, credential, route, 'tools/list', {});

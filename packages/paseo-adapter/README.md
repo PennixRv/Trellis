@@ -6,7 +6,7 @@ and a running local Paseo daemon with the public operations used by the request.
 `trellis-paseo-adapter` accepts one version-1 JSON request on stdin and returns one bounded
 JSON response. The 256 KiB response limit includes the trailing newline; invalid
 identifiers are not echoed. Task commands own authorization, attempts, receipts and acceptance. The
-adapter uses only public SDK exports, connects to a verified running local daemon, and
+adapter uses public SDK exports and the installed native CLI's status entry, connects to a verified running local daemon, and
 never starts a service, installs a provider, archives a workspace or approves permissions.
 An unknown write outcome requires native reconciliation, never automatic replay.
 
@@ -15,11 +15,13 @@ cost is confined to this optional package and Lifecycle's explicit script allowl
 The packaged SDK is pinned for reproducible installation; daemon admission uses
 the public server-info identity, operation methods and actual response contracts,
 without a general daemon version allowlist. The closed-snapshot background rule
-below is limited to the verified 0.19.1, 0.20.3, 0.21.1, 0.21.3 and 0.22.4 semantics. Missing identity or required methods, other
+below is limited to the verified 0.19.1, 0.20.3, 0.21.1, 0.21.3, 0.22.4 and 0.23.2 semantics. Missing identity or required methods, other
 providers and remote transports are refused. The SDK-parsed target must be an
 absolute local socket or a WebSocket on localhost, IPv4 loopback (127.0.0.0/8) or ::1. Capability output distinguishes
 `sdk_version` from the informational `daemon_version`.
 Bottom-level approval/context settings use native defaults.
+
+固定SDK不认识新版owner IPC元数据时，适配器从已安装的`paseo status --home … --json`取得原生owner入口，并复核同一home、进程、启动时间、server、监听与主机。只接受绝对本地socket，连接后仍核原生server及实例；不会在认证拒绝后换入口。没有原生CLI时保留旧版SDK连接合同，不增加其安装前置条件。未升级固定SDK，也不从安装树读取令牌或手解析新锁文件。
 
 Capability output also declares `creation_lifecycle` from the connected daemon
 and available SDK creation methods, and `timeline_input_sources` from this

@@ -39,7 +39,7 @@ test('public stateless MCP handles JSON and SSE, exact target, denial and bad re
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
-test('0.22.4 checks the native local Agent route without enabling or querying external MCP', async () => {
+test('verified releases check the native local Agent route without enabling or querying external MCP', async () => {
   const paths = [];
   let denied = false;
   const server = http.createServer(async (request, response) => {
@@ -67,10 +67,13 @@ test('0.22.4 checks the native local Agent route without enabling or querying ex
   await once(server, 'listening');
   const target = { url: `ws://127.0.0.1:${server.address().port}/ws` };
   try {
-    const tools = nativeTools(target, 'fixture-native-credential', '0.22.4');
-    assert.equal(await tools.canClose(), true);
-    denied = true;
-    await assert.rejects(tools.canClose(), { category: 'unauthorized' });
-    assert.deepEqual(paths, ['/_internal/mcp/agents', '/_internal/mcp/agents']);
+    for (const version of ['0.22.4', '0.23.2']) {
+      const tools = nativeTools(target, 'fixture-native-credential', version);
+      denied = false;
+      assert.equal(await tools.canClose(), true);
+      denied = true;
+      await assert.rejects(tools.canClose(), { category: 'unauthorized' });
+    }
+    assert.deepEqual(paths, Array(4).fill('/_internal/mcp/agents'));
   } finally { await new Promise(resolve => server.close(resolve)); }
 });

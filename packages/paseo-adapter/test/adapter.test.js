@@ -4,11 +4,37 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { validate, perform, verifyDaemonInfo, verifyReadyDaemonInstance, verifyLifecyclePolicy, lifecyclePolicy, backgroundInventory, encodeResponse, MAX_BYTES, verifyLocalTarget } from '../src/adapter.js';
+import { validate, perform, verifyDaemonInfo, verifyReadyDaemonInstance, verifyLifecyclePolicy, lifecyclePolicy, localOwnerEndpoint, backgroundInventory, encodeResponse, MAX_BYTES, verifyLocalTarget } from '../src/adapter.js';
 
 const ATTEMPT = 'a'.repeat(32);
 const nativeLabels = { 'trellis.attempt': ATTEMPT };
 const request = (operation, payload) => ({ version: 1, operation, attempt_id: ATTEMPT, binding_revision: 'b'.repeat(64), daemon_selector: {}, payload });
+
+test('native status selects only the same local owner endpoint without falling back after denial or drift', () => {
+  const instance = { pid: 123, startedAt: '2026-12-30T00:00:00Z', serverId: 'server', hostname: 'host', listen: '127.0.0.1:6767' };
+  const status = { ...instance, home: '/owned', localDaemon: 'running', connectedDaemon: 'reachable',
+    ownerEndpoint: '/run/user/1000/paseo/owned.sock' };
+  const run = (command, args) => {
+    assert.equal(command, 'paseo');
+    assert.deepEqual(args, ['status', '--home', '/owned', '--json']);
+    return { status: 0, stdout: JSON.stringify(status) };
+  };
+  assert.equal(localOwnerEndpoint('/owned', instance, run), status.ownerEndpoint);
+  assert.equal(localOwnerEndpoint('/owned', instance, () => ({ error: { code: 'ENOENT' } })), undefined);
+  assert.throws(() => localOwnerEndpoint('/owned', instance, () => ({
+    status: 1, stdout: '{"error":{"code":"PAIRING_REQUIRED"}}',
+  })), { category: 'unauthorized' });
+  for (const field of ['pid', 'startedAt', 'serverId', 'hostname', 'listen', 'home']) {
+    const changed = { ...status, [field]: field === 'pid' ? 124 : 'different' };
+    assert.throws(() => localOwnerEndpoint('/owned', instance, () => ({
+      status: 0, stdout: JSON.stringify(changed),
+    })), { category: 'identity_mismatch' });
+  }
+  delete status.ownerEndpoint;
+  assert.equal(localOwnerEndpoint('/owned', instance, run), undefined);
+  status.ownerEndpoint = 'wss://remote.invalid';
+  assert.throws(() => localOwnerEndpoint('/owned', instance, run), { category: 'unsupported' });
+});
 
 test('installed Lifecycle policy survives a missing PATH command without weakening standalone use', () => {
   const home = mkdtempSync(join(tmpdir(), 'adapter-lifecycle-'));
@@ -440,7 +466,7 @@ test('verified closed nonarchived snapshots distinguish empty state from hidden 
   assert.deepEqual(await backgroundInventory(ref, client),
     { items: [], evidence: 'closed_nonarchived_snapshot_v0.19.1' });
   assert.equal(calls, 0);
-  for (const verifiedVersion of ['0.20.3', '0.21.1', '0.21.3', '0.22.4']) {
+  for (const verifiedVersion of ['0.20.3', '0.21.1', '0.21.3', '0.22.4', '0.23.2']) {
     version = verifiedVersion;
     assert.deepEqual(await backgroundInventory(ref, client),
       { items: [], evidence: `closed_nonarchived_snapshot_v${version}` });
