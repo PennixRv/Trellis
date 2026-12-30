@@ -1830,6 +1830,22 @@ assert _progression_steps(task, "contract.md") == {}
     expect(JSON.parse(delivered.stdout).record.inputs.every((input: { delivery: string }) =>
       input.delivery === "consumed")).toBe(true);
     const observedRecord = JSON.parse(delivered.stdout).record;
+    const projectCandidate = () => JSON.parse(execFileSync("python3", ["-c", `
+import json, sys
+from pathlib import Path
+sys.path.insert(0, '.trellis/scripts')
+from common import worktree_delegation_capsule as capsule
+root, child, record_path = map(Path, sys.argv[1:])
+record = json.loads(record_path.read_text())
+data = json.loads((child / 'task.json').read_text())
+print(json.dumps(capsule._project(root, child, data, record, record['daemon_identity']['server_id'])))
+`, root, childDir, recordPath], { cwd: root, encoding: "utf8", env: { ...process.env, ...env } }));
+    expect(projectCandidate().stage).toBe("candidate");
+    const childPrd = path.join(childDir, "prd.md");
+    const originalChildPrd = fs.readFileSync(childPrd);
+    fs.appendFileSync(childPrd, "\nChanged after execution\n");
+    expect(projectCandidate().stage).toBe("blocked");
+    fs.writeFileSync(childPrd, originalChildPrd);
     const stopTarget = ["--expected-agent", observedRecord.agent_id,
       "--expected-attempt", observedRecord.attempt_id,
       "--expected-binding", observedRecord.binding.binding_revision];

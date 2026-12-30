@@ -18,6 +18,8 @@ invalid delegated context as a target-project controller. Nodes return package
 candidates, never controller turn-exit records. See the native turn contract in
 `commands-task-continuity.md` and the delegated-hooks integration regression.
 
+只读胶囊按统一record解析器读取runtime和旧Task metadata；旧未闭合记录不能被过滤成完整零。新候选的待审投影核当前只读父授权、准确HEAD、实时输入字节、原冻结依赖及每个实际输入候选；过期仍保留摘要，但显示待处理，不代替接受。未决原生intent优先标为待核对，不能被已生成的旧候选覆盖。执行许可和已消费输入只提供主控依据，插件仍须核原生同一受控turn实际运行；idle、error、异轮和不可读不当作执行中，投影不回写业务状态。
+
 ## Approval, target and input contracts
 
 New bindings use format 3. The parent must have a current accepted implementation

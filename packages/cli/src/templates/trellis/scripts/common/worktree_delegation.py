@@ -1201,16 +1201,7 @@ def node_context(*, input_boundary: bool = False) -> dict | None:
         fail("current delegated task is missing")
     authority = contract.task_authority(Path(context["control_root"]), control)
     child, parent, state, parent_dir = authority
-    from .task_continuity import ContinuityError, _load_owner, _ownership_path
-    for directory, data in ((parent_dir, parent), (control, child)):
-        relative = directory.relative_to(Path(context["control_root"])).as_posix()
-        try:
-            owner = _load_owner(_ownership_path(Path(context["control_root"]), relative))
-        except ContinuityError as error:
-            fail(f"delegated controller ownership is unverified: {error.code}")
-        if owner and (owner["task_id"] != (data.get("id") or data.get("name")) or owner["task_path"] != relative
-                      or owner["status"] != "consumed"):
-            fail("controller ownership is pending or in safety recovery; stop delegated business tools")
+    contract.require_controller_ownership(Path(context["control_root"]), control, authority)
     b = record["binding"]
     auth = state.get("implementation_authorization") or {}
     if (parent.get("id") != b["parent_task_id"] or child.get("id") != b["child_task_id"]

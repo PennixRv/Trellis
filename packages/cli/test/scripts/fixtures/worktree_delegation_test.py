@@ -237,8 +237,8 @@ class Delegation(unittest.TestCase):
                 self.assertEqual(active_row.get("executionTurnId"), expected)
                 self.assertNotIn("executionTurnId", capsule.capsule(view)["rows"][0])
             for fields, stage, reconciling in (
-                ({"intent": "prepare-workspace"}, "preparing", False),
-                ({"intent": "send_pending", "inputs": [{"id": "first", "delivery": "queued"}]}, "pending", False),
+                ({"intent": "prepare-workspace"}, "preparing", True),
+                ({"intent": "send_pending", "inputs": [{"id": "first", "delivery": "queued"}]}, "pending", True),
                 ({"cancel_requested": True, "pending_retirement": {"disposition": "integrated"}}, "blocked", True),
             ):
                 d.save(path, {**record, "status": "starting", **fields})
@@ -280,6 +280,35 @@ class Delegation(unittest.TestCase):
             d.save(path, {**with_history, "daemon_identity": {"server_id": "other-host"}})
             self.assertEqual(capsule.capsule(view)["rows"], [])
             self.assertTrue(all(call.args[1] == "observe" for call in native.call_args_list))
+
+    def test_capsule_does_not_erase_unclosed_legacy_runtime_or_metadata(self):
+        record = self.modern_record()
+        record["binding"]["format_version"] = 2
+        parent = self.child.with_name("11-09-parent")
+        parent.mkdir()
+        d.save(parent / "task.json", {"id": "parent", "children": [self.child.name], "meta": {}})
+        active = SimpleNamespace(error=None, stale=False, task_path=str(parent))
+        view = SimpleNamespace(thread="controller", server_id="same-host", archive=None, view_version=2)
+        path = d.runtime_path(self.root, self.child.name)
+        with patch.object(capsule, "get_repo_root", return_value=self.root), \
+             patch("common.task_workflow.get_repo_root", return_value=self.root), \
+             patch.object(capsule, "resolve_active_task", return_value=active):
+            for storage in ("runtime", "metadata"):
+                for state in ("running", "retired", None):
+                    path.unlink(missing_ok=True)
+                    legacy = {**record, "status": state,
+                              "closure_evidence": {"observation": {"agent": {"status": "closed"}}}}
+                    child = {"id": "child", "parent": parent.name, "meta": {}}
+                    if state is not None:
+                        if storage == "runtime":
+                            d.save(path, legacy)
+                        else:
+                            child["meta"]["delegated_worktree_execution_record"] = legacy
+                    d.save(self.child / "task.json", child)
+                    with self.subTest(storage=storage, state=state):
+                        result = capsule.capsule(view)
+                        self.assertEqual(result["rows"], [])
+                        self.assertEqual(result["coverage"], "partial" if state == "running" else "complete")
 
     def native_delivery(self, record, *, turn="turn", queued=(), foreign=False):
         def native(_record, operation, payload):

@@ -247,6 +247,20 @@ def approved_children(root: Path, parent: dict) -> dict[str, Path]:
     return children
 
 
+def require_controller_ownership(root: Path, child_dir: Path, authority) -> None:
+    from .task_continuity import ContinuityError, _load_owner, _ownership_path
+    child, parent, _, parent_dir = authority
+    for directory, data in ((parent_dir, parent), (child_dir, child)):
+        relative = directory.relative_to(root).as_posix()
+        try:
+            owner = _load_owner(_ownership_path(root, relative))
+        except ContinuityError as error:
+            fail(f"delegated controller ownership is unverified: {error.code}")
+        if owner and (owner["task_id"] != (data.get("id") or data.get("name")) or owner["task_path"] != relative
+                      or owner["status"] != "consumed"):
+            fail("controller ownership is pending or in safety recovery; stop delegated business tools")
+
+
 def file_ref(task_dir: Path, ref: str | None) -> Path:
     if not isinstance(ref, str) or not ref or Path(ref).is_absolute():
         fail("metadata reference must be a nonempty relative path")

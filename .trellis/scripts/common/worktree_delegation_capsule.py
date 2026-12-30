@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import itertools
 import time
+from pathlib import Path
 
 from .active_task import resolve_active_task
 from .paths import get_repo_root
 from .task_move import layout_lock, require_settled_layout
 from .task_workflow import TaskWorkflowError, _load, _task_dir
-from .worktree_delegation_contract import digest, fail, read, runtime_path
+from . import worktree_delegation_contract as contract
+from .worktree_delegation_contract import digest, fail, read, resolve_record, runtime_path
 from .worktree_delegation_messages import agent_payload, current_candidates
 from .worktree_delegation_transport import adapter
 
@@ -21,12 +23,18 @@ def _rows(root, parent_dir, parent, server_id, invalid=None):
         try:
             child_dir = _task_dir(name)
             child, _ = _load(child_dir)
-            path = runtime_path(root, child_dir.name)
-            if not path.exists():
+            record = resolve_record(root, child_dir, child)
+            if record is None:
                 continue
-            record = read(path)
             binding = record.get("binding", {})
             if binding.get("format_version") != 3:
+                from .task_workflow import _assert_delegated_record_closed
+                try:
+                    _assert_delegated_record_closed(child_dir.name, record)
+                except TaskWorkflowError:
+                    if invalid is None:
+                        raise
+                    invalid.append(name)
                 continue
             if (binding.get("binding_revision") != digest({k: v for k, v in binding.items() if k != "binding_revision"})
                     or binding.get("parent_task_id") != parent["id"]
@@ -96,10 +104,42 @@ def _project(root, child_dir, child, record, server_id, observe=None):
         else:
             reports = current_candidates(record)
             blocked, result = reports["blocked"], reports["result"]
+            ready = reports["ready"]
             if blocked:
                 stage = "blocked"
             elif result:
                 stage = "candidate"
+                try:
+                    from .worktree_delegation import _validated_input_candidates
+                    authority = contract.task_authority(root, child_dir)
+                    contract.require_controller_ownership(root, child_dir, authority)
+                    binding = record["binding"]
+                    if (contract.authorization_revision(authority[2]) != binding.get("parent_authorization_revision")
+                            or authority[2]["task_route_revision"] != binding["parent_route_revision"]
+                            or result.get("head_commit") != contract.git(Path(record["worktree_path"]), "rev-parse", "HEAD")
+                            or result.get("remaining")):
+                        fail("candidate requires current authority, HEAD and resolved remaining work")
+                    for directory, ref, key in (
+                            (child_dir, "prd.md", "contract_sha256"),
+                            (child_dir, binding["settings_ref"], "settings_sha256"),
+                            (child_dir, binding["requirements_ref"], "requirements_sha256"),
+                            (root, ".trellis/agents/delegated-worktree-primary-agent.md", "role_sha256"),
+                            (root, ".trellis/agents/worktree-delegation-node.md", "node_method_sha256")):
+                        if digest(contract.file_ref(directory, ref).read_bytes()) != binding[key]:
+                            fail("candidate source inputs changed")
+                    if record["requirements"].get("setup_ref") and digest(
+                            contract.file_ref(child_dir, record["requirements"]["setup_ref"]).read_bytes()) != binding["setup_sha256"]:
+                        fail("candidate setup input changed")
+                    checked = dict(record)
+                    contract.package_admission(root, child_dir, checked, runtime_path(root, child_dir.name), authority=authority)
+                    if any(checked.get(key) != record.get(key) for key in
+                           ("dependency_deliveries", "dependency_heads", "dependency_commits")):
+                        fail("candidate dependency basis changed")
+                    _validated_input_candidates(record, runtime_path(root, child_dir.name))
+                except (TaskWorkflowError, OSError, TypeError, KeyError):
+                    stage = "blocked"
+            elif ready and ready.get("missing"):
+                stage = "blocked"
             else:
                 stage = "running" if record.get("execution_permission") == "implementation" else "preparing"
     else:
@@ -204,7 +244,7 @@ def _capsule_snapshot(args, observe):
                                  "reconciling": bool(record.get("pending_retirement")
                                                      or record.get("closure_recheck_pending")
                                                      or record.get("safety_intent")
-                                                     or record.get("intent") == "interrupt_pending")})
+                                                     or record.get("intent"))})
                 except (TaskWorkflowError, OSError, AttributeError, TypeError, KeyError):
                     coverage = "partial"
         except (TaskWorkflowError, OSError):
