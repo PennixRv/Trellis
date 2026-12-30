@@ -46,6 +46,7 @@ from common.paths import (
     get_current_task,
 )
 from common.active_task import (
+    ActiveTask,
     clear_active_task,
     resolve_active_task,
     resolve_context_key,
@@ -331,10 +332,11 @@ def cmd_finish(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_current(args: argparse.Namespace) -> int:
+def cmd_current(args: argparse.Namespace, *, delegated: dict | None = None) -> int:
     """Show active task."""
-    repo_root = get_repo_root()
-    active = resolve_active_task(repo_root)
+    repo_root = Path(delegated["control_root"]) if delegated else get_repo_root()
+    active = (ActiveTask(Path(delegated["control_task"]).relative_to(repo_root).as_posix(), "delegated_node")
+              if delegated else resolve_active_task(repo_root))
 
     if getattr(args, "json", False):
         task_obj = None
@@ -970,6 +972,15 @@ def main() -> int:
     if os.environ.get("TRELLIS_DELEGATION_CONTEXT") and args.command not in {"current", "list", "list-context", "validate"}:
         print("TASK_DELEGATE_NODE_READ_ONLY: delegated nodes cannot mutate controller tasks; use the assigned candidate files", file=sys.stderr)
         return 1
+    if os.environ.get("TRELLIS_DELEGATION_CONTEXT"):
+        from common.worktree_delegation import node_context
+        try:
+            delegated = node_context()
+            if args.command == "current":
+                return cmd_current(args, delegated=delegated)
+        except (ValueError, OSError, KeyError, TaskWorkflowError) as error:
+            print(f"TASK_DELEGATE_NODE_READ_ONLY: delegated query blocked: {error}", file=sys.stderr)
+            return 1
 
     if not args.command:
         show_usage()

@@ -197,7 +197,7 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
 def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str, instructions: str = "", *, rpc=None):
     rpc = rpc or adapter
     package_admission(root, child_dir, record, path)
-    if record.get("intent") or record.get("cancel_requested") or record.get("quarantined"):
+    if record.get("intent") or record.get("cancel_requested") or record.get("quarantined") or record.get("pending_retirement"):
         fail("pending operation or quarantine prevents new input")
     if stage == "prepare" and record.get("inputs") and not instructions.strip():
         fail("preparation input already exists; use an explicit authorized clarification")
@@ -212,7 +212,7 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
                 or model != record["settings"]["model"] or mode != "full-access"
                 or effort != record["settings"]["effort"]):
             fail("native provider/model/mode/effort is unavailable or drifted before business input")
-    if record.get("intent") or record.get("cancel_requested") or record.get("quarantined"):
+    if record.get("intent") or record.get("cancel_requested") or record.get("quarantined") or record.get("pending_retirement"):
         fail("input preflight became stale; preserve the pending operation without sending")
     package_admission(root, child_dir, record, path)
     tree = assert_worktree(record)
@@ -238,11 +238,12 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
         ready = candidate(record, "ready", current_head=stage == "execute")
         if not ready or ready.get("missing") != []:
             fail("current consumed preparation candidate with no missing requirements required")
+        contract.require_preparation(record, ready)
         if stage == "followup" and not any(item["stage"] == "execute" for item in record.get("inputs", [])):
             fail("followup cannot bypass the first prepared execution input")
     if record.get("inputs"):
         refresh_delivery(record, path, rpc=rpc)
-        if record.get("intent") or record.get("cancel_requested") or record.get("quarantined"):
+        if record.get("intent") or record.get("cancel_requested") or record.get("quarantined") or record.get("pending_retirement"):
             fail("input preflight became stale; preserve the pending operation without sending")
         package_admission(root, child_dir, record, path)
         if stage == "execute":
@@ -256,6 +257,7 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
         ready = candidate(record, "ready", current_head=stage == "execute")
         if not ready or ready.get("missing") != []:
             fail("current consumed preparation candidate with no missing requirements required")
+        contract.require_preparation(record, ready)
         if stage == "execute" and (record.get("independent_foreign_turns") or any(
                 item.get("delivery") != "consumed" or item.get("foreign_input") or not item.get("turn_id")
                 for item in record.get("inputs", []))):
@@ -277,7 +279,9 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
     prompt_path = context_path.with_name("prompt.txt")
     if not write_text_atomic(prompt_path, prompt, newline=""):
         fail("could not persist the exact input")
-    item.update({"context_ref": str(context_path), "prompt_ref": str(prompt_path)})
+    item.update({"context_ref": str(context_path), "prompt_ref": str(prompt_path),
+                 "context_sha256": digest(context_path.read_bytes()),
+                 "prompt_sha256": digest(prompt_path.read_bytes())})
     record.update({"intent": "send_pending", "send_pending": {"client_message_id": key, "stage": stage}})
     save(path, record)
     receipt = rpc(record, "followup" if stage == "followup" else "execute",
@@ -584,6 +588,7 @@ def owner_takeover(root: Path, record: dict, path: Path, child_dir: Path, args, 
     else:
         fail("owner takeover requires either a closed Agent or verified workspace-only retention")
     contract.current(root, child_dir)
+    package_admission(root, child_dir, record, path)
     if record.get("closure_evidence") != closure:
         fail("another controller changed the retained disposition; recheck before accepting")
     if read(file_ref(child_dir, args.owner_result_ref)) != source:
@@ -595,6 +600,7 @@ def owner_takeover(root: Path, record: dict, path: Path, child_dir: Path, args, 
             fail("a new implementation owner holds the preserved checkout")
         if git(Path(record["worktree_path"]), "rev-parse", "HEAD") != source.get("head_commit"):
             fail("owner source result does not identify the current checkout HEAD")
+        package_admission(root, child_dir, record, path)
         clean_result(record, source, path)
         contract.require_package_checks(record, source)
         binding = record["binding"]

@@ -25,6 +25,8 @@ binding format 3 使用候选 version 2。候选目录为本树 `.trellis-delega
 
 ready 增加 `missing` 数组；只有实际满足全部必需项时才为空。observations 记录规则/Skills 来源、必需工具的实际探测、Git 和设置摘要；不保存凭据、完整配置或历史。身份映射尚未完整时只报告阻断，等待主控核验后恢复准备。
 
+可放行的ready在`observations.git`记录`{"checkout":"准确物理工作树","head_commit":"binding.base_commit"}`，在`observations.settings`记录已核实的`provider`、`model`、`effort`、`mode`。`rules`、`skills`、`tools`分别是按requirements原必需项名称索引的对象；每项包含`status: "passed"`、非空`locator`及`summary`。工具项另给准确物理`checkout`和实际`probe`，例如本树原生查询及结果出处；仅列可执行路径不算探测。未实际满足时填写`missing`或返回blocked，不伪造通过。未要求的项不必补造；这些自报证据仍由主控审查，不是宿主独立证明。
+
 收到 execute 时，重新读取投影，仅在 `execution_permission=implementation`、当前 attempt/绑定仍有效时完成整个包：按允许路径改源码、运行合同检查、提交源码。不得发起实施子代理或嵌套委派。result 在公共字段之外包含 `changed_paths`、`source_commits`、`checks`、`remaining` 数组，分别记录相对 base 的真实文件、全部真实提交、已运行/未运行及结果、未结事项。准备时的 ready 也保留；result 的 HEAD 必须是当前源码 HEAD。源码之外只保留指定候选报告，不接受自己的成果。
 
 `blocked` 使用公共字段，在 `observations` 写明阻断、真实错误、已保全成果和任务所有者需要采取的动作；只停止依赖动作。不直接询问用户，不把用户提问工具作为必需能力，不接手需求确认、决策归并或方案收敛；范围外选择返回主 Agent。不代替用户答复原生权限或问答，不自动批准、不降级模型或工具。返工时重新核对当前投影和任务所有者的指示。父任务离开「任务实施与测试验证阶段」后不得继续实施，直到主 Agent 恢复有效授权。完成后保全工作树、源码提交和候选，等待任务所有者审查、集成及处置资源。不主持「交付审查与现场收尾阶段」的接受；回合结束、`idle` 或 `cancel` 均不能证明后台写入已停止。

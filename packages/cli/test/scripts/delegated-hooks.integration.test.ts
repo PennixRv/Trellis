@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 
 const templates = path.resolve(__dirname, "../../src/templates");
 let root: string;
@@ -50,7 +51,11 @@ function hook(directory: string, name: string, cwd: string, command?: string, ev
   return result.stdout ? JSON.parse(result.stdout) : {};
 }
 
-it.each([false, true])("validates a frozen node without controller pollution (target initialized=%s)", (initialized) => {
+it.each([
+  { initialized: false, skipped: false },
+  { initialized: true, skipped: false },
+  { initialized: false, skipped: true },
+])("validates a frozen node without controller pollution ($initialized, skipped design=$skipped)", ({ initialized, skipped }) => {
   const parent = task("create", "Controller fixture", "--slug", "controller", "--description", "Synthetic authorized package", "--no-start");
   const contract = "# Synthetic contract\n\n## Acceptance Criteria\n\n- [ ] T1: Bound node only.\n\n"
     + "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| T1 | Existing node validation | prd.md |\n\n"
@@ -58,19 +63,12 @@ it.each([false, true])("validates a frozen node without controller pollution (ta
     + "| --- | --- | --- | --- | --- | --- |\n| T1 | Node | Fixture | Hooks | result.md | Wrong actor |\n"
     + "\n## 实施步骤\n\n- [ ] 1.1 Check node｜Fixture authorization｜result.md｜Wrong context\n";
   fs.writeFileSync(path.join(root, parent, "prd.md"), contract);
-  task("phase", "init", parent, "--task-kind", "combined", "--complexity", "complex",
+  task("phase", "init", parent, "--task-kind", "combined", "--complexity", skipped ? "simple" : "complex",
     "--project-context", "existing", "--phase-ids",
-    "goal_exploration_and_requirements,decision_space_construction_and_merging,solution_design_and_convergence,task_implementation,delivery_review_and_closeout");
-  for (const outcome of ["accepted", "decision_space", "implementation_contract"]) {
-    const artifact = JSON.parse(task("phase", "artifact", parent,
-      "--expected-route-revision", "1", "--artifact-ref", "prd.md"));
-    task("phase", "accept", parent, "--expected-route-revision", "1",
-      "--artifact-revision", artifact.artifact_revision, "--result-ref", "prd.md",
-      "--outcome-kind", outcome, "--evidence-ref", "fixture:approval");
-  }
-  task("phase", "authorize", parent, "--expected-route-revision", "1",
-    "--contract-ref", "prd.md", "--approval-ref", "fixture:approval");
-  task("start", parent);
+    skipped
+      ? "goal_exploration_and_requirements,solution_design_and_convergence,task_implementation,delivery_review_and_closeout"
+      : "goal_exploration_and_requirements,decision_space_construction_and_merging,solution_design_and_convergence,task_implementation,delivery_review_and_closeout",
+    ...(skipped ? ["--route-reason", "bounded existing design", "--route-evidence-ref", "prd.md"] : []));
   const child = task("create", "Node fixture", "--slug", "node", "--description", "Bound source",
     "--parent", path.basename(parent), "--no-start");
   fs.writeFileSync(path.join(root, child, "settings.json"), JSON.stringify({
@@ -87,6 +85,37 @@ it.each([false, true])("validates a frozen node without controller pollution (ta
   fs.writeFileSync(path.join(target, "source.py"), "value = 1\n");
   run("git", ["add", "source.py"], target);
   run("git", ["-c", "commit.gpgsign=false", "commit", "-m", "fixture"], target);
+  const digest = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  fs.writeFileSync(path.join(root, parent, "packages.json"), JSON.stringify({
+    version: 1, packages: [{
+      id: "node", child_task_id: JSON.parse(fs.readFileSync(path.join(root, child, "task.json"), "utf8")).id,
+      target_mode: "directory", target_repo: target, execution_branch: "main", integration_branch: "main",
+      contract_sha256: digest(path.join(root, child, "prd.md")),
+      requirements_sha256: digest(path.join(root, child, "requirements.json")), dependencies: [],
+    }],
+  }));
+  for (const outcome of skipped ? ["accepted"] : ["accepted", "decision_space", "implementation_contract"]) {
+    const artifact = JSON.parse(task("phase", "artifact", parent,
+      "--expected-route-revision", "1", "--artifact-ref", "prd.md", "--artifact-ref", "packages.json"));
+    task("phase", "accept", parent, "--expected-route-revision", "1",
+      "--artifact-revision", artifact.artifact_revision, "--result-ref", "prd.md",
+      "--outcome-kind", outcome, "--evidence-ref", "fixture:approval");
+  }
+  if (skipped) {
+    fs.copyFileSync(path.join(root, parent, "packages.json"),
+      path.join(root, parent, "unaccepted-packages.json"));
+    task("phase", "artifact", parent, "--expected-route-revision", "1",
+      "--artifact-ref", "unaccepted-packages.json");
+    task("phase", "skip", parent, "--expected-route-revision", "1",
+      "--reason", "reuse the accepted bounded requirements",
+      "--contract-ref", "prd.md", "--evidence-ref", "prd.md");
+  }
+  task("phase", "authorize", parent, "--expected-route-revision", "1",
+    "--contract-ref", "prd.md", "--approval-ref", "fixture:approval");
+  task("phase", "admission", parent, "--expected-route-revision", "1", "--admission-state", "ready",
+    "--dependency", "pennix-lifecycle", "--dependency", "paseo", "--dependency", "git",
+    "--evidence-ref", "fixture:isolated-native-contract");
+  task("start", parent);
   installHooks(root);
   if (initialized) {
     fs.cpSync(path.join(root, ".trellis/scripts"), path.join(target, ".trellis/scripts"), { recursive: true });
@@ -98,11 +127,32 @@ import sys
 from pathlib import Path
 sys.path.insert(0, '.trellis/scripts')
 from common import worktree_delegation as d
+from common.task_workflow import TaskWorkflowError
 root, child, target = map(Path, sys.argv[1:])
 r = d.freeze(root, child, target, 'main', 'main', 'settings.json', 'requirements.json', target_mode='directory')
+if d.task_inputs(child)[2]['phases']['solution_design_and_convergence']['status'] == 'skipped':
+    try:
+        d.attach_package(child, r, 'unaccepted-packages.json')
+    except TaskWorkflowError as error:
+        assert 'accepted parent' in str(error)
+    else:
+        raise AssertionError('a skipped design must not authorize its draft attachment')
+d.attach_package(child, r, 'packages.json')
 r.update(attempt_id='a'*32, agent_id='11111111-1111-4111-8111-111111111111',
-         workspace_id='fixture', worktree_path=str(target), status='running', execution_permission='preparation')
+         workspace_id='fixture', worktree_path=str(target), status='running', execution_permission='preparation',
+         inputs=[{'id': 'first', 'stage': 'prepare', 'delivery': 'consumed', 'turn_id': 'native-turn'}])
 p = d.runtime_path(root, child.name)
+d.package_admission(root, child, r, p)
+d.save(p, r)
+d.projection(root, child, r, p)
+assigned = d.read(p.with_name('context.json'))
+assigned.update(input_id='first', stage='prepare')
+directory = p.parent / 'inputs' / r['attempt_id'] / 'first'
+d.save(directory / 'context.json', assigned)
+(directory / 'prompt.txt').write_text('prepare: inspect the frozen fixture input')
+r['inputs'][0].update(context_ref=str(directory / 'context.json'), prompt_ref=str(directory / 'prompt.txt'),
+    context_sha256=d.digest((directory / 'context.json').read_bytes()),
+    prompt_sha256=d.digest((directory / 'prompt.txt').read_bytes()))
 d.save(p, r)
 print(d.projection(root, child, r, p))
 `, root, path.join(root, child), target]);
@@ -119,10 +169,39 @@ print(d.projection(root, child, r, p))
     "python3 .trellis/scripts/task.py current")).toEqual({});
   expect(hook(installed, "inject-shell-session-context.py", target,
     "python3 .trellis/scripts/task.py turn record --help")).toEqual({});
+  const current = JSON.parse(run("python3", [path.join(root, ".trellis/scripts/task.py"),
+    "current", "--json"], target));
+  expect(current.source).toBe("delegated_node");
+  expect(current.current_task.dir).toBe(child);
   expect(fs.readdirSync(sessions).map((file) => [file, fs.readFileSync(path.join(sessions, file), "utf8")])).toEqual(before);
   expect(fs.existsSync(path.join(target, ".trellis/.runtime"))).toBe(false);
 
   const context = JSON.parse(fs.readFileSync(JSON.parse(fs.readFileSync(locator, "utf8")).context_ref, "utf8"));
+  const taskFile = path.join(root, ".trellis/tasks/in_progress", path.basename(parent), "task.json");
+  const originalTask = fs.readFileSync(taskFile, "utf8");
+  for (const change of ["approval", "accepted-basis", "admission"]) {
+    const data = JSON.parse(originalTask);
+    const state = data.meta.task_workflow;
+    if (change === "approval") state.implementation_authorization.approval_ref = "fixture:other-approval";
+    else if (change === "accepted-basis") {
+      const design = state.phases.goal_exploration_and_requirements;
+      design.result_revision = String(Number(design.result_revision) + 1);
+      design.acceptance.result_revision = design.result_revision;
+    } else {
+      state.route_dependencies = ["pennix-lifecycle", "paseo"];
+      state.route_dependency_admission.dependencies = [...state.route_dependencies];
+    }
+    fs.writeFileSync(taskFile, JSON.stringify(data));
+    expect(hook(installed, "inject-workflow-state.py", target)
+      .hookSpecificOutput.additionalContext, change).toContain("blocked");
+    fs.writeFileSync(taskFile, originalTask);
+  }
+  const promptPath = context.inputs[0].prompt_ref;
+  const originalPrompt = fs.readFileSync(promptPath);
+  fs.appendFileSync(promptPath, "\nChanged input after approval");
+  expect(hook(installed, "inject-workflow-state.py", target)
+    .hookSpecificOutput.additionalContext).toContain("blocked");
+  fs.writeFileSync(promptPath, originalPrompt);
   const original = fs.readFileSync(context.record_ref, "utf8");
   for (const invalid of [{ status: "retired" }, { cancel_requested: true },
     { quarantined: true }, { execution_permission: "revoked" }]) {

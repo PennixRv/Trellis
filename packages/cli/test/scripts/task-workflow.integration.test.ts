@@ -1773,6 +1773,19 @@ assert _progression_steps(task, "contract.md") == {}
       path.join(reportDir, "ready.json"),
       JSON.stringify({ ...base, kind: "ready", missing: [] }),
     );
+    const unproved = run("delegate-wait", childId, "--timeout-ms", "1000");
+    expect(unproved.status).toBe(1);
+    expect(unproved.stderr).toContain("preparation Git evidence");
+    expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).inputs).toHaveLength(1);
+    const ready = {
+      ...base, kind: "ready", missing: [],
+      observations: {
+        git: { checkout: fs.realpathSync(record.worktree_path), head_commit: record.binding.base_commit },
+        settings: Object.fromEntries(["provider", "model", "effort", "mode"].map((key) =>
+          [key, record.settings[key]])),
+      },
+    };
+    fs.writeFileSync(path.join(reportDir, "ready.json"), JSON.stringify(ready));
     const prepared = run("delegate-wait", childId, "--timeout-ms", "1000");
     expect(prepared.status, prepared.stderr).toBe(0);
     record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
@@ -1858,6 +1871,13 @@ assert _progression_steps(task, "contract.md") == {}
     expect(staleAcceptance.status).toBe(1);
     expect(staleAcceptance.stderr).toContain("exact current result candidate");
     fs.writeFileSync(resultPath, originalResult);
+    fs.writeFileSync(path.join(reportDir, "ready.json"), JSON.stringify({
+      ...ready, limitations: ["Preparation evidence changed after owner review"],
+    }));
+    const stalePreparation = close();
+    expect(stalePreparation.status).toBe(1);
+    expect(stalePreparation.stderr).toContain("exact current result candidate");
+    fs.writeFileSync(path.join(reportDir, "ready.json"), JSON.stringify(ready));
     const closed = close();
     expect(closed.status, closed.stderr).toBe(0);
     expect(JSON.parse(closed.stdout).status).toBe("retired");

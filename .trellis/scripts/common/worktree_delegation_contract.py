@@ -94,21 +94,36 @@ def identity(root: Path) -> dict:
 
 
 def task_inputs(child_dir: Path, *, require_authorization: bool = True):
-    from .task_workflow import _load, _task_dir, _state, implementation_start_ready, TaskWorkflowError
     from .task_continuity import assert_task_mutation_allowed, assert_task_safety_allowed
+    root = get_repo_root()
+    child, parent, state, parent_dir = task_authority(root, child_dir, require_authorization=require_authorization)
+    guard = assert_task_mutation_allowed if require_authorization else assert_task_safety_allowed
+    guard(root, parent_dir, parent)
+    guard(root, child_dir, child)
+    return child, parent, state, parent_dir
+
+
+def task_authority(root: Path, child_dir: Path, *, require_authorization: bool = True):
+    """Read authority from the explicit control project without claiming controller ownership."""
+    from .task_workflow import _load, _state, implementation_start_ready, TaskWorkflowError
+    from .task_utils import is_within_tasks_dir, resolve_task_dir
+    if not is_within_tasks_dir(child_dir, root):
+        fail("child task must belong to the original control project")
     child, _ = _load(child_dir)
     if not child.get("parent"):
         fail("child must be linked to an authorized controller task")
-    parent_dir = _task_dir(child["parent"])
+    parent_dir = resolve_task_dir(child["parent"], root)
+    if parent_dir is None or not is_within_tasks_dir(parent_dir, root):
+        fail("current parent task is missing from the control project")
     parent, meta = _load(parent_dir)
     if require_authorization and child.get("status") not in {"planning", "in_progress"}:
         raise TaskWorkflowError("TASK_DELEGATE_CHILD_TERMINAL", "child task is terminal")
     if child_dir.name not in parent.get("children", []):
         fail("child links or lifecycle are invalid")
-    guard = assert_task_mutation_allowed if require_authorization else assert_task_safety_allowed
-    guard(get_repo_root(), parent_dir, parent)
-    guard(get_repo_root(), child_dir, child)
     if require_authorization:
+        child_id = child.get("id")
+        if not isinstance(child_id, str) or approved_children(root, parent).get(child_id) != child_dir:
+            fail("child task ID is ambiguous in this parent; explicitly resolve package ownership before binding")
         try:
             ready = parent.get("status") == "in_progress" and implementation_start_ready(parent, parent_dir)
         except TaskWorkflowError as error:
@@ -118,6 +133,22 @@ def task_inputs(child_dir: Path, *, require_authorization: bool = True):
         if not ready:
             raise TaskWorkflowError("TASK_DELEGATE_IMPLEMENTATION_NOT_AUTHORIZED", "current parent implementation authorization required")
     return child, parent, _state(meta), parent_dir
+
+
+def approved_children(root: Path, parent: dict) -> dict[str, Path]:
+    from .task_workflow import _load
+    from .task_utils import resolve_task_dir
+    children = {}
+    for name in parent.get("children", []):
+        child_dir = resolve_task_dir(name, root)
+        if child_dir is None:
+            fail("cannot establish exact child identity while a linked child is missing")
+        child, _ = _load(child_dir)
+        key = child.get("id")
+        if not isinstance(key, str) or not key or key in children:
+            fail("child task ID is ambiguous in this parent; explicitly resolve package ownership before binding")
+        children[key] = child_dir
+    return children
 
 
 def file_ref(task_dir: Path, ref: str | None) -> Path:
@@ -133,8 +164,42 @@ def file_ref(task_dir: Path, ref: str | None) -> Path:
     return path
 
 
+def authorization_revision(state: dict) -> str:
+    phases = ("goal_exploration_and_requirements", "decision_space_construction_and_merging",
+              "solution_design_and_convergence")
+    return digest({
+        "authorization": state["implementation_authorization"],
+        "accepted": {name: state.get("phases", {})[name] for name in phases
+                     if state.get("phases", {}).get(name, {}).get("status") == "accepted"},
+        "omissions": {name: state.get("skip_records", {})[name] for name in phases
+                      if name in state.get("skip_records", {})},
+        "complexity_reduction": state.get("complexity_reduction"),
+    })
+
+
+def frozen_input(record: dict, record_path: Path, item: dict) -> dict:
+    if any(not isinstance(value, str) or not SAFE_ID.fullmatch(value)
+           for value in (record.get("attempt_id"), item.get("id"))) or item.get("stage") not in {"prepare", "execute", "followup"}:
+        fail("invalid frozen delegated input identity")
+    directory = record_path.parent / "inputs" / record["attempt_id"] / item["id"]
+    for field, filename in (("context", "context.json"), ("prompt", "prompt.txt")):
+        source = file_ref(directory, filename)
+        if item.get(f"{field}_ref") != str(source) or digest(source.read_bytes()) != item.get(f"{field}_sha256"):
+            fail("delegated assigned input bytes changed; wait for controller revalidation")
+    assigned = read(directory / "context.json")
+    if (assigned.get("input_id") != item["id"] or assigned.get("stage") != item["stage"]
+            or assigned.get("binding") != record["binding"]
+            or assigned.get("attempt_id") != record["attempt_id"]
+            or assigned.get("agent_id") != record["agent_id"]
+            or assigned.get("workspace_id") != record["workspace_id"]
+            or assigned.get("target") != record["worktree_path"]
+            or assigned.get("execution_permission") != ("preparation" if item["stage"] == "prepare" else "implementation")):
+        fail("delegated assigned input identity or permission is stale")
+    return assigned
+
+
 def freeze(root: Path, child_dir: Path, target: Path, branch: str | None, integration: str, settings_ref: str, requirements_ref: str, base_commit: str | None = None, *, target_mode: str | None = None) -> dict:
-    child, parent, state, _ = task_inputs(child_dir)
+    child, parent, state, parent_dir = task_inputs(child_dir)
     target_identity = identity(target)
     settings_path, requirements_path = file_ref(child_dir, settings_ref), file_ref(child_dir, requirements_ref)
     settings, requirements = read(settings_path), read(requirements_path)
@@ -184,7 +249,9 @@ def freeze(root: Path, child_dir: Path, target: Path, branch: str | None, integr
     binding = {"format_version": 2, "parent_task_id": parent["id"], "child_task_id": child["id"], "parent_route_revision": state["task_route_revision"], "parent_contract_revision": authorization["contract_revision"], "approval_ref": authorization["approval_ref"], "target_locator": str(target), "integration_branch": integration, "execution_branch": branch, "base_commit": base, "contract_sha256": digest(file_ref(child_dir, "prd.md").read_bytes()), "role_sha256": digest(role.read_bytes()), "node_method_sha256": digest(node_method.read_bytes()), "setup_sha256": digest(file_ref(child_dir, requirements["setup_ref"]).read_bytes()) if requirements.get("setup_ref") else None, "settings_sha256": digest(settings_path.read_bytes()), "requirements_sha256": digest(requirements_path.read_bytes()), "settings_ref": settings_ref, "requirements_ref": requirements_ref}
     if target_mode:
         binding.update({"format_version": 3, "target_mode": target_mode,
-                        "execution_ref": execution_ref, "integration_ref": integration_ref})
+                        "execution_ref": execution_ref, "integration_ref": integration_ref,
+                        "parent_task_name": parent_dir.name, "child_task_name": child_dir.name,
+                        "parent_authorization_revision": authorization_revision(state)})
         target_identity["git_dir"] = git(target, "rev-parse", "--absolute-git-dir")
     binding["binding_revision"] = digest(binding)
     return {"binding": binding, "target_identity": target_identity, "settings": settings, "requirements": requirements}
@@ -193,10 +260,14 @@ def freeze(root: Path, child_dir: Path, target: Path, branch: str | None, integr
 def attach_package(child_dir: Path, frozen: dict, package_ref: str, package_id: str | None = None) -> dict:
     """The package file is part of the parent's accepted artifact, not new authority."""
     _, _, state, parent_dir = task_inputs(child_dir)
+    return accepted_package(parent_dir, state, frozen, package_ref, package_id)
+
+
+def accepted_package(parent_dir: Path, state: dict, frozen: dict, package_ref: str, package_id: str | None = None) -> dict:
     accepted = state["phases"].get("solution_design_and_convergence", {})
-    refs = accepted.get("artifact_refs", [])
+    refs = accepted.get("artifact_refs", []) if accepted.get("status") == "accepted" else []
     # An omitted design can bind its package attachment in the accepted requirements.
-    if not refs:
+    if not accepted or accepted.get("status") == "skipped":
         requirements_phase = state["phases"].get("goal_exploration_and_requirements", {})
         refs = requirements_phase.get("artifact_refs", []) if requirements_phase.get("status") == "accepted" else []
     if package_ref not in refs:
@@ -240,6 +311,8 @@ def attach_package(child_dir: Path, frozen: dict, package_ref: str, package_id: 
             return
         visiting.add(key)
         for dependency in packages[key]["dependencies"]:
+            if dependency != key and dependency in packages and packages[dependency]["child_task_id"] == packages[key]["child_task_id"]:
+                fail("a package cannot depend on another package of the same child; use distinct approved child tasks")
             visit(dependency)
         visiting.remove(key)
         visited.add(key)
@@ -266,8 +339,54 @@ def attach_package(child_dir: Path, frozen: dict, package_ref: str, package_id: 
     return frozen
 
 
-def package_admission(root: Path, child_dir: Path, record: dict, path: Path, *, allocate=False):
-    _, _, state, _ = task_inputs(child_dir)
+def dependency_delivery(root: Path, producer: dict, child_dir: Path) -> dict:
+    from .task_workflow import _assert_delegated_record_closed
+    from .worktree_delegation_messages import candidate, input_candidates
+    _assert_delegated_record_closed(child_dir.name, producer)
+    binding = producer["binding"]
+    acceptance = producer.get("owner_acceptance")
+    closure = producer["closure_evidence"]
+    if not isinstance(acceptance, dict):
+        fail("business dependency has no exact owner-accepted delivery")
+    takeover = acceptance.get("origin") == "owner_takeover"
+    source = closure.get("owner_result") if takeover else producer.get("result_evidence")
+    if (not isinstance(source, dict) or source.get("remaining") != []
+            or source.get("attempt_id") != producer["attempt_id"]
+            or source.get("binding_revision") != binding["binding_revision"]
+            or source.get("kind") != ("owner_result" if takeover else "result")
+            or not isinstance(source.get("head_commit"), str)
+            or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source["head_commit"])):
+        fail("business dependency has no complete accepted result")
+    expected = {"version": 1, "attempt_id": producer["attempt_id"],
+                "binding_revision": binding["binding_revision"],
+                "head_commit": source.get("head_commit"), "result_revision": digest(source)}
+    if (any(acceptance.get(key) != value for key, value in expected.items())
+            or not isinstance(source.get("source_commits"), list)
+            or acceptance.get("source_commits") != source["source_commits"]):
+        fail("business dependency acceptance does not identify its original result")
+    accepted = read(file_ref(child_dir, acceptance.get("acceptance_ref")))
+    if takeover:
+        if accepted != source:
+            fail("business dependency owner result changed after acceptance")
+    else:
+        expected["input_candidates_revision"] = closure.get("input_candidates_revision")
+        if acceptance.get("input_candidates_revision") != expected["input_candidates_revision"]:
+            fail("business dependency acceptance does not bind its complete input candidates")
+        for item in producer.get("inputs", []):
+            frozen_input(producer, runtime_path(root, child_dir.name), item)
+        reports = input_candidates(producer)
+        ordered = [reports.get(item["id"]) for item in producer.get("inputs", [])]
+        if (not ordered or any(item is None for item in ordered)
+                or digest(ordered) != closure.get("input_candidates_revision")
+                or candidate(producer, "result", current_head=False, reports=reports) != source
+                or accepted != expected):
+            fail("business dependency input or acceptance evidence changed")
+    return {"package_id": binding["package_id"], "child_task_name": child_dir.name,
+            **{key: expected[key] for key in ("attempt_id", "binding_revision", "head_commit", "result_revision")}}
+
+
+def package_admission(root: Path, child_dir: Path, record: dict, path: Path, *, allocate=False, authority=None):
+    _, parent, state, _ = authority if authority is not None else task_inputs(child_dir)
     admission = state.get("route_dependency_admission") or {}
     if (admission.get("admission_state") != "ready"
             or admission.get("task_route_revision") != state["task_route_revision"]
@@ -277,23 +396,67 @@ def package_admission(root: Path, child_dir: Path, record: dict, path: Path, *, 
     if record["binding"].get("format_version") != 3:
         return
     siblings = [read(other) for other in path.parent.parent.glob("*/record.json") if other != path]
+    children = approved_children(root, parent)
+    binding = record["binding"]
+    manifest = {item["id"]: item for item in record["package_manifest"]["packages"]}
+    original = record.get("dependency_deliveries")
+    if original is not None and (not isinstance(original, list) or any(not isinstance(item, dict) for item in original)):
+        fail("frozen business dependency identities are malformed")
+    if original is None and record["package"]["dependencies"] and any(
+            item["stage"] != "prepare" for item in record.get("inputs", [])):
+        fail("business dependency version was not frozen before execution; retain the original attempt")
+    deliveries = []
     dependencies = []
     for package_id in record["package"]["dependencies"]:
-        matches = [item for item in siblings if item.get("binding", {}).get("parent_contract_revision")
-                   == record["binding"]["parent_contract_revision"]
-                   and item.get("binding", {}).get("parent_task_id") == record["binding"]["parent_task_id"]
-                   and item.get("binding", {}).get("package_id") == package_id
-                   and item.get("status") == "retired"
-                   and item.get("closure_evidence", {}).get("disposition") == "integrated"
-                   and item.get("owner_acceptance")]
+        approved = manifest.get(package_id)
+        producer_child = children.get(approved["child_task_id"]) if approved else None
+        if approved is None or producer_child is None:
+            fail("business dependency has no exact approved child task")
+        expected = {key: binding.get(key) for key in (
+            "parent_task_id", "parent_task_name", "parent_route_revision",
+            "parent_contract_revision", "parent_authorization_revision", "approval_ref",
+            "package_ref", "package_sha256")}
+        expected.update(package_id=package_id, child_task_id=approved["child_task_id"],
+                        child_task_name=producer_child.name, target_locator=approved["target_repo"],
+                        **{key: approved[key] for key in (
+                            "target_mode", "execution_branch", "integration_branch",
+                            "contract_sha256", "requirements_sha256")})
+        for key in ("execution_branch", "integration_branch"):
+            expected[key] = branch_name(Path(approved["target_repo"]), approved[key])
+        matches = [item for item in siblings
+                   if all(item.get("binding", {}).get(key) == value for key, value in expected.items())
+                   and item.get("package") == approved and item.get("status") == "retired"
+                   and item.get("closure_evidence", {}).get("disposition") == "integrated"]
+        prior = next((item for item in original or [] if item.get("package_id") == package_id), None)
+        if not matches and prior is not None:
+            attempt = prior.get("attempt_id")
+            if not isinstance(attempt, str) or not SAFE_ID.fullmatch(attempt):
+                fail("business dependency has an invalid frozen attempt identity")
+            historical = runtime_path(root, producer_child.name).with_name(f"retired-{attempt}.json")
+            if historical.exists():
+                producer = read(historical)
+                if (all(producer.get("binding", {}).get(key) == value for key, value in expected.items())
+                        and producer.get("package") == approved and producer.get("status") == "retired"
+                        and producer.get("closure_evidence", {}).get("disposition") == "integrated"):
+                    matches.append(producer)
         if len(matches) != 1:
             fail("business dependency has no exact owner-accepted delivery")
         producer = matches[0]
+        delivery = dependency_delivery(root, producer, producer_child)
+        if prior is not None and prior != delivery:
+            fail("business dependency delivery was replaced; do not silently consume another version")
+        deliveries.append(delivery)
         producer_tree = Path(producer["binding"]["target_locator"])
+        producer_identity = identity(producer_tree)
+        if producer_identity["common_dir"] != producer.get("target_identity", {}).get("common_dir"):
+            fail("business dependency Git identity changed after acceptance")
         commit = producer["owner_acceptance"]["head_commit"]
         git(producer_tree, "merge-base", "--is-ancestor", commit, integration_branch_ref(producer["binding"]))
-        if matches[0].get("target_identity", {}).get("common_dir") == record["target_identity"]["common_dir"]:
+        if producer_identity["common_dir"] == record["target_identity"]["common_dir"]:
             dependencies.append(matches[0]["owner_acceptance"])
+    if original is not None and original != deliveries:
+        fail("business dependency set changed after its original admission")
+    record["dependency_deliveries"] = deliveries
     record["dependency_heads"] = [item["head_commit"] for item in dependencies]
     record["dependency_commits"] = sorted({commit for item in dependencies for commit in item["source_commits"]})
     if allocate:
@@ -528,9 +691,38 @@ def require_package_checks(record: dict, result: dict) -> None:
     for check in result["checks"]:
         if not isinstance(check, dict):
             continue
-        for identifier in (check.get("command"), check.get("name")):
-            if isinstance(identifier, str) and identifier in required:
-                by_command.setdefault(identifier, set()).add(str(check.get("status")))
+        identifiers = {identifier for identifier in (check.get("command"), check.get("name"))
+                       if isinstance(identifier, str) and identifier in required}
+        if len(identifiers) > 1:
+            fail("one check record cannot satisfy two distinct approved checks through aliases")
+        for identifier in identifiers:
+            by_command.setdefault(identifier, set()).add(str(check.get("status")))
     missing = [check for check in required if by_command.get(check) != {"passed"}]
     if missing:
         fail("explicit passing evidence is required for approved checks: " + ", ".join(missing))
+
+
+def require_preparation(record: dict, ready: dict) -> None:
+    observations = ready.get("observations")
+    if not isinstance(observations, dict):
+        fail("preparation requires actual rule, tool, Git and settings observations")
+    tree = Path(record["worktree_path"]).resolve()
+    if observations.get("git") != {"checkout": str(tree), "head_commit": record["binding"]["base_commit"]}:
+        fail("preparation Git evidence must identify the exact approved checkout and HEAD")
+    settings = {key: record["settings"][key] for key in ("provider", "model", "effort", "mode")}
+    if observations.get("settings") != settings:
+        fail("preparation settings evidence must identify the approved runtime selection")
+    for requirement, group in (("required_rules", "rules"), ("required_skills", "skills"),
+                               ("required_tools", "tools")):
+        values = observations.get(group, {})
+        if not isinstance(values, dict):
+            fail(f"preparation {group} observations must identify each required item")
+        for name in record["requirements"].get(requirement, []):
+            proof = values.get(name)
+            if (not isinstance(proof, dict) or proof.get("status") != "passed"
+                    or any(not isinstance(proof.get(key), str) or not proof[key].strip()
+                           for key in ("locator", "summary"))
+                    or group == "tools" and (
+                        proof.get("checkout") != str(tree)
+                        or not isinstance(proof.get("probe"), str) or not proof["probe"].strip())):
+                fail(f"preparation has no passing source/probe evidence for required {group}: {name}")

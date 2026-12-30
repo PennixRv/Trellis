@@ -320,6 +320,7 @@ def wait_for_node(args):
             ready = candidate(record, "ready", current_head=False)
             if (ready and ready.get("missing") == [] and not record.get("intent")
                     and not record.get("cancel_requested")
+                    and not record.get("pending_retirement")
                     and not any(item["stage"] != "prepare" for item in record.get("inputs", []))):
                 send_input(root, child_dir, record, path, "execute", rpc=rpc)
             reports = current_candidates(record)
@@ -658,9 +659,13 @@ def run(args):
                         contract.task_inputs(child_dir, require_authorization=False)
                     if args.disposition == "integrated":
                         current(root, child_dir)
+                        if b.get("format_version") == 3:
+                            package_admission(root, child_dir, record, path)
                         expected = record["owner_acceptance"]
                         selected = {key: expected[key] for key in (
                             "version", "attempt_id", "binding_revision", "head_commit", "result_revision")}
+                        if "input_candidates_revision" in expected:
+                            selected["input_candidates_revision"] = expected["input_candidates_revision"]
                         if read(file_ref(child_dir, args.acceptance_ref)) != selected:
                             fail("owner acceptance changed; preserve the pending retirement")
                     _finish_retirement(record, path)
@@ -750,6 +755,8 @@ def run(args):
                 if not result and args.disposition != "retained":
                     fail("bounded result and preserved source evidence required before retirement")
                 if result:
+                    if b.get("format_version") == 3:
+                        package_admission(root, child_dir, record, path)
                     clean_result(record, result, path)
                     contract.require_package_checks(record, result)
                     if result.get("remaining"):
@@ -769,7 +776,8 @@ def run(args):
                 if b.get("format_version") == 3 and result:
                     evidence["acceptance_candidate"] = {"version": 1, "attempt_id": record["attempt_id"],
                                                         "binding_revision": b["binding_revision"],
-                                                        "head_commit": result["head_commit"], "result_revision": digest(result)}
+                                                        "head_commit": result["head_commit"], "result_revision": digest(result),
+                                                        "input_candidates_revision": digest(input_candidates)}
                 if not args.execute:
                     if b.get("format_version") == 3:
                         evidence["native_closure"] = preview_closed
@@ -799,6 +807,8 @@ def run(args):
                     contract.task_inputs(child_dir, require_authorization=bool(result))
                     if result:
                         current(root, child_dir)
+                        if b.get("format_version") == 3:
+                            package_admission(root, child_dir, record, path)
                         if read(file_ref(child_dir, acceptance_ref)) != expected:
                             fail("owner acceptance changed during native observation; preserve the checkout claim")
                         final_result = candidate(record, "result")
@@ -844,11 +854,14 @@ def _retire_with_claim(record: dict, path: Path, request: dict, evidence: dict) 
 def _validated_input_candidates(record: dict, path: Path) -> list[dict]:
     if record.get("quarantined") or not record.get("inputs"):
         fail("quarantined or inputless attempt cannot be accepted as integrated")
+    for item in record["inputs"]:
+        contract.frozen_input(record, path, item)
     reports = read_input_candidates(record)
     if preparation := candidate_input(record, "ready"):
         ready = reports.get(preparation["id"])
         if not ready or ready["kind"] != "ready" or ready.get("missing") != []:
             fail("latest preparation must be ready before acceptance")
+        contract.require_preparation(record, ready)
     candidates = []
     for item in record["inputs"]:
         report = reports.get(item["id"])
@@ -935,21 +948,33 @@ def node_context() -> dict | None:
     control = resolve_task_dir(Path(context["control_task"]).name, Path(context["control_root"]))
     if control is None:
         fail("current delegated task is missing")
-    child = read(control / "task.json")
-    parent_dir = resolve_task_dir(child["parent"], Path(context["control_root"]))
-    if parent_dir is None:
-        fail("current parent task is missing")
-    parent = read(parent_dir / "task.json")
-    state = parent.get("meta", {}).get("task_workflow", {})
+    authority = contract.task_authority(Path(context["control_root"]), control)
+    child, parent, state, parent_dir = authority
     b = record["binding"]
     auth = state.get("implementation_authorization") or {}
-    if parent.get("status") != "in_progress" or state.get("current_phase_id") != "task_implementation" or state.get("task_route_revision") != b["parent_route_revision"] or auth.get("contract_revision") != b["parent_contract_revision"]:
+    if (parent.get("id") != b["parent_task_id"] or child.get("id") != b["child_task_id"]
+            or parent.get("status") != "in_progress" or state.get("current_phase_id") != "task_implementation"
+            or state.get("task_route_revision") != b["parent_route_revision"]
+            or auth.get("contract_revision") != b["parent_contract_revision"]
+            or auth.get("approval_ref") != b["approval_ref"]):
         fail("parent authorization changed; stop delegated implementation")
-    from .task_workflow import implementation_start_ready
-    if not implementation_start_ready(parent, parent_dir):
-        fail("parent implementation contract is no longer current")
     if b.get("format_version") not in {2, 3}:
         fail("incomplete legacy binding; stop and ask the controller to retain/rebind")
+    if b["format_version"] == 3:
+        if (b.get("parent_task_name") != parent_dir.name or b.get("child_task_name") != control.name
+                or b.get("parent_authorization_revision") != contract.authorization_revision(state)):
+            fail("accepted parent basis or exact child identity changed; stop delegated implementation")
+        if not b.get("package_ref"):
+            fail("current format-3 node requires its accepted package attachment")
+        frozen = contract.accepted_package(parent_dir, state, {"binding": dict(b)}, b["package_ref"], b["package_id"])
+        if any(frozen[key] != record.get(key) for key in frozen):
+            fail("accepted package changed; wait for controller revalidation")
+        checked = dict(record)
+        contract.package_admission(Path(context["control_root"]), control, checked,
+                                   Path(context["record_ref"]), authority=authority)
+        if any(checked.get(key) != record.get(key) for key in (
+                "dependency_deliveries", "dependency_heads", "dependency_commits")):
+            fail("business dependency evidence changed; wait for controller revalidation")
     inputs = [(control, "prd.md", "contract"), (control, b["settings_ref"], "settings"), (control, b["requirements_ref"], "requirements"), (Path(context["control_root"]), ".trellis/agents/delegated-worktree-primary-agent.md", "role"), (Path(context["control_root"]), ".trellis/agents/worktree-delegation-node.md", "node_method")]
     if record["requirements"].get("setup_ref"):
         inputs.append((control, record["requirements"]["setup_ref"], "setup"))
@@ -963,4 +988,9 @@ def node_context() -> dict | None:
                 fail("delegated frozen snapshot is missing, redirected or stale")
     if context.get("requirements") != record["requirements"] or context.get("settings") != record["settings"]:
         fail("delegated inline inputs are stale")
+    if b["format_version"] == 3:
+        latest = next(reversed(record.get("inputs", [])), None)
+        if latest is None:
+            fail("delegated node has no frozen assigned input")
+        contract.frozen_input(record, Path(context["record_ref"]), latest)
     return context

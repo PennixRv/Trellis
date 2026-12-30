@@ -29,6 +29,10 @@ When design is omitted, the attachment may instead be part of the accepted
 requirements artifact; ordinary native implementation authorization is still
 required.
 
+新format3绑定准确父子Task目录名与现有accepted／skip／authorization整体依据的修订；普通实施补证不改变该依据。只从实际accepted设计读取附件；设计缺省或skipped才回退accepted需求，skipped残留artifact不授予许可。同父内子ID必须唯一；同子包先后依赖在清单入口拒绝，改用独立批准的子任务，不隐式覆盖当前记录。
+
+旧format3缺完整授权依据或消息字节身份时，不自动补认新业务许可；原生观察、中断和保全入口继续可用，准确关闭后才能按当前批准重绑。format2的原有安全收尾不附加format3新输入条件。
+
 `directory` reuses an existing exact checkout and branch, including submodules;
 `worktree` remains the default. Never switch branches, stash/reset source, or
 initialize a target merely because it lacks Trellis. Freeze actual Git identity
@@ -58,6 +62,8 @@ runtime; unknown or contaminated delivery remains a failure. Recheck after RPC
 so a concurrent execute cannot be followed by a backward preparation input.
 Business followups retain their existing contract.
 
+新输入在原runtime内记录实际prompt和input context字节摘要。节点用明确control_root重核父子关系、完整accepted包、三项当前准入及原输入；不取得主控所有权，也不能把无效节点回退为普通主控。业务execute／followup前按节点方法中的准确observations结构检查Git、设置和每个required规则／Skill／工具来源；缺项仍停准备，自报探测不等于独立宿主证明。pending_retirement只允许观察和收尾，wait不得自动execute。
+
 ## Authority and closure
 
 Recheck current admission at resumed preparation and each new input. Safety
@@ -66,6 +72,10 @@ stop and preservation use scoped ownership checks, not renewed implementation
 authority. Daemon reidentification preserves old/new identity evidence; it must
 not silently change the instance for new writes. Recheck auto-archive policy
 and native labels before business input and acceptance.
+
+依赖交付按同附件摘要、父整体授权／路线、预期上游子任务及目标识别，并复核原owner接受文件、result、input候选与原生关闭。首次准入固定准确attempt／binding／result修订；后续发送及普通／owner核销重核同版交付和当前集成分支，不默换新HEAD。只有已固定的原交付可从准确retired-attempt记录恢复，历史定位本身不授权接受。旧证据不足时可保全，不能伪造新版交付证明。
+
+新普通接受文件除最终result修订外，还绑定`input_candidates_revision`，覆盖全部实际消费输入的ready、blocked及result候选；确认前后均重核对应prompt/context原字节。旧准备报告在预览后变化，即使最终result未变也不能沿旧接受文件核销。一份check的command/name别名不能抵两个不同的批准检查项。`task.py current`在有效节点中只读返回其准确控制子Task及`source: delegated_node`，不解析或物化目标项目主控会话；该视图不授予实施权限。
 
 Cancellation with unconsumed or unknown inputs quarantines the old Agent.
 Withdraw only owned message IDs and respect already_dispatching/not_found.
