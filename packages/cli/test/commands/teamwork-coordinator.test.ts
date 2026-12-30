@@ -4175,10 +4175,15 @@ describe("TeamworkSession teammate coordinator", () => {
         2,
       );
       expect(
+        activity.history
+          ?.filter((r) => r.batch === plan.batchId)
+          .map((r) => r.state),
+      ).toEqual(["settled", "settled"]);
+      expect(
         activity.rows
           .filter((r) => r.batch === plan.batchId)
           .map((r) => r.state),
-      ).toEqual(["settled", "settled"]);
+      ).toEqual([]);
       expect(activity.history).toContainEqual(
         expect.objectContaining({
           batch: plan.batchId,

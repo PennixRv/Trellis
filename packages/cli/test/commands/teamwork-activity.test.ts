@@ -578,6 +578,7 @@ it("pages terminal history separately without changing the activity counts", () 
       teammateId: `member-${index}`,
     })),
   ).flat();
+  rows.push({ ...assignment("QUEUED"), assignmentId: "current", attemptId: "current-attempt", teammateId: "current-member" });
   log(projectKey(cwd), "history", "thread", rows);
   const first = readTeamworkActivity(cwd, "thread", 2);
   const second = readTeamworkActivity(cwd, "thread", 2, 2);
@@ -586,11 +587,29 @@ it("pages terminal history separately without changing the activity counts", () 
   expect(second.history).toHaveLength(1);
   expect(second.historyMore).toBe(false);
   expect(second.counts.settled_failed).toBe(129);
+  expect(first.rows).toEqual([expect.objectContaining({ assignment: "current", state: "queued" })]);
+  expect(first.more).toBe(false);
+  expect(first.activeCoverage).toBe("complete");
+  expect(second.rows).toEqual(first.rows);
+  expect(first.counts.queued).toBe(1);
   expect(
     first.history?.some(
       (row) => row.assignment === second.history?.[0].assignment,
     ),
   ).toBe(false);
+});
+
+it("marks a truncated active list partial independently of a complete history page", () => {
+  log(projectKey(cwd), "current", "thread", Array.from({ length: 201 }, (_, index) => ({
+    ...assignment("QUEUED"), assignmentId: `work-${index}`, attemptId: `attempt-${index}`, teammateId: `member-${index}`,
+  })));
+  const view = readTeamworkActivity(cwd, "thread", 2);
+  expect(view.rows).toHaveLength(128);
+  expect(view.counts.queued).toBe(201);
+  expect(view.more).toBe(true);
+  expect(view.activeCoverage).toBe("partial");
+  expect(view.historyCoverage).toBe("complete");
+  expect(view.history).toEqual([]);
 });
 
 it("v2 keeps a settling or blocked batch visible after all individual rows become terminal", () => {
@@ -662,7 +681,7 @@ it("v2 keeps a settling or blocked batch visible after all individual rows becom
     batch("SETTLED_WITH_FAILURE"),
     receipt,
   ]);
-  expect(
-    readTeamworkActivity(cwd, "thread", 2).rows.map((row) => row.state),
-  ).toEqual(["settled_failed"]);
+  const settled = readTeamworkActivity(cwd, "thread", 2);
+  expect(settled.rows).toEqual([]);
+  expect(settled.history?.map((row) => row.state)).toEqual(["settled_failed"]);
 });

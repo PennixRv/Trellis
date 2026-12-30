@@ -1,5 +1,14 @@
 # Reading managed batch results
 
+`teamwork activity --owner-session <id> --view-version 2` keeps current `rows`
+separate from paged terminal `history`. `more` and `activeCoverage` describe the
+bounded current list; `historyMore`, `historyCoverage` and `--history-page`
+describe history. More than 128 current rows remain explicitly partial, with
+counts kept over the inspected input. Historical pagination does not truncate
+the current list or make its coverage partial. Incomplete source inspection
+still remains partial; it cannot prove a complete zero. Version 1 retains its
+mixed-row compatibility contract.
+
 Use `teamwork batch PLAN --task TASK --json` to read a settled batch, or
 `teamwork reconcile PLAN --task TASK --wait 1` to observe its original
 coordinator. Both resolve an existing batch by its frozen Session name,

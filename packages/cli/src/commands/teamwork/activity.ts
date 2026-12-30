@@ -809,6 +809,9 @@ export function readTeamworkActivity(
       right.revision - left.revision,
   );
   for (const row of rows) counts[row.state] = (counts[row.state] ?? 0) + 1;
+  const current =
+    version === 2 ? rows.filter((row) => !isFinished(row.state)) : rows;
+  const activeCoverage = current.length > maxRows ? "partial" : coverage;
   const history =
     version === 2
       ? rows.filter(
@@ -830,11 +833,12 @@ export function readTeamworkActivity(
     owner,
     observedAt: Date.now(),
     ...(version === 2
-      ? { scanStartedAt, activeCoverage: coverage, historyCoverage: coverage }
+      ? { scanStartedAt, activeCoverage, historyCoverage: coverage }
       : {}),
-    coverage,
+    coverage:
+      version === 2 && activeCoverage === "partial" ? "partial" : coverage,
     counts,
-    rows: rows.slice(0, maxRows),
+    rows: current.slice(0, maxRows),
     ...(version === 2
       ? {
           history: history.slice(
@@ -844,6 +848,6 @@ export function readTeamworkActivity(
           historyMore: history.length > historyPage * maxRows,
         }
       : {}),
-    more: rows.length > maxRows,
+    more: current.length > maxRows,
   };
 }
