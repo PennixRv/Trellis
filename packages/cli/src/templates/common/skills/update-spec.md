@@ -331,7 +331,7 @@ Development Flow:
 
 - `{{CMD_REF:break-loop}}` - Analyzes bugs deeply, often reveals spec updates needed
 - `{{CMD_REF:update-spec}}` - Actually makes the updates
-- `{{CMD_REF:finish-work}}` - Reminds you to check if specs need updates
+- `{{CMD_REF:finish-work}}` - Records session progress; use this update method separately when authorized spec changes are needed
 
 ---
 

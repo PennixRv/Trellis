@@ -1,6 +1,7 @@
 # Triggering Patterns
 
-Verbatim user phrasings that should make an AI reach for `trellis mem`. Calibrate instinct against these — if a user message hits one of these patterns and you do not reach for `mem`, you probably missed an obvious recall.
+以下话语是可能需要历史证据的线索，不是自动检索指令。先复用当前任务、规范和已在上下文中的
+事实；仍有具体缺口且查询范围已获准时才用`trellis mem`，普通启动、继续及收尾不例行查历史。
 
 Patterns are grouped by the *intent* behind the phrasing, not the surface words. The same intent shows up in different languages and registers.
 

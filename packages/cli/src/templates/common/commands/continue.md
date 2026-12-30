@@ -21,7 +21,7 @@ When the contract records a progression boundary, use `task.py phase assess <tas
 
 ## Phase operations
 
-Resume the known unfinished action first. Reassess auxiliary methods only when the problem, phase, or available capabilities have changed; reuse still-valid Skill bodies and decisions. Select relevant host-declared methods directly, or use an available workflow router for unclear combinations. Do not restart discovery, preload a collection, infer paths from old summaries, or repeat settled questions. Auxiliary methods do not change task state or action permissions.
+先判断本次真实新输入对范围、停止点和授权的影响，再续仍有效的未完动作；没有新业务指令的压缩或恢复才直接沿已知断点推进。有界只读请求不自动续旧写入，普通进度问答仍按当前授权继续，局部停止只影响所指范围。Reassess auxiliary methods only when the problem, phase, or available capabilities have changed; reuse still-valid Skill bodies and decisions. Select relevant host-declared methods directly, or use an available workflow router for unclear combinations. Do not restart discovery, preload a collection, infer paths from old summaries, or repeat settled questions. Auxiliary methods do not change task state or action permissions.
 
 Use the native task CLI for phase artifact revisions, acceptance, evidence-backed skips, waiting, blocking, resuming, returning to an earlier phase, route changes, implementation authorization, completion, and cancellation. Read task.py help for current arguments. Do not create a second status record or use formal session handoff to resume task work.
 

@@ -115,6 +115,11 @@ it("accepts a versioned content report under the managed mode contract", () => {
   );
   const instructions = buildTeamworkInstructions(role, "batch");
   expect(instructions).toContain("report_path");
+  expect(instructions).toContain("不写伪造的正式 blocked 报告");
+  expect(instructions).toContain("负结论仍可 complete");
+  expect(instructions).toContain("执行错误阻止完成（error）");
+  expect(instructions).toContain("必要输入、权限或环境（blocked）");
+  expect(instructions).toContain("尚未完成的工作（incomplete）");
   expect(buildTeamworkInstructions(role, "interactive")).not.toContain(
     "task_route_revision",
   );

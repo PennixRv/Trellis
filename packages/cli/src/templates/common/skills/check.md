@@ -97,7 +97,9 @@ Skip this step if your change is confined to a single layer.
 
 Report every violation you find. Then:
 
+当前请求若仅检查或审查，只交付发现、依据及修复建议，不执行下面的就地修改。已有明确修复授权时继续，不为机械小修重复请示；某个修复越界只暂停其依赖，继续其余已授权独立检查。
+
 - Mechanical and local (lint nit, missing type, wrong import, dead branch, failing assertion) → fix in place, then re-run project checks.
 - Local engineering judgment within the accepted contract → resolve it with evidence and continue. A material unresolved change to scope, public behavior, ownership, risk or acceptance → record the recommendation and pause dependent work for the project's decision process.
 
-If a fix would touch files outside the current task's scope, say so and stop instead of widening the change.
+If a fix would touch files outside the current task's scope, report that specific gap and pause the dependent fix instead of widening the change; finish independent authorized checks.

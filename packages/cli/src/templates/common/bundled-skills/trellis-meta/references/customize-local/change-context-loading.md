@@ -10,7 +10,7 @@ Context loading determines when AI reads workflow, task, spec, research, workspa
 4. `.trellis/scripts/common/task_context.py`
 5. `.trellis/scripts/common/active_task.py`
 6. Current platform hooks or agent files
-7. The current task's `implement.jsonl` / `check.jsonl`
+7. 当前任务及实际消费者使用的可选`implement.jsonl`／`check.jsonl`
 
 ## Context Sources
 
@@ -38,14 +38,15 @@ Context loading determines when AI reads workflow, task, spec, research, workspa
 
 ## JSONL Rules
 
-`implement.jsonl` / `check.jsonl` are the key context loading interface:
+`implement.jsonl`／`check.jsonl`是实际执行者消费时才维护的可选上下文引用，不代替主会话读取
+当前任务及适用规范，不决定派发或授权。不要无条件生成两份清单：
 
 ```jsonl
-{"file": ".trellis/spec/backend/index.md", "reason": "Backend conventions"}
-{"file": ".trellis/tasks/04-28-x/research/api.md", "reason": "API research"}
+{"file": ".trellis/spec/index.md", "reason": "Applicable project conventions"}
+{"file": ".trellis/tasks/in_progress/04-28-x/research/api.md", "reason": "API research"}
 ```
 
-Include only spec/research files. Do not put code files that will be modified into these manifests; agents read code files themselves during implementation.
+Use real paths from the current project and task; historical flat task paths are not current layout examples. Include only spec/research files. Do not put code files that will be modified into these manifests; agents read code files themselves during implementation.
 
 ## Change Session Context
 

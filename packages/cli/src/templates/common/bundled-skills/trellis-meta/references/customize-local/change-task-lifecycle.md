@@ -18,12 +18,15 @@ Read the installed project's workflow and task record before changing task creat
 | --- | --- |
 | Run a script after task creation or start | hooks.after_create or hooks.after_start in .trellis/config.yaml |
 | Run a script after clearing the session task pointer | hooks.after_finish in .trellis/config.yaml |
+| Run a script after native task completion | hooks.after_complete in .trellis/config.yaml |
 | Change default task fields | .trellis/scripts/common/task_store.py |
 | Change task parsing or lookup | .trellis/scripts/common/task_utils.py |
 | Change lifecycle and phase contracts | .trellis/scripts/common/task_workflow.py and Core task model |
 | Change active task behavior | .trellis/scripts/common/active_task.py and host integration |
 
 Lifecycle hooks receive TASK_JSON_PATH for the affected task. Hook failures should follow the existing behavior of the native operation and must not silently corrupt task state.
+
+Creating or attaching a task, accepting a phase, and completing its lifecycle are distinct operations; none grants business implementation permission. Configuring a lifecycle hook can add file, process or external-service side effects to those operations. Inspect its command, target and actual trigger and obtain the corresponding authorization before enabling or invoking it. A successful event or hook receipt does not substitute for the implementation contract or its approval.
 
 Keep project-specific fields under task.json meta unless the standard schema must change. When changing the schema, inspect every reader and writer.
 

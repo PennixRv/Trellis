@@ -59,6 +59,10 @@ When modifying a platform directory, also confirm whether `.trellis/workflow.md`
 
 When an AI customizes local Trellis files, it does not need to maintain hashes manually. It is normal for Trellis update to recognize the result as "modified by the user."
 
+缺少某个哈希条目不能单独证明文件属于项目、未受管或可覆盖。先看原生update预览及其
+分类、实际来源和当前差异，再按准确授权选择保留、候选或覆盖；缺元数据时保留未知，
+不手写哈希或以缺记录推定归属。
+
 ## Local Customization Boundaries
 
 Editable by default:

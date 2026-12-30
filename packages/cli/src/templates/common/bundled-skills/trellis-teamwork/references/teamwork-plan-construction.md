@@ -85,11 +85,11 @@ and explicit `assignments`. Do not specify a batch `deadline`. A minimal member 
   "profile": "review",
   "configuration": "codex-sol",
   "selection_reason": "Use the requested reviewer for a fresh check of this stable contract; its finding will decide acceptance without repeating the main implementation work.",
-  "summary": "Review the selected change",
+  "summary": "Check stale-response handling in the supplied candidate",
   "scope": "src/example.ts",
-  "input": "Inspect the assigned source and return evidence in the requested report.",
+  "input": "The candidate and its current source references are attached. Can a delayed response from object A overwrite object B after switching to B? Trace the request identity checks and report a counterexample or the guard that prevents it; do not wait for another assignment or edit source.",
   "source_digest": "<SHA-256 of the selected source evidence>",
-  "acceptance": ["Cite precise source locations and explain observable impact"],
+  "acceptance": ["Answer this question using the attached current candidate, cite precise source locations, and explain the observable impact or the evidence that rules it out"],
   "max_retries": 0
 }
 ```
@@ -341,11 +341,22 @@ answer. Retention may remove failed-attempt artifacts. Main-agent semantic
 review checks the answer and evidence against the acceptance criteria; shape
 validation does not perform that review or change native task acceptance.
 
+`complete` can report a supported negative conclusion: the assigned question is
+answered and its acceptance criteria are met. An optional check's limitation
+does not alone prevent completion. Otherwise select `error` first when an
+unrecovered execution failure prevents completion, then `blocked` for a missing
+necessary input, permission or environment, otherwise `incomplete` for unfinished
+assigned work. Missing necessary evidence is not a negative finding. Retain
+overlapping limitations, obtained evidence and remaining scope in the report.
+
 The coordinator returns `AWAITING_REVIEW`, `ALL_ACCEPTED`, `SETTLED_WITH_FAILURE`, or
 `RECONCILIATION_REQUIRED`. For `AWAITING_REVIEW`, read every report and its
 evidence, limitations and unresolved items, then use `trellis teamwork review`
 with the exact task, batch and assignment identity (see `review --help`).
-Accept or request rework through that native interface; do not edit receipts.
+Accept or reject that exact report through the native interface; do not edit
+receipts. `final_failed` settles its disposition; it neither authorizes nor
+automatically dispatches another attempt. Any rework requires a separate,
+authorized task-level decision and the applicable native recovery or new-plan route.
 For `ALL_ACCEPTED`, review every accepted report
 against the phase contract, record the evidence in the task-owned artifact, and
 use the native task acceptance gate before advancing. For

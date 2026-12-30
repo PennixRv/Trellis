@@ -5,7 +5,7 @@ Load the session's Trellis context. Route a new request through `trellis-request
 ## Load context
 
 - If the project or active task is not established, run `{{PYTHON_CMD}} ./.trellis/scripts/get_context.py` once.
-- Use the current phase breadcrumb to find the phase Skill and its `workflow.md`. If the breadcrumb is unavailable, `{{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode phase` locates the phase guide; use `task.py phase show <task>` for the native task cursor. When the target has no Trellis assets, inspect its own instructions without initializing it unless the user asked.
+- Resolve the actual target and any existing task before looking for a phase. Use the current phase breadcrumb to find the phase Skill and its `workflow.md`. If a known task has no breadcrumb, `{{PYTHON_CMD}} ./.trellis/scripts/get_context.py --mode phase` locates the phase guide; use `task.py phase show <task>` for its native cursor. A taskless reply has no phase cursor and is not an error. When the target has no Trellis assets, inspect its own instructions without initializing it unless the user asked.
 - Pass the established context to intake or resume. Reload only the part that is missing or whose project, task, phase, or workflow source has changed.
 
 ## Route the current request

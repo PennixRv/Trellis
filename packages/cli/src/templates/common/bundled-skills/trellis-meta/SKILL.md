@@ -7,7 +7,11 @@ description: "Understand and customize the local Trellis architecture inside a u
 
 This skill is for local Trellis users who have already run `trellis init` in a project. After reading it, an AI should understand the Trellis architecture, operating model, and customization entry points inside that user project, then modify the generated `.trellis/` and platform directory files according to the user's request.
 
-Trellis v0.6 adds three architectural surfaces on top of the pre-v0.6 workflow / persistence / platform model. First, the Teamwork runtime: `trellis teamwork` coordinates teammate processes through project-scoped JSONL event logs at `~/.trellis/teamwork/<project>/<session>/events.jsonl`, with a process guard, forum threads, durable idempotency keys, and a bundled `.trellis/agents/teammate.md` role card. Second, cross-session memory: `trellis mem list | search | context | extract | projects` reads raw Claude Code, Codex, and Pi Agent JSONL already on disk, slices by `--phase brainstorm|implement|all`, and never uploads anything. Third, a dual-package npm release: `@pennixrv/trellis` (CLI) and `@pennixrv/trellis-core` (SDK with `/teamwork`, `/task`, `/mem`, `/testing` subpaths) ship in lockstep on one version. Treat these as first-class customization surfaces alongside the per-platform integration files.
+当前架构包括原生Task五阶段、Teamwork只读队员运行、Paseo实施委派及按需历史检索。
+`trellis teamwork`管理准确Session和事件，角色卡位于`.trellis/agents/`；
+`trellis mem`按当前已支持的平台读取本地原始历史，历史create／start切片不代表当前阶段或授权。
+CLI `@pennixrv/trellis`、Core SDK `@pennixrv/trellis-core`及可选Paseo adapter沿同源同版发布，
+不是新的任务或状态权威。具体能力以实际CLI help、已选workflow及相关源文件为准。
 
 The default operating scope is local files in the user project:
 
@@ -15,9 +19,10 @@ The default operating scope is local files in the user project:
 - Platform directories and native capabilities vary by configurator. Pi installs `.pi/extensions/trellis/index.ts`, prompts and settings; do not infer a dispatch interface from the extension directory. Reasonix uses `.reasonix/skills/`; Kimi Code and DeepSeek Harness use shared `.agents/skills/` plus their native project layers. Check the platform map and current configurator before claiming an interface is installed.
 - Shared skill layer: `.agents/skills/`.
 - User-owned Teamwork Session store outside the project tree: `~/.trellis/teamwork/<project>/<session>/events.jsonl`.
-- Raw platform conversation logs queryable via `trellis mem`: `~/.claude/projects/`, `~/.codex/sessions/`, and `~/.pi/agent/sessions/` (OpenCode adapter degraded for the v0.6 line).
+- 原始历史格式及路径按`trellis-session-insight`和当前`trellis mem help`核对；
+  项目内查询与全局枚举分别遵守实际范围授权，不按旧版本平台说明推定当前能力。
 
-Do not assume the user has the Trellis source repository. Do not default to modifying the global npm install directory or `node_modules` — both `@pennixrv/trellis` and `@pennixrv/trellis-core` ship as published packages sharing one version and one git tag per release.
+Do not assume the user has the Trellis source repository. Do not default to modifying the global npm install directory or `node_modules`; the CLI, Core SDK and optional Paseo adapter are published from one accepted source and version.
 
 ## How To Use
 

@@ -33,8 +33,8 @@ Full flag reference for the five subcommands. Pin this as the authoritative sour
 ## Common one-liners
 
 ```bash
-# What past sessions discussed "deadlock" anywhere on this machine?
-trellis mem search "deadlock" --global --limit 20
+# What past sessions discussed "deadlock" in this authorized project?
+trellis mem search "deadlock" --cwd <project-root> --limit 20
 
 # Inside a specific session, surface the top 5 turns that mention "lock contention"
 # plus 2 turns of surrounding context.
@@ -44,7 +44,7 @@ trellis mem context 5842592d --grep "lock contention" --turns 5 --around 2
 # the user started a week ago.
 trellis mem extract 5842592d --phase brainstorm
 
-# List every project this machine has Trellis sessions for, with counts.
+# Only when cross-project history discovery is authorized: list projects.
 trellis mem projects
 ```
 
@@ -55,6 +55,7 @@ trellis mem projects
 
 ## Caveats
 
+- 默认限定已授权项目。`projects`始终全局，`--global`跨项目；只缺session ID不授权扩大范围。
 - **SQLite sources** use built-in `node:sqlite` on Node.js 22.16.0 or newer. Each read has its own transaction. Report source warnings; a partial result is not proof that a session is absent.
 - **OpenCode** supports `--include-children` in search/context. For merged turns, use `origin.sessionId` and `origin.idx` to locate the original turn. The top-level context `idx` is the merged position. Neighbors stay in the same session. A short budget can omit hits; check `is_hit` on displayed turns rather than assuming all matches are visible. OpenCode warns and returns all dialogue for unsupported historical `--phase` slicing.
 - **`--platform devin` is Cognition Devin CLI** (`~/.local/share/devin/cli/sessions.db`). It is not `trellis init --devin` (Devin Desktop / Cascade) and not Factory Droid.

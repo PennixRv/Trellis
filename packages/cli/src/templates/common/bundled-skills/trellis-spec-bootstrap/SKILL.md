@@ -26,7 +26,7 @@ Use this skill to create or refresh `.trellis/spec/` guidelines from the real co
 
 ## Operating Rules
 
-- Treat templates as starting points, not contracts. Delete, rename, split, or add spec files when the repository calls for it.
+- Treat templates as starting points, not contracts. Delete, rename, split, or add spec files only within the actual spec-work authorization; identifying a placeholder does not itself authorize deletion. Preserve content outside that scope.
 - Prefer source-backed rules over generic advice. Every important recommendation should point at a real file or repeated local pattern.
 - The main session owns this loop. This skill does not dispatch native helper agents or establish a collaboration route.
 - Native `init` prepares missing navigation; it does not prove that spec content is useful. Ordinary existing-project reentry only repairs the missing root index, without recreating topics, guides or package mappings. An authorized source-backed refresh may still be required.

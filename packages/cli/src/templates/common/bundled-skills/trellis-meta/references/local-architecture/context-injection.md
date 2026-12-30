@@ -26,9 +26,13 @@ If the user feels the AI does not know the current task in a new session, first 
 
 ## workflow-state
 
-workflow-state is a lightweight hint injected around each user turn. Based on current task status, it selects a block from `.trellis/workflow.md`, such as `no_task`, `planning`, `in_progress`, or `completed`.
+workflow-state按当前原生任务、阶段及状态提供提示。来源是实际选中的工作流：默认
+`.trellis/workflow.md`，或任务显式选择的`.trellis/workflows/<id>.md`。
+有当前阶段时使用其准确phase ID及状态；无任务、记录错误、路线未初始化或交付已接受但
+生命周期未结时分别处理`no_task`、`task_error`、`planning`或`closeout_pending`。
+终态任务不凭旧`completed`示例继续注入实施提示；以当前原生投影和所选源区块为准。
 
-If the user wants to change "what the AI should do next in a given state," edit the corresponding state block in `.trellis/workflow.md` first.
+修改下一步提示时先核真实选中来源、对应区块与阶段Skill，不只按生命周期名推断业务阶段。
 
 ## 任务与协作上下文
 
@@ -39,10 +43,12 @@ If the user wants to change "what the AI should do next in a given state," edit 
 `implement.jsonl` and `check.jsonl` contain one JSON object per line:
 
 ```jsonl
-{"file": ".trellis/spec/backend/index.md", "reason": "Backend rules"}
+{"file": ".trellis/spec/index.md", "reason": "Applicable project rules"}
 ```
 
-Readers should skip rows without a `file` field (e.g. legacy `_example` placeholders). When configuring JSONL, the AI should include only spec/research files, not pre-register code files that will be modified.
+按实际消费者schema逐条核验，不能静默跳过缺`file`、坏JSON或不支持的记录；
+示例行仅在明确声明且消费者支持时按其合同处理。清单只列规范和研究资料，不预登记待改源码，
+也不以清单代替准确输入字节和原生Task依据。
 
 ## Active Task And Context Key
 

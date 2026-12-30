@@ -26,8 +26,8 @@ flowchart TD
   gaps -->|"核心目标、交付对象或目标层验收"| goal_exploration_and_requirements["回到目标探索与需求核对阶段"]
   gaps -->|"必要证据缺失"| wait["补可查证据；只暂停依赖缺项的动作"]
   gaps -->|"必要用户决定缺失"| decision_grill["同步问必要决定；继续不依赖答复的核验"]
-  decision_grill --> candidate
-  wait --> candidate
+  decision_grill -->|"取得真实答复"| candidate
+  wait -->|"取得新证据或相关状态已改变"| candidate
   gaps -->|"无"| residual{"是否有可保留的合同外或已延期遗留？"}
   residual -->|"是"| record["记录责任方、触发条件、影响和后续引用"]
   residual -->|"否"| user_gate{"交付需要用户接受？"}
@@ -38,7 +38,7 @@ flowchart TD
   answer -->|"接受"| accept
   accept --> ready["继续归档前置；按原生生命周期 complete"]
   answer -->|"未答复或答复不清"| user_wait["不当作接受；继续独立核验"]
-  user_wait --> candidate
+  user_wait -->|"取得真实答复、新事实或相关状态变化"| candidate
   answer -->|"要求修订或拒绝"| invalidate["使当前交付候选失效并判断最早受影响阶段"]
   invalidate -->|"实施、集成或验证"| task_implementation
   invalidate -->|"候选、标准或条件"| decision_space_construction_and_merging
@@ -56,7 +56,7 @@ flowchart TD
   cancelReview["核验当前路线涉及的子任务和资源处置"]
   cancelReview --> safe{"是否仍有资源可能写入、泄露或造成数据风险？"}
   safe -->|"是或状态未知"| preserve["保留现场并阻止取消"]
-  preserve --> cancelReview
+  preserve -->|"取得退出证据或资源状态变化"| cancelReview
   safe -->|"否"| cancelled_accept["绑定并接受 cancelled 结果及证据"]
   cancelled_accept --> cancel["task.py cancel --reason --evidence-ref"]
 ```

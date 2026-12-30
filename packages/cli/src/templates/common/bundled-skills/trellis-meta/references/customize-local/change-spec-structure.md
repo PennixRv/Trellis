@@ -7,7 +7,7 @@ When the user wants to change the engineering conventions AI follows, add new sp
 1. `.trellis/config.yaml`
 2. `.trellis/spec/`
 3. `.trellis/workflow.md` planning artifact guidance in Solution Design and Convergence Phase
-4. Current task `implement.jsonl` / `check.jsonl`
+4. 当前任务资产及实际执行者消费的可选 `implement.jsonl`／`check.jsonl`
 
 ## Common Needs
 
@@ -17,8 +17,8 @@ When the user wants to change the engineering conventions AI follows, add new sp
 | Add shared thinking guides | `.trellis/spec/guides/` |
 | Adjust monorepo packages | `packages` in `.trellis/config.yaml` |
 | Change default package | `default_package` in `.trellis/config.yaml` |
-| Control spec scanning scope | `spec_scope` in `.trellis/config.yaml` |
-| Make a task read a new spec | Task `implement.jsonl` / `check.jsonl` |
+| Control package navigation scope | `session.spec_scope` in `.trellis/config.yaml`；不筛掉共享主题或按文件paths注入，也不授予／撤销访问权 |
+| Make a task read a new spec | 当前任务资产的明确引用；仅实际执行者消费时维护可选JSONL |
 
 ## Add A Spec Layer
 
@@ -47,7 +47,8 @@ Monorepo example:
 
 ## Update Context
 
-Adding a spec does not mean every task automatically reads it. The current task must reference it in JSONL:
+新增规范不意味着每个任务都会读取。当前任务需要它时，在既有资产中引用；
+只有实际执行者读取相应清单时才按需添加JSONL，不无条件生成两份无人消费的清单：
 
 ```bash
 python3 ./.trellis/scripts/task.py add-context <task> implement ".trellis/spec/webapp/security/index.md" "Security conventions"

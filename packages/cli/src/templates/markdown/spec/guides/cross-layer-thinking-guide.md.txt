@@ -125,16 +125,16 @@ After implementation:
 
 ## Cross-Platform Template Consistency
 
-In Trellis, command templates (e.g., `record-session.md`) exist in **multiple platforms** with identical or near-identical content. This is a cross-layer boundary.
+In Trellis, shared command and Skill sources are rendered for multiple platforms. Their common source, platform adapters and installed outputs form a cross-layer boundary.
 
 ### Checklist: After Modifying Any Command Template
 
-- [ ] Find all platforms with the same command: `find src/templates/*/commands/trellis/ -name "<command>.*"`
-- [ ] Update all platform copies (Markdown `.md` and TOML `.toml`)
-- [ ] For Gemini TOML: adapt line continuations (`\\` vs `\`) and triple-quoted strings
-- [ ] Run `/trellis:check-cross-layer` to verify nothing was missed
+- [ ] Locate the maintained source in `packages/cli/src/templates/common/commands/`, `common/skills/` or `common/bundled-skills/`
+- [ ] Inspect its shared loader and the actual platform configurators; change platform-specific sources only when needed
+- [ ] Verify rendered Markdown, TOML escaping and placeholders through the native build and affected distribution tests
+- [ ] Use the host's declared `trellis-check` entry for applicable cross-layer checks; do not invoke a retired command or hand-edit installed copies
 
-**Real-world example**: Updated `record-session.md` in Claude to use `--mode record`, but forgot iFlow, Kilo, OpenCode, and Gemini — caught by cross-layer check.
+**Historical example**: Updating only a Claude command copy missed other platforms. Current shared-source rendering removes that duplication, but its distribution still needs verification.
 
 ---
 
@@ -155,7 +155,7 @@ against both fresh init and upgrade paths.
       the older `.trellis/.version`
 - [ ] Add an upgrade regression using an older pristine template fixture, then
       assert the installed file reaches the current packaged shape
-- [ ] Update the backend spec that owns the runtime contract
+- [ ] Update the actual owner spec for the runtime contract; it need not be a backend layer
 
 ---
 

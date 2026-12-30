@@ -1,6 +1,6 @@
 ---
 name: trellis-session-insight
-description: "Reach into past AI conversation history through the `trellis mem` CLI. Use whenever the user asks 'how did we solve X last time', 'have we discussed this before', 'what was the decision on X', 'remind me what we did in this task', '上次怎么解的', '之前讨论过吗', '想起一段对话', or when starting a brainstorm that overlaps prior work, debugging a familiar bug, continuing a task across sessions, or doing a finish-work review. Returns raw past dialogue; decide for the moment whether to update spec, append to task notes, quote inline in the answer, or just internalize."
+description: "Use trellis mem for a specific authorized gap in past decisions or dialogue: prior-solution recall, a familiar bug, or cross-session context missing from current task records. Reuse available facts first; ordinary startup, continuation and finish-work do not require history search. Returns raw dialogue, not task authority or write permission."
 ---
 
 # Trellis Session Insight
@@ -14,6 +14,10 @@ It is intentionally a **capability skill, not a workflow**. There is no fixed ou
 A local CLI that indexes the user's past Claude Code, Codex, Devin CLI, Grok, OpenCode, Pi Agent, and ZCode conversation logs and lets you list, search, slice by Trellis task boundaries, and dump cleaned dialogue from them. Claude and Codex use `~/.claude/projects/` and `~/.codex/sessions/`. Devin CLI (Cognition terminal agent, not `trellis init --devin` Desktop) uses `~/.local/share/devin/cli/sessions.db`. Grok uses `~/.grok/sessions/`. OpenCode uses `~/.local/share/opencode/opencode.db` (zero-dependency SQLite reader). Pi uses its default or environment-configured session root, global `~/.pi/agent/settings.json`, and the scoped project's `.pi/settings.json`; relative `sessionDir` values resolve from the settings file directory. Project-local Pi settings require project-scoped lookup through the current cwd or `--cwd`. ZCode uses `~/.zcode/cli/db/db.sqlite`.
 
 Nothing in `mem` is uploaded. All reads are local.
+
+本地可读不等于已获准搜索全部私人历史。默认限定当前已授权项目，先复用当前任务、规范和已有
+上下文；只有具体缺口才查询。`projects`始终全局，`--global`覆盖跨项目，两者都须相应范围授权；
+不知道session ID时先在本项目list／search，不自动枚举全机项目。
 
 ## When to reach for it
 
@@ -53,7 +57,7 @@ Full CLI reference is in `references/cli-quick-reference.md`. The 80% case is on
 
 ```bash
 # Find sessions whose contents mention a keyword (project-scope is default;
-# add --global to search every project on this machine).
+# add --global only for an authorized cross-project search).
 trellis mem search "<keyword>"
 
 # Dump dialogue from one session, optionally filtered by phase or keyword.
@@ -63,12 +67,17 @@ trellis mem extract <session-id> --grep "<keyword>"
 # Drill into a session: top-N hit turns + surrounding context.
 trellis mem context <session-id> --turns 3 --around 2
 
-# When you do not know the session id yet, start with list + filter.
+# When the session id is unknown, start inside the authorized project.
 trellis mem list --cwd <project-path>
-trellis mem projects   # → list active project cwds, then narrow
+# Only with cross-project discovery authorization:
+trellis mem projects
 ```
 
-Phase slicing (`--phase brainstorm|implement|all`) cuts the session at `task.py create` and `task.py start` boundaries. For a finish-work review of the current task, `--phase brainstorm` recovers the planning discussion and `--phase implement` recovers the execution loop. Default is `all`.
+Phase slicing (`--phase brainstorm|implement|all`) uses recorded `task.py create` and `task.py start`
+calls as historical windows, not the current five business phases or implementation authorization.
+Start may only bind a task, may be absent, or may cover a different task in the same session.
+先核准确session与任务内容；边界不适用时用`--phase all`及关键词／上下文定位，不将窗口名
+当作阶段或归属事实。Default is `all`.
 
 ## Triggering patterns
 

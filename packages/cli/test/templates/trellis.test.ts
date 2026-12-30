@@ -292,8 +292,8 @@ describe("trellis template constants", () => {
 
     expect(planning).toContain("task.py phase init");
     expect(planning).toContain("实施授权");
-
-
+    expect(planning).toContain("不要求补造该阶段接受");
+    expect(planning).toContain("分析路线不因此新增实施合同");
   });
 
   it("start command enters the requirements Skill and follows the current phase route", () => {
