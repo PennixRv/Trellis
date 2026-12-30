@@ -75,10 +75,14 @@ implicit-history restrictions remain role obligations; do not publish unproven
 memory-isolation or provider-feature claims in the host proof.
 
 冻结输入时，共用同一份已读取的common role正文解析prompt并计算原role摘要。
-context正文及manifest解析所用UTF-8块同时进入原contextDigest，不能为摘要再读一次
-当前文件，把后来的字节绑定到先前prompt。摘要字段、路径／NUL次序及存量计划的
-验证算法不变；manifest保留本次解码块至摘要完成，不再拼接另一份完整源字符串。
-inline、required及on-demand引用均沿这一路径，派发前仍复验当前context来源。
+context正文及manifest使用同一次受限读取的字节严格解码UTF-8并计算原contextDigest，
+不能为摘要再读一次当前文件，把后来的字节绑定到先前prompt。读取前后核准同一
+普通文件、根范围、大小及对象未变化；glob先核准枚举根。摘要字段、路径／NUL次序
+及存量计划的验证算法不变。manifest逐条拒绝坏JSON、缺file及非文本delivery，
+只有显式`_example: true`跳过；inline、required及on-demand均复核原来源。
+角色正文不得为空，专业卡仍支持纯Markdown，不强制frontmatter。
+当前Task有接受产物、实施授权或省略依据时，经原生`phase verify`检查绑定字节；
+该命令不要求新的候选、不改Task状态，也不自动把接受正文加入模型输入。
 
 retry／resume沿原lineage保存任务内父计划定位`plan_path`，身份仍由原batch和plan
 摘要确定。历史缺定位时只在当前任务内有界查找准确原身份，不能猜文件名或改用
@@ -87,21 +91,40 @@ batch预检及实际dispatch共用继承校验，复验整条父链的输入、�
 预算及独立审查条件；原reservation或前台等待未清不能开始新恢复。schema-3 brief
 的`max_retries`必须匹配assignment，schema-2历史brief仍可缺该字段。原resume
 进程／scope退出、准确Codex线程及可恢复失败原因由同一校验供构造和派发消费；
+缺少原生轮次／有效配置证明的旧schema恢复不启动进程，不修改旧历史或伪造证明；
+可保留原事实后走已授权的隔离retry。正常旧计划的隔离执行及历史读取仍可用。
 存在可用原报告时先恢复报告，不再请求模型。执行中发现父链变化进入原核销路径，
 不重写旧事实或绕过保留容量。父计划定位参与证据保护，不因子执行结算即删除。
 
 取消意图不能提前换掉原provider轮次：ACP等待原prompt终态，竞态返回`end_turn`
 仍交付原答案；只有同代取消确认才抑制主动取消的error。闲置期session/update
-不积入下一轮。逐项配置之后再次核整组实际选项，后设置不能重置前一项却仍准入。
+不积入下一轮。权限请求仅在已就绪、会话匹配、当前轮次有效且未取消时沿既定
+策略选允许项；其他请求返回取消，不授权其他会话。逐项配置之后再次核整组实际
+选项，后设置不能重置前一项却仍准入；本会话配置更新与所选值矛盾则撤销就绪，
+在途轮次不得再成功交付，其他会话或同值更新不撤销当前资格。
 Codex保留取消期间的最终答案，成功完成须等最终正文及原turn/start响应身份共同
 确认；早到done只暂存，不先释放当前turn。明确旧turn、错误thread及已结轮次的
-迟到帧不进入下一轮，start响应冲突报错而不发送第二次输入。
+迟到帧不进入下一轮，缺归属或相互矛盾的权威轮次通知报错，start响应冲突报错
+而不发送第二次输入。所有Codex握手共同核明确指定的模型／强度，缺回执不算匹配；
+schema4受管路径继续核完整有效配置、明确idle及准确尾轮，空工具页不冒充覆盖。
+工具定义及运行状态属于配置指纹；比较不依赖对象键序。
+Claude在首条输入后才能取得部分回显；明确命名模型或准确session矛盾时停用该
+流，不再接受后续成功结果。未指定模型、缺回显及family／gateway别名仍是未证实
+的选型，不把命令行参数当成有效模型证明；无日期的完整ID可接受同ID的日期版本，
+已指定日期则不得换日期。别名解析不靠硬编码当前版本表。
 
 计划schema4继承schema3逐包执行额度、无批次deadline及report2，新增显式
 `reuse_group`共享许可和`evaluation_group.kind=review_line`。未分组仍隔离，
 同组不能跨评估线；review共享必须声明同线，committee互盲成员不得共享。
 每个brief同时冻结共享／评估声明，派生计划保留原条件，不因切成general扩权。
 schema2／3不能声明这些新字段，旧执行器继续明确拒绝schema4。
+
+新构造的共享计划还必须显式冻结 `history_visibility: "reuse_group"`，含义是允许
+看见组内前序原生输入、工具输出和结果；不扩大读取或动作权限，不是技术隔离。
+组内声明不得矛盾，盲审和独立评估线仍隔离。旧计划与原历史不改写；没有该声明的
+旧未启动计划仍可隔离执行，预检显示准确原因，不追认跨包历史权限或全量要求重冻。
+Task接受依据的字节校验复用原生只读 `phase verify`，在新准入／发送／审阅点核对；
+它不要求当前阶段已有完整候选，不把接受文件自动注入队员，旧show仍用于诊断。
 
 schema4的Codex受管执行沿原协调流记录`provider_turn_intent`、
 `provider_turn_started`和`provider_turn_completed`，绑定同一connection、原RPC

@@ -3,6 +3,11 @@
 The plan's `coordination_mode` selects the call shape. It is independent from
 the teammate role, execution profile, and Teamwork Session type.
 
+Choose whether delegation is useful before choosing a mode. Follow the fit and
+readiness guidance in `teamwork-plan-construction.md`; default member counts and
+available capacity are not dispatch targets. One consultation does not require
+three advisors, and one review does not automatically justify a committee.
+
 All modes use the same schema-2 content report and common `--json` result
 envelope. Mode selection does not waive result validation or main-agent
 semantic review. It also does not transfer FIFO or process control to a model.

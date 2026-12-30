@@ -13,12 +13,29 @@ Sessions, worktrees, nodes and attempts retain their own object names.
 `trellis teamwork` is the local multi-agent collaboration runtime. A
 Teamwork Session is the persistent chat or forum object used by the runtime;
 it is independent from the Trellis task lifecycle and does not own business-phase progress.
-Use Teamwork when agents need a durable event log, a bounded teammate
-assignment, a one-shot consultation, or a forum discussion.
+Choose Teamwork for a worthwhile bounded assignment, independent consultation,
+or discussion. A durable event log or available worker capacity alone does not
+justify another agent.
 
 Typical user signals: “和 codex/claude 讨论”, “brainstorm with another agent”, “派一个 teammate 做 review”, “open a Teamwork forum”, “look at this thread”, “Teamwork 卡住了 / 没输出”, “progress was truncated”, “how do I use trellis teamwork”.
 
 This skill is an index. Load only the reference file for the current job — do not preload all of them.
+
+## Decide Whether To Delegate
+
+Default to the main agent for quick changes, short checks using existing context,
+routine self-review and final synthesis. Do not split simple work merely to create
+several assignments. Delegate when parallel independent work reduces critical
+waiting, a self-contained investigation saves substantial main-context reading,
+or a fresh judgment can change a consequential decision. Compare that benefit
+with briefing, startup, repeated reading and result-review costs.
+
+Honor an explicit user request to use Teamwork. Explicit permission or a
+suggestion makes it an available method to consider seriously, not a requirement
+to dispatch every small step. Do not ask again or reject it mechanically because
+there is only one question or the work may be short. There is no minimum duration
+or package count. Use the detailed fit, readiness and mode guidance in
+`references/teamwork-plan-construction.md` before constructing assignments.
 
 ## First Commands
 
@@ -59,7 +76,7 @@ trellis teamwork context list <session> --scope global --thread <thread>
 - Teammates provide research, review, verification, evidence, and advice under a role contract; they do not implement product code. Coding tools or provider permission modes do not grant that role authority. Return results in the assigned format and let the coordinator review them.
 - Trellis teammates do not ask the user directly or require a user-question tool. Return missing input, limitations, unresolved choices or contract-valid blocked reports to the main agent; the main agent first resolves evidence and allocation before deciding whether a user choice is needed.
 - `general`, `advisor`, and `committee` are coordination modes, independent from profiles, providers, `run`, batch execution, and forum sessions. Read project defaults with `teamwork config`; construct a frozen plan with `teamwork plan` and execute it with `teamwork batch --task <task-dir>`.
-- 构造新计划时主动判断哪些连续工作包允许共享历史，采用schema4并为这些包声明相同`reuse_group`；不得将工作包固定绑定到并发槽位或线程。未分组即隔离，review共享另须声明同一`evaluation_group.kind=review_line`，committee及不同评估线保持独立。共享只授权看见历史，不扩大当前brief的动作权限，也不表示前包已经通过主代理审查。具体构造与provider支持见计划参考。
+- 构造新计划时主动判断哪些连续工作包允许共享完整历史，采用schema4，为这些包声明相同`reuse_group`及`history_visibility: "reuse_group"`；不得将工作包固定绑定到并发槽位或线程。未分组即隔离，review共享另须声明同一`evaluation_group.kind=review_line`，committee及不同评估线保持独立。共享只声明获准看见组内前序原生输入、工具输出和结果，不扩大资料或动作权限，也不表示前包已经通过主代理审查；不是技术隔离。具体构造与provider支持见计划参考。
 - For a managed batch, invoke one foreground `teamwork batch --json` command and wait for its receipt. The CLI owns FIFO admission, capacity, provider waits, retries, cancellation, report validation, and settlement; the main agent must not schedule per-assignment waits or retries.
 - On Codex, run a known long foreground batch or managed resume with `exec_command` and `yield_time_ms=30000`. From the first continuation, use `write_stdin` with the original `session_id`, `chars=""`, and `yield_time_ms=300000`; do not probe with repeated short waits. These are wait ceilings, not sleeps or teammate execution budgets: completion can return early and interruption remains available. For other hosts, use their declared blocking or continuation interface and bounds, not Codex arguments.
 - If the host yields that call, silently continue its original handle. Do not emit repetitive progress, query unrelated status, start unrelated work, or create another batch. If the handle is unavailable, use `teamwork reconcile <original-plan> --task <task-dir> --wait 30` to observe that same batch read-only. A pending snapshot permits another bounded observation; a yielded observation continues its own handle. Neither path redispatches, extends the original deadline, releases capacity, or accepts reports. Codex's native projection and supported PreToolUse guard provide the recovery locator; they do not prevent model wake-ups or ordinary messages. After coordinator loss, use explicit native reconciliation and retain reservations until provider exit is proven.
@@ -69,7 +86,7 @@ trellis teamwork context list <session> --scope global --thread <thread>
 - Tool permissions are automatically allowed; the default Codex launch has no sandbox. Source/Git, memory, and delegation boundaries are prompt obligations. Do not add tool/path permission gates or describe the role as technical isolation.
 - Initialization carries common/professional rules and the mode-specific result contract. Task messages carry task data, acceptance and exact identity/path references. Context manifests may choose inline, required full reading, or on-demand references; reference text never becomes system instructions. ACP has user content only and cannot claim system priority.
 - Schema-3/4 plans freeze a budget per member, starting at provider-confirmed execution. The coordinator stops and drains only the expired member. Legacy frozen plans retain their batch deadline. With verified exit, the original Codex thread and explicit approval, use `teamwork resume` to create one linked managed attempt and wait in the same foreground call. A live `teamwork wait` host-tool continuation is a separate interactive-session workflow.
-- Select one of the six professional profiles and one of its named configurations. For multiple teammates, consider the second and third candidates and record the selection reason; using the same configuration is allowed. See the configuration matrix reference before constructing a new plan.
+- Honor the user's provider, model and effort choices. Select one professional profile and one named configuration; compare alternatives only where that choice remains open. Record both the delegation benefit and configuration reason in the existing `selection_reason`. Candidate configurations are alternatives, not a reason to create more teammates. See the configuration matrix reference before constructing a new plan.
 - Teamwork does not create or operate Paseo workspaces, Git worktrees, or source-writing implementation agents. Those mechanisms remain independent.
 - New forum Teamwork Sessions use `--type forum`. A `thread` is one item inside a forum Teamwork Session.
 - Use `--context-file` / `--context-raw` and `trellis teamwork context add/delete/list`.
@@ -93,6 +110,6 @@ trellis teamwork context list <session> --scope global --thread <thread>
 
 ## Not For
 
-- One static review where a markdown file and prompt are enough.
+- Routine local review that the main agent can finish more economically with its existing context; an explicit request for independent advice still applies.
 - Replacing normal tool calls with self-logging.
 - Long-term memory retrieval. Use durable forum Teamwork Sessions for actionable issues, and `trellis mem` (the `trellis-session-insight` skill) for session/history search.

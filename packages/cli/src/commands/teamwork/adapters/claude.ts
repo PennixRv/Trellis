@@ -18,6 +18,7 @@ interface ClaudeRawMsg {
   type?: string;
   subtype?: string;
   session_id?: string;
+  model?: string;
   message?: ClaudeMessageContent;
   result?: string;
   is_error?: boolean;
@@ -43,6 +44,12 @@ interface ClaudeBlock {
   content?: unknown;
 }
 
+export interface ClaudeCtx {
+  requestedModel?: string;
+  sessionId?: string;
+  violated?: boolean;
+}
+
 function summarizeInput(input: unknown, max = 120): string {
   if (input === null || input === undefined) return "";
   let s: string;
@@ -64,7 +71,8 @@ function isMcpToolName(name: string): boolean {
  *
  * Pure function: same input always produces same output. No I/O.
  */
-export function parseClaudeLine(line: string): ParseResult {
+export function parseClaudeLine(line: string, ctx?: ClaudeCtx): ParseResult {
+  if (ctx?.violated) return { events: [] };
   const trimmed = line.trim();
   if (!trimmed) return { events: [] };
 
@@ -83,6 +91,59 @@ export function parseClaudeLine(line: string): ParseResult {
         },
       ],
     };
+  }
+  if (!msg || typeof msg !== "object" || Array.isArray(msg))
+    return {
+      events: [
+        {
+          kind: "error",
+          payload: { message: "Invalid Claude stdout event" },
+        },
+      ],
+    };
+
+  if (ctx) {
+    const model =
+      msg.type === "system" && msg.subtype === "init"
+        ? msg.model
+        : msg.type === "assistant"
+          ? msg.message?.model
+          : undefined;
+    const requested = ctx.requestedModel?.replace(/\[1m\]$/, "");
+    const actual =
+      typeof model === "string" ? model.replace(/\[1m\]$/, "") : undefined;
+    const invalidIdentity =
+      (model !== undefined && typeof model !== "string") ||
+      (msg.session_id !== undefined && typeof msg.session_id !== "string");
+    // Family/gateway aliases have no portable resolution proof in this stream.
+    const modelMismatch =
+      requested?.startsWith("claude-") &&
+      actual?.startsWith("claude-") &&
+      actual !== requested &&
+      (/-\d{8}$/.test(requested) ||
+        actual.replace(/-\d{8}$/, "") !== requested);
+    if (
+      invalidIdentity ||
+      modelMismatch ||
+      (ctx.sessionId && msg.session_id && ctx.sessionId !== msg.session_id)
+    ) {
+      ctx.violated = true;
+      return {
+        events: [
+          {
+            kind: "error",
+            payload: {
+              message: invalidIdentity
+                ? "Claude reported malformed native identity"
+                : modelMismatch
+                  ? "Claude reported a different explicitly selected model"
+                  : "Claude reported a different native session",
+            },
+          },
+        ],
+      };
+    }
+    if (msg.session_id) ctx.sessionId ??= msg.session_id;
   }
 
   switch (msg.type) {

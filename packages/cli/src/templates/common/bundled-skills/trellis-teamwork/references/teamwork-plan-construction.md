@@ -32,11 +32,32 @@ the task's retention rule. The Teamwork Session itself has its own lifecycle.
 
 ## When to construct a plan
 
-Use a plan for independent evidence, review, research, or verification with a
-clear report destination. Keep dependent steps, shared source edits, and work
-that requires peer conversation in the main task flow or a Teamwork Session.
-Use a single bounded teammate call for one self-contained question. Use a
-forum Teamwork Session when a topic needs durable threads and status history.
+First decide whether delegation is worthwhile. Parallel tool calls, bounded
+search and local calculation do not require another model session. Keep quick
+checks, shared-root-cause work and final synthesis with the main agent unless
+the user explicitly requests an independent contribution.
+
+| Situation | Choice and timing |
+| --- | --- |
+| Several substantial independent evidence questions | Use general coordination once their inputs are ready and parallel work can reduce critical waiting or isolate substantial reading. Split by complete questions, not files or available slots. |
+| One self-contained investigation with substantial separate context | A single general assignment or advisor may be worthwhile; name the context benefit and return only the necessary findings and evidence. Large tool output alone is not sufficient. |
+| A consequential candidate needs a fresh challenge | Wait for a stable candidate and a falsifiable question. Start with one advisor; use committee only for genuinely useful distinct lenses, with independent histories. |
+| Frequent back-and-forth, one unresolved interface or a shared root cause | Keep one owner until that dependency is settled. Do not dispatch consumers to wait for an unfinished producer. |
+| Simple work, routine self-check or final aggregation | Do it in the main agent. Do not turn short serial steps into several assignments, or start a new batch solely to handle the last remaining item. |
+| Explicit user request, permission or suggestion | Follow a request within its scope; treat permission or a suggestion as an available method to consider, without asking again. Do not use a rigid time or member-count rule to override it. |
+
+For an agent-selected dispatch, explain the concrete benefit and configuration
+choice in the existing `selection_reason`: what gap the member resolves, why it
+is worth transferring, and how the main agent will use the result. This is a
+brief judgment, not a new approval, cost score, schema field or promise of savings.
+Use the smallest useful number of assignments; defaults and capacity are not
+headcount targets. A single short consultation can still be useful when its
+independent judgment is the requested result.
+
+Use a plan for bounded evidence with a clear report destination. Keep dependent
+steps and shared source edits in the main task flow; use a forum Teamwork Session
+when peer discussion needs durable threads and status history. A forum does not
+waive the benefit, readiness, role or permission checks.
 
 Before dispatch, read the active task plan, current phase checkpoint, relevant
 specs, and the generic teammate role card. Freeze the input revision and route
@@ -63,7 +84,7 @@ and explicit `assignments`. Do not specify a batch `deadline`. A minimal member 
   "assignment_id": "review-a",
   "profile": "review",
   "configuration": "codex-sol",
-  "selection_reason": "Use the configured source reviewer",
+  "selection_reason": "Use the requested reviewer for a fresh check of this stable contract; its finding will decide acceptance without repeating the main implementation work.",
   "summary": "Review the selected change",
   "scope": "src/example.ts",
   "input": "Inspect the assigned source and return evidence in the requested report.",
@@ -96,7 +117,11 @@ negotiates provider model and effort and fails explicitly if unsupported.
 
 构造者须主动判断历史共享许可，而非机械地一包一线程。允许互见资料、输入及已正常
 交付结果的连续研究包使用schema4，并在各自完整assignment中声明相同`reuse_group`，
-例如`"reuse_group": "update-recovery"`。角色、模型、effort、配置和资料许可仍须兼容；
+例如`"reuse_group": "update-recovery"`，同时显式声明
+`"history_visibility": "reuse_group"`，表示允许看见组内前序原生输入、工具输出和结果。
+构造者先核完整资料许可；该声明不是文件系统隔离，也不授予新资料读取或动作权限。
+明确排除或互盲的包必须隔离，不能靠更新提示抹除已存在历史。
+角色、模型、effort、配置和资料许可仍须兼容；
 任务正文、lens、验收及报告路径不同是正常差异。不同包无需使用相同`source_digest`，
 但每包和累积祖先的真实context来源都必须保持有效。
 
@@ -121,6 +146,12 @@ Claude、Copilot和DSH在本版本保持逐包隔离；同组声明不代表这�
 接续。Codex的真实协议核验在发送输入前执行，`--preflight`不启动provider，也不证明
 账户、原生尾页／配置或实际复用已成功。共享不是`resumeOf`，不补重试额度，不省略
 新包必需输入。失败或未知线程退出候选；进程未知、报告损坏及恢复仍走原核销入口。
+
+旧计划及报告保留原字节和历史读取，不全量重冻或迁移。缺显式组历史声明的旧计划仍可
+隔离执行；预检准确报告不能跨包借用，不把组名追认为新许可。已开始的原尝试与同包
+恢复保留原来源、授权、退出和预算合同，不给旧历史补签。Task已接受依据通过原生
+`phase verify`校验实际接受文件／省略合同，不复制正文或自动把这些文件注入队员；
+额外资料仍显式声明。旧show查询继续可读损坏或陈旧状态供恢复。
 
 Invoke one foreground `trellis teamwork batch` command and wait for its
 receipt. The CLI owns FIFO admission, capacity, provider waits, retries,
@@ -164,6 +195,15 @@ must not be auto-accepted. Do not postpone report disposition until the
 suggested fixes pass: report acceptance is not product acceptance or native
 task acceptance. Starting a fix or agreeing in prose does not record review
 or update the capsule.
+
+For a necessary longer investigation, specify useful milestones in the brief
+and keep verified findings, source locators, limitations and remaining questions
+in the existing attempt's `worklog_path`. Do not require timed heartbeats or
+extra progress files for short work, or prewrite a supposedly complete report.
+After native collection, the main agent may read evidence needed for disposition.
+Confirm the original exit before taking over the work; a worklog is not an
+accepted report or permission to retry. Reuse a sufficient checkpoint rather
+than starting another aggregation assignment.
 
 If the host handle becomes unavailable, observe only that original frozen plan
 with `trellis teamwork reconcile <plan> --task <task-dir> --wait 30`. This is

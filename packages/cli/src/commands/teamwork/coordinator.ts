@@ -61,6 +61,7 @@ import {
   teamworkOwnerGeneration,
   terminalTaskDirectory,
   teamworkTaskProject,
+  verifyTeamworkTaskBasis,
 } from "./task-relocation.js";
 import { isCleanupEligibleState } from "./cleanup-policy.js";
 import {
@@ -268,6 +269,14 @@ export function assertTeamworkPlanCurrent(
       "Teamwork plan does not match the current active task phase and revisions",
     );
   }
+  if (
+    Object.values(workflow.phases).some(
+      (entry) => entry?.status === "accepted" && entry.artifact_refs.length > 0,
+    ) ||
+    workflow.implementation_authorization !== null ||
+    Object.keys(workflow.skip_records).length > 0
+  )
+    verifyTeamworkTaskBasis(taskRoot, plan);
 }
 
 export function terminalReceiptFromProjection(
@@ -1710,6 +1719,7 @@ export async function runTeamworkCoordinator(
     };
     if (
       plan.schemaVersion === 4 &&
+      assignment.historyVisibility === "reuse_group" &&
       !plan.retryOf &&
       !plan.resumeOf &&
       retryCount === 0
@@ -2462,6 +2472,7 @@ export async function runTeamworkCoordinator(
     if (
       report.status === "complete" &&
       assignment.reuseGroup &&
+      assignment.historyVisibility === "reuse_group" &&
       plan.schemaVersion === 4 &&
       assignment.provider === "codex" &&
       !plan.retryOf &&

@@ -7,6 +7,11 @@ evidence, path, secret, and symlink rules. The teammate writes only its
 current attempt artifacts. It does not modify product source, Git state, task
 status, or another teammate's artifacts.
 
+For useful takeover checkpoints in a longer assignment, use the existing
+`worklog_path` within the brief's result scope; see the milestone guidance in
+`teamwork-plan-construction.md`. A checkpoint is not a completed report or
+permission to extend the attempt.
+
 Managed schema-3/4 plans start an execution clock only at provider-confirmed
 input, after queue, launch and handshake. Expiry drains that member and
 returns its slot after verified exit; it does not cancel other members. A

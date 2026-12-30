@@ -8,6 +8,43 @@ import type { TeamworkPlan } from "./artifact.js";
 import { assertSafeName } from "./store/paths.js";
 import { projectPythonArgv } from "../../utils/python-command.js";
 
+/** Reuse the Task owner's accepted-byte and omission checks without a new candidate. */
+export function verifyTeamworkTaskBasis(
+  taskRoot: string,
+  plan: Pick<
+    TeamworkPlan,
+    "taskId" | "phaseId" | "taskRouteRevision" | "inputRevision"
+  >,
+): void {
+  const root = teamworkTaskProject(taskRoot);
+  if (!root)
+    throw new Error("Teamwork basis verification requires its owning project");
+  const script = fileURLToPath(
+    new URL("../../templates/trellis/scripts/task.py", import.meta.url),
+  );
+  const [executable, ...prefix] = projectPythonArgv(root);
+  const result = spawnSync(
+    executable,
+    [...prefix, script, "phase", "verify", path.relative(root, taskRoot)],
+    { cwd: root, encoding: "utf8", timeout: 10_000, maxBuffer: 65_536 },
+  );
+  if (result.error || result.status !== 0)
+    throw new Error(
+      `Teamwork task basis is not current: ${result.error?.message ?? (result.stderr?.trim() || "native basis verification failed")}`,
+    );
+  const value = JSON.parse(result.stdout) as Record<string, unknown>;
+  if (
+    value.status !== "ready" ||
+    value.task_id !== plan.taskId ||
+    value.current_phase_id !== plan.phaseId ||
+    value.task_route_revision !== plan.taskRouteRevision ||
+    value.input_revision !== plan.inputRevision
+  )
+    throw new Error(
+      "Native basis verification returned another task phase or revision",
+    );
+}
+
 export function teamworkTaskProject(taskRoot: string): string | undefined {
   const task = fs.realpathSync(taskRoot);
   for (

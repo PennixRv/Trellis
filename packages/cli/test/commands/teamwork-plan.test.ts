@@ -110,6 +110,7 @@ describe("configurable professional roles and immutable plans", () => {
           assignment_id: `work-${index + 1}`,
           profile: "research",
           reuse_group: "same-research-line",
+          history_visibility: "reuse_group",
           input: `Inspect the independent source area ${index + 1}`,
         })),
       },
@@ -135,6 +136,7 @@ describe("configurable professional roles and immutable plans", () => {
       expect(brief).toMatchObject({
         schema_version: 4,
         reuse_group: "same-research-line",
+        history_visibility: "reuse_group",
         max_retries: 0,
       });
     }
@@ -154,6 +156,7 @@ describe("configurable professional roles and immutable plans", () => {
         assignment_id: `review-${index}`,
         profile: "review",
         reuse_group: "shared",
+        history_visibility: "reuse_group",
         lens: `lens-${index}`,
         ...(conflict === "missing-line"
           ? {}
@@ -194,6 +197,7 @@ describe("configurable professional roles and immutable plans", () => {
           assignment_id: `review-${index}`,
           profile: "review",
           reuse_group: "shared",
+          history_visibility: "reuse_group",
           evaluation_group: { id: "same-line", kind: "review_line" },
         })),
       },
@@ -215,6 +219,41 @@ describe("configurable professional roles and immutable plans", () => {
     first.brief_digest = computeTeamworkPlanHash(brief);
     plan.plan_hash = computeTeamworkPlanHash(plan);
     expect(() => validateTeamworkPlan(plan, taskRoot)).toThrow(/reuse_group/);
+
+    brief.reuse_group = "shared";
+    fs.writeFileSync(file, JSON.stringify(brief));
+    first.brief_digest = computeTeamworkPlanHash(brief);
+    const second = (plan.assignments as Record<string, unknown>[])[1];
+    const secondFile = path.join(taskRoot, String(second.brief_path));
+    const secondBrief = JSON.parse(fs.readFileSync(secondFile, "utf8"));
+    delete second.history_visibility;
+    delete secondBrief.history_visibility;
+    fs.writeFileSync(secondFile, JSON.stringify(secondBrief));
+    second.brief_digest = computeTeamworkPlanHash(secondBrief);
+    plan.plan_hash = computeTeamworkPlanHash(plan);
+    expect(() => validateTeamworkPlan(plan, taskRoot)).toThrow(
+      /mix different history visibility grants/,
+    );
+  });
+
+  it("requires an explicit group-history grant for new sharing plans", () => {
+    const source = draft();
+    expect(() =>
+      constructTeamworkPlan({
+        cwd,
+        taskRoot,
+        output: path.join(taskRoot, "plan.json"),
+        host: CLI_TEAMMATE_HOST,
+        draft: {
+          ...source,
+          schema_version: 4,
+          assignments: [
+            { ...source.assignments[0], reuse_group: "unapproved" },
+          ],
+        },
+      }),
+    ).toThrow("explicit history_visibility");
+    expect(fs.existsSync(path.join(taskRoot, "teammates"))).toBe(false);
   });
 
   it("freezes legacy YAML capacity instead of built-in resource defaults", () => {
@@ -361,6 +400,28 @@ describe("configurable professional roles and immutable plans", () => {
     ).toThrow(/deadline/);
   });
 
+  it.each(["common", "professional"] as const)(
+    "rejects an empty %s role before publishing a plan",
+    (kind) => {
+      const role = resolveTeammateProfile({ cwd });
+      fs.writeFileSync(
+        kind === "common" ? role.rolePath : role.professionalRolePath,
+        kind === "common" ? "---\nname: teammate\n---\n \n" : " \n",
+      );
+      expect(() =>
+        constructTeamworkPlan({
+          draft: draft(),
+          cwd,
+          taskRoot,
+          output: path.join(taskRoot, "plan.json"),
+          host: CLI_TEAMMATE_HOST,
+        }),
+      ).toThrow(`${kind} teammate role body must not be empty`);
+      expect(fs.existsSync(path.join(taskRoot, "plan.json"))).toBe(false);
+      expect(fs.existsSync(path.join(taskRoot, "teammates"))).toBe(false);
+    },
+  );
+
   it("resolves every shipped candidate from the actual JSON and selected professional card", () => {
     const registry = JSON.parse(
       fs.readFileSync(
@@ -394,6 +455,21 @@ describe("configurable professional roles and immutable plans", () => {
         expect(actual.rolePrompt).not.toContain("（another-role）");
       }
     }
+  });
+
+  it("rejects a professional frontmatter-only card but accepts a plain Markdown card", () => {
+    const role = resolveTeammateProfile({ cwd });
+    fs.writeFileSync(role.professionalRolePath, "---\nname: review\n---\n");
+    expect(() => resolveTeammateProfile({ cwd })).toThrow(
+      "professional teammate role body must not be empty",
+    );
+    fs.writeFileSync(
+      role.professionalRolePath,
+      "# Plain role\n\nRead the assigned sources.",
+    );
+    expect(resolveTeammateProfile({ cwd }).rolePrompt).toContain(
+      "Read the assigned sources.",
+    );
   });
 
   it("uses project defaults while preserving the previously frozen instructions and parameters", () => {

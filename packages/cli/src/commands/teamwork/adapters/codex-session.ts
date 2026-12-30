@@ -33,6 +33,26 @@ const initialization = z.object({
   userAgent: text,
 });
 
+export function assertCodexSelection(
+  response: unknown,
+  requested: { model?: string; reasoningEffort?: string },
+): void {
+  const actual = z
+    .object({
+      model: text.optional(),
+      reasoningEffort: text.nullable().optional(),
+    })
+    .parse(response);
+  if (
+    (requested.model !== undefined && actual.model !== requested.model) ||
+    (requested.reasoningEffort !== undefined &&
+      actual.reasoningEffort !== requested.reasoningEffort)
+  )
+    throw new Error(
+      "Codex effective execution configuration does not match the frozen launch: requested model or reasoning effort is unconfirmed",
+    );
+}
+
 export interface CodexSessionState {
   threadId: string;
   /** The exact native tail, not the number of turns or a local turn label. */
@@ -105,6 +125,10 @@ async function readTail(
         itemsView: "notLoaded",
       }),
     );
+  if (response.data.length === 0 && response.nextCursor !== null)
+    throw new Error(
+      "Codex empty tail page does not prove a complete empty history",
+    );
   return response.data[0]?.id;
 }
 
@@ -128,6 +152,7 @@ async function assertTerminalItems(
   const terminal = new Set(["completed", "failed", "declined"]);
   let next: string | undefined;
   const seen = new Set<string>();
+  let observed = false;
   for (let page = 0; page < 100; page++) {
     const response = z
       .object({
@@ -155,6 +180,7 @@ async function assertTerminalItems(
         }),
       );
     for (const entry of response.data) {
+      observed = true;
       if (entry.turnId !== turnId)
         throw new Error("Codex tail page contains another native turn");
       const item = entry.item;
@@ -177,7 +203,11 @@ async function assertTerminalItems(
           "Codex tail has unresolved or unsupported tool/control activity",
         );
     }
-    if (!response.nextCursor) return;
+    if (!response.nextCursor) {
+      if (!observed)
+        throw new Error("Codex known tail has no materialized item evidence");
+      return;
+    }
     if (seen.has(response.nextCursor))
       throw new Error("Codex tail repeated its native item cursor");
     seen.add(response.nextCursor);
@@ -213,6 +243,7 @@ export async function inspectCodexSession(input: {
   };
   const initialized = initialization.parse(input.initialized);
   const actual = effective.parse(input.effective);
+  assertCodexSelection(actual, input);
   // Codex 0.180 omits the mode on start but reports it on resume. Only
   // the exact default without overrides is equivalent to that omission.
   if (
@@ -236,9 +267,6 @@ export async function inspectCodexSession(input: {
         : "dangerFullAccess";
   if (
     fs.realpathSync(actual.cwd) !== fs.realpathSync(input.cwd) ||
-    (input.model !== undefined && actual.model !== input.model) ||
-    (input.reasoningEffort !== undefined &&
-      actual.reasoningEffort !== input.reasoningEffort) ||
     actual.sandbox.type !== sandbox
   )
     throw new Error(
@@ -253,6 +281,7 @@ export async function inspectCodexSession(input: {
     );
     if (
       thread.id !== input.threadId ||
+      thread.status.type !== "idle" ||
       fs.realpathSync(thread.cwd) !== fs.realpathSync(input.cwd)
     )
       throw new Error(
@@ -301,6 +330,8 @@ export async function inspectCodexSession(input: {
     name: string;
     environmentId?: string | null;
     pluginId?: string | null;
+    runtimeStatus: string | null;
+    tools: Record<string, unknown>;
   }[] = [];
   let previous: string | undefined;
   for (;;) {
@@ -377,6 +408,8 @@ export async function inspectCodexSession(input: {
           name: server.name,
           environmentId: server.environmentId,
           pluginId: server.pluginId,
+          runtimeStatus: server.runtimeStatus,
+          tools: server.tools,
         });
       }
       if (!response.nextCursor) break;

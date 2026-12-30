@@ -14,6 +14,8 @@ import { readCoordinationConfig } from "../../src/commands/teamwork/coordination
 import { writeTeammateClaim } from "../../src/commands/teamwork/artifact.js";
 import { createTeamworkSession } from "../../src/commands/teamwork/create.js";
 import { readTeamworkEvents } from "@pennixrv/trellis-core/teamwork";
+import * as adapters from "../../src/commands/teamwork/adapters/index.js";
+import * as lineage from "../../src/commands/teamwork/lineage.js";
 
 const { spawnMock, appendEventMock, execFileMock, execFileSyncMock } =
   vi.hoisted(() => ({
@@ -67,6 +69,102 @@ afterEach(() => {
 });
 
 describe("CLI Teamwork coordinator runtime", () => {
+  it("rechecks same-pack recovery after native inspection and before the original input write", async () => {
+    const taskRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "trellis-last-send-"),
+    );
+    temporary.push(taskRoot);
+    vi.stubEnv("TRELLIS_TEAMWORK_ROOT", path.join(taskRoot, "runtime"));
+    const executable = path.join(taskRoot, "claude");
+    fs.writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    vi.stubEnv("PATH", `${taskRoot}${path.delimiter}${process.env.PATH ?? ""}`);
+    await createTeamworkSession("last-send", { cwd: taskRoot, quiet: true });
+    const context = {
+      plan: {
+        schemaVersion: 4,
+        sessionId: "last-send",
+        coordinationMode: "general",
+        coordinationDigest: readCoordinationConfig(taskRoot).configDigest,
+        batchId: "batch",
+        taskId: "task",
+        planHash: "a".repeat(64),
+        resumeOf: { codexSessionId: "thread-1" },
+      },
+      assignment: {
+        briefPath: "brief.json",
+        assignmentId: "work",
+        sourceDigest: "b".repeat(64),
+        briefDigest: "c".repeat(64),
+      },
+      attemptId: "attempt",
+      teammateId: "worker",
+      profile: { provider: "codex", options: {} },
+      launch: { instructions: "Read-only review.", context: "" },
+    } as unknown as TeammateDispatchContext;
+    publishClaim(taskRoot, context);
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    }) as WorkerChild;
+    child.kill = vi.fn(() => {
+      queueMicrotask(() => child.emit("close", 0, null));
+      return true;
+    });
+    spawnMock.mockReturnValue(child);
+    const recovery = vi
+      .spyOn(lineage, "readTeamworkResumeAdmission")
+      .mockResolvedValueOnce({ turnId: "original-turn", interrupted: true })
+      .mockRejectedValueOnce(new Error("original recovery ancestry changed"));
+    let delivered = false;
+    vi.spyOn(adapters, "getAdapter").mockReturnValue({
+      provider: "codex",
+      transport: "codex-app-server",
+      createCtx: () => ({}),
+      buildArgs: () => [],
+      isReady: () => true,
+      sessionIdentity: () => "thread-1",
+      inspectSession: async () => ({
+        threadId: "thread-1",
+        configurationSha256: "d".repeat(64),
+      }),
+      parseLine: () => ({ events: [] }),
+      encodeUserMessage: () => "",
+      encodeInterruptMessage: () => "",
+      async deliverMessage(_text, _ctx, _interrupt, hooks) {
+        await hooks?.beforeSend({
+          threadId: "thread-1",
+          requestId: 1,
+          wire: "original input",
+        });
+        delivered = true;
+      },
+    });
+    const runtime = createCliCoordinatorRuntime(taskRoot, taskRoot);
+    // Metadata is unchanged; this test isolates the independently mutable ancestry.
+    const coordinator =
+      await import("../../src/commands/teamwork/coordinator.js");
+    vi.spyOn(coordinator, "assertTeamworkPlanCurrent").mockReturnValue();
+    await runtime.dispatch(context);
+    expect(await runtime.wait(context)).toMatchObject({
+      kind: "failed",
+      reason: "original recovery ancestry changed",
+    });
+    expect(recovery).toHaveBeenCalledTimes(2);
+    expect(delivered).toBe(false);
+    const events = await readTeamworkEvents({
+      sessionId: "last-send",
+      cwd: taskRoot,
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: "coordination",
+        action: "provider_turn_intent",
+      }),
+    );
+    await runtime.shutdown("test complete");
+  });
+
   it.skipIf(
     process.platform !== "linux" ||
       !fs.existsSync("/sys/fs/cgroup/cgroup.controllers"),
@@ -172,6 +270,32 @@ describe("CLI Teamwork coordinator runtime", () => {
     ).toThrow(/policy changed/);
     expect(spawnMock).not.toHaveBeenCalled();
   });
+  it("does not launch an unproven historical managed Codex resume", async () => {
+    const runtime = createCliCoordinatorRuntime("/tmp", "/tmp/task");
+    const context = {
+      plan: {
+        schemaVersion: 3,
+        coordinationMode: "general",
+        coordinationDigest: readCoordinationConfig("/tmp").configDigest,
+        resumeOf: { codexSessionId: "historical-thread" },
+      },
+      launch: { instructions: "", context: "" },
+      profile: { provider: "codex", options: {} },
+      attemptId: "historical-resume",
+    } as unknown as TeammateDispatchContext;
+    expect(() => runtime.prepare?.(context)).toThrow(
+      /no original native turn\/configuration admission proof/,
+    );
+    expect(await runtime.dispatch(context)).toMatchObject({
+      result: {
+        kind: "failed",
+        terminal: true,
+        reason: expect.stringContaining("Historical managed resume"),
+      },
+    });
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
   it("does not spawn a provider once the frozen deadline has elapsed", async () => {
     const runtime = createCliCoordinatorRuntime("/tmp", "/tmp/task");
     const context = {

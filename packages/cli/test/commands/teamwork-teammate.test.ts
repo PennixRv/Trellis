@@ -154,18 +154,19 @@ describe("teammate adapter contract", () => {
   it("uses the exact hashed common role bytes for the role prompt", () => {
     const cwd = project();
     const role = path.join(cwd, ".trellis", "agents", "teammate.md");
-    const read = fs.readFileSync.bind(fs);
+    const close = fs.closeSync.bind(fs);
+    const roleInode = fs.statSync(role).ino;
     let roleReads = 0;
     const spy = vi
-      .spyOn(fs, "readFileSync")
-      .mockImplementation((file, options) => {
-        const content = read(file, options);
-        if (file === role && ++roleReads === 1)
+      .spyOn(fs, "closeSync")
+      .mockImplementation((fd) => {
+        const sourceInode = fs.fstatSync(fd).ino;
+        close(fd);
+        if (sourceInode === roleInode && ++roleReads === 1)
           fs.writeFileSync(
             role,
             "---\nname: teammate\n---\nReplacement instructions.\n",
           );
-        return content;
       });
     try {
       const profile = resolveTeammateProfile({ cwd });
@@ -205,20 +206,21 @@ describe("teammate adapter contract", () => {
         )
         .digest("hex");
       const profile = resolveTeammateProfile({ cwd });
-      const read = fs.readFileSync.bind(fs);
+      const close = fs.closeSync.bind(fs);
+      const evidenceInode = fs.statSync(evidence).ino;
       let evidenceReads = 0;
       const spy = vi
-        .spyOn(fs, "readFileSync")
-        .mockImplementation((file, options) => {
-          const content = read(file, options);
-          if (file === evidence && ++evidenceReads === 1)
+        .spyOn(fs, "closeSync")
+        .mockImplementation((fd) => {
+          const sourceInode = fs.fstatSync(fd).ino;
+          close(fd);
+          if (sourceInode === evidenceInode && ++evidenceReads === 1)
             fs.writeFileSync(
               drift === "file" ? evidence : manifest,
               drift === "file"
                 ? "Replacement evidence.\n"
                 : manifestBefore.replace("assigned source", "changed context"),
             );
-          return content;
         });
       try {
         const launch = buildTeammateLaunchSpec({

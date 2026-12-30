@@ -55,6 +55,7 @@ const assignmentSchema = z
   .object({
     assignment_id: identifier,
     reuse_group: identifier.optional(),
+    history_visibility: z.literal("reuse_group").optional(),
     evaluation_group: z
       .object({
         id: identifier,
@@ -114,6 +115,15 @@ export function constructTeamworkPlan(input: {
   onBudget?: (assignment: string, seconds: number, source: string) => void;
 }): Record<string, unknown> {
   const draft = draftSchema.parse(input.draft);
+  for (const assignment of draft.assignments) {
+    if (
+      (assignment.reuse_group !== undefined) !==
+      (assignment.history_visibility === "reuse_group")
+    )
+      throw new Error(
+        "A new reuse_group requires explicit history_visibility: reuse_group; visibility without a group is invalid",
+      );
+  }
   if (
     draft.schema_version === 3 &&
     draft.assignments.some(

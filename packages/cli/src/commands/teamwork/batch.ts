@@ -245,18 +245,20 @@ export async function teamworkBatch(
                 reuseGroup: assignment.reuseGroup ?? null,
                 strategy:
                   assignment.reuseGroup &&
+                  assignment.historyVisibility === "reuse_group" &&
                   assignment.provider === "codex" &&
                   !plan.resumeOf &&
                   !plan.retryOf
                     ? "compatible-idle-native-thread"
                     : "isolated",
-                reason: !assignment.reuseGroup
-                  ? "No shared-history permission"
-                  : plan.resumeOf || plan.retryOf
-                    ? "Derived recovery does not borrow another pack's thread"
-                    : assignment.provider !== "codex"
-                      ? "Cross-pack native-session reuse is not enabled for this transport"
-                      : "Native tail and effective configuration must be verified before input",
+                reason:
+                  !assignment.reuseGroup || !assignment.historyVisibility
+                    ? "No explicit group-history permission; packs remain isolated"
+                    : plan.resumeOf || plan.retryOf
+                      ? "Derived recovery does not borrow another pack's thread"
+                      : assignment.provider !== "codex"
+                        ? "Cross-pack native-session reuse is not enabled for this transport"
+                        : "Native tail and effective configuration must be verified before input",
               })),
             }
           : {}),

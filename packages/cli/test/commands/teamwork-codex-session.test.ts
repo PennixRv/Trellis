@@ -211,7 +211,7 @@ it.each(["another-turn", undefined])(
   },
 );
 
-it.each(["active", "systemError"])(
+it.each(["active", "systemError", "notLoaded"])(
   "refuses unresolved native thread state: %s",
   async (status) => {
     const f = fixture();
@@ -220,6 +220,71 @@ it.each(["active", "systemError"])(
     expect(f.calls).toHaveLength(1);
   },
 );
+
+it.each(["items", "tail"])(
+  "does not admit an unproved empty %s page",
+  async (page) => {
+    const f = fixture();
+    if (page === "items") f.tail("turn-a");
+    const request = f.input.request;
+    f.input.request = async (method, params) => {
+      if (
+        method ===
+        (page === "items" ? "thread/items/list" : "thread/turns/list")
+      )
+        return { data: [], nextCursor: page === "items" ? null : "unread" };
+      return request(method, params);
+    };
+    await expect(
+      inspectCodexSession({
+        ...f.input,
+        ...(page === "items" ? { previousTurnId: "turn-a" } : {}),
+      }),
+    ).rejects.toThrow(
+      page === "items" ? "materialized item" : "complete empty",
+    );
+  },
+);
+
+it("binds effective tool definitions and availability without treating key order as a change", async () => {
+  const f = fixture();
+  const request = f.input.request;
+  let tools = {
+    lookup: {
+      description: "Lookup",
+      inputSchema: { type: "object", properties: { q: { type: "string" } } },
+    },
+  };
+  let runtimeStatus = "connected";
+  f.input.request = async (method, params) => {
+    const response = await request(method, params);
+    if (method === "mcpServerStatus/list") {
+      const server = (response as { data: Record<string, unknown>[] }).data[0];
+      server.tools = tools;
+      server.runtimeStatus = runtimeStatus;
+    }
+    return response;
+  };
+  const original = await inspectCodexSession(f.input);
+  tools = {
+    lookup: {
+      inputSchema: { properties: { q: { type: "string" } }, type: "object" },
+      description: "Lookup",
+    },
+  };
+  expect((await inspectCodexSession(f.input)).configurationSha256).toBe(
+    original.configurationSha256,
+  );
+  tools.lookup.inputSchema.properties.q.type = "number";
+  expect((await inspectCodexSession(f.input)).configurationSha256).not.toBe(
+    original.configurationSha256,
+  );
+  tools.lookup.inputSchema.properties.q.type = "string";
+  runtimeStatus = "disabled";
+  expect((await inspectCodexSession(f.input)).configurationSha256).not.toBe(
+    original.configurationSha256,
+  );
+});
 
 it("refuses a native in-progress turn even when its id matches", async () => {
   const f = fixture();

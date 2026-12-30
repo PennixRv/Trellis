@@ -857,6 +857,17 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
     child_dispositions: dict[str, str] = {}
     if action == "show":
         return _show(state)
+    if action == "verify":
+        _require_current_accepted_artifacts(task_dir, state)
+        _require_current_omissions(task_dir, state)
+        print(json.dumps({
+            "status": "ready",
+            "task_id": data.get("id"),
+            "task_route_revision": state["task_route_revision"],
+            "current_phase_id": state["current_phase_id"],
+            "input_revision": state["input_revision"],
+        }, ensure_ascii=False))
+        return 0
     if action == "assess":
         print(json.dumps(assess_step(get_repo_root(task_dir), task_dir, data, state, args.step), ensure_ascii=False))
         return 0

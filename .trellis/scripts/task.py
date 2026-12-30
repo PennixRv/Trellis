@@ -814,7 +814,7 @@ def main() -> int:
     p_phase = subparsers.add_parser("phase", help="Read or update task phase state")
     p_phase.add_argument(
         "phase_action",
-        choices=("init", "show", "preflight", "assess", "artifact", "accept", "skip", "wait", "block", "resume", "return", "route", "authorize", "admission"),
+        choices=("init", "show", "verify", "preflight", "assess", "artifact", "accept", "skip", "wait", "block", "resume", "return", "route", "authorize", "admission"),
     )
     p_phase.add_argument("task_dir", help="Task directory or task name")
     p_phase.add_argument("--step", help="Read business coverage for this progression step (assess)")

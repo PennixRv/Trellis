@@ -51,6 +51,7 @@ import {
   reviewTeamworkReport,
   readSettledTeamworkReceipt,
   compatibleTeammateReuse,
+  assertTeamworkPlanCurrent,
   type TeammateDispatchContext,
 } from "../../src/commands/teamwork/coordinator.js";
 import {
@@ -586,6 +587,7 @@ describe("TeamworkSession teammate coordinator", () => {
         assignments: groups.map((group, index) => ({
           assignment_id: `work-${index}`,
           reuse_group: group,
+          history_visibility: "reuse_group",
           profile: "research",
           summary: `Research pack ${index}`,
           scope: `Independent current input ${index}`,
@@ -601,6 +603,42 @@ describe("TeamworkSession teammate coordinator", () => {
       },
     });
   }
+
+  it("verifies accepted source bytes through the native Task owner without injecting their content", () => {
+    const nativeTask = path.join(
+      env.projectDir,
+      ".trellis/tasks/in_progress/task-1",
+    );
+    fs.mkdirSync(path.dirname(nativeTask), { recursive: true });
+    fs.renameSync(env.taskRoot, nativeTask);
+    env.taskRoot = nativeTask;
+    const taskFile = path.join(env.taskRoot, "task.json");
+    const task = JSON.parse(fs.readFileSync(taskFile, "utf8"));
+    const file = path.join(env.taskRoot, "requirements.md");
+    fs.writeFileSync(file, "Accepted requirements.");
+    const revision = crypto
+      .createHash("sha256")
+      .update("requirements.md\0Accepted requirements.\0")
+      .digest("hex");
+    const accepted =
+      task.meta.task_workflow.phases.goal_exploration_and_requirements;
+    accepted.artifact_refs = ["requirements.md"];
+    accepted.artifact_revision = revision;
+    accepted.acceptance.artifact_revision = revision;
+    fs.writeFileSync(taskFile, JSON.stringify(task));
+    const raw = sharedPlan(["independent-line"], 1);
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    expect(plan.assignments[0].execution.launch.contextPaths).not.toContain(
+      file,
+    );
+    expect(() => assertTeamworkPlanCurrent(plan, env.taskRoot)).not.toThrow();
+    fs.writeFileSync(path.join(env.taskRoot, "unrelated.md"), "Unrelated.");
+    expect(() => assertTeamworkPlanCurrent(plan, env.taskRoot)).not.toThrow();
+    fs.writeFileSync(file, "Changed without a phase revision.");
+    expect(() => assertTeamworkPlanCurrent(plan, env.taskRoot)).toThrow(
+      /accepted artifacts changed/,
+    );
+  });
 
   it.each(["incomplete", "invalid", "credential"] as const)(
     "settles a delivered %s report without cancelling another member",
@@ -735,6 +773,46 @@ describe("TeamworkSession teammate coordinator", () => {
       "compatible-idle-native-thread",
       "compatible-idle-native-thread",
     ]);
+  });
+
+  it("runs an old unstarted plan without rewriting it or exposing ungranted cross-pack history", async () => {
+    const raw = sharedPlan(["line", "line", "line"], 2);
+    for (const assignment of raw.assignments as Record<string, unknown>[]) {
+      const file = path.join(env.taskRoot, String(assignment.brief_path));
+      const brief = JSON.parse(fs.readFileSync(file, "utf8"));
+      delete brief.history_visibility;
+      delete assignment.history_visibility;
+      fs.writeFileSync(file, JSON.stringify(brief));
+      assignment.brief_digest = computeTeamworkPlanHash(brief);
+    }
+    raw.plan_hash = computeTeamworkPlanHash(raw);
+    const original = JSON.stringify(raw);
+    const contexts: TeammateDispatchContext[] = [];
+    const receipt = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        async dispatch(context) {
+          contexts.push(context);
+          writeReport(env.taskRoot, context);
+          await recordReportExit(env.taskRoot, context);
+        },
+        async wait() {
+          return { kind: "report", terminal: true };
+        },
+        async continue() {
+          throw new Error("no second input");
+        },
+      },
+    });
+    expect(receipt.status).toBe("AWAITING_REVIEW");
+    expect(contexts).toHaveLength(3);
+    expect(contexts.every((context) => !context.reuse)).toBe(true);
+    expect(JSON.stringify(raw)).toBe(original);
   });
 
   it("rolls 24 packs through eight settled compatible threads and preserves executed descendants after ancestor drift", async () => {

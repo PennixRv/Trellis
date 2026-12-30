@@ -5,6 +5,7 @@ import path from "node:path";
 import { z } from "zod";
 
 import { parseAgentDefinition } from "./agent-loader.js";
+import { readContextText } from "./context-loader.js";
 
 export const TEAMMATE_ROLE_ID = "teammate";
 export const TEAMMATE_PROFILES_PATH = ".trellis/agents/teammate-profiles.json";
@@ -133,7 +134,7 @@ export function readTeamworkAsset(cwd: string, relative: string): string {
     throw new Error(
       `Teamwork asset must be a regular file of at most 64 KiB: ${relative}`,
     );
-  return fs.readFileSync(target, "utf8");
+  return readContextText(target, cwd, [], 64 * 1024);
 }
 
 export function resolveTeammateProfile(input: {
@@ -192,6 +193,19 @@ export function resolveTeammateProfile(input: {
     path.resolve(input.cwd, rolePath),
     common,
   );
+  if (!agent.systemPrompt.trim())
+    throw new Error("common teammate role body must not be empty");
+  const professionalBody = /^---\s*\n[\s\S]*?\n---(?:\s*\n|$)/.test(
+    professional,
+  )
+    ? parseAgentDefinition(
+        profileId,
+        path.resolve(input.cwd, professionalRolePath),
+        professional,
+      ).systemPrompt
+    : professional;
+  if (!professionalBody.trim())
+    throw new Error("professional teammate role body must not be empty");
   return {
     roleId: TEAMMATE_ROLE_ID,
     provider: execution.provider,

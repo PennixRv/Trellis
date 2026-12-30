@@ -157,6 +157,14 @@ export function createCliCoordinatorRuntime(
         );
       }
       assertTeammateContextCurrent(context.launch, cwd);
+      if (
+        context.profile.provider === "codex" &&
+        context.plan.resumeOf &&
+        context.plan.schemaVersion < 4
+      )
+        throw new Error(
+          "Historical managed resume has no original native turn/configuration admission proof; retain the history and use an isolated retry",
+        );
       const adapter = getAdapter(context.profile.provider);
       resolveProviderPath(adapter.provider, cwd);
     },
@@ -893,7 +901,7 @@ export function createCliCoordinatorRuntime(
                 "## 当前任务",
                 ...(context.reuse
                   ? [
-                      "这是同一授权共享组中的全新工作包，不是前一工作包的恢复。此前历史仅作共享参考；动作、验收与产物路径只以下列当前brief为准。",
+                      "这是显式允许整组历史互见的全新工作包，不是前一工作包的恢复。本组前序原生输入、工具输出和结果可见；这不扩大资料读取或动作授权，动作、验收与产物路径只以下列当前brief为准。",
                     ]
                   : view.resume
                     ? [
@@ -1034,6 +1042,26 @@ export function createCliCoordinatorRuntime(
                       threadId: request.threadId,
                       requestId: request.requestId,
                     });
+                    if (context.plan.resumeOf)
+                      await readTeamworkResumeAdmission(
+                        context.plan,
+                        taskRoot,
+                        cwd,
+                      );
+                    if (context.reuse)
+                      assertTeamworkReuseChain({
+                        plan: context.plan,
+                        taskRoot,
+                        assignment: context.assignment,
+                        reuse: context.reuse,
+                        events: await readTeamworkEvents({
+                          sessionId: context.plan.sessionId,
+                          projectKey,
+                          cwd,
+                        }),
+                      });
+                    runtime.prepare?.(context);
+                    assertTeamworkPlanCurrent(context.plan, taskRoot);
                     assertProviderSessionGuard(sessionGuard);
                     signal?.throwIfAborted();
                     if (batchDeadline(context.plan) <= Date.now())

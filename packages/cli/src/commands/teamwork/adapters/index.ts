@@ -27,6 +27,7 @@ import type { ReasoningEffort } from "../profiles.js";
 import { createAcpAdapter } from "./acp.js";
 import {
   inspectCodexSession,
+  assertCodexSelection,
   type CodexSessionState,
 } from "./codex-session.js";
 
@@ -35,6 +36,7 @@ import {
   encodeClaudeInterruptMessage,
   encodeClaudeUserMessage,
   parseClaudeLine,
+  type ClaudeCtx,
 } from "./claude.js";
 import {
   buildCodexArgs,
@@ -130,8 +132,8 @@ export interface WorkerAdapter<Ctx = AdapterCtx> {
   }): Promise<void>;
   /**
    * Returns true when the adapter can accept a user message via stdin.
-   * Codex requires the handshake to have populated `threadId`; Claude is
-   * always ready immediately after spawn.
+   * Codex requires completed admission; Claude can send immediately after spawn
+   * unless a later identity/configuration contradiction fences the stream.
    */
   isReady(ctx: Ctx): boolean;
   sessionIdentity?(ctx: Ctx): string | undefined;
@@ -149,8 +151,8 @@ export interface WorkerAdapter<Ctx = AdapterCtx> {
   encodeInterruptMessage(text: string, ctx: Ctx): string;
 }
 
-/** Claude adapter — stream-json over stdio, no handshake. */
-const claudeAdapter: WorkerAdapter<undefined> = {
+/** Claude adapter — stream-json over stdio, no native handshake. */
+const claudeAdapter: WorkerAdapter<ClaudeCtx> = {
   provider: "claude",
   transport: "claude-cli",
   buildArgs(view) {
@@ -163,13 +165,18 @@ const claudeAdapter: WorkerAdapter<undefined> = {
     });
   },
   createCtx() {
-    return undefined;
+    return {};
   },
-  isReady() {
-    return true;
+  async handshake({ ctx, view }) {
+    ctx.requestedModel = view.model;
+    ctx.sessionId = view.resume;
+    ctx.violated = false;
   },
-  parseLine(line) {
-    return parseClaudeLine(line);
+  isReady(ctx) {
+    return !ctx.violated;
+  },
+  parseLine(line, ctx) {
+    return parseClaudeLine(line, ctx);
   },
   encodeUserMessage(text) {
     return encodeClaudeUserMessage(text);
@@ -200,6 +207,7 @@ interface CodexRpcContext extends CodexCtx {
   effective?: unknown;
   view?: SupervisorView;
   fresh?: boolean;
+  ready?: boolean;
 }
 
 async function codexRequest(
@@ -276,7 +284,7 @@ const codexModelPage = z.object({
         .optional(),
     }),
   ),
-  nextCursor: z.string().nullable().optional(),
+  nextCursor: z.string().min(1).nullable().optional(),
 });
 
 async function interruptCodexTurn(
@@ -338,6 +346,7 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     return { ...createCodexCtx(), waiters: new Map(), retiredTurns: new Set() };
   },
   async handshake({ child, ctx, view }) {
+    ctx.ready = false;
     ctx.child = child;
     ctx.initialized = await codexRequest(child, ctx, "initialize", {
       clientInfo: { name: "trellis-teamwork", version: "1" },
@@ -403,13 +412,15 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     const response = z
       .object({ thread: z.object({ id: z.string().min(1) }) })
       .parse(ctx.effective);
+    assertCodexSelection(ctx.effective, view);
     ctx.threadId = response.thread.id;
     if (view.resume && ctx.threadId !== view.resume)
       throw new Error("Codex returned a different thread for thread/resume");
     ctx.fresh = !view.resume;
+    ctx.ready = true;
   },
   isReady(ctx) {
-    return Boolean(ctx.threadId);
+    return ctx.ready === true;
   },
   sessionIdentity(ctx) {
     return ctx.threadId;
@@ -469,6 +480,35 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
       method !== undefined &&
       (method.startsWith("turn/") || method.startsWith("item/"));
     if (turnNotification && !ctx.finishTurn) return { events: [] };
+    if (
+      method !== undefined &&
+      [
+        "turn/started",
+        "turn/completed",
+        "turn/aborted",
+        "item/started",
+        "item/completed",
+        "item/agentMessage/delta",
+      ].includes(method) &&
+      (typeof frame?.params?.threadId !== "string" ||
+        !frame.params.threadId ||
+        typeof ending !== "string" ||
+        !ending ||
+        (frame.params.turnId !== undefined &&
+          frame.params.turn?.id !== undefined &&
+          frame.params.turnId !== frame.params.turn.id))
+    )
+      return {
+        events: [
+          {
+            kind: "error",
+            payload: {
+              message:
+                "Codex turn notification has no unambiguous native identity",
+            },
+          },
+        ],
+      };
     if (turnNotification && ending && ctx.retiredTurns.has(ending))
       return { events: [] };
     if (
@@ -541,7 +581,7 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     const child = ctx.child;
     if (!child) throw new Error("Codex transport is not ready");
     const threadId = ctx.threadId;
-    if (!threadId) throw new Error("Codex thread is not ready");
+    if (!ctx.ready || !threadId) throw new Error("Codex thread is not ready");
     if (interrupt) {
       await interruptCodexTurn(ctx);
     } else if (ctx.finishTurn)

@@ -14,6 +14,7 @@ import { REASONING_EFFORTS, type ReasoningEffort } from "./profiles.js";
 import { teammateContentSchema, type TeammateContent } from "./result.js";
 import type { ProviderScope } from "./process-scope.js";
 import { canonicalJson } from "./canonical-json.js";
+import { readContextBytes } from "./context-loader.js";
 
 export type ReportStatus = "complete" | "blocked" | "incomplete" | "error";
 
@@ -23,6 +24,7 @@ export interface TeammateAssignment {
   assignmentId: string;
   evaluationGroup?: { id: string; kind: "committee" | "review_line" };
   reuseGroup?: string;
+  historyVisibility?: "reuse_group";
   briefPath: string;
   roleId: "teammate";
   provider: "claude" | "codex" | "dsh" | "copilot";
@@ -667,6 +669,16 @@ export function validateTeamworkPlan(
         item.reuse_group === undefined
           ? undefined
           : id(item.reuse_group, `assignments[${index}].reuse_group`);
+      const historyVisibility = item.history_visibility;
+      if (
+        historyVisibility !== undefined &&
+        (historyVisibility !== "reuse_group" ||
+          !reuseGroup ||
+          schemaVersion !== 4)
+      )
+        throw new Error(
+          "history_visibility requires an explicit schema-4 reuse_group",
+        );
       if (schemaVersion !== 4 && reuseGroup !== undefined)
         throw new Error("reuse_group requires plan schema_version 4");
       if (
@@ -742,6 +754,9 @@ export function validateTeamworkPlan(
         execution_budget_seconds: seconds,
         ...(schemaVersion >= 3 ? { max_retries: maxRetries } : {}),
         ...(schemaVersion === 4 ? { reuse_group: reuseGroup } : {}),
+        ...(schemaVersion === 4
+          ? { history_visibility: historyVisibility }
+          : {}),
       })) {
         if (brief[field] !== expected)
           throw new Error(`brief.${field} does not match the Teamwork plan`);
@@ -759,6 +774,7 @@ export function validateTeamworkPlan(
       if (
         schemaVersion !== 4 &&
         (Object.hasOwn(brief, "reuse_group") ||
+          Object.hasOwn(brief, "history_visibility") ||
           Object.hasOwn(brief, "evaluation_group"))
       )
         throw new Error(
@@ -817,6 +833,7 @@ export function validateTeamworkPlan(
         assignmentId,
         ...(evaluationGroup ? { evaluationGroup } : {}),
         ...(reuseGroup ? { reuseGroup } : {}),
+        ...(historyVisibility === "reuse_group" ? { historyVisibility } : {}),
         briefPath,
         roleId: "teammate",
         provider,
@@ -850,6 +867,7 @@ export function validateTeamworkPlan(
 
   assertCoordinationMembers(coordinationMode, assignments);
   const sharingLines = new Map<string, string | undefined>();
+  const sharingVisibility = new Map<string, string | undefined>();
   for (const assignment of assignments) {
     if (!assignment.reuseGroup) continue;
     const line =
@@ -862,6 +880,15 @@ export function validateTeamworkPlan(
     )
       throw new Error("A reuse_group cannot cross an independent review_line");
     sharingLines.set(assignment.reuseGroup, line);
+    if (
+      sharingVisibility.has(assignment.reuseGroup) &&
+      sharingVisibility.get(assignment.reuseGroup) !==
+        assignment.historyVisibility
+    )
+      throw new Error(
+        "A reuse_group cannot mix different history visibility grants",
+      );
+    sharingVisibility.set(assignment.reuseGroup, assignment.historyVisibility);
   }
 
   if (coordinationMode === "committee") {
@@ -2053,7 +2080,7 @@ export function readTeammateReport(input: {
     );
   let raw: Buffer;
   try {
-    raw = fs.readFileSync(reportPath);
+    raw = readContextBytes(reportPath, input.taskRoot, [], 128 * 1024);
   } catch (error) {
     if (isMissingFile(error))
       throw new TeammateReportReadError(
@@ -2070,7 +2097,9 @@ export function readTeammateReport(input: {
     throw new Error("Report digest does not match the reviewed report");
   let report: unknown;
   try {
-    report = JSON.parse(raw.toString("utf8")) as unknown;
+    report = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw),
+    ) as unknown;
   } catch {
     throw new TeammateReportReadError(
       "incomplete",

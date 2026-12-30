@@ -2,13 +2,14 @@
  * Resolve a list of `--file` / `--jsonl` specs into the concatenated context
  * task reference content, separate from the teammate's stable role instructions.
  *
- * --file <path-or-glob>     direct file inclusion (glob expanded via fs.globSync)
+ * --file <path-or-glob>     direct file inclusion within permitted glob roots
  * --jsonl <path>            parse a Trellis jsonl manifest where each line is
  *                           {"file": "<path>", "reason": "<why>"} and include
  *                           each referenced file (reason becomes part of header)
  *
  * All paths are resolved relative to `cwd` (the spawn caller's cwd).
- * Missing files are skipped with a stderr warning, not fatal.
+ * Missing optional inline files are skipped with a warning. Malformed manifest
+ * declarations and unavailable required/on-demand files fail construction.
  * Each block is delimited with a header so the model can attribute content
  * to its source file.
  */
@@ -16,7 +17,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { StringDecoder } from "node:string_decoder";
 
 interface ContextBlock {
   path: string; // display path (relative to cwd if possible)
@@ -103,7 +103,7 @@ export function assembleContext(
   const manifestSources: string[][] = [];
 
   for (const spec of files) {
-    for (const resolved of expandGlob(cwd, spec)) {
+    for (const resolved of expandGlob(cwd, spec, trustedRoots)) {
       const jailed = jailedRealpath(resolved, cwd, trustedRoots);
       if (!jailed) continue;
       const block = readFileBlock(jailed, cwd, "file", undefined, trustedRoots);
@@ -127,41 +127,44 @@ export function assembleContext(
     // Record the manifest path BEFORE consuming entries, so the spawned
     // event reflects "user passed this manifest" even if it's empty.
     manifestPaths.push(path.relative(cwd, jailedJsonl) || jsonlPath);
-    // Decode complete UTF-8 lines and retain the same chunks for the frozen digest.
-    const chunks: string[] = [];
-    for (const line of iterFileLines(jailedJsonl, (chunk) =>
-      chunks.push(chunk),
-    )) {
+    const manifest = readContextText(jailedJsonl, cwd, trustedRoots);
+    for (const [index, line] of manifest.split("\n").entries()) {
       const t = line.trim();
       if (!t) continue;
-      let obj: {
-        file?: string;
-        reason?: string;
-        delivery?: "inline" | "required" | "on-demand";
-        _example?: unknown;
-      };
+      const invalid = (): Error =>
+        new Error(`invalid context declaration in ${jsonlPath}:${index + 1}`);
+      let parsed: unknown;
       try {
-        obj = JSON.parse(t) as typeof obj;
+        parsed = JSON.parse(t) as unknown;
       } catch {
-        process.stderr.write(
-          `[teamwork spawn] --jsonl: skipping unparseable line in ${jsonlPath}\n`,
-        );
-        continue;
+        throw invalid();
       }
-      if (obj._example !== undefined) continue;
-      if (!obj.file) continue;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+        throw invalid();
+      const obj = parsed as Record<string, unknown>;
+      if (obj._example === true) continue;
+      if (
+        obj._example !== undefined ||
+        typeof obj.file !== "string" ||
+        !obj.file.trim() ||
+        obj.file.includes("\0") ||
+        (obj.reason !== undefined && typeof obj.reason !== "string")
+      )
+        throw invalid();
       if (
         obj.delivery !== undefined &&
-        !["inline", "required", "on-demand"].includes(obj.delivery)
+        (typeof obj.delivery !== "string" ||
+          !["inline", "required", "on-demand"].includes(obj.delivery))
       )
         throw new Error(`invalid context delivery mode in ${jsonlPath}`);
+      const delivery = obj.delivery as ContextBlock["delivery"];
       const jailed = jailedRealpath(
         path.resolve(cwd, obj.file),
         cwd,
         trustedRoots,
       );
       if (!jailed) {
-        if (obj.delivery && obj.delivery !== "inline")
+        if (delivery && delivery !== "inline")
           throw new Error(
             `referenced context path is unavailable: ${obj.file}`,
           );
@@ -171,18 +174,18 @@ export function assembleContext(
         jailed,
         cwd,
         "jsonl",
-        obj.reason,
+        obj.reason as string | undefined,
         trustedRoots,
       );
-      if (block) blocks.push({ ...block, delivery: obj.delivery });
-      else if (obj.delivery && obj.delivery !== "inline")
+      if (block) blocks.push({ ...block, delivery });
+      else if (delivery && delivery !== "inline")
         throw new Error(`referenced context file is unavailable: ${obj.file}`);
     }
     manifestSources.push([
       "manifest\0",
       path.relative(cwd, jailedJsonl) || jsonlPath,
       "\0",
-      ...chunks,
+      manifest,
     ]);
   }
 
@@ -212,41 +215,69 @@ export function assembleContext(
   };
 }
 
-/**
- * Stream a UTF-8 file line by line without loading the whole file as one
- * giant string. Yields each line (without trailing `\n`). Crashes /
- * non-UTF8 content fall back gracefully.
- */
-function* iterFileLines(
+/** Read the permitted source object once; consumers hash and decode these bytes. */
+export function readContextBytes(
   filePath: string,
-  capture: (chunk: string) => void,
-): Generator<string, void, unknown> {
-  const fd = fs.openSync(filePath, "r");
+  cwd: string,
+  trustedRoots: string[] = [],
+  maxBytes = MAX_PER_FILE_BYTES,
+): Buffer {
+  const allowed = jailedRealpath(filePath, cwd, trustedRoots);
+  if (!allowed)
+    throw new Error(`context source is outside permitted roots: ${filePath}`);
+  const fd = fs.openSync(
+    allowed,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+  );
   try {
-    const buf = Buffer.allocUnsafe(64 * 1024);
-    const decoder = new StringDecoder("utf8");
-    let carry = "";
-    while (true) {
-      const n = fs.readSync(fd, buf, 0, buf.length, null);
-      if (n <= 0) break;
-      const decoded = decoder.write(buf.subarray(0, n));
-      capture(decoded);
-      const chunk = carry + decoded;
-      const lines = chunk.split("\n");
-      carry = lines.pop() ?? "";
-      for (const line of lines) yield line;
+    const before = fs.fstatSync(fd);
+    if (!before.isFile() || before.size > maxBytes)
+      throw new Error(
+        `context source must be a regular file under ${maxBytes} bytes: ${filePath}`,
+      );
+    const current = fs.lstatSync(allowed);
+    if (
+      !current.isFile() ||
+      current.dev !== before.dev ||
+      current.ino !== before.ino ||
+      fs.realpathSync(allowed) !== allowed
+    )
+      throw new Error(`context source changed before reading: ${filePath}`);
+    const raw = Buffer.alloc(before.size + 1);
+    let count = 0;
+    while (count < raw.length) {
+      const read = fs.readSync(fd, raw, count, raw.length - count, count);
+      if (!read) break;
+      count += read;
     }
-    const final = decoder.end();
-    capture(final);
-    carry += final;
-    if (carry.length > 0) yield carry;
+    const after = fs.fstatSync(fd);
+    const bound = fs.lstatSync(allowed);
+    if (
+      count !== before.size ||
+      after.size !== before.size ||
+      after.mtimeMs !== before.mtimeMs ||
+      after.ctimeMs !== before.ctimeMs ||
+      !bound.isFile() ||
+      bound.dev !== before.dev ||
+      bound.ino !== before.ino ||
+      fs.realpathSync(allowed) !== allowed
+    )
+      throw new Error(`context source changed during reading: ${filePath}`);
+    return raw.subarray(0, count);
   } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore
-    }
+    fs.closeSync(fd);
   }
+}
+
+export function readContextText(
+  filePath: string,
+  cwd: string,
+  trustedRoots: string[] = [],
+  maxBytes = MAX_PER_FILE_BYTES,
+): string {
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+    readContextBytes(filePath, cwd, trustedRoots, maxBytes),
+  );
 }
 
 /**
@@ -259,13 +290,17 @@ function* iterFileLines(
  * Doesn't aim for full POSIX semantics — `?`, `{a,b}`, character classes etc.
  * are out of scope for MVP. Quoting passes the literal pattern from shell.
  */
-function expandGlob(cwd: string, spec: string): string[] {
+function expandGlob(
+  cwd: string,
+  spec: string,
+  trustedRoots: string[],
+): string[] {
   if (!/[*?[]/.test(spec)) {
     return [path.resolve(cwd, spec)];
   }
   // Split into static prefix + glob segments
   const segments = spec.split(/[\\/]/).filter(Boolean);
-  let baseDir = cwd;
+  let baseDir = path.isAbsolute(spec) ? path.parse(spec).root : cwd;
   let i = 0;
   while (i < segments.length && !/[*?[]/.test(segments[i])) {
     baseDir = path.resolve(baseDir, segments[i]);
@@ -282,7 +317,9 @@ function expandGlob(cwd: string, spec: string): string[] {
   }
 
   const matches: string[] = [];
-  walkGlob(baseDir, globSegs, matches);
+  const permitted = jailedRealpath(baseDir, cwd, trustedRoots);
+  if (!permitted) return [];
+  walkGlob(permitted, globSegs, matches, cwd, trustedRoots);
   if (matches.length === 0) {
     process.stderr.write(
       `[teamwork spawn] --file: glob matched no files: ${spec}\n`,
@@ -291,12 +328,20 @@ function expandGlob(cwd: string, spec: string): string[] {
   return matches;
 }
 
-function walkGlob(dir: string, segs: string[], out: string[]): void {
+function walkGlob(
+  dir: string,
+  segs: string[],
+  out: string[],
+  cwd: string,
+  trustedRoots: string[],
+): void {
   if (segs.length === 0) return;
+  const permitted = jailedRealpath(dir, cwd, trustedRoots);
+  if (!permitted) return;
   const [head, ...rest] = segs;
   let entries: fs.Dirent[];
   try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
+    entries = fs.readdirSync(permitted, { withFileTypes: true });
   } catch {
     return;
   }
@@ -304,11 +349,11 @@ function walkGlob(dir: string, segs: string[], out: string[]): void {
   if (head === "**") {
     // ** matches zero or more directories.
     // Zero case: try matching `rest` from current dir.
-    if (rest.length > 0) walkGlob(dir, rest, out);
+    if (rest.length > 0) walkGlob(permitted, rest, out, cwd, trustedRoots);
     // Recurse into subdirs with ** still in front.
     for (const e of entries) {
       if (e.isDirectory()) {
-        walkGlob(path.join(dir, e.name), segs, out);
+        walkGlob(path.join(permitted, e.name), segs, out, cwd, trustedRoots);
       }
     }
     return;
@@ -317,11 +362,11 @@ function walkGlob(dir: string, segs: string[], out: string[]): void {
   const re = segmentToRegex(head);
   for (const e of entries) {
     if (!re.test(e.name)) continue;
-    const child = path.join(dir, e.name);
+    const child = path.join(permitted, e.name);
     if (rest.length === 0) {
       if (e.isFile()) out.push(child);
     } else if (e.isDirectory()) {
-      walkGlob(child, rest, out);
+      walkGlob(child, rest, out, cwd, trustedRoots);
     }
   }
 }
@@ -399,7 +444,7 @@ function readFileBlock(
       `[teamwork spawn] warning: large file (${stat.size} bytes) included: ${path.relative(cwd, absPath)}\n`,
     );
   }
-  const content = fs.readFileSync(absPath, "utf-8");
+  const content = readContextText(absPath, cwd, trustedRoots);
   return {
     path: path.relative(cwd, absPath),
     source,

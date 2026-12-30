@@ -20,6 +20,7 @@ import {
   validateTeamworkPlan,
   validateTeammateDisposition,
   validateTeammateReport,
+  readTeammateReport,
 } from "../../src/commands/teamwork/artifact.js";
 
 const sourceDigest = "a".repeat(64);
@@ -449,6 +450,33 @@ describe("TeamworkSession teammate artifacts", () => {
       ],
     };
     writeTeammateReport(report);
+    const reportFile = path.join(
+      root,
+      "teammates/batch-1/work-1/attempts",
+      identity.attemptId,
+      "report.json",
+    );
+    const read = () =>
+      readTeammateReport({
+        taskRoot: root,
+        briefPath: work.briefPath,
+        attemptId: identity.attemptId,
+        identity,
+        sourceDigest,
+      });
+    const original = fs.readFileSync(reportFile);
+    expect(read().status).toBe("complete");
+    fs.writeFileSync(
+      reportFile,
+      Buffer.concat([
+        original.subarray(0, original.length - 2),
+        Buffer.from(',"invalid_utf8":"'),
+        Buffer.from([0xc3, 0x28]),
+        Buffer.from('"}\n'),
+      ]),
+    );
+    expect(read).toThrow("teammate report is not complete JSON");
+    fs.writeFileSync(reportFile, original);
     expect(() => writeTeammateReport(report)).toThrow(/already exists/);
     expect(() => assertTeammateWriteAllowed("src/example.ts", ["src"])).toThrow(
       /protected/,

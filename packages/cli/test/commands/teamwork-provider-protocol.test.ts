@@ -60,6 +60,96 @@ async function until(predicate: () => boolean): Promise<void> {
 }
 
 describe("real provider transport contracts", () => {
+  it.each([
+    ["claude-sonnet-4-5", "claude-sonnet-4-5", true],
+    ["claude-sonnet-4-5", "claude-sonnet-4-5-20250929", true],
+    ["claude-sonnet-4-5-20250929", "claude-sonnet-4-5-20251030", false],
+    ["claude-sonnet-4-5", "claude-opus-4-5", false],
+    ["claude-sonnet-4-5", undefined, true],
+    ["sonnet", "claude-sonnet-4-5", true],
+    ["gateway-alias", "provider-model", true],
+  ] as const)(
+    "Claude distinguishes explicit model contradiction from unresolved aliases (%s, %s)",
+    async (requested, actual, accepted) => {
+      const adapter = getAdapter("claude");
+      const ctx = adapter.createCtx();
+      const fixture = wire(() => undefined);
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: { cwd: "/project", model: requested, systemPrompt: "role" },
+      });
+      adapter.parseLine(
+        JSON.stringify({
+          type: "system",
+          subtype: "init",
+          session_id: "session-1",
+        }),
+        ctx,
+      );
+      const parsed = adapter.parseLine(
+        JSON.stringify({
+          type: "assistant",
+          session_id: "session-1",
+          message: {
+            model: actual,
+            content: [{ type: "text", text: "answer" }],
+          },
+        }),
+        ctx,
+      );
+      expect(adapter.isReady(ctx)).toBe(accepted);
+      expect(parsed.events.map((event) => event.kind)).toEqual([
+        accepted ? "message" : "error",
+      ]);
+      const terminal = adapter.parseLine(
+        JSON.stringify({ type: "result", result: "answer", is_error: false }),
+        ctx,
+      );
+      if (!accepted) expect(terminal.events).toEqual([]);
+    },
+  );
+
+  it("Claude rejects a resumed or subsequent foreign session before persisting it", async () => {
+    for (const resume of [undefined, "saved-session"]) {
+      const adapter = getAdapter("claude");
+      const ctx = adapter.createCtx();
+      const fixture = wire(() => undefined);
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: { cwd: "/project", resume, systemPrompt: "role" },
+      });
+      if (!resume)
+        adapter.parseLine(
+          JSON.stringify({
+            type: "system",
+            subtype: "init",
+            session_id: "saved-session",
+          }),
+          ctx,
+        );
+      expect(
+        adapter.parseLine(
+          JSON.stringify({
+            type: "system",
+            subtype: "init",
+            session_id: "foreign-session",
+          }),
+          ctx,
+        ),
+      ).toEqual({
+        events: [
+          {
+            kind: "error",
+            payload: { message: "Claude reported a different native session" },
+          },
+        ],
+      });
+      expect(adapter.isReady(ctx)).toBe(false);
+    }
+  });
+
   it.each(["fresh", "authorized", "foreign-tail"] as const)(
     "Codex checks native %s admission over the real RPC transport before writing a new input",
     async (condition) => {
@@ -408,6 +498,117 @@ describe("real provider transport contracts", () => {
     },
   );
 
+  it.each([
+    ["item/completed", { threadId: "thread-1" }],
+    ["item/completed", { turnId: "turn-1" }],
+    ["turn/completed", { threadId: "thread-1" }],
+    [
+      "turn/completed",
+      {
+        threadId: "thread-1",
+        turnId: "turn-old",
+        turn: { id: "turn-1", status: "completed" },
+      },
+    ],
+  ])("Codex rejects ambiguous %s ownership", async (method, identity) => {
+    const fixture = wire((frame, reply) => {
+      if (frame.method === "initialize") reply({});
+      if (frame.method === "thread/start")
+        reply({ thread: { id: "thread-1" } });
+      if (frame.method === "turn/start") reply({ turn: { id: "turn-1" } });
+    });
+    const adapter = getAdapter("codex");
+    const ctx = adapter.createCtx();
+    const results: ParseResult[] = [];
+    const lines = createInterface({ input: fixture.child.stdout });
+    lines.on("line", (line) => results.push(adapter.parseLine(line, ctx)));
+    disposers.push(() => lines.close());
+    await adapter.handshake?.({
+      child: fixture.child,
+      ctx,
+      view: { cwd: "/project" },
+    });
+    await adapter.deliverMessage?.("current", ctx, false);
+    const marker = results.length;
+    fixture.send({
+      jsonrpc: "2.0",
+      method,
+      params: {
+        ...identity,
+        item: {
+          type: "agentMessage",
+          id: "late-answer",
+          phase: "final_answer",
+          text: "must not become the current answer",
+        },
+      },
+    });
+    await until(() => results.length > marker);
+    expect(results.slice(marker).flatMap((result) => result.events)).toEqual([
+      {
+        kind: "error",
+        payload: {
+          message: "Codex turn notification has no unambiguous native identity",
+        },
+      },
+    ]);
+  });
+
+  it.each(["fresh", "resume"] as const)(
+    "Codex checks effective selection for every %s handshake before accepting input",
+    async (mode) => {
+      for (const actual of [
+        { model: "other", reasoningEffort: "high" },
+        { model: "chosen", reasoningEffort: "low" },
+        { model: "chosen" },
+        { reasoningEffort: "high" },
+        { model: "chosen", reasoningEffort: "high" },
+      ]) {
+        const fixture = wire((frame, reply) => {
+          if (frame.method === "initialize") reply({});
+          if (frame.method === "model/list")
+            reply({
+              data: [
+                {
+                  id: "chosen",
+                  supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+                },
+              ],
+              nextCursor: null,
+            });
+          if (
+            frame.method === "thread/start" ||
+            frame.method === "thread/resume"
+          )
+            reply({ thread: { id: "thread-1" }, ...actual });
+        });
+        const adapter = getAdapter("codex");
+        const ctx = adapter.createCtx();
+        const lines = createInterface({ input: fixture.child.stdout });
+        lines.on("line", (line) => adapter.parseLine(line, ctx));
+        disposers.push(() => lines.close());
+        const handshake = adapter.handshake?.({
+          child: fixture.child,
+          ctx,
+          view: {
+            cwd: "/project",
+            model: "chosen",
+            reasoningEffort: "high",
+            ...(mode === "resume" ? { resume: "thread-1" } : {}),
+          },
+        });
+        const matches =
+          actual.model === "chosen" && actual.reasoningEffort === "high";
+        if (matches) await handshake;
+        else await expect(handshake).rejects.toThrow(/configuration.*model/);
+        expect(adapter.isReady(ctx)).toBe(matches);
+        expect(
+          fixture.frames.some((frame) => frame.method === "turn/start"),
+        ).toBe(false);
+      }
+    },
+  );
+
   it.each(["matching", "mismatched"] as const)(
     "Codex holds an early completed turn until its %s original start response",
     async (identity) => {
@@ -667,18 +868,7 @@ describe("real provider transport contracts", () => {
         ctx.connection?.close();
         lines.close();
       });
-      await adapter.handshake?.({
-        child: fixture.child,
-        ctx,
-        view: {
-          cwd: "/project",
-          systemPrompt: "精确角色指令".repeat(60_000),
-          model: "chosen",
-          reasoningEffort: "xhigh",
-        },
-      });
-      expect(adapter.isReady(ctx)).toBe(true);
-      fixture.send({
+      const permission = {
         jsonrpc: "2.0",
         id: 700,
         method: "session/request_permission",
@@ -690,14 +880,35 @@ describe("real provider transport contracts", () => {
             { kind: "allow_once", optionId: "allow", name: "Allow" },
           ],
         },
+      };
+      fixture.send({ ...permission, id: 699 });
+      await until(() =>
+        fixture.frames.some(
+          (frame) => frame.id === 699 && frame.result !== undefined,
+        ),
+      );
+      expect(fixture.frames.find((frame) => frame.id === 699)?.result).toEqual({
+        outcome: { outcome: "cancelled" },
       });
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: {
+          cwd: "/project",
+          systemPrompt: "精确角色指令".repeat(60_000),
+          model: "chosen",
+          reasoningEffort: "xhigh",
+        },
+      });
+      expect(adapter.isReady(ctx)).toBe(true);
+      fixture.send(permission);
       await until(() =>
         fixture.frames.some(
           (frame) => frame.id === 700 && frame.result !== undefined,
         ),
       );
       expect(fixture.frames.find((frame) => frame.id === 700)?.result).toEqual({
-        outcome: { outcome: "selected", optionId: "allow" },
+        outcome: { outcome: "cancelled" },
       });
       expect(options.map((option) => option.currentValue)).toEqual([
         "chosen",
@@ -705,6 +916,23 @@ describe("real provider transport contracts", () => {
       ]);
       await adapter.deliverMessage?.('任务数据 "role"\n---', ctx, false);
       await until(() => promptCount === 1);
+      fixture.send({ ...permission, id: 701 });
+      fixture.send({
+        ...permission,
+        id: 702,
+        params: { ...permission.params, sessionId: "other-session" },
+      });
+      await until(() =>
+        fixture.frames.some(
+          (frame) => frame.id === 702 && frame.result !== undefined,
+        ),
+      );
+      expect(fixture.frames.find((frame) => frame.id === 701)?.result).toEqual({
+        outcome: { outcome: "selected", optionId: "allow" },
+      });
+      expect(fixture.frames.find((frame) => frame.id === 702)?.result).toEqual({
+        outcome: { outcome: "cancelled" },
+      });
       const blocks = fixture.frames.find(
         (frame) => frame.method === "session/prompt",
       )?.params?.prompt;
@@ -748,6 +976,115 @@ describe("real provider transport contracts", () => {
       ).toEqual([{ type: "text", text: "follow-up" }]);
       completePrompt?.({ stopReason: "end_turn" });
       await until(() => !ctx.turn);
+      fixture.send({ ...permission, id: 703 });
+      await until(() =>
+        fixture.frames.some(
+          (frame) => frame.id === 703 && frame.result !== undefined,
+        ),
+      );
+      expect(fixture.frames.find((frame) => frame.id === 703)?.result).toEqual({
+        outcome: { outcome: "cancelled" },
+      });
+    },
+  );
+
+  it.each([
+    ["copilot", false, false],
+    ["copilot", false, true],
+    ["copilot", true, false],
+    ["copilot", true, true],
+    ["dsh", false, false],
+    ["dsh", false, true],
+    ["dsh", true, false],
+    ["dsh", true, true],
+  ] as const)(
+    "%s revokes changed configuration (resume=%s, active=%s)",
+    async (provider, resume, active) => {
+      const options = (model: string) => [
+        {
+          id: "model",
+          name: "Model",
+          type: "select",
+          currentValue: model,
+          options: [{ value: "chosen", name: "Chosen" }],
+        },
+      ];
+      let complete: ((result: unknown) => void) | undefined;
+      const fixture = wire((frame, reply) => {
+        if (frame.method === "initialize")
+          reply({
+            protocolVersion: 1,
+            agentCapabilities: {
+              loadSession: true,
+              sessionCapabilities: { resume: {} },
+            },
+          });
+        if (
+          frame.method === "session/new" ||
+          frame.method === "session/load" ||
+          frame.method === "session/resume"
+        )
+          reply({ sessionId: "session-1", configOptions: options("chosen") });
+        if (frame.method === "session/prompt") complete = reply;
+      });
+      const adapter = createAcpAdapter(provider);
+      const ctx = adapter.createCtx();
+      const results: ParseResult[] = [];
+      const lines = createInterface({
+        input: adapter.output?.(fixture.child, ctx),
+      });
+      lines.on("line", (line) => results.push(adapter.parseLine(line, ctx)));
+      disposers.push(() => {
+        ctx.connection?.close();
+        lines.close();
+      });
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: {
+          cwd: "/project",
+          model: "chosen",
+          ...(resume ? { resume: "session-1" } : {}),
+        },
+      });
+      const update = (sessionId: string, model: string) =>
+        fixture.send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: options(model),
+            },
+          },
+        });
+      update("other-session", "other");
+      update("session-1", "chosen");
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(adapter.isReady(ctx)).toBe(true);
+      if (active) {
+        await adapter.deliverMessage?.("current input", ctx, false);
+        await until(() => !!complete);
+      }
+      update("session-1", "other");
+      await until(() => !adapter.isReady(ctx));
+      if (active) {
+        complete?.({ stopReason: "end_turn" });
+        await until(() => !ctx.turn);
+      }
+      expect(results.flatMap((result) => result.events)).toEqual([
+        {
+          kind: "error",
+          payload: { message: "ACP agent changed its admitted configuration" },
+        },
+      ]);
+      await expect(
+        adapter.deliverMessage?.("must not send", ctx, false),
+      ).rejects.toThrow(/not ready/);
+      expect(
+        fixture.frames.filter((frame) => frame.method === "session/prompt"),
+      ).toHaveLength(active ? 1 : 0);
     },
   );
 
@@ -802,9 +1139,14 @@ describe("real provider transport contracts", () => {
     },
   );
 
-  it.each(["claude-sonnet-5.5", "gpt-6.1-sol", "claude-opus-5.5"])(
-    "preserves the Copilot session/new rejection of %s without prompting",
-    async (model) => {
+  it.each([
+    ["claude-sonnet-5.5", "claude-sonnet-5.5"],
+    ["gpt-6.1-sol", "gpt-6.1-sol"],
+    ["claude-opus-5.5", "claude-opus-5.5"],
+    ["chosen", "another-model"],
+  ])(
+    "preserves the Copilot session/new rejection (selected=%s, rejected=%s)",
+    async (model, rejected) => {
       const fixture = wire((frame, reply) => {
         if (frame.method === "initialize")
           reply({ protocolVersion: 1, agentCapabilities: {}, authMethods: [] });
@@ -814,7 +1156,7 @@ describe("real provider transport contracts", () => {
             id: frame.id,
             error: {
               code: -32603,
-              message: `Request session.create failed with message: session construction failed: Model "${model}" is not available.`,
+              message: `Request session.create failed with message: session construction failed: Model "${rejected}" is not available.`,
             },
           });
       });
@@ -828,7 +1170,11 @@ describe("real provider transport contracts", () => {
           ctx,
           view: { cwd: "/project", systemPrompt: "role", model },
         }),
-      ).rejects.toThrow(`Copilot rejected model '${model}' at session/new`);
+      ).rejects.toThrow(
+        rejected === model
+          ? `Copilot rejected model '${model}' at session/new`
+          : `Model "${rejected}" is not available`,
+      );
       expect(adapter.isReady(ctx)).toBe(false);
       expect(fixture.frames.map((frame) => frame.method)).toEqual([
         "initialize",
@@ -886,7 +1232,11 @@ describe("real provider transport contracts", () => {
               : { data: [], nextCursor: "next" },
           );
         if (frame.method === "thread/start")
-          reply({ thread: { id: "thread-1" } });
+          reply({
+            thread: { id: "thread-1" },
+            model: "chosen",
+            reasoningEffort: "high",
+          });
         if (frame.method === "turn/start")
           reply({ turn: { id: interrupted ? "turn-2" : "turn-1" } });
         if (frame.method === "turn/interrupt") {
@@ -934,7 +1284,7 @@ describe("real provider transport contracts", () => {
       fixture.send({
         jsonrpc: "2.0",
         method: "turn/completed",
-        params: { turn: { id: "turn-1", status } },
+        params: { threadId: "thread-1", turn: { id: "turn-1", status } },
       });
       expect(await redirect).toBe(
         status === "interrupted" ? "interrupted" : "no-active-turn",

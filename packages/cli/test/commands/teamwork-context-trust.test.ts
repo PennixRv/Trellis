@@ -5,7 +5,10 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { loadAgent } from "../../src/commands/teamwork/agent-loader.js";
-import { assembleContext } from "../../src/commands/teamwork/context-loader.js";
+import {
+  assembleContext,
+  readContextText,
+} from "../../src/commands/teamwork/context-loader.js";
 import {
   parseTeamworkTrustSection,
   resolveTrustedRoots,
@@ -92,7 +95,91 @@ describe("resolveTrustedRoots", () => {
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
   });
+
+  it.each([
+    "{",
+    "null",
+    "[]",
+    "{}",
+    '{"file":42}',
+    '{"file":""}',
+    '{"_example":false,"file":"notes.md"}',
+    '{"file":"notes.md","reason":42}',
+  ])("rejects a malformed manifest declaration: %s", (line) => {
+    fs.writeFileSync(path.join(cwd, "notes.md"), "Notes");
+    fs.writeFileSync(path.join(cwd, "input.jsonl"), `${line}\n`);
+    expect(() => assembleContext(cwd, [], ["input.jsonl"])).toThrow(
+      "invalid context declaration in input.jsonl:1",
+    );
+  });
+
+  it("accepts explicit examples and preserves required and on-demand delivery", () => {
+    fs.writeFileSync(path.join(cwd, "notes.md"), "中文资料");
+    fs.writeFileSync(
+      path.join(cwd, "input.jsonl"),
+      [
+        '{"_example":true}',
+        '{"file":"notes.md","delivery":"required"}',
+        '{"file":"notes.md","delivery":"on-demand"}',
+      ].join("\n"),
+    );
+    const result = assembleContext(cwd, [], ["input.jsonl"]);
+    expect(result.paths).toEqual(["notes.md", "notes.md"]);
+    expect(result.prompt).toContain("Delivery: required");
+    expect(result.prompt).toContain("Delivery: on-demand");
+    expect(result.prompt).not.toContain("中文资料");
+  });
+
+  it("rejects non-text delivery modes rather than coercing them", () => {
+    fs.writeFileSync(path.join(cwd, "notes.md"), "Notes");
+    fs.writeFileSync(path.join(cwd, "input.jsonl"), '{"file":"notes.md","delivery":["required"]}\n');
+    expect(() => assembleContext(cwd, [], ["input.jsonl"])).toThrow("invalid context delivery mode");
+  });
+
+  it("strictly decodes permitted context and manifest bytes", () => {
+    fs.writeFileSync(path.join(cwd, "notes.md"), Buffer.from([0xc3, 0x28]));
+    expect(() => assembleContext(cwd, ["notes.md"])).toThrow();
+    fs.writeFileSync(path.join(cwd, "input.jsonl"), Buffer.from([0xc3, 0x28]));
+    expect(() => assembleContext(cwd, [], ["input.jsonl"])).toThrow();
+    const text = "a".repeat(65535) + "中文资料";
+    fs.writeFileSync(path.join(cwd, "notes.md"), text);
+    expect(readContextText(path.join(cwd, "notes.md"), cwd)).toBe(text);
+  });
+
+  it("does not enumerate an untrusted glob base", () => {
+    const outside = path.join(tmpDir, "outside");
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, "private.md"), "not permitted");
+    const read = vi.spyOn(fs, "readdirSync");
+    expect(assembleContext(cwd, [path.join(outside, "*.md")]).paths).toEqual(
+      [],
+    );
+    expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
+  });
+
+  it.skipIf(isWin)(
+    "does not read a file replaced by an untrusted symlink at open",
+    () => {
+      const file = path.join(cwd, "notes.md");
+      const outside = path.join(tmpDir, "private.md");
+      fs.writeFileSync(file, "original");
+      fs.writeFileSync(outside, "must not read");
+      const originalOpen = fs.openSync;
+      vi.spyOn(fs, "openSync").mockImplementationOnce(
+        (...args: Parameters<typeof fs.openSync>) => {
+          fs.unlinkSync(file);
+          fs.symlinkSync(outside, file);
+          return originalOpen(...args);
+        },
+      );
+      const read = vi.spyOn(fs, "readSync");
+      expect(() => readContextText(file, cwd)).toThrow();
+      expect(read).not.toHaveBeenCalled();
+    },
+  );
 
   it("returns empty set with no config and no symlinks", () => {
     expect(resolveTrustedRoots(cwd)).toEqual([]);

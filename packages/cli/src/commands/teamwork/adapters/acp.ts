@@ -30,6 +30,7 @@ export interface AcpContext {
   generation: number;
   cancellingGeneration?: number;
   ready: boolean;
+  requested?: Record<string, string | number | boolean>;
 }
 
 function emit(ctx: AcpContext, result: ParseResult): void {
@@ -100,6 +101,7 @@ async function configure(
 }
 
 function prompt(ctx: AcpContext, text: string): void {
+  if (!ctx.ready) throw new Error("ACP session is not ready");
   const connection = requireConnection(ctx);
   if (ctx.turn) throw new Error("ACP prompt turn is already active");
   ctx.text = "";
@@ -117,7 +119,7 @@ function prompt(ctx: AcpContext, text: string): void {
       ],
     })
     .then((response) => {
-      if (generation !== ctx.generation) return;
+      if (generation !== ctx.generation || !ctx.ready) return;
       ctx.stopReason = response.stopReason;
       if (response.stopReason === "end_turn") {
         ctx.instructionsSent = true;
@@ -228,6 +230,13 @@ export function createAcpAdapter(
     output(child: WorkerChild, ctx: AcpContext): Readable {
       const app = client()
         .onRequest("session/request_permission", ({ params }) => {
+          if (
+            !ctx.ready ||
+            params.sessionId !== ctx.sessionId ||
+            !ctx.turn ||
+            ctx.cancellingGeneration === ctx.generation
+          )
+            return { outcome: { outcome: "cancelled" } };
           const option =
             params.options.find((entry) => entry.kind === "allow_once") ??
             params.options.find((entry) => entry.kind === "allow_always");
@@ -239,7 +248,31 @@ export function createAcpAdapter(
         })
         .onNotification("session/update", ({ params }) => {
           const update = params.update;
-          if (params.sessionId !== ctx.sessionId || !ctx.turn) return;
+          if (params.sessionId !== ctx.sessionId) return;
+          if (update.sessionUpdate === "config_option_update") {
+            if (
+              ctx.ready &&
+              Object.entries(ctx.requested ?? {}).some(
+                ([key, value]) =>
+                  update.configOptions.find((option) => option.id === key)
+                    ?.currentValue !== value,
+              )
+            ) {
+              ctx.ready = false;
+              emit(ctx, {
+                events: [
+                  {
+                    kind: "error",
+                    payload: {
+                      message: "ACP agent changed its admitted configuration",
+                    },
+                  },
+                ],
+              });
+            }
+            return;
+          }
+          if (!ctx.ready || !ctx.turn) return;
           if (
             update.sessionUpdate === "agent_message_chunk" &&
             update.content.type === "text"
@@ -279,6 +312,7 @@ export function createAcpAdapter(
       return ctx.output;
     },
     async handshake({ ctx, view }): Promise<void> {
+      ctx.ready = false;
       const connection = ctx.connection;
       if (!connection) throw new Error("ACP output transport is not connected");
       const initialized = await connection.agent.request(
@@ -332,7 +366,9 @@ export function createAcpAdapter(
                 provider === "copilot" &&
                 view.model &&
                 error instanceof Error &&
-                /Model .+ is not available\b/i.test(error.message)
+                /\bModel\s+["']([^"']+)["']\s+is not available\b/i.exec(
+                  error.message,
+                )?.[1] === view.model
               ) {
                 throw new Error(
                   `Copilot rejected model '${view.model}' at session/new; check /model in the same Copilot account and the frozen Teamwork profile`,
@@ -350,6 +386,7 @@ export function createAcpAdapter(
       if (view.reasoningEffort)
         requested.reasoning_effort = view.reasoningEffort;
       await configure(ctx, options, requested);
+      ctx.requested = requested;
       ctx.ready = true;
       emit(ctx, { events: [], side: { persistSessionId: ctx.sessionId } });
     },

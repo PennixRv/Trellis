@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { z } from "zod";
 
-import { assembleContext } from "./context-loader.js";
+import { assembleContext, readContextText } from "./context-loader.js";
 import { resolveTrustedRoots } from "./context-trust.js";
 import { buildTeamworkInstructions } from "./prompt.js";
 import {
@@ -356,16 +356,17 @@ export function assertTeammateContextCurrent(
   cwd: string,
 ): void {
   if (launch.reportVersion !== 2) return;
+  const trustedRoots = resolveTrustedRoots(cwd);
   const actual = hash(
     launch.contextPaths
       .map(
         (file) =>
-          `${file}\0${fs.readFileSync(requireRegularFile(cwd, file, "teammate context file"), "utf8")}`,
+          `${file}\0${readContextText(requireRegularFile(cwd, file, "teammate context file"), cwd, trustedRoots)}`,
       )
       .concat(
         launch.contextManifests.map(
           (manifest) =>
-            `manifest\0${manifest}\0${fs.readFileSync(requireRegularFile(cwd, manifest, "teammate context manifest"), "utf8")}`,
+            `manifest\0${manifest}\0${readContextText(requireRegularFile(cwd, manifest, "teammate context manifest"), cwd, trustedRoots)}`,
         ),
       )
       .join("\0"),

@@ -104,6 +104,7 @@ function makePlan(
         assignment_id: id,
         profile: "research",
         reuse_group: "research-line",
+        history_visibility: "reuse_group",
         summary: `Inspect ${id}`,
         scope: "docs",
         acceptance: ["Cite the source"],

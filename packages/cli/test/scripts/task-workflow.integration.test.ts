@@ -837,8 +837,18 @@ assert _progression_steps(task, "contract.md") == {}
     accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
     const preview = () => runTask(root, "phase", "preflight", TASK, "--contract-ref", "design.md");
     expect(preview().status).toBe(0);
+    const stateFile = path.join(directory, "task.json");
+    const before = fs.readFileSync(stateFile, "utf8");
+    const verify = () => runTask(root, "phase", "verify", TASK);
+    expect(JSON.parse(verify().stdout)).toMatchObject({
+      status: "ready",
+      task_id: JSON.parse(before).id,
+    });
+    expect(fs.readFileSync(stateFile, "utf8")).toBe(before);
     fs.appendFileSync(reasons, "Changed after the requirements were accepted.\n");
     expect(preview().stderr).toContain("TASK_PHASE_STALE_OMISSION");
+    expect(verify().stderr).toContain("TASK_PHASE_STALE_OMISSION");
+    expect(fs.readFileSync(stateFile, "utf8")).toBe(before);
   });
 
   it("binds complex omission to confirmed requirements but does not require reopening full design", () => {
