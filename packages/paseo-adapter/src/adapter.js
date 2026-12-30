@@ -1,4 +1,4 @@
-import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -72,7 +72,7 @@ export function validate(request) {
   if (request.binding_revision != null && !validBinding(request.binding_revision)) refuse('invalid_input');
   const fields = {
     capability: ['cwd'], inspect: ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size', 'workspace_setup'], 'resource-preview': ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size'],
-    'prepare-workspace': ['target', 'branch', 'base_commit', 'title', 'target_mode'],
+    'prepare-workspace': ['target', 'branch', 'base_commit', 'title', 'target_mode', 'workspace_id'],
     'prepare-agent': ['workspace_id', 'cwd', 'agent_id', 'model', 'effort', 'role', 'context', 'prompt', 'codegraph', 'codegraph_command', 'labels'],
     execute: ['agent_id', 'cwd', 'prompt', 'client_message_id', 'workspace_id', 'labels'],
     followup: ['agent_id', 'cwd', 'prompt', 'client_message_id', 'workspace_id', 'labels'],
@@ -84,7 +84,10 @@ export function validate(request) {
     'archive-agent': ['agent_id', 'cwd', 'workspace_id', 'labels'], 'close-agent': ['agent_id', 'cwd', 'require_idle'],
     'reuse-agent': ['agent_id', 'cwd', 'workspace_id', 'previous_attempt_id', 'model', 'effort', 'labels'],
   };
-  keys(request.payload ?? {}, fields[request.operation]);
+  const allowedFields = fields[request.operation];
+  if (request.operation !== 'prepare-agent' && allowedFields.includes('agent_id') && allowedFields.includes('cwd'))
+    allowedFields.push('native_cwd');
+  keys(request.payload ?? {}, allowedFields);
   for (const [key, value] of Object.entries(request.payload ?? {})) {
     if (key === 'codegraph' || key === 'require_idle' || key === 'workspace_setup' || key === 'batch_before') { if (typeof value !== 'boolean') refuse('invalid_input'); }
     else if (key === 'timeout_ms') { if (!Number.isInteger(value) || value < 1 || value > 3600000) refuse('invalid_input'); }
@@ -97,7 +100,8 @@ export function validate(request) {
     }
     else if (key === 'target_mode') { if (!['directory', 'worktree'].includes(value)) refuse('invalid_input'); }
     else if (key === 'direction') { if (!['tail', 'before', 'after'].includes(value)) refuse('invalid_input'); }
-    else if (key === 'agent_id' && request.operation === 'prepare-agent') {
+    else if ((key === 'agent_id' && request.operation === 'prepare-agent')
+        || (key === 'workspace_id' && request.operation === 'prepare-workspace')) {
       if (typeof value !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value)) refuse('invalid_input');
     }
     else if (key === 'labels') { keys(value, ['trellis.control', 'trellis.child', 'trellis.attempt']); Object.values(value).forEach(text); }
@@ -173,10 +177,21 @@ export async function perform(request, api, client, identity, tools = {}) {
     if (['execute', 'followup'].includes(op) && (p.workspace_id !== undefined || p.labels !== undefined)) {
       if (current.workspaceId !== p.workspace_id || ['trellis.control', 'trellis.child', 'trellis.attempt']
         .some(key => !p.labels?.[key] || current.labels?.[key] !== p.labels[key])) refuse('identity_mismatch');
+      if (typeof api.workspaces?.ref !== 'function') refuse('unsupported');
+      const space = api.workspaces.ref(p.workspace_id);
+      await space.refresh();
+      const mapping = space.current();
+      try {
+        if (mapping?.id !== p.workspace_id
+            || realpathSync(mapping.workspaceDirectory) !== realpathSync(expectedCwd)) refuse('identity_mismatch');
+      } catch { refuse('identity_mismatch'); }
     }
-    if (admissionOperations.has(op)) {
-      if (realpathSync(current.cwd) !== realpathSync(expectedCwd)) refuse('identity_mismatch');
-    } else if (current.cwd !== expectedCwd || !isAbsolute(expectedCwd)) refuse('identity_mismatch');
+    if (admissionOperations.has(op) || existsSync(current.cwd) || existsSync(expectedCwd)) {
+      try {
+        if (realpathSync(current.cwd) !== realpathSync(expectedCwd)) refuse('identity_mismatch');
+      } catch { refuse('identity_mismatch'); }
+    } else if (current.cwd !== (p.native_cwd ?? expectedCwd) || !isAbsolute(expectedCwd)
+        || !isAbsolute(p.native_cwd ?? expectedCwd)) refuse('identity_mismatch');
     return ref;
   }
   if (op === 'capability') {
@@ -198,6 +213,7 @@ export async function perform(request, api, client, identity, tools = {}) {
       refuse('workspace_not_submitted');
     }
     const ref = await api.workspaces.create({ source, title, background: true,
+      ...(p.workspace_id ? { workspaceId: p.workspace_id } : {}),
       idempotencyKey: createHash('sha256').update(JSON.stringify([request.attempt_id, request.binding_revision, source])).digest('hex') });
     await ref.refresh();
     return { identity, workspace: workspace(ref.current()) };

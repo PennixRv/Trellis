@@ -1738,7 +1738,7 @@ assert _progression_steps(task, "contract.md") == {}
       childId,
       "--recover",
       "--workspace-id",
-      "workspace-test-id",
+      pending.workspace_id,
       "--agent-id",
       pending.agent_id,
       "--execute",

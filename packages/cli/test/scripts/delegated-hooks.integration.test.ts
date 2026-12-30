@@ -128,6 +128,8 @@ from pathlib import Path
 sys.path.insert(0, '.trellis/scripts')
 from common import worktree_delegation as d
 from common.task_workflow import TaskWorkflowError
+from unittest.mock import patch
+import os
 root, child, target = map(Path, sys.argv[1:])
 r = d.freeze(root, child, target, 'main', 'main', 'settings.json', 'requirements.json', target_mode='directory')
 if d.task_inputs(child)[2]['phases']['solution_design_and_convergence']['status'] == 'skipped':
@@ -140,13 +142,20 @@ if d.task_inputs(child)[2]['phases']['solution_design_and_convergence']['status'
 d.attach_package(child, r, 'packages.json')
 r.update(attempt_id='a'*32, agent_id='11111111-1111-4111-8111-111111111111',
          workspace_id='fixture', worktree_path=str(target), status='running', execution_permission='preparation',
-         inputs=[{'id': 'first', 'stage': 'prepare', 'delivery': 'consumed', 'turn_id': 'native-turn'}])
+         control_project_id=d.digest(str(root).encode()), inputs=[])
 p = d.runtime_path(root, child.name)
 d.package_admission(root, child, r, p)
+d.checkout_claim(r, p)
+d.save(p, r)
+startup = d.projection(root, child, r, p)
+with patch.dict(os.environ, {'TRELLIS_DELEGATION_CONTEXT': str(startup), 'PASEO_AGENT_ID': r['agent_id']}), patch.object(Path, 'cwd', return_value=target):
+    initial = d.node_context()
+    assert initial['inputs'] == [] and 'ready_path' not in initial
+r['inputs'] = [{'id': 'first', 'stage': 'prepare', 'delivery': 'consumed', 'turn_id': 'native-turn'}]
 d.save(p, r)
 d.projection(root, child, r, p)
 assigned = d.read(p.with_name('context.json'))
-assigned.update(input_id='first', stage='prepare')
+assigned.update(input_id='first', stage='prepare', **d.contract.candidate_paths(r, 'first'))
 directory = p.parent / 'inputs' / r['attempt_id'] / 'first'
 d.save(directory / 'context.json', assigned)
 (directory / 'prompt.txt').write_text('prepare: inspect the frozen fixture input')
@@ -177,6 +186,13 @@ print(d.projection(root, child, r, p))
   expect(fs.existsSync(path.join(target, ".trellis/.runtime"))).toBe(false);
 
   const context = JSON.parse(fs.readFileSync(JSON.parse(fs.readFileSync(locator, "utf8")).context_ref, "utf8"));
+  const gitDir = run("git", ["rev-parse", "--absolute-git-dir"], target);
+  const claimPath = path.join(gitDir, "trellis-delegation-owner.json");
+  const originalClaim = fs.readFileSync(claimPath, "utf8");
+  fs.writeFileSync(claimPath, JSON.stringify({ ...JSON.parse(originalClaim), control_project_id: "another-owner" }));
+  expect(hook(installed, "inject-workflow-state.py", target)
+    .hookSpecificOutput.additionalContext).toContain("blocked");
+  fs.writeFileSync(claimPath, originalClaim);
   const taskFile = path.join(root, ".trellis/tasks/in_progress", path.basename(parent), "task.json");
   const originalTask = fs.readFileSync(taskFile, "utf8");
   for (const change of ["approval", "accepted-basis", "admission"]) {
@@ -202,6 +218,14 @@ print(d.projection(root, child, r, p))
   expect(hook(installed, "inject-workflow-state.py", target)
     .hookSpecificOutput.additionalContext).toContain("blocked");
   fs.writeFileSync(promptPath, originalPrompt);
+  const outside = path.join(root, "outside-candidate");
+  fs.mkdirSync(outside);
+  const redirected = path.join(target, ".trellis-delegation");
+  fs.symlinkSync(outside, redirected, "dir");
+  expect(hook(installed, "inject-workflow-state.py", target)
+    .hookSpecificOutput.additionalContext).toContain("blocked");
+  expect(fs.readdirSync(outside)).toEqual([]);
+  fs.unlinkSync(redirected);
   const original = fs.readFileSync(context.record_ref, "utf8");
   for (const invalid of [{ status: "retired" }, { cancel_requested: true },
     { quarantined: true }, { execution_permission: "revoked" }]) {

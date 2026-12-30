@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import fnmatch
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from typing import NoReturn
 
@@ -62,14 +64,24 @@ def resolve_record(root: Path, task_dir: Path, data: dict):
     return read(path) if path.exists() else data.get("meta", {}).get("delegated_worktree_execution_record")
 
 
-def git(root: Path, *args: str, raw: bool = False) -> str:
-    result = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf8", timeout=30)
+def _git_bytes(root: Path, *args: str) -> bytes:
+    result = subprocess.run(["git", *args], cwd=root, capture_output=True, timeout=30)
     if result.returncode:
         fail(f"Git identity/check failed: {args[0]}")
-    return result.stdout if raw else result.stdout.strip()
+    return result.stdout
+
+
+def git(root: Path, *args: str, raw: bool = False) -> str:
+    try:
+        output = _git_bytes(root, *args).decode("utf8")
+    except UnicodeError:
+        fail("Git output is not valid UTF-8; cannot validate exact paths")
+    return output if raw else output.removesuffix("\n")
 
 
 def git_paths(root: Path, command: str, *args: str) -> list[str]:
+    if command in {"diff", "diff-tree"}:
+        args = ("--no-renames", *args)
     return [name for name in git(root, command, "-z", *args, raw=True).split("\0") if name]
 
 
@@ -196,6 +208,33 @@ def frozen_input(record: dict, record_path: Path, item: dict) -> dict:
             or assigned.get("execution_permission") != ("preparation" if item["stage"] == "prepare" else "implementation")):
         fail("delegated assigned input identity or permission is stale")
     return assigned
+
+
+def candidate_paths(record: dict, input_id: str | None = None) -> dict[str, str]:
+    attempt = record.get("attempt_id")
+    if (not isinstance(attempt, str) or not SAFE_ID.fullmatch(attempt)
+            or input_id is not None and (not isinstance(input_id, str) or not SAFE_ID.fullmatch(input_id))):
+        fail("invalid candidate attempt or input identity")
+    tree = Path(record["worktree_path"]).resolve(strict=True)
+    directory = tree
+    for name in (".trellis-delegation", attempt, *((input_id,) if input_id is not None else ())):
+        directory /= name
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            fail("redirected or non-directory candidate ancestor")
+    paths = {f"{kind}_path": str(directory / f"{kind}.json") for kind in ("ready", "result", "blocked")}
+    for file in paths.values():
+        target = Path(file)
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+            fail("redirected or invalid bounded candidate report")
+    return paths
 
 
 def freeze(root: Path, child_dir: Path, target: Path, branch: str | None, integration: str, settings_ref: str, requirements_ref: str, base_commit: str | None = None, *, target_mode: str | None = None) -> dict:
@@ -590,14 +629,131 @@ def assert_worktree(record: dict):
         fail("directory workspace must reuse the exact bound checkout")
     if binding.get("target_mode") == "directory" and git(tree, "rev-parse", "--absolute-git-dir") != record["target_identity"]["git_dir"]:
         fail("directory git-dir identity changed")
+    if record.get("checkout_git_dir") and git(tree, "rev-parse", "--absolute-git-dir") != record["checkout_git_dir"]:
+        fail("execution checkout git-dir identity changed; preserve the original claim")
+    if binding.get("target_mode") == "worktree" and (
+            actual["checkout"] == binding["target_locator"]
+            or git(tree, "rev-parse", "--absolute-git-dir") == record["target_identity"].get("git_dir")):
+        fail("native worktree must be independent of the bound source checkout")
     git(tree, "merge-base", "--is-ancestor", record["binding"]["base_commit"], "HEAD")
     return tree
 
 
+def workspace_checkout(record: dict, workspace: dict) -> Path:
+    expected = record.get("workspace_id") or record.get("workspace_creation_id")
+    if (not expected or workspace.get("id") != expected
+            or not isinstance(workspace.get("workspaceDirectory"), str)
+            or not Path(workspace["workspaceDirectory"]).is_absolute()):
+        fail("native workspace has no matching original creation identity; preserve intent")
+    tree = Path(workspace["workspaceDirectory"]).resolve(strict=True)
+    assert_worktree({**record, "worktree_path": str(tree)})
+    return tree
+
+
+def checkout_path_matches(record: dict, value, native_key: str) -> bool:
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        return False
+    tree, reported = Path(record["worktree_path"]), Path(value)
+    if tree.exists():
+        try:
+            return reported.resolve(strict=True) == tree.resolve(strict=True)
+        except OSError:
+            return False
+    return value == record.get(native_key, record["worktree_path"]) and not reported.exists()
+
+
+def scope_reaches(record: dict, relative: str) -> bool:
+    """Prove disjoint literal prefixes; uncertain glob intersections remain occupied."""
+    forbidden = record["requirements"].get("forbidden_paths", [])
+    if any(pattern in {"*", "**"} for pattern in forbidden):
+        return False
+    excluded = any(fnmatch.fnmatchcase(relative, pattern) for pattern in forbidden)
+    excluded_tree = any(pattern in {relative + "/*", relative + "/**"} or (
+        pattern.endswith("/**") and not re.search(r"[*?\[]", pattern[:-3])
+        and relative.startswith(pattern[:-3] + "/")) for pattern in forbidden)
+    if excluded and excluded_tree:
+        return False
+    for pattern in record["requirements"]["allowed_paths"]:
+        wildcard = re.search(r"[*?\[]", pattern)
+        prefix = pattern[:wildcard.start()] if wildcard else pattern
+        if relative.startswith(prefix) or prefix.startswith(relative + "/"):
+            return True
+    return False
+
+
+def writer_overlaps(record: dict, checkout: Path) -> bool:
+    target = Path(record["binding"]["target_locator"])
+    directory = record["binding"].get("target_mode") == "directory"
+    related = checkout == target or checkout in target.parents or target in checkout.parents
+    if not checkout.is_dir():
+        if related:
+            fail("cannot verify a potential target writer checkout; preserve native resources")
+        return False
+    probe = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=checkout,
+                           capture_output=True, timeout=30)
+    if probe.returncode:
+        if related or (checkout / ".git").exists():
+            fail("cannot verify a potential target writer checkout; preserve native resources")
+        return False
+    try:
+        other = Path(probe.stdout.decode("utf8").removesuffix("\n")).resolve()
+    except UnicodeError:
+        fail("writer checkout path is not representable")
+    if (identity(other)["common_dir"] == record["target_identity"]["common_dir"]
+            and git(other, "branch", "--show-current") == record["binding"]["execution_branch"]):
+        return True
+    if directory:
+        if other == target or other in target.parents:
+            return True
+        if target in other.parents:
+            return scope_reaches(record, other.relative_to(target).as_posix())
+    return False
+
+
+def _gitlinks(tree: Path) -> dict[str, str]:
+    links = {}
+    for entry in _git_bytes(tree, "ls-files", "--stage", "-z").split(b"\0"):
+        header, _, name = entry.partition(b"\t")
+        if not header.startswith(b"160000 "):
+            continue
+        fields = header.split()
+        if len(fields) != 3 or fields[2] != b"0":
+            fail("submodule index is unresolved; preserve the checkout")
+        try:
+            links[name.decode("utf8")] = fields[1].decode("ascii")
+        except UnicodeError:
+            fail("submodule identity is not representable; preserve the checkout")
+    return links
+
+
+def _clean_gitlinks(tree: Path, links: dict[str, str]) -> None:
+    pending = [(tree / name, commit) for name, commit in links.items()]
+    visited = set()
+    while pending:
+        module, expected = pending.pop()
+        if module.is_symlink() or not module.is_dir():
+            fail("submodule checkout is unavailable or redirected")
+        actual = identity(module)
+        git_dir = git(module, "rev-parse", "--absolute-git-dir")
+        if git_dir in visited or actual["checkout"] != str(module.resolve()):
+            fail("submodule checkout identity is repeated or ambiguous")
+        visited.add(git_dir)
+        if (git(module, "rev-parse", "HEAD") != expected
+                or git(module, "status", "--porcelain", "-z", "--untracked-files=all",
+                       "--ignore-submodules=none", raw=True)):
+            fail("submodule has unpreserved source, index or HEAD changes")
+        pending.extend((module / name, commit) for name, commit in _gitlinks(module).items())
+
+
 def source_clean(record: dict, path: Path | None = None):
     tree = Path(record.get("worktree_path") or record["binding"]["target_locator"])
-    if git_paths(tree, "diff", "--name-only") or git_paths(tree, "diff", "--name-only", "--cached"):
+    links = _gitlinks(tree)
+    selected = {name: commit for name, commit in links.items() if scope_reaches(record, name)}
+    changed = git_paths(tree, "diff", "--name-only", "--ignore-submodules=none")
+    if (git_paths(tree, "diff", "--name-only", "--cached", "--ignore-submodules=none")
+            or any(name not in links or name in selected for name in changed)):
         fail("source worktree has unpreserved changes")
+    _clean_gitlinks(tree, selected)
     known = [record]
     if path:
         for other in path.parent.parent.glob("*/*.json"):
@@ -642,14 +798,8 @@ def validate_report_files(tree: Path, records: list[dict], names: list[str]) -> 
             fail("untracked report does not match an exactly mapped candidate")
 
 
-def clean_result(record: dict, result: dict, path: Path | None = None):
-    tree = assert_worktree(record)
-    base, head = record["binding"]["base_commit"], result["head_commit"]
-    changed = git_paths(tree, "diff", "--name-only", base, head)
-    commits = git(tree, "rev-list", f"{base}..{head}").splitlines()
-    if set(changed) != set(result.get("changed_paths", [])) or set(commits) != set(result.get("source_commits", [])):
-        fail("result commits/paths do not match native Git")
-    import fnmatch
+def validate_source_scope(record: dict, head: str, changed: list[str], commits: list[str]) -> None:
+    tree = Path(record["worktree_path"])
     req = record["requirements"]
     def allowed_path(name):
         return (not name.startswith((".trellis-delegation/", ".trellis/tasks/", ".trellis/.runtime/"))
@@ -677,6 +827,16 @@ def clean_result(record: dict, result: dict, path: Path | None = None):
             fail("source history modifies protected controller/runtime facts")
         if any(not allowed_path(name) for name in paths):
             fail("source commit history exceeds the authorized paths")
+
+
+def clean_result(record: dict, result: dict, path: Path | None = None):
+    tree = assert_worktree(record)
+    base, head = record["binding"]["base_commit"], result["head_commit"]
+    changed = git_paths(tree, "diff", "--name-only", base, head)
+    commits = git(tree, "rev-list", f"{base}..{head}").splitlines()
+    if set(changed) != set(result.get("changed_paths", [])) or set(commits) != set(result.get("source_commits", [])):
+        fail("result commits/paths do not match native Git")
+    validate_source_scope(record, head, changed, commits)
     source_clean(record, path)
     if not isinstance(result.get("checks"), list) or not isinstance(result.get("remaining"), list):
         fail("result checks/remaining required")

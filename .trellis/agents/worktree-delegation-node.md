@@ -15,7 +15,13 @@ description: Shared preparation, execution and recovery method for delegated nod
 
 ## 当前输入的候选格式
 
-binding format 3 使用候选 version 2。候选目录为本树 `.trellis-delegation/<attempt_id>/<input_id>/`，准确位置取本次 input context 的 `ready_path`、`result_path` 和 `blocked_path`。只写这三个普通 JSON 文件，每个不超过 256 KiB，不含链接；不要提交运行报告。公共字段为：
+原生SDK可在首条输入前建立Agent。此时合法准备投影的`inputs`为空，只供核对身份；不得从包级locator猜报告路径、启动实施或补造候选，等待实际分配的输入。
+
+binding format 3 使用候选 version 2。候选目录为本树 `.trellis-delegation/<attempt_id>/<input_id>/`，准确位置取本次 input context 的 `ready_path`、`result_path` 和 `blocked_path`。只写这三个普通 JSON 文件，每个不超过 256 KiB，不含链接；不要提交运行报告。
+
+包级稳定locator不指定某个原生回合的候选路径；只认本次消息冻结的input context。写入前复查候选根、attempt、input目录及目标文件均未重定向，不沿现存链接创建或覆盖文件。完整写入候选目录父目录中的独占临时文件后原子发布；成功或失败后只回收自己本次的临时文件。发布前重查祖先与目标，不能确认归属或安全发布时返回阻断，不先写到树外再验证。主控的发布前检查不构成写期间的强隔离，也不授权覆盖历史报告。
+
+公共字段为：
 
 ```json
 {"version":2,"kind":"ready","input_ids":["本次 input_id"],"attempt_id":"来自投影","binding_revision":"来自投影","base_commit":"来自 binding","head_commit":"本树 git rev-parse HEAD","workspace_id":"来自投影","agent_id":"来自投影","observations":{},"limitations":[]}

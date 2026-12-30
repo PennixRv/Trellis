@@ -99,6 +99,11 @@ class Delegation(unittest.TestCase):
                     "trellis.attempt": record["attempt_id"], "trellis.control": record["control_project_id"],
                     "trellis.child": record["binding"]["child_task_id"]}}
 
+    def native_inspection(self, record):
+        return {"lifecycle": {"autoArchiveAfterMerge": False},
+                "agents": [self.agent_binding(record)],
+                "workspaces": [{"id": record["workspace_id"], "workspaceDirectory": record["worktree_path"]}]}
+
     def modern_report(self, record, item, kind, batch=None):
         for current in record.get("inputs", []):
             if current["id"] not in (batch or [item["id"]]) or current.get("context_sha256"):
@@ -258,12 +263,15 @@ class Delegation(unittest.TestCase):
             if operation == "queue":
                 return {"held": False, "items": [{"id": key} for key in queued]}
             if operation == "timeline":
-                entries = [{"kind": "user_message", "message_ids": [item["id"]], "turn_id": turn}
+                entries = [{"kind": "user_message", "message_ids": [item["id"]],
+                            "turn_id": turn or item.get("turn_id") or item["id"]}
                            for item in record.get("inputs", []) if item["id"] not in queued]
                 if foreign:
                     entries.append({"kind": "user_message", "message_ids": ["foreign"], "turn_id": turn})
                 return {"epoch": "epoch", "entries": entries, "reset": False, "stale_cursor": False,
                         "gap": False, "has_older": False, "has_newer": False}
+            if operation in {"execute", "followup"}:
+                return {"receipt": {"messageId": payload["client_message_id"], "activeTurnBehavior": "queue"}}
             raise AssertionError(operation)
         return native
 
@@ -992,20 +1000,21 @@ class Delegation(unittest.TestCase):
         self.assertEqual(contract.integration_branch_ref(modern), "refs/heads/main")
 
     def test_first_business_input_requires_verified_worktree_setup_not_directory_setup(self):
-        record = self.modern_record()
-        agent = self.agent_binding(record)
+        directory_record = self.modern_record()
+        worktree_record = self.record()
+        worktree_record["binding"]["target_mode"] = "worktree"
         for mode, setup in (
             ("worktree", "running"), ("worktree", "failed"),
             ("worktree", None), ("worktree", "completed"), ("directory", None),
         ):
             with self.subTest(mode=mode, setup=setup):
-                record["binding"]["target_mode"] = mode
+                record = worktree_record if mode == "worktree" else directory_record
+                agent = self.agent_binding(record)
 
                 def native(_record, operation, payload):
                     self.assertEqual(operation, "inspect")
                     self.assertEqual(payload.get("workspace_setup", False), mode == "worktree")
-                    return {"agents": [agent], "lifecycle": {"autoArchiveAfterMerge": False},
-                            "workspace_setup": setup}
+                    return {**self.native_inspection(record), "workspace_setup": setup}
 
                 if mode == "worktree" and setup != "completed":
                     with self.assertRaisesRegex(TaskWorkflowError, "wait for confirmed successful setup"):
@@ -1116,7 +1125,7 @@ class Delegation(unittest.TestCase):
                         entry["turn_id"] = turns[entry["message_ids"][0]]
                 return observed
             if operation == "inspect":
-                return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [self.agent_binding(record)]}
+                return self.native_inspection(record)
             if operation == "observe":
                 return {"agent": {**self.agent_binding(record), "activeTurn": None, "status": "closed"}}
             if operation == "background":
@@ -1226,7 +1235,7 @@ class Delegation(unittest.TestCase):
                     for item in record["inputs"]], "reset": False, "stale_cursor": False,
                     "gap": False, "has_older": False, "has_newer": False}
             if operation == "inspect":
-                return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [self.agent_binding(record)]}
+                return self.native_inspection(record)
             if operation == "observe":
                 agent = self.agent_binding(record)
                 if remapped:
@@ -1385,7 +1394,7 @@ class Delegation(unittest.TestCase):
                 self.assertEqual(context["agent_id"], saved["agent_id"])
                 return {"agent": {"id": saved["agent_id"], "workspaceId": "workspace"}}
             if operation == "inspect":
-                return {"lifecycle": {"autoArchiveAfterMerge": False},
+                return {**self.native_inspection(record),
                         "agents": [self.agent_binding(record, agent_id=saved["agent_id"])]}
             self.assertEqual(saved["inputs"][0]["id"], payload["client_message_id"])
             return {"receipt": {"messageId": payload["client_message_id"], "activeTurnBehavior": "queue"}}
@@ -1532,7 +1541,7 @@ class Delegation(unittest.TestCase):
 
     def test_business_input_rechecks_native_archive_policy_and_current_package_labels(self):
         record = self.modern_record()
-        observed = {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [self.agent_binding(record)]}
+        observed = self.native_inspection(record)
         native = lambda *_: observed
         d.native_lifecycle(record, rpc=native)
         observed["lifecycle"]["autoArchiveAfterMerge"] = True
@@ -1706,7 +1715,7 @@ print('second safety finished before first RPC returned')
             if operation in {"queue", "timeline"}:
                 return self.native_delivery(current)(current, operation, payload)
             if operation == "inspect":
-                return {"lifecycle": {"autoArchiveAfterMerge": False}, "agents": [{
+                return {**self.native_inspection(current), "agents": [{
                     **self.agent_binding(current), "provider": "codex", "status": "running",
                     "runtimeInfo": {"model": current["settings"]["model"], "modeId": "full-access",
                                     "thinkingOptionId": "high"}}]}
@@ -1809,6 +1818,68 @@ print('second safety finished before first RPC returned')
         self.assertEqual(record["execution_permission"], "implementation")
         self.assertEqual([item["stage"] for item in record["inputs"]], ["prepare", "prepare", "execute", "followup"])
         self.assertEqual(len(sent), 2)
+
+    def test_idle_followup_requires_clean_source_at_the_preceding_outcome_head(self):
+        record = self.modern_record()
+        prep = {"id": "prep", "stage": "prepare", "delivery": "consumed", "turn_id": "prep"}
+        business = {"id": "business", "stage": "execute", "delivery": "consumed", "turn_id": "business"}
+        record["inputs"] = [prep, business]
+        self.modern_report(record, prep, "ready")
+        outcome = self.modern_report(record, business, "result")
+        path = d.runtime_path(self.root, self.child.name)
+        agent = {"provider": "codex", "status": "idle", "activeTurn": None,
+                 "runtimeInfo": {"model": record["settings"]["model"], "modeId": "full-access",
+                                 "thinkingOptionId": "high"}}
+        native = self.native_delivery(record, turn=None)
+        with patch.object(messages, "package_admission"), \
+                patch.object(messages, "native_lifecycle", return_value={"agents": [agent]}):
+            for name, content in (("source.py", "value = 2\n"), ("untracked.py", "new = 1\n")):
+                file = self.target / name
+                original = file.read_text() if file.exists() else None
+                file.write_text(content)
+                with self.subTest(name=name), self.assertRaisesRegex(TaskWorkflowError, "unpreserved"):
+                    d.send_input(self.root, self.child, record, path, "followup", rpc=native)
+                if original is None:
+                    file.unlink()
+                else:
+                    file.write_text(original)
+                self.assertEqual(len(record["inputs"]), 2)
+            d.send_input(self.root, self.child, record, path, "followup", rpc=native)
+        self.assertEqual(record["inputs"][-1]["predecessor"], {
+            "input_ids": ["business"], "head_commit": outcome["head_commit"],
+            "candidate_revision": d.digest(outcome)})
+        self.assertEqual(record["inputs"][-1]["after_input_ids"], ["business"])
+
+    def test_idle_followup_rejects_external_head_and_forbidden_history_even_after_revert(self):
+        record = self.modern_record()
+        prep = {"id": "prep", "stage": "prepare", "delivery": "consumed", "turn_id": "prep"}
+        business = {"id": "business", "stage": "execute", "delivery": "consumed", "turn_id": "business"}
+        record["inputs"] = [prep, business]
+        self.modern_report(record, prep, "ready")
+        outcome = self.modern_report(record, business, "result")
+        outcome_path = Path(contract.candidate_paths(record, "business")["result_path"])
+        path = d.runtime_path(self.root, self.child.name)
+        agent = {"provider": "codex", "status": "idle", "activeTurn": None,
+                 "runtimeInfo": {"model": record["settings"]["model"], "modeId": "full-access",
+                                 "thinkingOptionId": "high"}}
+        native = self.native_delivery(record, turn=None)
+        (self.target / "source.py").write_text("external = 1\n")
+        self.git("add", "source.py")
+        self.git("-c", "commit.gpgsign=false", "commit", "-m", "external same-scope commit")
+        with patch.object(messages, "package_admission"), \
+                patch.object(messages, "native_lifecycle", return_value={"agents": [agent]}):
+            with self.assertRaisesRegex(TaskWorkflowError, "HEAD differs"):
+                d.send_input(self.root, self.child, record, path, "followup", rpc=native)
+            (self.target / "outside.py").write_text("forbidden = 1\n")
+            self.git("add", "outside.py")
+            self.git("-c", "commit.gpgsign=false", "commit", "-m", "outside scope")
+            self.git("rm", "outside.py")
+            self.git("-c", "commit.gpgsign=false", "commit", "-m", "revert outside scope")
+            outcome["head_commit"] = self.git("rev-parse", "HEAD")
+            d.save(outcome_path, outcome)
+            with self.assertRaisesRegex(TaskWorkflowError, "commit history"):
+                d.send_input(self.root, self.child, record, path, "followup", rpc=native)
+        self.assertEqual(len(record["inputs"]), 2)
 
     def test_queued_preparation_clarification_uses_the_consumed_native_batch(self):
         record = self.modern_record()
@@ -1975,6 +2046,189 @@ print('second safety finished before first RPC returned')
             d.freeze(self.root, self.child, self.target, "other", "main",
                      "settings.json", "requirements.json", target_mode="directory")
 
+    @unittest.skipIf(os.name == "nt", "POSIX filename semantics")
+    def test_git_paths_preserve_distinct_control_characters_and_outer_spaces(self):
+        names = ["line\rfile.py", "line\nfile.py", "line\r\nfile.py", " leading.py", "trailing.py "]
+        (self.child / "requirements.json").write_text(json.dumps({"version": 1, "allowed_paths": names}))
+        record = self.record()
+        tree = Path(record["worktree_path"])
+        for name in names:
+            (tree / name).write_text("value = 2\n")
+        self.git("add", "--all", cwd=tree)
+        self.git("-c", "commit.gpgsign=false", "commit", "-m", "exact filenames", cwd=tree)
+        paths = d.git_paths(tree, "diff", "--name-only", record["binding"]["base_commit"], "HEAD")
+        self.assertEqual(set(paths), set(names))
+        report = self.report(record)
+        report.update(changed_paths=paths, source_commits=[report["head_commit"]])
+        d.clean_result(record, report)
+
+    def test_git_identity_preserves_checkout_path_whitespace(self):
+        checkout = self.root / " trailing checkout "
+        self.git("clone", str(self.target), str(checkout))
+        self.assertEqual(contract.identity(checkout)["checkout"], str(checkout))
+
+    @unittest.skipIf(os.name == "nt", "POSIX filename semantics")
+    def test_carriage_return_cannot_masquerade_as_an_allowed_line_feed_path(self):
+        (self.child / "requirements.json").write_text(json.dumps({
+            "version": 1, "allowed_paths": ["line\nfile.py"], "forbidden_paths": ["line\rfile.py"]}))
+        record = self.record()
+        tree = Path(record["worktree_path"])
+        (tree / "line\rfile.py").write_text("forbidden = 1\n")
+        self.git("add", "--all", cwd=tree)
+        self.git("-c", "commit.gpgsign=false", "commit", "-m", "original carriage return", cwd=tree)
+        report = self.report(record)
+        report.update(changed_paths=["line\nfile.py"], source_commits=[report["head_commit"]])
+        with self.assertRaisesRegex(TaskWorkflowError, "native Git"):
+            d.clean_result(record, report)
+        report["changed_paths"] = ["line\rfile.py"]
+        with self.assertRaisesRegex(TaskWorkflowError, "authorized paths"):
+            d.clean_result(record, report)
+
+    def test_rename_scope_checks_both_original_and_destination_independently_of_git_config(self):
+        (self.target / "outside.py").write_text("unchanged rename content\n")
+        self.git("add", "outside.py")
+        self.git("-c", "commit.gpgsign=false", "commit", "-m", "original outside file")
+        (self.child / "requirements.json").write_text(json.dumps({
+            "version": 1, "allowed_paths": ["allowed.py"]}))
+        record = self.record()
+        tree = Path(record["worktree_path"])
+        self.git("config", "diff.renames", "true", cwd=tree)
+        self.git("mv", "outside.py", "allowed.py", cwd=tree)
+        self.git("-c", "commit.gpgsign=false", "commit", "-m", "rename across write scope", cwd=tree)
+        report = self.report(record)
+        report.update(changed_paths=d.git_paths(tree, "diff", "--name-only",
+                                               record["binding"]["base_commit"], report["head_commit"]),
+                      source_commits=[report["head_commit"]])
+        self.assertEqual(set(report["changed_paths"]), {"outside.py", "allowed.py"})
+        with self.assertRaisesRegex(TaskWorkflowError, "authorized paths"):
+            d.clean_result(record, report)
+
+    def test_ignored_candidate_ancestor_is_rejected_before_agent_or_input_publication(self):
+        record = self.modern_record()
+        path = d.runtime_path(self.root, self.child.name)
+        outside = self.root / "outside-candidates"
+        outside.mkdir()
+        (outside / "preserved").write_text("original")
+        (self.target / ".git/info/exclude").write_text(".trellis-delegation/\n")
+        (self.target / ".trellis-delegation").symlink_to(outside, target_is_directory=True)
+        with patch.object(d, "adapter") as native, self.assertRaisesRegex(TaskWorkflowError, "candidate ancestor"):
+            d.prepare_agent(self.root, self.child, record, path, rpc=native)
+        native.assert_not_called()
+        self.assertFalse(path.with_name("context.json").exists())
+        with patch.object(messages, "package_admission"), \
+                patch.object(messages, "native_lifecycle", return_value={"agents": [{}]}), \
+                patch.object(d, "adapter") as native, self.assertRaisesRegex(TaskWorkflowError, "candidate ancestor"):
+            d.send_input(self.root, self.child, record, path, "prepare", rpc=native)
+        native.assert_not_called()
+        self.assertEqual(record["inputs"], [])
+        self.assertEqual(record["execution_permission"], "preparation")
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ["preserved"])
+
+    def test_submodule_source_clean_overrides_ignore_settings_and_preserves_disjoint_scope(self):
+        seed = self.root / "module-source"
+        self.git("clone", str(self.target), str(seed))
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", str(seed), "component")
+        self.git("config", "-f", ".gitmodules", "submodule.component.ignore", "all")
+        self.git("add", ".gitmodules", "component")
+        self.git("-c", "commit.gpgsign=false", "commit", "-m", "module fixture")
+        self.git("config", "submodule.component.ignore", "all")
+        self.git("config", "diff.ignoreSubmodules", "all")
+        (self.child / "requirements.json").write_text(json.dumps({
+            "version": 1, "allowed_paths": ["component/**"]}))
+        record = self.modern_record()
+        module = self.target / "component"
+        baseline = self.git("rev-parse", "HEAD", cwd=module)
+        contract.source_clean(record)
+        for change in ("worktree", "index", "untracked", "head"):
+            with self.subTest(change=change):
+                if change == "untracked":
+                    (module / "new.py").write_text("new = 1\n")
+                else:
+                    (module / "source.py").write_text("value = 2\n")
+                    if change in {"index", "head"}:
+                        self.git("add", "source.py", cwd=module)
+                    if change == "head":
+                        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                                 "-c", "commit.gpgsign=false", "commit", "-m", "module head", cwd=module)
+                with self.assertRaisesRegex(TaskWorkflowError, "unpreserved"):
+                    contract.source_clean(record)
+                # A docs-only writer may coexist with this separate component writer.
+                docs = copy.deepcopy(record)
+                docs["requirements"]["allowed_paths"] = ["docs/**"]
+                contract.source_clean(docs)
+                if change == "untracked":
+                    (module / "new.py").unlink()
+                else:
+                    self.git("restore", "--source", baseline, "--staged", "--worktree", "source.py", cwd=module)
+                    if change == "head":
+                        self.git("checkout", "--detach", baseline, cwd=module)
+        contract.source_clean(record)
+        (module / "source.py").write_text("value = 3\n")
+        self.git("add", "source.py", cwd=module)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                 "-c", "commit.gpgsign=false", "commit", "-m", "staged parent gitlink", cwd=module)
+        self.git("add", "component")
+        with self.assertRaisesRegex(TaskWorkflowError, "unpreserved"):
+            contract.source_clean(record)
+
+    def test_nested_submodules_require_available_exact_clean_checkouts(self):
+        seed = self.root / "nested-source"
+        self.git("clone", str(self.target), str(seed))
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", str(seed), "component")
+        module = self.target / "component"
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", str(seed), "nested", cwd=module)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                 "-c", "commit.gpgsign=false", "commit", "-am", "nested module", cwd=module)
+        self.git("-c", "commit.gpgsign=false", "commit", "-am", "outer module")
+        (self.child / "requirements.json").write_text(json.dumps({
+            "version": 1, "allowed_paths": ["component/nested/**"]}))
+        record = self.modern_record()
+        contract.source_clean(record)
+        nested = module / "nested"
+        (nested / "new.py").write_text("unpreserved = 1\n")
+        with self.assertRaisesRegex(TaskWorkflowError, "unpreserved"):
+            contract.source_clean(record)
+        (nested / "new.py").unlink()
+        self.git("submodule", "deinit", "-f", "nested", cwd=module)
+        with self.assertRaisesRegex(TaskWorkflowError, "exact checkout root"):
+            contract.source_clean(record)
+
+    def test_candidate_paths_are_per_input_and_reject_links_at_every_owned_level(self):
+        record = self.modern_record()
+        path = d.runtime_path(self.root, self.child.name)
+        locator = d.projection(self.root, self.child, record, path)
+        shared = d.read(Path(d.read(locator)["context_ref"]))
+        self.assertNotIn("ready_path", shared)
+        paths = contract.candidate_paths(record, "first")
+        self.assertEqual(Path(paths["ready_path"]), self.target / ".trellis-delegation" / record["attempt_id"] / "first/ready.json")
+        outside = self.root / "outside-path"
+        outside.mkdir()
+        (outside / "ready.json").write_text("preserved")
+        for level in ("root", "attempt", "input", "file"):
+            base = self.target / ".trellis-delegation"
+            link = {"root": base, "attempt": base / record["attempt_id"],
+                    "input": base / record["attempt_id"] / "first",
+                    "file": base / record["attempt_id"] / "first/ready.json"}[level]
+            link.parent.mkdir(parents=True, exist_ok=True)
+            destination = outside / "ready.json" if level == "file" else outside
+            link.symlink_to(destination, target_is_directory=level != "file")
+            try:
+                with self.subTest(level=level), self.assertRaisesRegex(TaskWorkflowError, "redirected"):
+                    contract.candidate_paths(record, "first")
+            finally:
+                link.unlink()
+        self.assertEqual((outside / "ready.json").read_text(), "preserved")
+
+    @unittest.skipIf(os.name == "nt", "POSIX byte filenames")
+    def test_unrepresentable_git_path_is_explicitly_withheld_without_replacement_decoding(self):
+        record = self.record()
+        tree = Path(record["worktree_path"])
+        file = os.open(os.fsencode(tree) + b"/invalid-\xff.py", os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(file)
+        self.git("add", "--all", cwd=tree)
+        with self.assertRaisesRegex(TaskWorkflowError, "not valid UTF-8"):
+            d.git_paths(tree, "diff", "--name-only", "--cached")
+
     def test_initialized_submodules_use_separate_real_git_dirs_without_new_worktrees(self):
         superproject = self.root / "superproject"
         superproject.mkdir()
@@ -2000,6 +2254,104 @@ print('second safety finished before first RPC returned')
         self.git("-c", "commit.gpgsign=false", "commit", "-m", "two initialized submodules", cwd=superproject)
         entries = self.git("ls-files", "--stage", cwd=superproject).splitlines()
         self.assertEqual(sum(line.startswith("160000 ") for line in entries), 2)
+
+    def test_writer_overlap_checks_nested_physical_scope_without_serializing_siblings(self):
+        seed = self.root / "module-source"
+        self.git("clone", str(self.target), str(seed))
+        for name in ("component-a", "component-b"):
+            self.git("-c", "protocol.file.allow=always", "submodule", "add", str(seed), name)
+        self.git("-c", "commit.gpgsign=false", "commit", "-am", "two modules")
+        record = self.modern_record()
+        record["requirements"]["allowed_paths"] = ["component-a/**"]
+        a, b = self.target / "component-a", self.target / "component-b"
+        self.assertTrue(contract.writer_overlaps(record, a))
+        self.assertFalse(contract.writer_overlaps(record, b))
+        record["requirements"]["allowed_paths"] = ["docs/**"]
+        self.assertFalse(contract.writer_overlaps(record, a))
+        child = copy.deepcopy(record)
+        child["binding"]["target_locator"] = str(a)
+        child["target_identity"] = contract.identity(a)
+        self.assertTrue(contract.writer_overlaps(child, self.target))
+        self.assertFalse(contract.writer_overlaps(child, b))
+        (a / "subdirectory").mkdir()
+        self.assertTrue(contract.writer_overlaps(child, a / "subdirectory"))
+        with self.assertRaisesRegex(TaskWorkflowError, "cannot verify"):
+            contract.writer_overlaps(child, a / "missing")
+        self.assertFalse(contract.writer_overlaps(child, self.root / "unrelated-missing"))
+        alternate = self.root / "alternate"
+        self.git("worktree", "add", "-b", "alternate", str(alternate), "HEAD")
+        self.assertFalse(contract.writer_overlaps(record, alternate))
+        self.assertFalse(contract.writer_overlaps(record, seed))
+
+    def test_execution_git_dir_and_native_workspace_mapping_remain_frozen(self):
+        legacy = self.record()
+        legacy["checkout_git_dir"] = self.git("rev-parse", "--absolute-git-dir", cwd=legacy["worktree_path"])
+        duplicate = self.root / "duplicate-checkout"
+        self.git("worktree", "add", "--force", str(duplicate), "node-branch")
+        with self.assertRaisesRegex(TaskWorkflowError, "git-dir identity changed"):
+            d.assert_worktree({**legacy, "worktree_path": str(duplicate)})
+        record = self.modern_record()
+        observed = self.native_inspection(record)
+        native = lambda *_: observed
+        messages.native_lifecycle(record, rpc=native)
+        for mapping in ([], [{"id": "other", "workspaceDirectory": str(self.target)}],
+                        [{"id": "workspace", "workspaceDirectory": str(duplicate)}],
+                        [{"id": "workspace", "workspaceDirectory": "."}]):
+            with self.subTest(mapping=mapping), self.assertRaisesRegex(TaskWorkflowError, "workspace/checkout mapping"):
+                observed["workspaces"] = mapping
+                messages.native_lifecycle(record, rpc=native)
+
+    def test_unknown_workspace_recovery_requires_original_creation_id_not_a_similar_neighbor(self):
+        record = self.modern_record()
+        record.update(intent="prepare-workspace", workspace_creation_id="selected-workspace", status="starting")
+        for field in ("workspace_id", "worktree_path", "agent_id"):
+            record.pop(field)
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+        page = {"identity": {"pid": 1}, "agents": [],
+                "workspaces": [{"id": "selected-workspace", "workspaceDirectory": str(self.target)}],
+                "page_info": {"next_cursor": None, "complete": True}}
+        args = argparse.Namespace(workspace_id="selected-workspace", agent_id=None, execute=False)
+        with patch.object(d, "adapter", return_value=page):
+            self.assertEqual(d.recover(self.root, self.child, record, path, args)["status"], "ready")
+            page["workspaces"][0]["id"] = "neighbor-workspace"
+            args.workspace_id = "neighbor-workspace"
+            with self.assertRaisesRegex(TaskWorkflowError, "original creation identity"):
+                d.recover(self.root, self.child, record, path, args)
+            self.assertEqual(d.read(path), record)
+            record.pop("workspace_creation_id")
+            with self.assertRaisesRegex(TaskWorkflowError, "original creation identity"):
+                d.recover(self.root, self.child, record, path, args)
+        record["binding"]["target_mode"] = "worktree"
+        with self.assertRaisesRegex(TaskWorkflowError, "independent of the bound source"):
+            d.assert_worktree({**record, "worktree_path": str(self.target)})
+
+    def test_workspace_alias_closes_only_against_proved_physical_or_frozen_missing_paths(self):
+        record = self.modern_record()
+        alias = self.root / "checkout-alias"
+        alias.symlink_to(self.target, target_is_directory=True)
+        observed = self.native_inspection(record)
+        observed["agents"][0]["cwd"] = str(alias)
+        observed["workspaces"][0]["workspaceDirectory"] = str(alias)
+        messages.native_lifecycle(record, rpc=lambda *_: observed)
+        self.assertEqual(record["native_agent_cwd"], str(alias))
+        self.assertEqual(messages.agent_payload(record)["cwd"], str(self.target))
+        self.assertEqual(messages.agent_payload(record)["native_cwd"], str(alias))
+        record.pop("agent_id")
+        record["daemon_identity"] = {"server_id": "fixture", "pid": 1}
+        observed.update(identity=record["daemon_identity"], agents=[],
+                        page_info={"complete": True, "next_cursor": None})
+        self.assertTrue(messages.workspace_absence(record, rpc=lambda *_: observed)["complete"])
+        self.target.rename(self.root / "preserved-source")
+        self.assertTrue(messages.workspace_absence(record, rpc=lambda *_: observed)["complete"])
+        observed["workspaces"][0]["workspaceDirectory"] = str(self.root / "unknown-missing")
+        with self.assertRaisesRegex(TaskWorkflowError, "identity changed"):
+            messages.workspace_absence(record, rpc=lambda *_: observed)
+        observed["workspaces"][0]["workspaceDirectory"] = str(alias)
+        alias.unlink()
+        alias.symlink_to(self.root / "preserved-source", target_is_directory=True)
+        with self.assertRaisesRegex(TaskWorkflowError, "identity changed"):
+            messages.workspace_absence(record, rpc=lambda *_: observed)
 
     def test_refuses_unsafe_requirements_and_redirected_reports(self):
         (self.child / "requirements.json").write_text(json.dumps({"version": 1, "allowed_paths": [42]}))

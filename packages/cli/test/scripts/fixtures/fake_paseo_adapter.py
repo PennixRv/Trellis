@@ -22,7 +22,10 @@ identity = {"server_id": "fixture-local", "home": "/fixture", "pid": 1, "started
 agent = {"id": agent_id, "workspaceId": "workspace-test-id", "cwd": str(tree), "provider": "codex", "status": "closed" if closed else "idle", "activeTurn": None,
          "backgroundWork": [], "runtimeInfo": {"model": "fixture-model", "modeId": "full-access", "thinkingOptionId": "high"},
          "labels": creations[-1]["payload"]["labels"] if creations else {}}
-workspace = {"id": "workspace-test-id", "workspaceDirectory": str(tree)}
+workspace_calls = [call for call in calls if call["operation"] == "prepare-workspace"]
+workspace_id = workspace_calls[-1]["payload"].get("workspace_id", "workspace-test-id") if workspace_calls else "workspace-test-id"
+agent["workspaceId"] = workspace_id
+workspace = {"id": workspace_id, "workspaceDirectory": str(tree)}
 observed = {"identity": identity}
 if op == "capability":
     observed.update(models=[{"id": "fixture-model", "thinkingOptions": [{"id": "high"}]}], modes=[{"id": "full-access"}],

@@ -20,6 +20,7 @@ def projection(root: Path, child_dir: Path, record: dict, path: Path):
         sources["setup"] = file_ref(child_dir, record["requirements"]["setup_ref"])
     if b.get("format_version") not in {2, 3} or not SAFE_ID.fullmatch(record["attempt_id"]):
         fail("complete frozen binding and safe attempt identity required")
+    paths = contract.candidate_paths(record)
     snapshots = {}
     directory = path.parent / "inputs" / record["attempt_id"]
     if directory.resolve() != directory.absolute():
@@ -36,12 +37,12 @@ def projection(root: Path, child_dir: Path, record: dict, path: Path):
         elif not write_text_atomic(snapshot, content.decode("utf8"), newline=""):
             fail("could not save frozen input snapshot")
         snapshots[f"{name}_ref"] = str(snapshot)
-    context = {"version": 1, "control_root": str(root), "control_task": str(child_dir), "record_ref": str(path), "attempt_id": record["attempt_id"], "binding_revision": b["binding_revision"], "binding": b, "workspace_id": record.get("workspace_id"), "agent_id": record.get("agent_id"), "target": record.get("worktree_path"), "execution_permission": record.get("execution_permission", "preparation"), **snapshots, "requirements": record["requirements"], "settings": record["settings"], "ready_path": str(Path(record["worktree_path"]) / ".trellis-delegation" / record["attempt_id"] / "ready.json"), "result_path": str(Path(record["worktree_path"]) / ".trellis-delegation" / record["attempt_id"] / "result.json")}
-    save(path.with_name("context.json"), context)
+    context = {"version": 1, "control_root": str(root), "control_task": str(child_dir), "record_ref": str(path), "attempt_id": record["attempt_id"], "binding_revision": b["binding_revision"], "binding": b, "workspace_id": record.get("workspace_id"), "agent_id": record.get("agent_id"), "target": record.get("worktree_path"), "execution_permission": record.get("execution_permission", "preparation"), **snapshots, "requirements": record["requirements"], "settings": record["settings"], **(paths if b["format_version"] == 2 else {})}
     if b.get("format_version") == 3 and record.get("agent_id"):
         context["version"] = 2
         context["inputs"] = record.get("inputs", [])
-        save(path.with_name("context.json"), context)
+    save(path.with_name("context.json"), context)
+    if b.get("format_version") == 3 and record.get("agent_id"):
         locator = root / ".trellis/.runtime/delegation-agents" / record["agent_id"] / "context.json"
         save(locator, {"version": 1, "kind": "delegation_agent_locator", "agent_id": record["agent_id"],
                        "context_ref": str(path.with_name("context.json"))})
@@ -50,7 +51,8 @@ def projection(root: Path, child_dir: Path, record: dict, path: Path):
 
 
 def agent_payload(record: dict):
-    return {"agent_id": record["agent_id"], "cwd": record["worktree_path"]}
+    return {"agent_id": record["agent_id"], "cwd": record["worktree_path"],
+            **({"native_cwd": record["native_agent_cwd"]} if record.get("native_agent_cwd") else {})}
 
 
 def business_target(record: dict) -> dict:
@@ -83,6 +85,11 @@ def native_lifecycle(record: dict, *, require_setup: bool = False, rpc=None):
     observed = rpc(record, "inspect", payload)
     if observed.get("lifecycle", {}).get("autoArchiveAfterMerge") is not False:
         fail("native autoArchiveAfterMerge must remain explicitly disabled before business input or acceptance")
+    spaces = observed.get("workspaces", [])
+    if (len(spaces) != 1 or spaces[0].get("id") != record["workspace_id"]
+            or not contract.checkout_path_matches(record, spaces[0].get("workspaceDirectory"), "native_workspace_directory")):
+        fail("native workspace/checkout mapping changed; preserve the original binding")
+    assert_worktree(record)
     agents = observed.get("agents", [])
     target = business_target(record)
     if (len(agents) != 1 or agents[0].get("id") != record["agent_id"]
@@ -94,6 +101,7 @@ def native_lifecycle(record: dict, *, require_setup: bool = False, rpc=None):
     if payload.get("workspace_setup") and observed.get("workspace_setup") != "completed":
         status = observed.get("workspace_setup") or "unknown"
         fail(f"native workspace setup is {status}; wait for confirmed successful setup before first implementation input")
+    record.update(native_workspace_directory=spaces[0]["workspaceDirectory"], native_agent_cwd=agents[0]["cwd"])
     return observed
 
 
@@ -263,17 +271,42 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
                 for item in record.get("inputs", []))):
             fail("execution requires uncontaminated native consumption evidence for every preparation input")
         record["ready_evidence"] = ready
+    predecessor = None
+    if stage == "followup":
+        observed = native_lifecycle(record, rpc=rpc)["agents"][0]
+        if record.get("intent") or record.get("cancel_requested") or record.get("quarantined") or record.get("pending_retirement"):
+            fail("input preflight became stale; preserve the pending operation without sending")
+        package_admission(root, child_dir, record, path)
+        tree = assert_worktree(record)
+        if (observed.get("status") != "running" and not observed.get("activeTurn")
+                and not record.get("queue_evidence", {}).get("items")):
+            previous = next(item for item in reversed(record["inputs"]) if item["stage"] != "prepare")
+            outcome = input_candidates(record).get(previous["id"])
+            if not outcome or outcome["kind"] not in {"result", "blocked"}:
+                fail("idle followup requires the preceding consumed business outcome")
+            head = git(tree, "rev-parse", "HEAD")
+            if outcome.get("head_commit") != head:
+                fail("idle followup HEAD differs from the preceding business outcome")
+            base = record["binding"]["base_commit"]
+            changed = contract.git_paths(tree, "diff", "--name-only", base, head)
+            commits = git(tree, "rev-list", f"{base}..{head}").splitlines()
+            contract.validate_source_scope(record, head, changed, commits)
+            contract.source_clean(record, path)
+            predecessor = {"input_ids": outcome["input_ids"], "head_commit": head,
+                           "candidate_revision": digest(outcome)}
+    key = str(uuid.uuid4())
+    paths = contract.candidate_paths(record, key)
     if stage != "prepare":
         record["execution_permission"] = "implementation"
-    key = str(uuid.uuid4())
     item = {"id": key, "stage": stage, "delivery": "unknown", "turn_id": None}
+    if stage == "followup":
+        item.update(after_input_ids=[old["id"] for old in record["inputs"] if old["stage"] != "prepare"],
+                    predecessor=predecessor)
     record.setdefault("inputs", []).append(item)
     projection(root, child_dir, record, path)
     context_path = path.parent / "inputs" / record["attempt_id"] / key / "context.json"
     context = read(path.with_name("context.json"))
-    report_dir = tree / ".trellis-delegation" / record["attempt_id"] / key
-    context.update({"input_id": key, "stage": stage,
-                    **{f"{kind}_path": str(report_dir / f"{kind}.json") for kind in ("ready", "result", "blocked")}})
+    context.update({"input_id": key, "stage": stage, **paths})
     save(context_path, context)
     prompt = f"{stage}: read the frozen input context at {context_path}. Write only the assigned candidate; do not ask the user.\n{instructions}"
     prompt_path = context_path.with_name("prompt.txt")
@@ -309,7 +342,6 @@ def candidate_input(record: dict, name: str):
 def input_candidates(record: dict) -> dict[str, dict]:
     """Validate each native turn once, including earlier turns and all its candidate directories."""
     tree = assert_worktree(record)
-    directory = tree / ".trellis-delegation" / record["attempt_id"]
     groups: dict[tuple, list[dict]] = {}
     for item in record.get("inputs", []):
         turn = item.get("turn_id") if item.get("delivery") == "consumed" else None
@@ -317,7 +349,8 @@ def input_candidates(record: dict) -> dict[str, dict]:
     reports = {}
     for items in groups.values():
         batch = [item["id"] for item in items]
-        value = _batch_candidate(record, tree, [directory / key for key in batch], items)
+        value = _batch_candidate(record, tree, [
+            Path(contract.candidate_paths(record, key)["ready_path"]).parent for key in batch], items)
         if value is not None:
             reports.update(dict.fromkeys(batch, value))
     return reports
@@ -331,7 +364,7 @@ def candidate(record: dict, name: str, *, current_head=True, input_id: str | Non
         value = (reports if reports is not None else input_candidates(record)).get(key) if key else None
     else:
         tree = assert_worktree(record)
-        directory = tree / ".trellis-delegation" / record["attempt_id"]
+        directory = Path(contract.candidate_paths(record)["ready_path"]).parent
         value = _batch_candidate(record, tree, [directory], [], legacy_kind=name)
     if value is None or value["kind"] != name:
         return None
@@ -525,7 +558,7 @@ def prove_workspace_setup_closed(record: dict, *, rpc=None) -> dict:
     labels = business_target(record)["labels"]
     if (not identity or observed.get("identity") != identity
             or len(spaces) != 1 or spaces[0].get("id") != record["workspace_id"]
-            or spaces[0].get("workspaceDirectory") != record["worktree_path"]
+            or not contract.checkout_path_matches(record, spaces[0].get("workspaceDirectory"), "native_workspace_directory")
             or len(agents) != 1 or agents[0].get("id") != record["agent_id"]
             or agents[0].get("workspaceId") != record["workspace_id"]
             or agents[0].get("status") != "closed" or agents[0].get("activeTurn")
@@ -549,7 +582,7 @@ def workspace_absence(record: dict, *, rpc=None) -> dict:
         if (not isinstance(observed_identity, dict) or observed_identity != record.get("daemon_identity")
                 or len(spaces) != 1 or not isinstance(spaces[0], dict)
                 or spaces[0].get("id") != record["workspace_id"]
-                or spaces[0].get("workspaceDirectory") != record["worktree_path"]):
+                or not contract.checkout_path_matches(record, spaces[0].get("workspaceDirectory"), "native_workspace_directory")):
             fail("native workspace identity changed or is unverified")
         if page["agents"] or not any(observed_identity.get(key) for key in ("server_id", "pid")):
             fail("workspace still contains an Agent; preserve the checkout claim")

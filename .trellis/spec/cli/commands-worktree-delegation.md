@@ -39,6 +39,10 @@ initialize a target merely because it lacks Trellis. Freeze actual Git identity
 and starting HEAD. A claim in the checkout's actual git-dir excludes other
 controllers without serializing every worktree sharing a common-dir.
 
+Git路径从原始字节严格解码，不转换CR／LF或修剪路径空白；不能表示的名字明确拒绝。净差及逐提交检查固定检查改名两端，不依赖用户的rename配置。父仓按实际gitlink核涉及组件的HEAD、索引及工作区，包括嵌套子模块；显式覆盖ignore-submodules设置。不能验证的涉及组件保全；明确不相交的组件不被一概串行化。实际父子checkout写集相交或相关cwd无法核验时不启动新写者，独立兄弟组件和不同分支worktree保留原合同。
+
+工作区创建前固定原生workspace UUID，通过既有SDK的caller-selected ID提交；创建回执及未知结果恢复必须匹配该准确ID，不能凭同仓、同分支、同HEAD认领邻居。新worktree须有独立于来源的checkout与git-dir；directory仍复用准确批准目录。旧未知创建没有原始ID时只能保全，不能补造本次创建证明。工作区返回及创建恢复另核准确起始HEAD和源码干净，未知不等于未提交。
+
 Create the native UUID without an initial prompt, save identity and a stable
 Agent locator, then send the preparation input. One input ID is the native
 messageId. Store the exact prompt and immutable input context before sending.
@@ -62,6 +66,8 @@ runtime; unknown or contaminated delivery remains a failure. Recheck after RPC
 so a concurrent execute cannot be followed by a backward preparation input.
 Business followups retain their existing contract.
 
+静止业务followup要求前一准确消费批次的result／blocked、同一HEAD、源码干净及完整逐提交范围，不能用base祖先关系或旧ready替代；冻结该前序候选摘要与HEAD。运行中及已有队列仍沿原生队列接收，记录前序输入ID，不把排队回执当成消费证明。
+
 新输入在原runtime内记录实际prompt和input context字节摘要。节点用明确control_root重核父子关系、完整accepted包、三项当前准入及原输入；不取得主控所有权，也不能把无效节点回退为普通主控。业务execute／followup前按节点方法中的准确observations结构检查Git、设置和每个required规则／Skill／工具来源；缺项仍停准备，自报探测不等于独立宿主证明。pending_retirement只允许观察和收尾，wait不得自动execute。
 
 ## Authority and closure
@@ -72,6 +78,10 @@ stop and preservation use scoped ownership checks, not renewed implementation
 authority. Daemon reidentification preserves old/new identity evidence; it must
 not silently change the instance for new writes. Recheck auto-archive policy
 and native labels before business input and acceptance.
+
+业务发送和接受核原生workspaceDirectory、Agent cwd及实际执行git-dir；节点重读另核原checkout claim。保存原生路径原值与规范路径：目录存在时核同一物理对象，安全观察的目录已消失时只认已冻结的准确原值及资源ID，不接受陌生缺失路径或已改指他处的别名。旧记录缺原值时不猜补。
+
+发布任何候选写入指令前检查候选根、attempt、input及文件的类型和链接；每条输入的准确路径在其冻结context内。包级locator不指定当前回合路径；首条输入前只核准备身份，不补造报告。节点写入前仍须复查并安全原子发布；发布前检查不是文件系统沙箱。
 
 依赖交付按同附件摘要、父整体授权／路线、预期上游子任务及目标识别，并复核原owner接受文件、result、input候选与原生关闭。首次准入固定准确attempt／binding／result修订；后续发送及普通／owner核销重核同版交付和当前集成分支，不默换新HEAD。只有已固定的原交付可从准确retired-attempt记录恢复，历史定位本身不授权接受。旧证据不足时可保全，不能伪造新版交付证明。
 

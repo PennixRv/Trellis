@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { validate, perform, verifyDaemonInfo, verifyLifecyclePolicy, backgroundInventory, encodeResponse, MAX_BYTES, verifyLocalTarget } from '../src/adapter.js';
@@ -199,6 +199,27 @@ test('a historical attempt cannot stop an agent transferred to a new package', a
   assert.equal(cancelled, false);
 });
 
+test('safety paths accept proved aliases and only the frozen native spelling after disappearance', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'adapter-alias-'));
+  const cwd = join(root, 'checkout'), alias = join(root, 'alias'), neighbor = join(root, 'neighbor');
+  mkdirSync(cwd);
+  mkdirSync(neighbor);
+  symlinkSync(cwd, alias, 'dir');
+  const current = { id: 'agent', cwd: alias, labels: nativeLabels };
+  const api = { agents: { ref: () => ({ id: 'agent', refresh: async () => {}, current: () => current }) } };
+  const inspect = payload => perform(validate(request('observe', { agent_id: 'agent', cwd, ...payload })), api, {}, {});
+  try {
+    await inspect({});
+    renameSync(cwd, join(root, 'preserved'));
+    await assert.rejects(inspect({}), { category: 'identity_mismatch' });
+    await inspect({ native_cwd: alias });
+    await assert.rejects(inspect({ native_cwd: join(root, 'unknown-missing') }), { category: 'identity_mismatch' });
+    unlinkSync(alias);
+    symlinkSync(neighbor, alias, 'dir');
+    await assert.rejects(inspect({ native_cwd: alias }), { category: 'identity_mismatch' });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('single-instance policy rejects missing, disabled and different homes', () => {
   const home = mkdtempSync(join(tmpdir(), 'adapter-policy-'));
   try {
@@ -354,6 +375,7 @@ test('directory source reuses the checkout and agent identity precedes any promp
   const cwd = mkdtempSync(join(tmpdir(), 'adapter-directory-'));
   try {
     const agentId = '11111111-1111-4111-8111-111111111111';
+    const workspaceId = '22222222-2222-4222-8222-222222222222';
     let workspaceInput, agentInput;
     const workspace = { refresh: async () => {}, current: () => ({ id: 'workspace', workspaceDirectory: cwd }) };
     const ref = { refresh: async () => {}, current: () => ({ id: agentId, cwd, workspaceId: 'workspace' }) };
@@ -361,9 +383,11 @@ test('directory source reuses the checkout and agent identity precedes any promp
       create: async input => { workspaceInput = input; return workspace; },
       ref: () => ({ agents: { create: async input => { agentInput = input; return ref; } } }),
     } };
-    await perform(validate(request('prepare-workspace', { target: cwd, target_mode: 'directory', title: 'bound' })), api, {}, {});
+    await perform(validate(request('prepare-workspace', { target: cwd, target_mode: 'directory', title: 'bound', workspace_id: workspaceId })), api, {}, {});
     assert.deepEqual(workspaceInput.source, { kind: 'directory', path: cwd });
     assert.equal(workspaceInput.idempotencyKey.length, 64);
+    assert.equal(workspaceInput.workspaceId, workspaceId);
+    assert.throws(() => validate(request('prepare-workspace', { workspace_id: 'neighbor-prefix' })), { category: 'invalid_input' });
     await perform(validate(request('prepare-agent', { workspace_id: 'workspace', agent_id: agentId,
       cwd, model: 'model', effort: 'high', role: 'role', context: '/bound-context' })), api, {}, {});
     assert.equal(agentInput.agentId, agentId);
@@ -397,6 +421,33 @@ test('busy sends use the public messageId and queue receipt without interrupt or
     await assert.rejects(perform(input, api, client, {}), { category: 'unsupported' });
     assert.equal(delivered, null);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('business dispatch rechecks workspace directory even when the Agent mapping is unchanged', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'adapter-workspace-'));
+  const neighbor = mkdtempSync(join(tmpdir(), 'adapter-neighbor-'));
+  try {
+    let directory = cwd, sends = 0;
+    const labels = { ...nativeLabels, 'trellis.control': 'root', 'trellis.child': 'child' };
+    const ref = { id: 'agent', refresh: async () => {},
+      current: () => ({ id: 'agent', workspaceId: 'workspace', cwd, labels }) };
+    const api = { agents: { ref: () => ref }, workspaces: { ref: () => ({
+      refresh: async () => {}, current: () => ({ id: 'workspace', workspaceDirectory: directory }),
+    }) } };
+    const client = {
+      getLastServerInfoMessage: () => ({ features: { nonAgentMessageQueue: true } }),
+      sendAgentMessage: async () => { sends++; return { messageId: 'input' }; },
+    };
+    const input = validate(request('execute', { agent_id: 'agent', workspace_id: 'workspace',
+      cwd, labels, prompt: 'approved input', client_message_id: 'input' }));
+    await perform(input, api, client, {});
+    directory = neighbor;
+    await assert.rejects(perform(input, api, client, {}), { category: 'identity_mismatch' });
+    assert.equal(sends, 1);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(neighbor, { recursive: true, force: true });
+  }
 });
 
 test('queue inventory and withdrawal retain exact outcomes without leaking message bodies', async () => {

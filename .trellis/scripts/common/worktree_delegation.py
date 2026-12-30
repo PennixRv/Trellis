@@ -200,7 +200,7 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
         fail("workspace creation was not submitted; retain the attempt before any new binding")
     if not record.get("attempt_id") or (not record.get("intent") and not modern):
         fail("recovery requires an unresolved attempt intent")
-    workspace_id = args.workspace_id or record.get("workspace_id")
+    workspace_id = args.workspace_id or record.get("workspace_id") or record.get("workspace_creation_id")
     if not workspace_id:
         fail("explicit native workspace-id required; inspect native resources first")
     agent_id = args.agent_id or record.get("agent_id")
@@ -220,11 +220,17 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
     spaces = observed.get("workspaces", [])
     if len(spaces) != 1 or spaces[0].get("id") != workspace_id or not spaces[0].get("workspaceDirectory"):
         fail("native workspace identity is unverified")
-    adopted = {**record, "workspace_id": workspace_id, "worktree_path": str(Path(spaces[0]["workspaceDirectory"]).resolve())}
+    tree = contract.workspace_checkout(record, spaces[0]) if modern else Path(spaces[0]["workspaceDirectory"]).resolve()
+    adopted = {**record, "workspace_id": workspace_id, "worktree_path": str(tree),
+               "native_workspace_directory": spaces[0]["workspaceDirectory"]}
     if not modern:
         assert_worktree(adopted)
-    if record.get("workspace_id") and (record["workspace_id"] != workspace_id or record["worktree_path"] != adopted["worktree_path"]):
+    if record.get("workspace_id") and (record["workspace_id"] != workspace_id or record.get("worktree_path") != adopted["worktree_path"]):
         fail("recovery cannot switch existing workspace mappings")
+    if modern and record.get("intent") == "prepare-workspace":
+        if git(tree, "rev-parse", "HEAD") != record["binding"]["base_commit"]:
+            fail("recovered workspace must retain the exact approved starting HEAD")
+        source_clean(adopted, path)
     if modern and record.get("intent") == "prepare-agent" and not observed.get("agents"):
         fail("unknown agent creation; a missing native Agent does not prove rejection. Preserve the exact identity and intent")
     if agent_id:
@@ -241,7 +247,7 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
             fail("native agent labels/workspace/cwd do not match the pending attempt")
         if record.get("agent_id") and record["agent_id"] != agent_id:
             fail("recovery cannot replace an existing agent")
-        adopted.update({"agent_id": agent_id, "status": "running"})
+        adopted.update({"agent_id": agent_id, "status": "running", "native_agent_cwd": agent["cwd"]})
         if record.get("intent") == "reuse-agent":
             _require_reuse_binding(adopted, agent)
     elif not modern and record["intent"] == "prepare-agent" and args.delivery_evidence_ref:
@@ -335,7 +341,7 @@ def wait_for_node(args):
             if not record.get("agent_id") or record["status"] == "retired":
                 fail("wait requires a current mapped agent")
     # Long native waits must leave the controller free to inspect or interrupt.
-    observations = adapter(record, "wait", {"agent_id": record["agent_id"], "cwd": record["worktree_path"], "timeout_ms": args.timeout_ms})
+    observations = adapter(record, "wait", {**agent_payload(record), "timeout_ms": args.timeout_ms})
     with layout_lock(root):
         require_settled_layout(root)
         child_dir = _task_dir(args.child_task)
@@ -481,18 +487,7 @@ def run(args):
                             continue
                         checkout = Path(agent["cwd"]).resolve()
                         if checkout not in checkouts:
-                            candidate_root = b["target_locator"] == str(checkout)
-                            probe = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=checkout,
-                                                   capture_output=True, text=True, timeout=30) if checkout.is_dir() else None
-                            if probe is None or probe.returncode != 0:
-                                if candidate_root or (checkout / ".git").exists():
-                                    fail("cannot verify a potential target checkout; preserve native resources")
-                                checkouts[checkout] = False
-                            else:
-                                git_root = Path(probe.stdout.strip()).resolve()
-                                checkouts[checkout] = (
-                                    identity(git_root)["common_dir"] == record["target_identity"]["common_dir"]
-                                    and git(git_root, "branch", "--show-current") == b["execution_branch"])
+                            checkouts[checkout] = contract.writer_overlaps(record, checkout)
                         if not checkouts[checkout]:
                             continue
                         archived_verified = (agent.get("archivedAt") and agent.get("backgroundWork") is None and any(
@@ -559,9 +554,10 @@ def run(args):
                     save(path, record)
                     checkout_claim(record, path)
                     record.pop("workspace_not_submitted")
+                record["workspace_creation_id"] = str(uuid.uuid4())
                 save(path, record)
                 try:
-                    workspace = rpc(record, "prepare-workspace", {"target": b["target_locator"], "target_mode": b.get("target_mode", "worktree"), "branch": b["execution_branch"], "base_commit": b["base_commit"], "title": f"trellis-{record['attempt_id']}"})["workspace"]
+                    workspace = rpc(record, "prepare-workspace", {"target": b["target_locator"], "target_mode": b.get("target_mode", "worktree"), "branch": b["execution_branch"], "base_commit": b["base_commit"], "title": f"trellis-{record['attempt_id']}", "workspace_id": record["workspace_creation_id"]})["workspace"]
                 except TaskWorkflowError as error:
                     if error.code != "TASK_DELEGATE_WORKSPACE_NOT_SUBMITTED":
                         raise
@@ -570,7 +566,12 @@ def run(args):
                     raise
                 if not isinstance(workspace, dict) or not workspace.get("id") or not workspace.get("workspaceDirectory"):
                     fail("workspace creation outcome unknown; preserve intent")
-                record.update({"workspace_id": workspace["id"], "worktree_path": str(Path(workspace["workspaceDirectory"]).resolve()),
+                tree = contract.workspace_checkout(record, workspace)
+                if git(tree, "rev-parse", "HEAD") != b["base_commit"]:
+                    fail("created workspace must retain the exact approved starting HEAD")
+                source_clean({**record, "worktree_path": str(tree)}, path)
+                record.update({"workspace_id": workspace["id"], "worktree_path": str(tree),
+                               "native_workspace_directory": workspace["workspaceDirectory"],
                                "status": "workspace_created", "intent": None})
                 save(path, record)
                 assert_worktree(record)
@@ -622,7 +623,7 @@ def run(args):
                     close_native(record, path, cancel=True, rpc=rpc)
                     print(json.dumps(record, ensure_ascii=False))
                     return 0
-                observations = rpc(record, "observe" if record.get("agent_id") else "inspect", {"agent_id": record["agent_id"], "cwd": record["worktree_path"]} if record.get("agent_id") else {"target": b["target_locator"], **({"workspace_id": record["workspace_id"]} if record.get("workspace_id") else {})})
+                observations = rpc(record, "observe" if record.get("agent_id") else "inspect", agent_payload(record) if record.get("agent_id") else {"target": b["target_locator"], **({"workspace_id": record["workspace_id"]} if record.get("workspace_id") else {})})
                 if b.get("format_version") == 3 and record.get("agent_id"):
                     refresh_delivery(record, path, rpc=rpc)
                 reports = current_candidates(record) if record.get("worktree_path") else {}
@@ -729,7 +730,7 @@ def run(args):
                         print(json.dumps(record, ensure_ascii=False))
                         return 0
                     fail("partial creation requires explicit native resource mapping before retirement; preserve intent")
-                observation = rpc(record, "observe", {"agent_id": record["agent_id"], "cwd": record["worktree_path"]})
+                observation = rpc(record, "observe", agent_payload(record))
                 agent = observation["agent"]
                 if (not agent or agent.get("id") != record["agent_id"] or agent.get("activeTurn")
                         or agent.get("status") != "closed"):
@@ -881,7 +882,7 @@ def _recheck_pending_retirement(record: dict, path: Path, *, rpc) -> None:
         return
     tree = Path(record["worktree_path"])
     if record.get("agent_id"):
-        payload = {"agent_id": record["agent_id"], "cwd": str(tree)}
+        payload = agent_payload(record)
         labels = business_target(record)["labels"]
 
         def require_closed():
@@ -942,6 +943,10 @@ def node_context() -> dict | None:
     if context.get("version") not in {1, 2} or record.get("status") == "retired" or record.get("cancel_requested") or record.get("quarantined") or context.get("attempt_id") != record.get("attempt_id") or context.get("binding_revision") != record.get("binding", {}).get("binding_revision") or context.get("agent_id") != os.environ.get("PASEO_AGENT_ID") or not context.get("agent_id") or git(Path.cwd(), "rev-parse", "--show-toplevel") != str(Path(context.get("target", "")).resolve()):
         fail("delegated context/resource/cwd is missing, stale or mismatched; do not enter ordinary controller workflow")
     assert_worktree(record)
+    if record["binding"].get("format_version") == 3:
+        if not record.get("checkout_git_dir"):
+            fail("delegated checkout has no original ownership claim")
+        checkout_claim(record, Path(context["record_ref"]), check=True)
     if context.get("execution_permission") != record.get("execution_permission") or context.get("binding") != record.get("binding") or context.get("target") != record.get("worktree_path"):
         fail("delegated execution projection is stale")
     from .task_utils import resolve_task_dir
@@ -991,6 +996,11 @@ def node_context() -> dict | None:
     if b["format_version"] == 3:
         latest = next(reversed(record.get("inputs", [])), None)
         if latest is None:
-            fail("delegated node has no frozen assigned input")
-        contract.frozen_input(record, Path(context["record_ref"]), latest)
+            if record.get("execution_permission") != "preparation":
+                fail("delegated implementation has no frozen assigned input")
+            return context
+        assigned = contract.frozen_input(record, Path(context["record_ref"]), latest)
+        paths = contract.candidate_paths(record, latest["id"])
+        if any(assigned.get(key) != value for key, value in paths.items()):
+            fail("assigned candidate paths differ from the original checked input")
     return context
