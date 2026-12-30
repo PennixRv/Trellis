@@ -94,6 +94,8 @@ Paseo 的取消和关闭只按 Agent ID 定位，可能误停随后开始的新�
 
 `delegate-reconcile --disposition integrated` 先预览，再用 `--execute --reason ... --approval-ref ... --writer-evidence-ref <当前外部 writer 证据> --acceptance-ref <准确接受文件>` 核销。所有应完成的输入均须确证已消费并有对应候选。普通核销只观察已关闭的 Agent，确认无活动回合、排队输入和后台写入；工作树工作区还须确认初始化已结束，普通目录无需此检查。确需主动停止时，先确认目标和可能中止的工作，再运行获准的 `delegate-interrupt`。停止不代表成果已接受。
 
+writer证据须为已核准确对象和当前现场的非空正文；CLI固定引用与原字节摘要，并在原生观察后和pending恢复重核。外部写者是否真正停止仍由主控独立判断，不以空文件或路径相同代替。`approval-ref`只记本次处置／恢复的审计出处，不能代替父Task原生实施授权。预览检查完整已知记录预算，执行还须容纳实际处置字段；超限保全候选和claim，使用精简的主控材料或准确retained续办，不改写节点历史。owner接手保留原retained事实，新接受字段记录接手当前HEAD／status；同请求回放不代表重新验收。
+
 已恢复的历史输入可以保留其真实 blocked，不能为了核销补写 ready 或 result。每个历史批次仍核准确身份和消费，最新准备必须 ready／missing=[]，当前业务输入必须交合格 result／remaining=[]；未恢复的当前阻断不能作为接受结果。
 
 dirty 或半成品使用 `--disposition retained` 保全实际 HEAD/status，不要求合格 result；retained 不是成果接受。owner 后续接手完成源码时，可在有效授权内以 owner-result-ref 登记 version 1、kind=owner_result 的独立结果，包含准确 attempt、binding、base、head、changed_paths、source_commits、checks 和空 remaining，再显式请求 integrated；它不冒充旧 Agent 的消费／自检证据。

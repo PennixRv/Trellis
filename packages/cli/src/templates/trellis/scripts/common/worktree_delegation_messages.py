@@ -758,12 +758,18 @@ def owner_takeover(root: Path, record: dict, path: Path, child_dir: Path, args, 
         if (record.get("owner_acceptance", {}).get("origin") == "owner_takeover"
                 and closure.get("owner_result") == source and closure.get("reason") == args.reason
                 and closure.get("approval_ref") == args.approval_ref
-                and record["owner_acceptance"].get("acceptance_ref") == args.owner_result_ref
-                and closure.get("writer_evidence") == file_ref(child_dir, args.writer_evidence_ref).read_text(encoding="utf8")):
+                and closure.get("writer_evidence_ref") in {None, args.writer_evidence_ref}
+                and record["owner_acceptance"].get("acceptance_ref") == args.owner_result_ref):
+            if closure.get("writer_evidence_revision"):
+                contract.verify_writer_evidence(child_dir, closure)
+            elif closure.get("writer_evidence") != file_ref(child_dir, args.writer_evidence_ref).read_text(encoding="utf8"):
+                fail("historical owner writer evidence changed")
             return record
         fail("owner takeover is only for preserved source, not already accepted deliveries")
+    writers = contract.writer_evidence(child_dir, args.writer_evidence_ref) if args.writer_evidence_ref else None
+    native_closure = None
     if record.get("agent_id"):
-        close_native(record, path, cancel=False, retain=True, rpc=rpc, verify_only=True)
+        native_closure = close_native(record, path, cancel=False, retain=True, rpc=rpc, verify_only=True)
     elif closure.get("native_agent_absent") is True:
         if workspace_absence(record, rpc=rpc)["identity"] != closure["agent_scan"]["identity"]:
             fail("preserved workspace is no longer on the recorded daemon")
@@ -788,17 +794,29 @@ def owner_takeover(root: Path, record: dict, path: Path, child_dir: Path, args, 
         binding = record["binding"]
         git(Path(binding["target_locator"]), "merge-base", "--is-ancestor",
             source["head_commit"], contract.integration_branch_ref(binding))
+        if args.execute and (not args.reason or not args.approval_ref or not args.writer_evidence_ref):
+            fail("owner takeover requires reason, approval and current external-writer evidence")
+        if args.execute and writers is None:
+            fail("owner takeover requires current external-writer evidence")
+        if writers is not None:
+            contract.verify_writer_evidence(child_dir, writers)
+        if read(file_ref(child_dir, args.owner_result_ref)) != source:
+            fail("owner result changed during acceptance")
+        accepted = {**record, "retained_evidence": closure,
+                    "owner_acceptance": {"version": 1, "origin": "owner_takeover", "head_commit": source["head_commit"],
+                        "source_commits": source["source_commits"], "result_revision": digest(source),
+                        "acceptance_ref": args.owner_result_ref, **expected},
+                    "closure_evidence": {**closure, "disposition": "integrated",
+                        "owner_result": source, "reason": args.reason, "approval_ref": args.approval_ref,
+                        "head_commit": source["head_commit"], "source_state": "present",
+                        "git_status": git(Path(record["worktree_path"]), "status", "--porcelain", "--untracked-files=all"),
+                        **(writers or {})}}
+        if native_closure is not None:
+            accepted["native_closure"] = native_closure
+            accepted["closure_evidence"]["native_closure"] = native_closure
+        contract.check_json_size(path, accepted)
         if not args.execute:
             return {"status": "ready", "owner_result": source}
-        if not args.reason or not args.approval_ref or not args.writer_evidence_ref:
-            fail("owner takeover requires reason, approval and current external-writer evidence")
-        writers = file_ref(child_dir, args.writer_evidence_ref).read_text(encoding="utf8")
-        record["retained_evidence"] = record["closure_evidence"]
-        record["owner_acceptance"] = {"version": 1, "origin": "owner_takeover", "head_commit": source["head_commit"],
-                                      "source_commits": source["source_commits"], "result_revision": digest(source),
-                                      "acceptance_ref": args.owner_result_ref, **expected}
-        record["closure_evidence"] = {**record["closure_evidence"], "disposition": "integrated",
-                                      "owner_result": source, "reason": args.reason, "approval_ref": args.approval_ref,
-                                      "writer_evidence": writers}
+        record.update(accepted)
         save(path, record)
     return record

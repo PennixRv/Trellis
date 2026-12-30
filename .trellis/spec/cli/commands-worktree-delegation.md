@@ -148,6 +148,10 @@ delivery. Check per-commit scope, net diff and dirty files; approved dependencie
 in other repositories confer no Git-history exemption. Implementation phase
 acceptance must wait for delegated resource closure.
 
+外部writer证据必须是主控已审阅的非空UTF-8正文，不能用空文件证明停止。新核销绑定其准确引用和原字节摘要，与同记录的attempt／binding、原生关闭及当前HEAD／status共同保存；原生观察后及pending恢复均复核，不用路径相同代替内容未变。文本仍是主控判断，不是CLI验证外部进程的证明；原生后台清单不能覆盖外部服务。`--approval-ref`是本次处置／恢复的审计引用，不是独立可验证的实施授权；业务准入仍来自父Task原生接受及授权。
+
+核销预览按完整已知result、接受、关闭及处置字段检查pending和retired记录容量；执行另含实际理由、引用和writer正文，持久化关闭／待退役事实及释放claim前检查真实完整结构。省略的执行字段不因预览通过而获得容量保证。超限保留原候选和claim，可以缩短尚未接受的主控处置材料或准确retained，不要求节点覆盖历史报告。owner接手预览同样核最终记录容量；原retained证据保持原样，新接受的HEAD／status及原生关闭另存当前事实，同请求返回是历史回执，不代表重新验收当前源码。
+
 Recovered preparation or business batches retain their original validated
 blocked candidates. Do not require rewriting their history as ready or result.
 The newest preparation must still be ready with no missing prerequisites, and

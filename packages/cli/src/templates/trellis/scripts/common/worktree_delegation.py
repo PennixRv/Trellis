@@ -833,7 +833,7 @@ def run(args):
                     if not args.execute or record["pending_retirement"] != retirement_request:
                         fail("retirement is pending; retry the same approved reconciliation request")
                     owned = checkout_claim(record, path, check=True, retirement_pending=True)
-                    _recheck_pending_retirement(record, path, rpc=rpc)
+                    _recheck_pending_retirement(record, path, child_dir, rpc=rpc)
                     contract.task_inputs(child_dir, require_authorization=False)
                     record["closure_evidence"]["retirement_recheck"] = {
                         "scope": "held_checkout" if owned else "approved_snapshot",
@@ -913,7 +913,7 @@ def run(args):
                         if not args.reason or not args.approval_ref or not args.writer_evidence_ref:
                             fail("workspace-only retention requires explicit approval and external-writer evidence")
                         contract.task_inputs(child_dir, require_authorization=False)
-                        evidence["writer_evidence"] = file_ref(child_dir, args.writer_evidence_ref).read_text(encoding="utf8")
+                        evidence.update(contract.writer_evidence(child_dir, args.writer_evidence_ref))
                         _retire_with_claim(record, path, retirement_request, evidence)
                         print(json.dumps(record, ensure_ascii=False))
                         return 0
@@ -962,6 +962,8 @@ def run(args):
                             "preserved_worktree": str(tree), "source_state": "present" if tree.exists() else "missing",
                             "head_commit": git(tree, "rev-parse", "HEAD") if tree.exists() else None,
                             "git_status": git(tree, "status", "--porcelain", "--untracked-files=all") if tree.exists() else None}
+                if getattr(args, "writer_evidence_ref", None):
+                    evidence.update(contract.writer_evidence(child_dir, args.writer_evidence_ref))
                 if b.get("format_version") == 3 and result:
                     evidence["acceptance_candidate"] = {"version": 1, "attempt_id": record["attempt_id"],
                                                         "binding_revision": b["binding_revision"],
@@ -969,14 +971,29 @@ def run(args):
                                                         "input_candidates_revision": digest(input_candidates)}
                 if not args.execute:
                     if b.get("format_version") == 3:
+                        assert preview_closed is not None
                         evidence["native_closure"] = preview_closed
+                        prospective = copy.deepcopy(record)
+                        prospective.update(result_evidence=result, native_closure=preview_closed)
+                        if result:
+                            prospective["owner_acceptance"] = {
+                                **evidence["acceptance_candidate"], "source_commits": result["source_commits"],
+                                "acceptance_ref": getattr(args, "acceptance_ref", None),
+                                "timeline_endpoint": preview_closed.get("timeline_endpoint"),
+                                "native_session_id": preview_closed["observation"].get("agent", {}).get("native_session_id")}
+                        prospective_evidence = {key: value for key, value in evidence.items() if key != "result"}
+                        prospective_evidence.update(result_revision=digest(result) if result else None)
+                        if result:
+                            prospective_evidence["input_candidates_revision"] = digest(input_candidates)
+                        _retirement_projection(prospective, path, retirement_request, prospective_evidence)
                     print(json.dumps({"status": "ready", "evidence": evidence}, ensure_ascii=False)); return 0
                 if not args.reason or not args.approval_ref or not args.writer_evidence_ref:
                     fail("reason, approval-ref and controller-owned writer-evidence-ref required; idle/cancel alone do not prove background writers stopped")
                 if b.get("format_version") == 2:
                     close_native(record, path, cancel=False, retain=args.disposition == "retained", rpc=rpc,
                                  verify_only=True)
-                evidence["writer_evidence"] = file_ref(child_dir, args.writer_evidence_ref).read_text(encoding="utf8")
+                if "writer_evidence_revision" not in evidence:
+                    evidence.update(contract.writer_evidence(child_dir, args.writer_evidence_ref))
                 if record.get("status") == "retired":
                     record["prior_closure_evidence"] = record.get("closure_evidence")
                     record["prior_result_evidence"] = record.get("result_evidence")
@@ -992,7 +1009,7 @@ def run(args):
                         owner_acceptance = {**expected, "source_commits": result["source_commits"],
                                             "acceptance_ref": acceptance_ref}
                     evidence["native_closure"] = close_native(
-                        record, path, cancel=False, retain=args.disposition == "retained", rpc=rpc)
+                        record, path, cancel=False, retain=args.disposition == "retained", rpc=rpc, verify_only=True)
                     if owner_acceptance is not None:
                         owner_acceptance.update(
                             timeline_endpoint=evidence["native_closure"].get("timeline_endpoint"),
@@ -1014,10 +1031,10 @@ def run(args):
                             result["head_commit"], contract.integration_branch_ref(b))
                     if tree.exists() and identity(tree)["common_dir"] != record["target_identity"]["common_dir"]:
                         fail("checkout changed during native observation; preserve the native mapping")
+                    contract.verify_writer_evidence(child_dir, evidence)
                     evidence.update(source_state="present" if tree.exists() else "missing",
                                     head_commit=git(tree, "rev-parse", "HEAD") if tree.exists() else None,
-                                    git_status=git(tree, "status", "--porcelain", "--untracked-files=all") if tree.exists() else None,
-                                    writer_evidence=file_ref(child_dir, args.writer_evidence_ref).read_text(encoding="utf8"))
+                                    git_status=git(tree, "status", "--porcelain", "--untracked-files=all") if tree.exists() else None)
                     if owner_acceptance is not None:
                         record["owner_acceptance"] = owner_acceptance
                     evidence["result_revision"] = digest(result) if result else None
@@ -1025,8 +1042,10 @@ def run(args):
                         evidence["input_candidates_revision"] = digest(input_candidates)
                     evidence.pop("result", None)
                     record["result_evidence"] = result
+                    record["native_closure"] = evidence["native_closure"]
                     _retire_with_claim(record, path, retirement_request, evidence)
                 else:
+                    contract.verify_writer_evidence(child_dir, evidence)
                     record.update({"status": "retired", "intent": None, "execution_permission": "none",
                                    "result_evidence": result, "closure_evidence": {**evidence, "reason": args.reason, "approval_ref": args.approval_ref}})
                     save(path, record)
@@ -1036,10 +1055,23 @@ def run(args):
         return 0
 
 
+def _retirement_projection(record: dict, path: Path, request: dict, evidence: dict) -> dict:
+    pending = {**record, "pending_retirement": request, "retirement_request": request,
+               "execution_permission": "none",
+               "closure_evidence": {**evidence, "reason": request["reason"], "approval_ref": request["approval_ref"]}}
+    contract.check_json_size(path, pending)
+    final = copy.deepcopy(pending)
+    final.update(status="retired", intent=None,
+                 checkout_claim_observation={"state": "released", "release_proven": True})
+    final.pop("pending_retirement")
+    final["closure_evidence"]["claim_release"] = final["checkout_claim_observation"]
+    contract.check_json_size(path, final)
+    return pending
+
+
 def _retire_with_claim(record: dict, path: Path, request: dict, evidence: dict) -> None:
     checkout_claim(record, path, check=True)
-    record.update(pending_retirement=request, retirement_request=request, execution_permission="none",
-                  closure_evidence={**evidence, "reason": request["reason"], "approval_ref": request["approval_ref"]})
+    record.update(_retirement_projection(record, path, request, evidence))
     save(path, record)
     _finish_retirement(record, path)
 
@@ -1068,8 +1100,10 @@ def _validated_input_candidates(record: dict, path: Path) -> list[dict]:
     return candidates
 
 
-def _recheck_pending_retirement(record: dict, path: Path, *, rpc) -> None:
+def _recheck_pending_retirement(record: dict, path: Path, child_dir: Path, *, rpc) -> None:
     evidence = record["closure_evidence"]
+    if evidence.get("writer_evidence_revision"):
+        contract.verify_writer_evidence(child_dir, evidence)
     if evidence.get("resource_absent") is True and not record.get("agent_id") and not record.get("workspace_id") and (
             record.get("workspace_not_submitted") is True or record.get("workspace_creation_failure")
             and contract.creation_failure(record, {"creation_failure": record["workspace_creation_failure"]}, "workspace")):
@@ -1115,6 +1149,8 @@ def _recheck_pending_retirement(record: dict, path: Path, *, rpc) -> None:
         clean_result(record, result, path)
         git(Path(record["binding"]["target_locator"]), "merge-base", "--is-ancestor",
             result["head_commit"], contract.integration_branch_ref(record["binding"]))
+    if evidence.get("writer_evidence_revision"):
+        contract.verify_writer_evidence(child_dir, evidence)
 
 
 def _finish_retirement(record: dict, path: Path) -> None:

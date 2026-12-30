@@ -1250,9 +1250,13 @@ class Delegation(unittest.TestCase):
         self.addCleanup(admission.stop)
         record = self.modern_record()
         self.git("tag", "main")
+        (self.target / "source.py").write_text("partial preserved work\n")
         record.update(status="retired", execution_permission="none", quarantined=True, closure_evidence={"disposition": "retained",
+            "head_commit": self.git("rev-parse", "HEAD"),
+            "git_status": d.git(self.target, "status", "--porcelain", "--untracked-files=all"),
             "native_closure": {"observation": {"agent": {"status": "closed", "activeTurn": None}},
                                "queue": {"items": []}, "background": {"items": []}, "inputs_resolved": True}})
+        retained = copy.deepcopy(record["closure_evidence"])
         path = d.runtime_path(self.root, self.child.name)
         d.save(path, record)
         (self.target / "source.py").write_text("value = 'owner completed'\n")
@@ -1275,14 +1279,36 @@ class Delegation(unittest.TestCase):
                 return self.native_delivery(record)(_record, operation, payload)
             return {"items": []}
 
+        owner_path = self.child / "owner.json"
+        owner = d.read(owner_path)
+        large = {**owner, "observations": ""}
+        large["observations"] = "x" * (d.MAX_BYTES - len(json.dumps(large, indent=2).encode()) - 10)
+        d.save(owner_path, large)
+        with self.assertRaisesRegex(TaskWorkflowError, "bounded JSON output"):
+            d.owner_takeover(self.root, record, path, self.child, args, rpc=native)
+        self.assertEqual(d.read(path)["closure_evidence"], retained)
+        d.save(owner_path, owner)
         self.assertEqual(d.owner_takeover(self.root, record, path, self.child, args, rpc=native)["status"], "ready")
         self.assertEqual(d.read(path)["closure_evidence"]["disposition"], "retained")
+        foreign = {**record, "attempt_id": "neighbor"}
+        d.checkout_claim(foreign, path)
+        claim = self.target / ".git/trellis-delegation-owner.json"
+        neighbor = claim.read_bytes()
+        with self.assertRaisesRegex(TaskWorkflowError, "new implementation owner"):
+            d.owner_takeover(self.root, record, path, self.child, args, rpc=native)
+        self.assertEqual(claim.read_bytes(), neighbor)
+        d.checkout_claim(foreign, path, release=True)
         args.execute = True
         accepted = d.owner_takeover(self.root, record, path, self.child, args, rpc=native)
         self.assertEqual(accepted["owner_acceptance"]["origin"], "owner_takeover")
         self.assertEqual(accepted["owner_acceptance"]["head_commit"], head)
         self.assertNotIn("turn_id", accepted["owner_acceptance"])
         self.assertEqual(accepted["closure_evidence"]["disposition"], "integrated")
+        self.assertEqual(accepted["retained_evidence"], retained)
+        self.assertNotEqual(accepted["retained_evidence"]["head_commit"], head)
+        self.assertIn("source.py", accepted["retained_evidence"]["git_status"])
+        self.assertEqual(accepted["closure_evidence"]["head_commit"], head)
+        self.assertEqual(accepted["closure_evidence"]["git_status"], "")
         self.assertEqual(d.owner_takeover(self.root, record, path, self.child, args, rpc=native), accepted)
         from common.worktree_delegation_capsule import _project
         for agent_id in (accepted["agent_id"], None):
@@ -1489,6 +1515,27 @@ class Delegation(unittest.TestCase):
              patch.object(d, "adapter", side_effect=native), \
              patch.object(d, "package_admission"), \
              patch.object(d, "git", wraps=d.git) as checked, contextlib.redirect_stdout(io.StringIO()):
+            args.execute = False
+            result_path = Path(d.contract.candidate_paths(record, item["id"])["result_path"])
+            large = {**result, "observations": {"large": ""}}
+            large["observations"]["large"] = "x" * (d.MAX_BYTES -
+                len(json.dumps(large, indent=2, ensure_ascii=False).encode()) - 10)
+            d.save(result_path, large)
+            with self.assertRaisesRegex(TaskWorkflowError, "bounded JSON output"):
+                d.run(args)
+            self.assertNotIn("native_closure", d.read(path))
+            self.assertEqual(d.read(path)["status"], "running")
+            d.save(result_path, result)
+            args.execute = True
+            writer_path = self.child / "writer.md"
+            writer = writer_path.read_bytes()
+            writer_path.write_bytes(b"x" * (d.MAX_BYTES - 10))
+            with self.assertRaisesRegex(TaskWorkflowError, "bounded JSON output"):
+                d.run(args)
+            self.assertNotIn("native_closure", d.read(path))
+            self.assertNotIn("owner_acceptance", d.read(path))
+            self.assertTrue((self.target / ".git/trellis-delegation-owner.json").exists())
+            writer_path.write_bytes(writer)
             ready_path = self.target / ".trellis-delegation" / record["attempt_id"] / "prepare/ready.json"
             d.save(ready_path, {**ready, "limitations": ["Changed after owner preview"]})
             with self.assertRaisesRegex(TaskWorkflowError, "exact current result candidate"):
@@ -1509,12 +1556,16 @@ class Delegation(unittest.TestCase):
             ("approval", "parent authorization was withdrawn"),
             ("acceptance", "owner acceptance changed"),
             ("checkout", "unpreserved untracked files"),
+            ("writers", "external-writer evidence changed"),
+            ("empty-writers", "external-writer evidence must be nonempty"),
         ):
             with self.subTest(change=change):
                 path.unlink()
                 d.checkout_claim(record, path)
                 d.save(path, record)
                 d.save(self.child / "accept.json", acceptance)
+                writers = self.child / "writer.md"
+                original_writers = writers.read_bytes()
                 dirty = self.target / "not-in-result.py"
                 background_read = False
                 real_current = d.current
@@ -1528,6 +1579,10 @@ class Delegation(unittest.TestCase):
                             d.save(self.child / "accept.json", {**acceptance, "head_commit": "0" * 40})
                         elif change == "checkout":
                             dirty.write_text("unexpected change\n")
+                        elif change == "writers":
+                            writers.write_text("different reviewed writer evidence\n")
+                        elif change == "empty-writers":
+                            writers.write_text(" \n")
                     return response
 
                 def checked_current(root, child, *, require_authorization=True):
@@ -1548,6 +1603,7 @@ class Delegation(unittest.TestCase):
                     d.checkout_claim(persisted, path, check=True)
                 finally:
                     dirty.unlink(missing_ok=True)
+                    writers.write_bytes(original_writers)
 
     def test_recovered_blocked_batches_survive_normal_integration_and_closure(self):
         record = self.modern_record()
@@ -1646,6 +1702,13 @@ class Delegation(unittest.TestCase):
             pending = d.read(path)
             claim = Path(pending["checkout_git_dir"]) / "trellis-delegation-owner.json"
             self.assertTrue(claim.exists())
+            writers = self.child / "writer.md"
+            original_writers = writers.read_bytes()
+            writers.write_text("replacement writer statement\n")
+            with self.assertRaisesRegex(TaskWorkflowError, "external-writer evidence changed"):
+                d.run(args)
+            self.assertTrue(claim.exists())
+            writers.write_bytes(original_writers)
 
             reopened = True
             with self.assertRaisesRegex(TaskWorkflowError, "writer reopened"):
@@ -2336,6 +2399,18 @@ print('second safety finished before first RPC returned')
         with self.assertRaisesRegex(TaskWorkflowError, "previous state preserved"):
             d.save(path, {"large": "x" * d.MAX_BYTES})
         self.assertEqual(d.read(path), {"preserved": True})
+        writers = self.child / "writers.md"
+        writers.write_bytes(b"Reviewed writers stopped.\r\n")
+        evidence = contract.writer_evidence(self.child, writers.name)
+        self.assertEqual(evidence["writer_evidence"], "Reviewed writers stopped.\r\n")
+        contract.verify_writer_evidence(self.child, evidence)
+        writers.write_bytes(b"Reviewed writers stopped.\n")
+        with self.assertRaisesRegex(TaskWorkflowError, "evidence changed"):
+            contract.verify_writer_evidence(self.child, evidence)
+        for raw in (b"", b" \r\n", b"\xff"):
+            writers.write_bytes(raw)
+            with self.subTest(raw=raw), self.assertRaises(TaskWorkflowError):
+                contract.writer_evidence(self.child, writers.name)
 
     def test_followup_requires_preparation_and_rechecks_inflight_changes_before_allocating_input(self):
         record = self.modern_record()

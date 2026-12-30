@@ -37,11 +37,15 @@ def read(path: Path) -> dict:
     return value
 
 
-def save(path: Path, value: dict):
+def check_json_size(path: Path, value: dict) -> None:
     rendered = json.dumps(value, indent=2, ensure_ascii=False)
     size = len(rendered.encode("utf8")) + (rendered.count("\n") if os.name == "nt" else 0)
     if size > MAX_BYTES:
         fail(f"bounded JSON output would exceed its readable limit: {path}; previous state preserved")
+
+
+def save(path: Path, value: dict):
+    check_json_size(path, value)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink() or not write_json(path, value):
         fail(f"could not atomically save {path}; preserve current state")
@@ -174,6 +178,23 @@ def file_ref(task_dir: Path, ref: str | None) -> Path:
     if path.resolve() != path.absolute() or not path.is_file() or path.stat().st_size > MAX_BYTES:
         fail("metadata reference must be a bounded regular file")
     return path
+
+
+def writer_evidence(directory: Path, ref: str) -> dict:
+    raw = file_ref(directory, ref).read_bytes()
+    try:
+        text = raw.decode("utf8")
+    except UnicodeError:
+        fail("external-writer evidence must be valid UTF-8")
+    if not text.strip():
+        fail("external-writer evidence must be nonempty; absence of text does not prove stopped writers")
+    return {"writer_evidence": text, "writer_evidence_ref": ref, "writer_evidence_revision": digest(raw)}
+
+
+def verify_writer_evidence(directory: Path, evidence: dict) -> None:
+    current = writer_evidence(directory, evidence["writer_evidence_ref"])
+    if any(current[key] != evidence[key] for key in current):
+        fail("external-writer evidence changed after review; preserve the checkout claim")
 
 
 def authorization_revision(state: dict) -> str:
