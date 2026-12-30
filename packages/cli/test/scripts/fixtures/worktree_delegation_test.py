@@ -3178,6 +3178,23 @@ print('second safety finished before first RPC returned')
         authority = ({"id": "child"}, {"id": "parent", "status": "in_progress"}, state, parent)
         with patch.dict(os.environ, {"TRELLIS_DELEGATION_CONTEXT": str(context_path), "PASEO_AGENT_ID": "agent"}), patch.object(Path, "cwd", return_value=Path(record["worktree_path"])), patch.object(contract, "task_authority", return_value=authority):
             self.assertEqual(d.node_context()["attempt_id"], record["attempt_id"])
+            for directory, task_id in ((parent, "parent"), (self.child, "child")):
+                relative = directory.relative_to(self.root).as_posix()
+                owner = {"schema_version": 1, "task_id": task_id, "task_path": relative,
+                    "package_id": "handoff", "package_digest": "b" * 64, "generation": 6,
+                    "source_session_id": "source", "target_session_id": "target",
+                    "continuity_digest": "c" * 64, "route": {}}
+                owner_path = continuity._ownership_path(self.root, relative)
+                owner_path.parent.mkdir(parents=True, exist_ok=True)
+                for status in ("recovery_required", "claimed", "quiescing"):
+                    owner["status"] = status
+                    self.assertTrue(continuity._write_owner(owner_path, owner))
+                    with self.subTest(task_id=task_id, status=status), self.assertRaisesRegex(
+                            TaskWorkflowError, "stop delegated business tools"):
+                        d.node_context()
+                owner["status"] = "consumed"
+                self.assertTrue(continuity._write_owner(owner_path, owner))
+                self.assertEqual(d.node_context()["attempt_id"], record["attempt_id"])
             for name in ["role", "node_method"]:
                 source = self.root / ".trellis/agents" / ("delegated-worktree-primary-agent.md" if name == "role" else "worktree-delegation-node.md")
                 original = source.read_text()
@@ -3252,6 +3269,22 @@ print('second safety finished before first RPC returned')
                 continuity.assert_task_safety_allowed(self.root, self.child, {"id": "child"})
             active.context_key = "target"
             continuity.assert_task_safety_allowed(self.root, self.child, {"id": "child"})
+            owner.update(status="recovery_required", generation=2)
+            for kind in ("consumed", "pending"):
+                owner["recovery_history"] = [{"kind": kind, "generation": 1,
+                    "requested_by": "target", "target_session_id": "previous"}]
+                d.save(owner_path, owner)
+                continuity.assert_task_safety_allowed(self.root, self.child, {"id": "child"})
+                with self.assertRaisesRegex(TaskWorkflowError, "fenced"):
+                    continuity.assert_task_mutation_allowed(self.root, self.child, {"id": "child"})
+                active.context_key = "source"
+                with self.assertRaisesRegex(TaskWorkflowError, "resource owner"):
+                    continuity.assert_task_safety_allowed(self.root, self.child, {"id": "child"})
+                active.context_key = "target"
+            owner["recovery_history"][-1]["generation"] = 0
+            d.save(owner_path, owner)
+            with self.assertRaisesRegex(TaskWorkflowError, "resource owner"):
+                continuity.assert_task_safety_allowed(self.root, self.child, {"id": "child"})
             with patch.dict(os.environ, {"TRELLIS_DELEGATION_CONTEXT": "/untrusted"}), \
                  self.assertRaisesRegex(TaskWorkflowError, "delegated nodes"):
                 continuity.assert_task_safety_allowed(self.root, self.child, {"id": "child"})

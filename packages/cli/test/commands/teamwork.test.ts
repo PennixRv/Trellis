@@ -1276,6 +1276,7 @@ describe("Teamwork Session storage and forums", () => {
       );
       try {
         await once(child, "spawn");
+        const stopSignals = vi.spyOn(child, "kill");
         const shutdown = createShutdown({
           sessionId,
           workerName: "worker",
@@ -1305,7 +1306,10 @@ describe("Teamwork Session storage and forums", () => {
           }),
         ).rejects.toThrow();
         expect(discard).toHaveBeenCalledOnce();
-        expect(child.signalCode).toBe("SIGTERM");
+        expect(["SIGTERM", "SIGKILL"]).toContain(child.signalCode);
+        expect(stopSignals.mock.calls.map(([signal]) => signal)).toEqual(
+          child.signalCode === "SIGKILL" ? ["SIGTERM", "SIGKILL"] : ["SIGTERM"],
+        );
         expect(fs.readFileSync(marker, "utf8")).toBe("scope unverified\n");
         if (failure === "event stream")
           expect(fs.readFileSync(eventsPath(sessionId)).equals(original)).toBe(
@@ -1350,6 +1354,7 @@ describe("Teamwork Session storage and forums", () => {
       const abort = new AbortController();
       try {
         await once(child, "spawn");
+        const stopSignals = vi.spyOn(child, "kill");
         const exited = once(child, "exit");
         const messages: string[] = [];
         const log = {
@@ -1383,7 +1388,10 @@ describe("Teamwork Session storage and forums", () => {
         );
         await exited;
         expect(shutdown.isShuttingDown()).toBe(true);
-        expect(child.signalCode).toBe("SIGTERM");
+        expect(["SIGTERM", "SIGKILL"]).toContain(child.signalCode);
+        expect(stopSignals.mock.calls.map(([signal]) => signal)).toEqual(
+          child.signalCode === "SIGKILL" ? ["SIGTERM", "SIGKILL"] : ["SIGTERM"],
+        );
         expect(fs.readFileSync(marker, "utf8")).toBe("scope unverified\n");
         expect(messages.join("")).toContain("inbox watcher failed");
         if (failure === "event stream")

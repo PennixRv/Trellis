@@ -37,6 +37,12 @@ pause or grant implementation authorization. A failed recovery must be read
 back and retried at its recorded generation, not bypassed by editing runtime
 files.
 
+若原绑定委派尚未关闭，显式recover会先固定新的安全恢复目标并保留
+`recovery_required`。该目标可以沿原`delegate-*`入口观察、停止派发和保全准确对象，
+不能新派发、接受交付或修改Task；原owner及第三方仍禁用。收口后用
+`transfer status --include-current`回读当前摘要和代次，再以recover完成，
+不借claim／consume绕过门禁，也不重发未知创建或发送。
+
 When a real answer arrives or a blocker clears, record that evidence first. If
 the current phase is `waiting_user` or `blocked`, run native `phase resume`
 before refreshing artifacts or accepting results; then recheck the current

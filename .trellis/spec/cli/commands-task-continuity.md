@@ -55,6 +55,7 @@ Every mutation identifies the task and package. The digest is the package core's
 | `claimed` | `consume` | `consumed` | current generation + 1 |
 | `consumed` | `quiesce` by the recorded target, with a new package and explicit authorization for another handoff | `quiescing` for the new package, bound to the current projection and route | current generation + 1 |
 | `consumed` | `recover` by a different direct session, with explicit authorization and the current projection digest | `consumed` for the new target after a persisted recovery fence and old pointer cleanup | current generation + 1 |
+| `claimed` or `consumed` with unclosed bound delegation | explicit `recover` with the current projection digest | `recovery_required` for the exact recovery target; bound safety controls only | current generation + 1 |
 | Consumed recovery left `recovery_required` | `recover` by the recorded target with the same acknowledged projection | `consumed`, preserving the caller's current task | unchanged |
 | Consumed recovery left `recovery_required` | `recover` by another explicitly authorized direct session, or with a changed acknowledged projection | `consumed` after a new fence and cleanup | current generation + 1 |
 
@@ -115,6 +116,9 @@ parent transfer and terminal children cannot launch or reuse delegated work.
 Bound delegation safety controls use `assert_task_safety_allowed`, not ordinary
 task mutation permission. Before target claim only the recorded source may
 observe, stop and preserve; after claim only the recorded target may do so.
+An explicit pending/consumed recovery fence grants that recorded recovery target
+only these bound safety controls until resource closure, not task mutation,
+new dispatch, implementation or delivery acceptance.
 Foreign sessions and delegated nodes remain fenced. This exception cannot
 change task/phase facts, accept delivery or grant new implementation rights.
 
@@ -122,11 +126,13 @@ change task/phase facts, accept delivery or grant new implementation rights.
 
 ## 恢复路径的校验与验收
 
-`transfer recover` 是独立的显式恢复入口，不等同于普通 `claim`。它要求当前代次、包、现场摘要、明确用户授权及原因，核验委派资源和未决 Teamwork 产物已关闭。原 pending 恢复仍校验原路线，清理旧指针后返回 `ready`。
+`transfer recover` 是独立的显式恢复入口，不等同于普通 `claim`。它要求当前代次、包、现场摘要、明确用户授权及原因；未决Teamwork产物仍须先结清。对准确绑定的委派，先持久化`recovery_required`、新目标和恢复历史，再要求资源关闭。未关闭时只授予准确恢复目标原生安全观察／保全／停止权限，原owner及第三方不能操作，普通Task写入、派发、接受仍禁用。关闭或保全后回读当前摘要及代次，以同一`recover`继续；不能用claim／consume跳过资源门禁。原pending恢复仍校验原路线，清理旧指针后返回`ready`。
 
 对 `consumed` 的恢复允许消费后合法产生的路线及 Git 变化，但必须显式核对本次 `status --include-current` 的当前摘要。恢复先把旧目标、代次、路线、原因和请求者写入 `recovery_history`，持久化新代次、目标及 `recovery_required` 围栏，然后只清理旧目标仍指向本任务的指针；全部成功才登记新目标 `consumed`。源包及源 `continuity_digest` 不变，不需要再次交接、claim 或 consume。失败后读回当前代次并使用 recover 重入；同一目标及相同现场的重试不再递增，第三方或新现场必须重新隔离并留审计。普通 claim/consume 不接续这种中间恢复。
 
 Consumed 恢复不改调用者的当前任务指针，可在其持有另一 consumed 任务时执行；随后经独立授权的 `task.py start` 选择任务。恢复及 start 均不解除 blocked、不变更生命周期或实施授权。已经是 consumed owner 时应直接 start，不重复恢复。围栏约束 Trellis 原生写入口，不是操作系统文件权限或旧执行者已停止的证明；真实业务接管前仍须由业务 owner 处理可能直接写源码的旧执行者。普通 `claiming` 仍拒绝第三方接管，禁止借恢复改写原包来源。
+
+节点在每次原生上下文校验时另核父子Task所有权：已有owner记录但尚未consumed时停止业务工具，不把旧implementation投影当作恢复期许可。此检查不强杀在途进程、不清claim，也不替代原生退出证明。恢复权限仍只适用于原绑定对象，未知创建不能猜认新对象；没有新增公共Paseo接管接口。
 
 `delegate-bind` 冻结子任务 PRD、角色摘要、基线提交、结果路径和父任务授权；`delegate-start` 在创建资源前核对它们、Paseo 可达性和参数大小。子代理不能写任务事实、指针或运行态。历史执行记录保留，重命名后查找使用原始标签。`delegate-reconcile` 先预览进程与工作区关闭、分支集成和工作树状态，再以显式原因及授权记录退役；缺少资源映射或终止证据时拒绝推断完成。
 

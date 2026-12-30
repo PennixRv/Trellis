@@ -555,8 +555,8 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                         and isinstance(last_recovery, dict)
                         and last_recovery.get("kind") == "consumed")
                 )
-                if record["status"] == "recovery_required" and isinstance(last_recovery, dict) and last_recovery.get("kind") == "consumed" and operation in {"claim", "consume"}:
-                    raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", "consumed ownership recovery must finish through recover")
+                if record["status"] == "recovery_required" and isinstance(last_recovery, dict) and last_recovery.get("kind") in {"consumed", "pending"} and operation in {"claim", "consume"}:
+                    raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", "ownership recovery must finish through recover")
                 if operation != "release" and not consumed_recovery and _route_snapshot(data) != record["route"]:
                     raise ContinuityError("TASK_TRANSFER_STALE_ROUTE", "task phase, route, input, or implementation authorization changed")
                 context_key, current_path = _direct_pointer(root)
@@ -565,16 +565,23 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                         raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", "explicit recovery requires pending or consumed ownership, a reason, and the current projection digest")
                     if not consumed_recovery and current_path not in {None, record["task_path"]}:
                         raise ContinuityError("TASK_TRANSFER_WITHHELD", "recovery session already has another active task")
-                    from .task_workflow import _assert_delegated_resources_closed
-                    try:
-                        _assert_delegated_resources_closed(task_dir, data)
-                    except TaskWorkflowError as error:
-                        raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", str(error)) from error
+                    if not isinstance(history, list) or any(not isinstance(entry, dict)
+                            or entry.get("target_session_id") is not None
+                            and not isinstance(entry["target_session_id"], str) for entry in history):
+                        raise ContinuityError("TASK_TRANSFER_WITHHELD", "ownership recovery history is unreadable")
                     from .task_move import _assert_teamwork_relocation_clear
                     try:
                         _assert_teamwork_relocation_clear(root, [task_path])
                     except ValueError as error:
                         raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", str(error)) from error
+                    def require_delegated_closure():
+                        from .task_workflow import _assert_delegated_resources_closed
+                        try:
+                            _assert_delegated_resources_closed(task_dir, data)
+                        except TaskWorkflowError as error:
+                            raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED",
+                                f"{error}; ownership is fenced to this recovery target for bound safety controls only; "
+                                "close or preserve the original resources, then inspect the current digest and retry recover") from error
                     if consumed_recovery:
                         if (not isinstance(record["target_session_id"], str) or not record["target_session_id"]
                                 or not isinstance(history, list)
@@ -605,6 +612,7 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                             })
                             if not _write_owner(path, record):
                                 raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not fence consumed ownership before recovery")
+                        require_delegated_closure()
                         # A previous cleanup may have failed before a later recovery took over.
                         previous_targets = {
                             entry.get("target_session_id") for entry in history
@@ -618,11 +626,24 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                             raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not complete consumed recovery; retry recover at the recorded generation")
                         print(json.dumps({**record, "current_task_preserved": current_path}, ensure_ascii=False, sort_keys=True))
                         return 0
-                    record.setdefault("recovery_history", []).append({"generation": record["generation"], "status": record["status"], "target_session_id": record["target_session_id"], "requested_by": context_key, "reason": args.reason})
-                    record.update({"status": "recovery_required", "generation": record["generation"] + 1, "target_continuity_digest": current_digest})
-                    if not _write_owner(path, record):
-                        raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not fence the previous generation before recovery")
-                    for session in {record["source_session_id"], record["target_session_id"]} - {None}:
+                    resuming = (record["status"] == "recovery_required" and record["target_session_id"] == context_key
+                                and isinstance(last_recovery, dict) and last_recovery.get("kind") == "pending"
+                                and current_digest == bound_digest)
+                    if not resuming:
+                        record.setdefault("recovery_history", []).append({
+                            "kind": "pending", "generation": record["generation"], "status": record["status"],
+                            "target_session_id": record["target_session_id"], "requested_by": context_key,
+                            "reason": args.reason})
+                        record.update({"status": "recovery_required", "generation": record["generation"] + 1,
+                                       "target_session_id": context_key, "target_continuity_digest": current_digest})
+                        if not _write_owner(path, record):
+                            raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not fence the previous generation before recovery")
+                    require_delegated_closure()
+                    prior_targets = {entry.get("target_session_id") for entry in record.get("recovery_history", [])
+                                     if isinstance(entry, dict) and entry.get("kind") == "pending"}
+                    for session in ({record["source_session_id"]} | prior_targets) - {None, context_key}:
+                        if not isinstance(session, str) or not session:
+                            raise ContinuityError("TASK_TRANSFER_WITHHELD", "prior recovery session identity is invalid")
                         if not clear_active_task_if_matches(root, session, record["task_path"]):
                             raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "a prior session pointer changed; preserve the current generation")
                     record.update({"status": "ready", "target_session_id": None})
@@ -833,7 +854,16 @@ def assert_task_safety_allowed(repo_root: Path, task_dir: Path, data: dict) -> N
         source_allowed = (record["status"] in {"quiescing", "sealed", "retiring", "ready", "recovery_required"}
                           and record["target_session_id"] is None and active.context_key == record["source_session_id"])
         target_allowed = record["status"] in {"claiming", "claimed", "consumed"} and active.context_key == record["target_session_id"]
-        if not identity_matches or active.source_type == "session-fallback" or not (source_allowed or target_allowed):
+        history = record.get("recovery_history", [])
+        recovery = history[-1] if isinstance(history, list) and history else {}
+        target_allowed = target_allowed or (
+            record["status"] == "recovery_required" and isinstance(recovery, dict)
+            and recovery.get("kind") in {"consumed", "pending"}
+            and type(recovery.get("generation")) is int and recovery["generation"] + 1 == record["generation"]
+            and recovery.get("requested_by") == record["target_session_id"] == active.context_key
+        )
+        if (not identity_matches or not active.context_key or active.source_type == "session-fallback"
+                or not (source_allowed or target_allowed)):
             raise TaskWorkflowError("TASK_TRANSFER_ACTIVE", "only the current recorded resource owner may perform bound safety controls")
 
 

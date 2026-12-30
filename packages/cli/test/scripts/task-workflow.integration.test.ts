@@ -4085,16 +4085,38 @@ assert _progression_steps(task, "contract.md") == {}
     ).toBe(taskBefore);
   });
 
-  function prepareConsumedRecovery() {
+  function prepareConsumedRecovery(options: { delegation?: boolean; pending?: boolean } = {}) {
     prepareImplementationContract(root);
     authorizeImplementation(root, "design.md");
+    let delegatedChild: string | undefined;
+    if (options.delegation) {
+      delegatedChild = linkChildTask(root);
+      const childDir = taskDirectory(root, delegatedChild);
+      const roleDir = path.join(root, ".trellis/agents");
+      fs.mkdirSync(roleDir, { recursive: true });
+      for (const name of ["worktree-delegation-node.md", "delegated-worktree-primary-agent.md"]) {
+        fs.copyFileSync(path.resolve(__dirname, "../../src/templates/trellis/agents", name),
+          path.join(roleDir, name));
+      }
+      fs.writeFileSync(path.join(childDir, "settings.json"), JSON.stringify({
+        version: 1, provider: "codex", model: "fixture-model", effort: "high", mode: "full-access",
+      }));
+      fs.writeFileSync(path.join(childDir, "requirements.json"), JSON.stringify({
+        version: 1, allowed_paths: ["source.txt"],
+      }));
+      approveDelegationPackage(root, delegatedChild);
+      createGitBaseline(root);
+      runOk(root, "delegate-bind", delegatedChild, "--target-repo", root,
+        "--integration-branch", "main", "--settings-ref", "settings.json",
+        "--requirements-ref", "requirements.json");
+    }
     runOk(
       root,
       "phase",
       "block",
       TASK,
       "--expected-route-revision",
-      "1",
+      readState(root).task_route_revision,
       "--reason",
       "User paused logging",
       "--evidence-ref",
@@ -4143,6 +4165,7 @@ assert _progression_steps(task, "contract.md") == {}
         ["claim", 3, target],
         ["consume", 4, target],
       ] as const) {
+        if (options.pending && id === TASK && action === "consume") continue;
         runOkAs(
           root,
           session,
@@ -4168,7 +4191,7 @@ assert _progression_steps(task, "contract.md") == {}
           "--include-current",
         ),
       );
-    const recoverArgs = (generation = 5) => [
+    const recoverArgs = (generation = options.pending ? 4 : 5) => [
       "transfer",
       "recover",
       ...packageArgs(TASK, taskPath),
@@ -4180,8 +4203,46 @@ assert _progression_steps(task, "contract.md") == {}
       "Explicitly resume an unavailable consumed owner",
       "--explicit-user-request",
     ];
-    return { taskPath, companionPath, inspect, recoverArgs };
+    return { taskPath, companionPath, inspect, recoverArgs, delegatedChild };
   }
+
+  it.each([false, true])("grants only bounded safety recovery before delegated closure (pending=%s)", (pending) => {
+    const fixture = prepareConsumedRecovery({ delegation: true, pending });
+    const taskBefore = fs.readFileSync(path.join(root, fixture.taskPath, "task.json"), "utf8");
+    const child = fixture.delegatedChild;
+    if (!child) throw new Error("fixture must have a delegated child");
+    const failed = runTaskAs(root, "recovery-target", ...fixture.recoverArgs());
+    expect(failed.status).toBe(1);
+    expect(failed.stdout).toContain("bound safety controls only");
+    const fenced = fixture.inspect();
+    expect(fenced).toMatchObject({
+      status: "recovery_required", generation: pending ? 5 : 6,
+      target_session_id: "recovery-target",
+    });
+    const retry = runTaskAs(root, "recovery-target", ...fixture.recoverArgs(fenced.generation));
+    expect(retry.status).toBe(1);
+    expect(fixture.inspect().generation).toBe(fenced.generation);
+    expect(fixture.inspect().recovery_history).toHaveLength(1);
+    for (const session of ["old-target", "recovery-target"]) {
+      expect(runTaskAs(root, session, "set-meta", TASK, "premature", "true").status).toBe(1);
+    }
+    for (const action of ["claim", "consume"]) {
+      const args = fixture.recoverArgs(fenced.generation);
+      args[1] = action;
+      expect(runTaskAs(root, "recovery-target", ...args).stdout).toContain("TASK_TRANSFER_INVALID_TRANSITION");
+    }
+    const close = ["delegate-reconcile", child, "--disposition", "retained", "--execute",
+      "--reason", "preserve the original unstarted binding", "--approval-ref", "fixture:approved"];
+    for (const session of ["old-target", "foreign-target"]) {
+      expect(runTaskAs(root, session, ...close).status).toBe(1);
+    }
+    runOkAs(root, "recovery-target", ...close);
+    const finished = JSON.parse(runOkAs(root, "recovery-target", ...fixture.recoverArgs(fenced.generation)));
+    expect(finished.status).toBe(pending ? "ready" : "consumed");
+    expect(finished.generation).toBe(fenced.generation + 1);
+    expect(fs.readFileSync(path.join(root, fixture.taskPath, "task.json"), "utf8")).toBe(taskBefore);
+    expect(readState(root).phases[TASK_IMPLEMENTATION].status).toBe("blocked");
+  });
 
   it("directly recovers consumed ownership without another handoff or changing the current task", () => {
     const fixture = prepareConsumedRecovery();
