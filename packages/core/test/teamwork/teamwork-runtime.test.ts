@@ -391,11 +391,18 @@ describe("spawnWorker / interrupt APIs", () => {
     expect((results[0] as PromiseFulfilledResult<WorkerState>).value.spawnSeq).toBe(2);
   });
 
-  it("retains the exact launch handle and original fact when event publication fails", async () => {
+  it.each(["event-open", "handle-rename"])("retains the exact launch handle and original fact when publication fails: %s", async (failurePoint) => {
     await createTeamworkSession({ sessionId: "c", by: "main" });
     const file = eventsPath("c");
     const open = fsp.open.bind(fsp);
-    const fault = vi.spyOn(fsp, "open").mockImplementation(async (...args) => {
+    const rename = fs.renameSync.bind(fs);
+    const fault = failurePoint === "handle-rename"
+      ? vi.spyOn(fs, "renameSync").mockImplementation((...args) => {
+          if (args[1] === workerFile("c", "w", "reservation"))
+            throw new Error("injected handle publication failure");
+          return rename(...args);
+        })
+      : vi.spyOn(fsp, "open").mockImplementation(async (...args) => {
       if (args[0] === file && typeof args[1] === "number" && args[1] & fs.constants.O_APPEND)
         throw new Error("injected event publication failure");
       return open(...args);
@@ -409,7 +416,12 @@ describe("spawnWorker / interrupt APIs", () => {
       cause: { handle: { workerId: "w", pid: 4242 }, spawned: { kind: "spawned", as: "w" } },
     });
     fault.mockRestore();
-    const held = JSON.parse(fs.readFileSync(workerFile("c", "w", "reservation"), "utf8"));
+    const reservation = workerFile("c", "w", "reservation");
+    const current = JSON.parse(fs.readFileSync(reservation, "utf8"));
+    if (failurePoint === "handle-rename") expect(current.handle).toBeUndefined();
+    const held = failurePoint === "handle-rename"
+      ? JSON.parse(fs.readFileSync(`${reservation}.${current.launchId}.tmp`, "utf8"))
+      : current;
     expect(held).toMatchObject({
       source: "core", worker: "w", handle: { pid: 4242 },
       spawned: { idempotencyKey: expect.stringMatching(/^spawn:/), as: "w" },

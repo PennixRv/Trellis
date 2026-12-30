@@ -21,9 +21,92 @@ import {
   validateTeammateDisposition,
   validateTeammateReport,
   readTeammateReport,
+  MAX_TEAMMATE_REPORT_BYTES,
 } from "../../src/commands/teamwork/artifact.js";
 
 const sourceDigest = "a".repeat(64);
+
+it("publishes reports at the full JSON byte bound and parses version-2 evidence only once", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-report-bound-"));
+  try {
+    const identity = {
+      taskId: "task-1",
+      batchId: "batch-1",
+      assignmentId: "work-1",
+      attemptId: "work-1.attempt.0",
+      teammateId: "work-1.teammate.0",
+      planHash: "b".repeat(64),
+      phaseId: "decision_space_construction_and_merging",
+      taskRouteRevision: "1",
+      inputRevision: "1",
+    };
+    const evidence = [
+      { id: "source", locator: " source.md ", summary: " 原始证据 " },
+    ];
+    const content = {
+      schema_version: 2 as const,
+      status: "complete" as const,
+      answer: '说明 "\\\\\n' + "中".repeat(43000),
+      evidence,
+      limitations: [],
+      unresolved: [],
+      deviations: [],
+    };
+    const input = {
+      taskRoot: root,
+      briefPath: "teammates/batch-1/work-1/brief.json",
+      identity,
+      sourceDigest,
+      status: "complete" as const,
+      evidence,
+      content,
+    };
+    const file = path.join(
+      root,
+      "teammates/batch-1/work-1/attempts",
+      identity.attemptId,
+      "report.json",
+    );
+    writeTeammateReport(input);
+    const padding = MAX_TEAMMATE_REPORT_BYTES - fs.statSync(file).size;
+    expect(padding).toBeGreaterThan(0);
+    fs.unlinkSync(file);
+    content.answer += "x".repeat(padding);
+    writeTeammateReport(input);
+    expect(fs.statSync(file).size).toBe(MAX_TEAMMATE_REPORT_BYTES);
+    const read = () =>
+      readTeammateReport({
+        taskRoot: root,
+        briefPath: input.briefPath,
+        attemptId: identity.attemptId,
+        identity,
+        sourceDigest,
+      });
+    expect(read().evidence).toEqual([
+      { id: "source", locator: "source.md", summary: "原始证据" },
+    ]);
+    expect(read().evidence).toEqual(read().content?.evidence);
+    fs.unlinkSync(file);
+    content.answer += "x";
+    expect(() => writeTeammateReport(input)).toThrow(/131072 UTF-8 JSON bytes/);
+    expect(fs.existsSync(file)).toBe(false);
+    content.answer = "Read the original evidence.";
+    writeTeammateReport(input);
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    raw.evidence = evidence;
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const original = fs.readFileSync(file);
+    const parsed = read();
+    expect(parsed.evidence).toEqual(parsed.content?.evidence);
+    expect(parsed.evidence[0].locator).toBe("source.md");
+    expect(fs.readFileSync(file)).toEqual(original);
+    expect(buildTeamworkInstructions("Role", "batch")).toContain(
+      String(MAX_TEAMMATE_REPORT_BYTES),
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it("accepts a versioned content report under the managed mode contract", () => {
   const role = fs.readFileSync(

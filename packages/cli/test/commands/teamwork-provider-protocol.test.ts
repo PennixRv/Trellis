@@ -609,9 +609,14 @@ describe("real provider transport contracts", () => {
     },
   );
 
-  it.each(["matching", "mismatched"] as const)(
-    "Codex holds an early completed turn until its %s original start response",
-    async (identity) => {
+  it.each([
+    ["matching", "completed"],
+    ["mismatched", "completed"],
+    ["matching", "failed"],
+    ["mismatched", "failed"],
+  ] as const)(
+    "Codex holds a %s early %s turn until its original start response",
+    async (identity, status) => {
       let startReply: ((result: unknown) => void) | undefined;
       const fixture = wire((frame, reply) => {
         if (frame.method === "initialize") reply({});
@@ -652,14 +657,39 @@ describe("real provider transport contracts", () => {
         method: "turn/completed",
         params: {
           threadId: "thread-1",
-          turn: { id: "turn-1", status: "completed" },
+          turn: {
+            id: "turn-1",
+            status,
+            ...(status === "failed"
+              ? {
+                  error: {
+                    message: "original failure",
+                    codexErrorInfo: "rateLimitExceeded",
+                  },
+                }
+              : {}),
+          },
         },
       });
+      if (status === "failed")
+        fixture.send({
+          jsonrpc: "2.0",
+          method: "turn/completed",
+          params: {
+            threadId: "thread-1",
+            turn: { id: "turn-1", status: "failed" },
+          },
+        });
       await new Promise((resolve) => setImmediate(resolve));
       expect(
         results
           .flatMap((result) => result.events)
           .filter((event) => event.kind === "done"),
+      ).toEqual([]);
+      expect(
+        results
+          .flatMap((result) => result.events)
+          .filter((event) => event.kind === "error"),
       ).toEqual([]);
       const settled =
         identity === "matching"
@@ -673,7 +703,154 @@ describe("real provider transport contracts", () => {
         results
           .flatMap((result) => result.events)
           .filter((event) => event.kind === "done"),
-      ).toHaveLength(identity === "matching" ? 1 : 0);
+      ).toHaveLength(identity === "matching" && status === "completed" ? 1 : 0);
+      expect(
+        results
+          .flatMap((result) => result.events)
+          .filter((event) => event.failure?.category === "rate_limit"),
+      ).toHaveLength(identity === "matching" && status === "failed" ? 1 : 0);
+    },
+  );
+
+  it.each(["same", "other-turn", "error", "retired-conflict"] as const)(
+    "Codex classifies a repeated start response by its original request: %s",
+    async (condition) => {
+      let turns = 0;
+      const fixture = wire((frame, reply) => {
+        if (frame.method === "initialize") reply({});
+        if (frame.method === "thread/start")
+          reply({ thread: { id: "thread-1" } });
+        if (frame.method === "turn/start")
+          reply({ turn: { id: `turn-${++turns}` } });
+      });
+      const adapter = getAdapter("codex");
+      const ctx = adapter.createCtx();
+      const results: ParseResult[] = [];
+      const lines = createInterface({ input: fixture.child.stdout });
+      lines.on("line", (line) => results.push(adapter.parseLine(line, ctx)));
+      disposers.push(() => lines.close());
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: { cwd: "/project" },
+      });
+      await adapter.deliverMessage?.("first", ctx, false);
+      const first = adapter.turnIdentity?.(ctx);
+      if (!first) throw new Error("fixture has no native turn");
+      if (condition === "retired-conflict") {
+        fixture.send({
+          jsonrpc: "2.0", method: "item/completed",
+          params: {
+            threadId: "thread-1", turnId: "turn-1",
+            item: { type: "agentMessage", id: "answer-1", text: "Original answer", phase: "final_answer" },
+          },
+        });
+        fixture.send({
+          jsonrpc: "2.0",
+          method: "turn/completed",
+          params: {
+            threadId: "thread-1",
+            turn: { id: "turn-1", status: "completed" },
+          },
+        });
+        await until(() =>
+          results.some((result) =>
+            result.events.some((event) => event.kind === "done"),
+          ),
+        );
+        await adapter.deliverMessage?.("second", ctx, false);
+        expect(adapter.turnIdentity?.(ctx)?.turnId).toBe("turn-2");
+      }
+      const marker = results.length;
+      fixture.send({
+        jsonrpc: "2.0",
+        id: first.requestId,
+        ...(condition === "error" || condition === "retired-conflict"
+          ? { error: { code: -32602, message: "late contradictory response" } }
+          : {
+              result: {
+                turn: { id: condition === "same" ? "turn-1" : "wrong-turn" },
+              },
+            }),
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      const events = results.slice(marker).flatMap((result) => result.events);
+      if (condition === "same") {
+        expect(events).toEqual([]);
+        expect(adapter.turnIdentity?.(ctx)).toEqual(first);
+        expect(adapter.isReady(ctx)).toBe(true);
+      } else {
+        expect(events).toEqual([
+          expect.objectContaining({
+            kind: "error",
+            payload: expect.objectContaining({
+              requestId: first.requestId,
+              nativeTurnId: "turn-1",
+              requiresReconciliation: true,
+            }),
+          }),
+        ]);
+        expect(adapter.turnIdentity?.(ctx)).toBeUndefined();
+        expect(adapter.isReady(ctx)).toBe(false);
+      }
+    },
+  );
+
+  it.each(["rejected", "contradicted", "unanswered"] as const)(
+    "Codex retains exact turn/start response evidence without inferring execution: %s",
+    async (condition) => {
+      let requestId: number | undefined;
+      const fixture = wire((frame, reply) => {
+        if (frame.method === "initialize") reply({});
+        if (frame.method === "thread/start")
+          reply({ thread: { id: "thread-1" } });
+        if (frame.method === "turn/start") requestId = frame.id;
+      });
+      const adapter = getAdapter("codex");
+      const ctx = adapter.createCtx();
+      const lines = createInterface({ input: fixture.child.stdout });
+      lines.on("line", (line) => adapter.parseLine(line, ctx));
+      disposers.push(() => lines.close());
+      await adapter.handshake?.({
+        child: fixture.child,
+        ctx,
+        view: { cwd: "/project" },
+      });
+      const sending = adapter.deliverMessage?.("work", ctx, false);
+      const rejected = expect(sending).rejects.toThrow();
+      await until(() => requestId !== undefined);
+      if (condition === "contradicted") {
+        fixture.send({
+          jsonrpc: "2.0",
+          method: "turn/started",
+          params: { threadId: "thread-1", turn: { id: "observed-turn" } },
+        });
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      if (condition !== "unanswered") {
+        fixture.send({
+          jsonrpc: "2.0",
+          id: requestId,
+          error: { code: -32602, message: "invalid turn request" },
+        });
+        await rejected;
+        expect(adapter.turnRejection?.(ctx)).toEqual({
+          threadId: "thread-1",
+          requestId,
+          code: -32602,
+          ...(condition === "contradicted"
+            ? { conflictingTurnId: "observed-turn" }
+            : {}),
+        });
+      } else {
+        expect(adapter.turnRejection?.(ctx)).toBeUndefined();
+        fixture.child.emit("exit", 1);
+        await rejected;
+      }
+      expect(adapter.turnIdentity?.(ctx)).toBeUndefined();
+      expect(
+        fixture.frames.filter((frame) => frame.method === "turn/start"),
+      ).toHaveLength(1);
     },
   );
 

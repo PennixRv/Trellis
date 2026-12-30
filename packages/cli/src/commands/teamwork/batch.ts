@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   eventsPath,
   resolveTeamworkSession,
   readCoordinationState,
+  reduceCoordinationState,
   resolveTeamworkBatchSession,
 } from "@pennixrv/trellis-core/teamwork";
 import {
@@ -32,6 +34,8 @@ import {
   readPlanFile,
   reconcileTeamworkBatch,
   readSettledTeamworkReceipt,
+  reconciliationReceipt,
+  terminalReceiptFromProjection,
   type TeamworkReceipt,
 } from "./coordinator.js";
 import { createTeamworkSession } from "./create.js";
@@ -499,6 +503,10 @@ export async function teamworkReconcile(
     throw new Error(
       "--retain-historical-reports requires --execute and a preview digest, without --confirm-unknown-process-exit",
     );
+  if (options.execute && !options.reason?.trim())
+    throw new Error(
+      "--execute requires --reason <text>; cite the verified disposition without changing the original plan",
+    );
   const cwd = teamworkTaskProject(path.resolve(options.task)) ?? process.cwd();
   const plan = validateTeamworkPlan(
     readPlanFile(path.resolve(planPath)),
@@ -896,25 +904,31 @@ async function observeTeamworkBatch(
         JSON.stringify({
           ...snapshot,
           outcome: "pending",
-          ...(awaitingCleanup
+          ...(!batch && !reservation
             ? {
                 blockers: [
-                  "The original coordinator is releasing its capacity",
+                  "No native batch or reservation facts are observable yet; inspect the original invocation before deciding whether it was dispatched",
                 ],
               }
-            : batch &&
-                [
-                  "AWAITING_REVIEW",
-                  "ALL_ACCEPTED",
-                  "SETTLED_WITH_FAILURE",
-                  "HISTORICAL_SETTLED",
-                ].includes(batch.state)
+            : awaitingCleanup
               ? {
                   blockers: [
-                    "Awaiting matching durable receipt; observation does not release capacity",
+                    "The original coordinator is releasing its capacity",
                   ],
                 }
-              : {}),
+              : batch &&
+                  [
+                    "AWAITING_REVIEW",
+                    "ALL_ACCEPTED",
+                    "SETTLED_WITH_FAILURE",
+                    "HISTORICAL_SETTLED",
+                  ].includes(batch.state)
+                ? {
+                    blockers: [
+                      "Awaiting matching durable receipt; observation does not release capacity",
+                    ],
+                  }
+                : {}),
         }),
       );
       return;
@@ -1249,18 +1263,43 @@ export async function buildBatchResult(
     planHash: plan.planHash,
     cwd,
   });
-  const projection = await readCoordinationState({
-    sessionId: plan.sessionId,
-    batchId: plan.batchId,
-    projectKey,
-    cwd,
+  const allEvents = await readTeamworkEvents(plan.sessionId, projectKey);
+  const receiptEvent = [...allEvents].reverse().find((event) => {
+    if (event.kind !== "coordination" || event.batchId !== plan.batchId)
+      return false;
+    if (receipt.status === "HISTORICAL_SETTLED")
+      return (
+        event.action === "historical_settled" &&
+        isDeepStrictEqual(event.payload?.receipt, receipt)
+      );
+    if (event.action !== "receipt_recorded" || !event.payload) return false;
+    const { reason: _reason, ...payload } = event.payload;
+    return isDeepStrictEqual(payload, receipt);
   });
+  const events = receiptEvent
+    ? allEvents.filter((event) => event.seq <= receiptEvent.seq)
+    : allEvents;
+  const projection = reduceCoordinationState(
+    events.filter(
+      (event) =>
+        event.kind === "coordination" && event.batchId === plan.batchId,
+    ),
+  );
+  if (!receiptEvent) {
+    const observed =
+      receipt.status === "RECONCILIATION_REQUIRED"
+        ? reconciliationReceipt(plan, projection, receipt.capacity)
+        : terminalReceiptFromProjection(plan, projection);
+    if (!isDeepStrictEqual(observed, receipt))
+      throw new Error(
+        "Result receipt does not match its captured event snapshot",
+      );
+  }
   if (
     projection.batches.find((entry) => entry.batchId === plan.batchId)
       ?.planHash !== plan.planHash
   )
     throw new Error("Batch does not match the frozen plan");
-  const events = await readTeamworkEvents(plan.sessionId, projectKey);
   const recordedHistorical = events.find(
     (event) =>
       event.kind === "coordination" &&
@@ -1408,13 +1447,15 @@ export async function buildBatchResult(
           review !== undefined ||
           (projected?.attemptId === attempt.attemptId &&
             projected.state === "AWAITING_REVIEW"));
-      if (latest && (reviewable || attempt.terminal === true))
-        result.reports.push(item);
+      if (latest) result.reports.push(item);
       if (!reviewable) {
-        item.disposition = "execution_failed";
+        item.disposition =
+          attempt.terminal === true ? "execution_failed" : "unconfirmed";
         if (attempt.terminal === true) item.validation = "failed";
         item.error ??=
-          "Report is not associated with a terminal, reviewable attempt";
+          attempt.terminal === true
+            ? "Report is not associated with a terminal, reviewable attempt"
+            : "Attempt exit is unconfirmed; preserve the original execution evidence";
         continue;
       }
       try {

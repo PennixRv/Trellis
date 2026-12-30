@@ -18,6 +18,7 @@
 
 import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
+import { isDeepStrictEqual } from "node:util";
 
 import { z } from "zod";
 
@@ -49,7 +50,7 @@ import {
   type CodexCtx,
   type CodexSandboxMode,
 } from "./codex.js";
-import type { ParseResult } from "./types.js";
+import type { AdapterEvent, ParseResult } from "./types.js";
 
 // `Provider` is derived from REGISTRY at the bottom of this file, so
 // adding a new adapter to REGISTRY automatically widens the type and
@@ -87,6 +88,13 @@ export interface ProviderTurnIdentity {
   status?: string;
 }
 
+export interface ProviderTurnRejection {
+  threadId: string;
+  requestId: number;
+  code?: number;
+  conflictingTurnId?: string;
+}
+
 export interface ProviderTurnHooks {
   beforeSend(request: {
     threadId: string;
@@ -100,6 +108,7 @@ export interface WorkerAdapter<Ctx = AdapterCtx> {
   readonly provider: Provider;
   readonly transport: "claude-cli" | "codex-app-server" | "acp";
   turnIdentity?(ctx: Ctx): ProviderTurnIdentity | undefined;
+  turnRejection?(ctx: Ctx): ProviderTurnRejection | undefined;
   inspectSession?(
     ctx: Ctx,
     previousTurnId?: string,
@@ -188,6 +197,11 @@ const claudeAdapter: WorkerAdapter<ClaudeCtx> = {
 
 /** Codex adapter — JSON-RPC 2.0 via `app-server`, requires handshake. */
 interface CodexRpcContext extends CodexCtx {
+  startResponses: Map<
+    number,
+    { turnId?: string; rejected: boolean; code?: number }
+  >;
+  protocolConflict?: boolean;
   waiters: Map<
     number,
     { resolve: (value: unknown) => void; reject: (error: Error) => void }
@@ -202,6 +216,8 @@ interface CodexRpcContext extends CodexCtx {
   retiredTurns: Set<string>;
   startRequestId?: number;
   earlyDone?: boolean;
+  earlyErrors?: AdapterEvent[];
+  rejectedStart?: ProviderTurnRejection;
   confirmedRequestId?: number;
   initialized?: unknown;
   effective?: unknown;
@@ -343,7 +359,12 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     });
   },
   createCtx() {
-    return { ...createCodexCtx(), waiters: new Map(), retiredTurns: new Set() };
+    return {
+      ...createCodexCtx(),
+      waiters: new Map(),
+      retiredTurns: new Set(),
+      startResponses: new Map(),
+    };
   },
   async handshake({ child, ctx, view }) {
     ctx.ready = false;
@@ -446,7 +467,10 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     });
   },
   turnIdentity(ctx) {
-    return ctx.threadId && ctx.turnId && ctx.confirmedRequestId !== undefined
+    return !ctx.protocolConflict &&
+      ctx.threadId &&
+      ctx.turnId &&
+      ctx.confirmedRequestId !== undefined
       ? {
           threadId: ctx.threadId,
           turnId: ctx.turnId,
@@ -457,10 +481,21 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
         }
       : undefined;
   },
+  turnRejection(ctx) {
+    return (
+      ctx.rejectedStart && {
+        ...ctx.rejectedStart,
+        ...(ctx.turnId ? { conflictingTurnId: ctx.turnId } : {}),
+      }
+    );
+  },
   parseLine(line, ctx) {
     const suppress = ctx.interrupting;
     let frame:
       | {
+          id?: number;
+          result?: { turn?: { id?: string } };
+          error?: { code?: number };
           method?: string;
           params?: {
             threadId?: string;
@@ -473,6 +508,42 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
       frame = JSON.parse(line) ?? undefined;
     } catch {
       /* The parser reports malformed input below. */
+    }
+    if (
+      typeof frame?.id === "number" &&
+      (frame.id === ctx.startRequestId || ctx.startResponses.has(frame.id))
+    ) {
+      const identity = {
+        ...(typeof frame.result?.turn?.id === "string"
+          ? { turnId: frame.result.turn.id }
+          : {}),
+        rejected: frame.error !== undefined,
+        ...(typeof frame.error?.code === "number"
+          ? { code: frame.error.code }
+          : {}),
+      };
+      const original = ctx.startResponses.get(frame.id);
+      if (original) {
+        if (isDeepStrictEqual(original, identity) || ctx.protocolConflict)
+          return { events: [] };
+        ctx.protocolConflict = true;
+        ctx.ready = false;
+        return {
+          events: [
+            {
+              kind: "error",
+              payload: {
+                message:
+                  "Codex connection returned conflicting turn/start responses for one original request",
+                requestId: frame.id,
+                ...(original.turnId ? { nativeTurnId: original.turnId } : {}),
+                requiresReconciliation: true,
+              },
+            },
+          ],
+        };
+      }
+      ctx.startResponses.set(frame.id, identity);
     }
     const method = frame?.method;
     const ending = frame?.params?.turn?.id ?? frame?.params?.turnId;
@@ -526,6 +597,17 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     for (const response of result.side?.resolved ?? []) {
       const waiter = ctx.waiters.get(response.id);
       if (response.id === ctx.startRequestId) {
+        if (response.error && ctx.threadId) {
+          const error = response.error as { code?: unknown };
+          ctx.rejectedStart = {
+            threadId: ctx.threadId,
+            requestId: response.id,
+            ...(typeof error.code === "number" &&
+            Number.isSafeInteger(error.code)
+              ? { code: error.code }
+              : {}),
+          };
+        }
         const turn = z
           .object({ turn: z.object({ id: z.string().min(1) }) })
           .safeParse(response.result);
@@ -546,8 +628,10 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
           ctx.turnId = turn.data.turn.id;
           ctx.confirmedRequestId = response.id;
           if (ctx.earlyDone) result.events.push({ kind: "done", payload: {} });
+          result.events.push(...(ctx.earlyErrors ?? []));
         }
         ctx.earlyDone = false;
+        ctx.earlyErrors = undefined;
         ctx.startRequestId = undefined;
       }
       if (response.error)
@@ -558,6 +642,15 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
       if (result.events.some((event) => event.kind === "done"))
         ctx.earlyDone = true;
       result.events = result.events.filter((event) => event.kind !== "done");
+      if (
+        (method === "turn/completed" || method === "turn/aborted") &&
+        ctx.terminalStatus !== "completed"
+      ) {
+        const errors = result.events.filter((event) => event.kind === "error");
+        if (errors.length)
+          ctx.earlyErrors = [...(ctx.earlyErrors ?? []), ...errors];
+        result.events = result.events.filter((event) => event.kind !== "error");
+      }
     }
     if (
       ctx.startRequestId === undefined &&
@@ -589,12 +682,14 @@ const codexAdapter: WorkerAdapter<CodexRpcContext> = {
     ctx.terminalStatus = undefined;
     ctx.turnId = undefined;
     ctx.confirmedRequestId = undefined;
+    ctx.rejectedStart = undefined;
     ctx.turnEnd = new Promise((resolve) => {
       ctx.finishTurn = resolve;
     });
     const request = encodeCodexUserMessage(ctx, text);
     ctx.startRequestId = request.id;
     ctx.earlyDone = false;
+    ctx.earlyErrors = undefined;
     ctx.startPending = (async () => {
       await hooks?.beforeSend({
         threadId,

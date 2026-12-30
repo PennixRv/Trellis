@@ -50,6 +50,7 @@ export interface TeamworkResult {
       | "accepted"
       | "rejected"
       | "execution_failed"
+      | "unconfirmed"
       | "historical_retained";
   }[];
   attempts?: TeamworkResult["reports"];

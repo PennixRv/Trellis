@@ -908,6 +908,23 @@ export function validateEvent(value: unknown): asserts value is TeamworkEvent {
       throw new Error("invalid coordination payload");
     }
     if (
+      event.action === "execution_started" &&
+      (event.entity !== "attempt" ||
+        !event.attemptId ||
+        !event.teammateId ||
+        !event.assignmentId ||
+        !event.planHash ||
+        typeof event.payload?.confirmedAt !== "number" ||
+        !Number.isFinite(event.payload.confirmedAt) ||
+        event.payload.confirmedAt < 0 ||
+        typeof event.payload.remainingMs !== "number" ||
+        !Number.isFinite(event.payload.remainingMs) ||
+        event.payload.remainingMs <= 0)
+    )
+      throw new Error(
+        "execution start requires its attempt identity, finite confirmation time and positive remaining milliseconds",
+      );
+    if (
       event.action === "provider_turn_intent" ||
       event.action === "provider_turn_started" ||
       event.action === "provider_turn_completed"

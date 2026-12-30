@@ -159,6 +159,7 @@ export function createCoordinationIdentityGuard(): (
                   event.action === "provider_turn_intent" ||
                   event.action === "provider_turn_started" ||
                   event.action === "provider_turn_completed" ||
+                  event.action === "execution_started" ||
                   (event.action === "reconciliation_resolved" &&
                     event.entity === "attempt" &&
                     event.payload?.confirmedUnknownProcessExit === true)

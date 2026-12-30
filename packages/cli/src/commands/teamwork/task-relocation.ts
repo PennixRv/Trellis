@@ -8,6 +8,40 @@ import type { TeamworkPlan } from "./artifact.js";
 import { assertSafeName } from "./store/paths.js";
 import { projectPythonArgv } from "../../utils/python-command.js";
 
+/** Publish the already serialized decision while the native phase/owner lock is held. */
+export function publishTeamworkReview(
+  taskRoot: string,
+  plan: Pick<TeamworkPlan, "taskId" | "ownerGeneration">,
+  staged: string,
+  target: string,
+): void {
+  const root = teamworkTaskProject(taskRoot);
+  if (!root) throw new Error("Teamwork review requires its owning project");
+  const [executable, ...prefix] = projectPythonArgv(root);
+  const result = spawnSync(
+    executable,
+    [
+      ...prefix,
+      fileURLToPath(
+        new URL(
+          "../../templates/trellis/scripts/teamwork_review.py",
+          import.meta.url,
+        ),
+      ),
+      path.relative(root, taskRoot),
+      plan.taskId,
+      String(plan.ownerGeneration ?? 0),
+      staged,
+      target,
+    ],
+    { cwd: root, encoding: "utf8", timeout: 10_000, maxBuffer: 65_536 },
+  );
+  if (result.error || result.status !== 0)
+    throw new Error(
+      `Teamwork review publication refused: ${result.error?.message ?? (result.stderr?.trim() || "native review publication failed")}`,
+    );
+}
+
 /** Reuse the Task owner's accepted-byte and omission checks without a new candidate. */
 export function verifyTeamworkTaskBasis(
   taskRoot: string,

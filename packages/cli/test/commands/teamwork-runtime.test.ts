@@ -16,6 +16,7 @@ import { createTeamworkSession } from "../../src/commands/teamwork/create.js";
 import { readTeamworkEvents } from "@pennixrv/trellis-core/teamwork";
 import * as adapters from "../../src/commands/teamwork/adapters/index.js";
 import * as lineage from "../../src/commands/teamwork/lineage.js";
+import * as teamwork from "@pennixrv/trellis-core/teamwork";
 
 const { spawnMock, appendEventMock, execFileMock, execFileSyncMock } =
   vi.hoisted(() => ({
@@ -69,6 +70,281 @@ afterEach(() => {
 });
 
 describe("CLI Teamwork coordinator runtime", () => {
+  it
+    .skipIf(
+      process.platform !== "linux" ||
+        !fs.existsSync("/sys/fs/cgroup/cgroup.controllers"),
+    )
+    .each([
+      "confirmed",
+      "start-write-failed",
+      "rejected",
+      "conflicting-rejection",
+      "unanswered",
+      "exit-unconfirmed",
+      "drain-timeout",
+      "protocol-conflict",
+    ] as const)(
+    "settles native input and captured output from its original evidence: %s",
+    async (condition) => {
+      const root = fs.mkdtempSync(
+        path.join(os.tmpdir(), "trellis-native-settle-"),
+      );
+      temporary.push(root);
+      vi.stubEnv("TRELLIS_TEAMWORK_ROOT", path.join(root, "runtime"));
+      fs.writeFileSync(path.join(root, "claude"), "#!/bin/sh\nexit 0\n", {
+        mode: 0o755,
+      });
+      vi.stubEnv("PATH", `${root}${path.delimiter}${process.env.PATH ?? ""}`);
+      execFileSyncMock.mockReturnValue("/user.slice/app.slice");
+      if (condition === "exit-unconfirmed")
+        execFileSyncMock.mockImplementation(() => {
+          throw new Error("no verified provider scope");
+        });
+      execFileMock.mockImplementation((_command, _args, _options, callback) =>
+        callback(
+          null,
+          "LoadState=not-found\nActiveState=inactive\nControlGroup=\n",
+        ),
+      );
+      await createTeamworkSession("native-settle", { cwd: root, quiet: true });
+      const context = {
+        plan: {
+          schemaVersion: 4,
+          sessionId: "native-settle",
+          coordinationMode: "general",
+          coordinationDigest: readCoordinationConfig(root).configDigest,
+          batchId: "batch",
+          taskId: "task",
+          planHash: "a".repeat(64),
+        },
+        assignment: {
+          briefPath: "brief.json",
+          assignmentId: "work",
+          sourceDigest: "b".repeat(64),
+          briefDigest: "c".repeat(64),
+          executionBudgetSeconds: 2400,
+        },
+        attemptId: "attempt",
+        teammateId: "worker",
+        profile: { provider: "codex", options: {} },
+        launch: { instructions: "Read-only review", context: "" },
+      } as unknown as TeammateDispatchContext;
+      publishClaim(root, context);
+      const child = Object.assign(new EventEmitter(), {
+        pid: 1234,
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+      }) as unknown as WorkerChild;
+      child.kill = vi.fn(() => {
+        queueMicrotask(() => child.emit("close", 0, null));
+        return true;
+      });
+      spawnMock.mockReturnValue(child);
+      const coordinator =
+        await import("../../src/commands/teamwork/coordinator.js");
+      vi.spyOn(coordinator, "assertTeamworkPlanCurrent").mockReturnValue();
+      const append = teamwork.recordCoordinationEvent;
+      if (condition === "start-write-failed")
+        vi.spyOn(teamwork, "recordCoordinationEvent").mockImplementation(
+          (input) =>
+            input.action === "provider_turn_started"
+              ? Promise.reject(new Error("native start publication failed"))
+              : append(input),
+        );
+      let parsed = false;
+      let protocolConflict = false;
+      const confirmed = [
+        "confirmed",
+        "start-write-failed",
+        "exit-unconfirmed",
+        "drain-timeout",
+        "protocol-conflict",
+      ].includes(condition);
+      let releaseDrain: (() => void) | undefined;
+      if (condition === "drain-timeout") {
+        const blocked = new Promise<void>((resolve) => {
+          releaseDrain = resolve;
+        });
+        appendEventMock.mockImplementation((_session, event) =>
+          event.kind === "error" ? blocked : Promise.resolve(),
+        );
+      }
+      let lateBindingObserved = false;
+      vi.spyOn(adapters, "getAdapter").mockReturnValue({
+        provider: "codex",
+        transport: "codex-app-server",
+        createCtx: () => ({}),
+        buildArgs: () => [],
+        isReady: () => true,
+        sessionIdentity: () => "thread-1",
+        inspectSession: async () => ({
+          threadId: "thread-1",
+          configurationSha256: "d".repeat(64),
+        }),
+        turnIdentity: () =>
+          parsed && confirmed && !protocolConflict
+            ? { threadId: "thread-1", turnId: "turn-1", requestId: 1 }
+            : undefined,
+        turnRejection: () =>
+          parsed &&
+          (condition === "conflicting-rejection" || condition === "rejected")
+            ? {
+                threadId: "thread-1",
+                requestId: 1,
+                code: -32602,
+                ...(condition === "conflicting-rejection"
+                  ? { conflictingTurnId: "foreign-evidence" }
+                  : {}),
+              }
+            : undefined,
+        parseLine(line) {
+          if (line === "protocol conflict") {
+            protocolConflict = true;
+            return {
+              events: [
+                {
+                  kind: "error",
+                  payload: {
+                    message: "contradictory start response",
+                    requiresReconciliation: true,
+                  },
+                },
+              ],
+            };
+          }
+          if (line === "late binding") {
+            lateBindingObserved = true;
+            return { events: [], side: { persistSessionId: "late-session" } };
+          }
+          parsed = true;
+          if (condition === "protocol-conflict")
+            return {
+              events: [
+                { kind: "progress", payload: { message: "confirmed turn" } },
+              ],
+            };
+          return {
+            events: [
+              {
+                kind: "error",
+                payload: { message: "original provider failure" },
+              },
+            ],
+          };
+        },
+        encodeUserMessage: () => "",
+        encodeInterruptMessage: () => "",
+        async deliverMessage(_text, _ctx, _interrupt, hooks) {
+          await hooks?.beforeSend({
+            threadId: "thread-1",
+            requestId: 1,
+            wire: "original input",
+          });
+          child.stdout.write(
+            condition === "drain-timeout"
+              ? "captured failure\nlate binding\n"
+              : condition === "protocol-conflict"
+                ? "confirmed start\nprotocol conflict\n"
+                : "captured failure\n",
+          );
+          if (!confirmed)
+            throw new Error("original response unavailable to delivery");
+        },
+      });
+      const onStarted = vi.fn(async () => undefined);
+      const runtime = createCliCoordinatorRuntime(root, root);
+      await runtime.dispatch(context, undefined, onStarted);
+      if (condition === "drain-timeout") {
+        await vi.waitFor(() =>
+          expect(appendEventMock).toHaveBeenCalledWith(
+            "native-settle",
+            expect.objectContaining({ kind: "error" }),
+            undefined,
+          ),
+        );
+        await runtime.cancel(context);
+        releaseDrain?.();
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      const result = await runtime.wait(context);
+      const events = await readTeamworkEvents({
+        sessionId: "native-settle",
+        cwd: root,
+      });
+      const starts = events.filter(
+        (event) =>
+          event.kind === "coordination" &&
+          event.action === "provider_turn_started",
+      );
+      const clock = events.filter(
+        (event) =>
+          event.kind === "coordination" && event.action === "execution_started",
+      );
+      const exit = events.find(
+        (event) =>
+          event.kind === "coordination" && event.action === "process_exited",
+      );
+      if (condition === "exit-unconfirmed" || condition === "drain-timeout") {
+        expect(exit).toBeUndefined();
+        expect(result).toMatchObject({
+          kind: "reconciliation",
+          reason: expect.stringMatching(
+            condition === "exit-unconfirmed"
+              ? /process exit could not be confirmed/
+              : /captured output did not finish committing/,
+          ),
+        });
+        expect(clock).toHaveLength(1);
+        expect(lateBindingObserved).toBe(false);
+      } else {
+        expect(exit).toBeDefined();
+      }
+      if (condition === "protocol-conflict") {
+        expect(result).toMatchObject({
+          kind: "reconciliation",
+          reason: expect.stringContaining("contradictory"),
+        });
+        expect(starts).toHaveLength(1);
+        expect(clock).toHaveLength(1);
+        expect(onStarted).toHaveBeenCalledOnce();
+      } else if (condition === "confirmed") {
+        expect(result).toMatchObject({ kind: "failed", terminal: true });
+        expect(starts).toHaveLength(1);
+        expect(clock).toHaveLength(1);
+        expect(onStarted).toHaveBeenCalledOnce();
+        expect(starts[0].seq).toBeLessThan(clock[0].seq);
+        expect(clock[0].seq).toBeLessThan(exit?.seq ?? 0);
+      } else if (
+        condition !== "exit-unconfirmed" &&
+        condition !== "drain-timeout"
+      ) {
+        expect(result.kind).toBe("reconciliation");
+        expect(clock).toEqual([]);
+        expect(onStarted).not.toHaveBeenCalled();
+        expect(result).toMatchObject({
+          reason: expect.stringMatching(
+            condition === "start-write-failed"
+              ? /start fact/
+              : condition === "unanswered"
+                ? /no matching turn\/start response/
+                : condition === "rejected"
+                  ? /explicitly rejected.*no confirmed native turn/
+                  : /explicitly rejected.*conflicting turn evidence/,
+          ),
+        });
+      }
+      const settled = await readTeamworkEvents({
+        sessionId: "native-settle",
+        cwd: root,
+      });
+      if (exit) expect(settled.at(-1)?.seq).toBe(exit.seq);
+      expect(spawnMock).toHaveBeenCalledOnce();
+      await runtime.shutdown("test complete");
+    },
+  );
+
   it("rechecks same-pack recovery after native inspection and before the original input write", async () => {
     const taskRoot = fs.mkdtempSync(
       path.join(os.tmpdir(), "trellis-last-send-"),

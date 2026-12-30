@@ -21,6 +21,33 @@ import type {
   WorkerStartInput,
 } from "./runtime.js";
 
+interface PendingLaunch {
+  source?: unknown;
+  request?: unknown;
+  launchId?: unknown;
+  handle?: WorkerRuntimeHandle;
+  spawned?: AppendablePartial;
+}
+
+function readPendingLaunch(file: string): PendingLaunch {
+  const prior = fs.lstatSync(file);
+  if (!prior.isFile() || prior.nlink !== 1)
+    throw new Error(`Unverified worker launch reservation; preserve ${file}`);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const opened = fs.fstatSync(fd);
+    if (opened.dev !== prior.dev || opened.ino !== prior.ino)
+      throw new Error("Worker launch reservation changed during recovery");
+    const bytes = fs.readFileSync(fd);
+    const after = fs.fstatSync(fd);
+    if (after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs)
+      throw new Error("Worker launch reservation changed during recovery");
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as PendingLaunch;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Spawn a worker through a provider-injected runtime.
  *
@@ -90,30 +117,28 @@ export async function spawnWorker(
       };
       const retained = fs.lstatSync(reservation, { throwIfNoEntry: false });
       if (retained) {
-        if (!retained.isFile() || retained.nlink !== 1)
+        let pending = readPendingLaunch(reservation);
+        if (
+          pending?.source !== "core" ||
+          !isDeepStrictEqual(pending.request, request) ||
+          typeof pending.launchId !== "string" ||
+          !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(pending.launchId)
+        )
           throw new Error(
-            `Unverified worker launch reservation; preserve ${reservation}`,
+            `Worker launch belongs to a different request; preserve ${reservation}`,
           );
-        const fd = fs.openSync(
-          reservation,
-          fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
-        );
-        let pending;
-        try {
-          const opened = fs.fstatSync(fd);
-          if (opened.dev !== retained.dev || opened.ino !== retained.ino)
-            throw new Error(
-              "Worker launch reservation changed during recovery",
-            );
-          pending = JSON.parse(fs.readFileSync(fd, "utf8")) as {
-            source?: unknown;
-            request?: unknown;
-            launchId?: unknown;
-            handle?: WorkerRuntimeHandle;
-            spawned?: AppendablePartial;
-          };
-        } finally {
-          fs.closeSync(fd);
+        const prepared = `${reservation}.${pending.launchId}.tmp`;
+        let preparedLaunch = false;
+        if (!pending.handle && fs.lstatSync(prepared, { throwIfNoEntry: false })) {
+          const candidate = readPendingLaunch(prepared);
+          if (
+            candidate?.source !== "core" ||
+            candidate.launchId !== pending.launchId ||
+            !isDeepStrictEqual(candidate.request, request)
+          )
+            throw new Error("Prepared worker launch does not match its original reservation");
+          pending = candidate;
+          preparedLaunch = true;
         }
         if (
           pending?.source !== "core" ||
@@ -128,6 +153,7 @@ export async function spawnWorker(
           throw new Error(
             `Worker launch is unresolved or belongs to a different request; preserve and reconcile ${reservation} before another start`,
           );
+        if (preparedLaunch) fs.renameSync(prepared, reservation);
         // Retry publishes only the retained fact; it never calls the runtime twice.
         return finish(pending.spawned);
       }
@@ -171,11 +197,12 @@ export async function spawnWorker(
           ...(input.agent !== undefined ? { agent: input.agent } : {}),
           ...(input.meta !== undefined ? { meta: input.meta } : {}),
         };
-        fs.writeFileSync(
-          reservation,
-          JSON.stringify({ ...intent, handle, spawned }),
-          { mode: 0o600 },
-        );
+        const prepared = `${reservation}.${intent.launchId}.tmp`;
+        fs.writeFileSync(prepared, JSON.stringify({ ...intent, handle, spawned }), {
+          mode: 0o600, flag: "wx",
+        });
+        // Keep a failed publication's prepared handle for the native owner.
+        fs.renameSync(prepared, reservation);
         return await finish(spawned);
       } catch (cause) {
         throw new Error(

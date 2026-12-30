@@ -18,6 +18,7 @@ export function buildTeamworkInstructions(
     result.push(
       "本次为 managed batch。工作前完整读取指定 brief 和 claim；只向指定 worklog 追加进展，并向指定 report_path 写入一个 JSON 报告。",
       "报告除上述字段外，还须从本次派发 identity/claim 原样复制 task_id、batch_id、assignment_id、attempt_id、teammate_id、plan_hash、phase_id、task_route_revision、input_revision、source_digest。缺失时报告阻断，不推测身份。",
+      "整份 report.json（包括身份、证据、JSON 转义及末尾换行）的 UTF-8 编码不得超过 131072 字节；不是字符数限制。压缩重复说明，保留必要证据和限制。",
       "报告写完后简短说明报告位置即可。排队、FIFO、名额、期限、继续等待、重试、取消和最终处置由 CLI 管理。主 Agent 审查报告内容并决定是否接受。",
     );
   }

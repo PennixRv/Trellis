@@ -52,6 +52,7 @@ import {
   readSettledTeamworkReceipt,
   compatibleTeammateReuse,
   assertTeamworkPlanCurrent,
+  assertTeamworkReuseChain,
   type TeammateDispatchContext,
 } from "../../src/commands/teamwork/coordinator.js";
 import {
@@ -94,7 +95,13 @@ function setup(): TestEnv {
     path.join(os.tmpdir(), "trellis-coordinator-test-"),
   );
   const projectDir = path.join(tmpDir, "project");
-  const taskRoot = path.join(projectDir, ".trellis", "tasks", "task-1");
+  const taskRoot = path.join(
+    projectDir,
+    ".trellis",
+    "tasks",
+    "in_progress",
+    "task-1",
+  );
   fs.mkdirSync(path.join(projectDir, ".trellis", "agents"), {
     recursive: true,
   });
@@ -610,7 +617,7 @@ describe("TeamworkSession teammate coordinator", () => {
       ".trellis/tasks/in_progress/task-1",
     );
     fs.mkdirSync(path.dirname(nativeTask), { recursive: true });
-    fs.renameSync(env.taskRoot, nativeTask);
+    if (env.taskRoot !== nativeTask) fs.renameSync(env.taskRoot, nativeTask);
     env.taskRoot = nativeTask;
     const taskFile = path.join(env.taskRoot, "task.json");
     const task = JSON.parse(fs.readFileSync(taskFile, "utf8"));
@@ -4296,7 +4303,8 @@ describe("TeamworkSession teammate coordinator", () => {
         ".trellis/tasks/in_progress/task-1",
       );
       fs.mkdirSync(path.dirname(currentTask), { recursive: true });
-      fs.renameSync(env.taskRoot, currentTask);
+      if (env.taskRoot !== currentTask)
+        fs.renameSync(env.taskRoot, currentTask);
       env.taskRoot = currentTask;
       const scripts = path.resolve(
         __dirname,
@@ -4618,6 +4626,58 @@ describe("TeamworkSession teammate coordinator", () => {
             retainHistoricalReports: "0".repeat(64),
           }),
         ).rejects.toThrow(/preview changed/);
+        if (mode === "completed") {
+          const priorReceipt = legacyEvents.find(
+            (event) => event.action === "receipt_recorded",
+          );
+          if (!priorReceipt) throw new Error("fixture has no original receipt");
+          const conflicting = {
+            ...priorReceipt,
+            seq: legacyEvents.length + 1,
+            idempotencyKey: undefined,
+            receiptId: `${plan.batchId}:conflicting-preview-receipt`,
+            payload: { ...priorReceipt.payload, capacity: 999 },
+          };
+          writeEvents([...legacyEvents, conflicting]);
+          const damaged = fs.readFileSync(eventFile);
+          await expect(
+            teamworkReconcile(archivedPlan, options),
+          ).rejects.toThrow(/saved terminal receipt/);
+          expect(fs.readFileSync(eventFile)).toEqual(damaged);
+          writeEvents(legacyEvents);
+          const read = fs.readFileSync.bind(fs);
+          let injected = false;
+          const spy = vi
+            .spyOn(fs, "readFileSync")
+            .mockImplementation((file, encoding) => {
+              const value = read(file, encoding);
+              if (
+                !injected &&
+                file ===
+                  path.join(
+                    terminal,
+                    path.relative(env.taskRoot, dispositionFile),
+                  )
+              ) {
+                injected = true;
+                writeEvents([...legacyEvents, conflicting]);
+              }
+              return value;
+            });
+          try {
+            await expect(
+              teamworkReconcile(archivedPlan, execute),
+            ).rejects.toThrow(/saved terminal receipt/);
+            expect(injected).toBe(true);
+            expect(fs.readFileSync(eventFile)).toEqual(damaged);
+            expect(fs.readFileSync(eventFile, "utf8")).not.toContain(
+              '"action":"historical_settled"',
+            );
+          } finally {
+            spy.mockRestore();
+            writeEvents(legacyEvents);
+          }
+        }
         await Promise.all([
           teamworkReconcile(archivedPlan, execute),
           teamworkReconcile(archivedPlan, execute),
@@ -5571,7 +5631,14 @@ describe("TeamworkSession teammate coordinator", () => {
       env.taskRoot,
       env.projectDir,
     );
-    expect(result.reports).toEqual([]);
+    expect(result.reports).toMatchObject([
+      {
+        association: { assignmentId: "work-a", attemptId: "work-a.attempt.0" },
+        report: null,
+        validation: "not_run",
+        disposition: "unconfirmed",
+      },
+    ]);
     expect(result.attempts?.[0]).toMatchObject({
       association: { attemptId: "work-a.attempt.0" },
       report: null,
@@ -5994,6 +6061,127 @@ describe("TeamworkSession teammate coordinator", () => {
         );
         expect(fs.existsSync(providerSessionGuardPath(threadId))).toBe(false);
       }
+    },
+  );
+
+  it.each(["before-terminal", "after-terminal", "after-submission"] as const)(
+    "recovers the original bound terminal payload at %s without redispatch",
+    async (boundary) => {
+      installTeammateAssets(env.projectDir);
+      const raw = constructTeamworkPlan({
+        cwd: env.projectDir,
+        taskRoot: env.taskRoot,
+        output: path.join(env.taskRoot, "bound-report.json"),
+        host,
+        draft: {
+          schema_version: 3,
+          task_id: "task-1",
+          batch_id: "bound-report",
+          session_id: "parallel",
+          phase_id: "decision_space_construction_and_merging",
+          task_route_revision: "1",
+          input_revision: "1",
+          plan_summary: "Recover exact terminal payload",
+          assignments: [
+            {
+              assignment_id: "work",
+              summary: "Review",
+              scope: "fixture",
+              input: "Return a cited finding",
+              selection_reason: "Fixed fixture",
+              source_digest: sourceDigest,
+              acceptance: ["Cite a source"],
+              max_retries: 0,
+            },
+          ],
+        },
+      });
+      const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
+        writeReport(env.taskRoot, context);
+        await recordReportExit(env.taskRoot, context);
+        return { providerSessionId: "original-bound-session" };
+      });
+      const input = {
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          dispatch,
+          async wait() {
+            const exit = (
+              await readTeamworkEvents({ sessionId: "parallel" })
+            ).find(
+              (event) =>
+                event.kind === "coordination" &&
+                event.action === "process_exited",
+            );
+            return {
+              kind: "report" as const,
+              terminal: true as const,
+              providerSessionId: "original-bound-session",
+              observedAt: exit?.payload?.observedAt as number,
+            };
+          },
+          async continue() {
+            throw new Error("must not redispatch");
+          },
+        },
+      };
+      await runTeamworkCoordinator(input);
+      const plan = validateTeamworkPlan(raw, env.taskRoot);
+      const file = eventsPath(plan.sessionId);
+      const events = await readTeamworkEvents({ sessionId: plan.sessionId });
+      const terminal = events.find(
+        (event) =>
+          event.kind === "coordination" && event.action === "terminal_observed",
+      );
+      const submitted = events.find(
+        (event) =>
+          event.kind === "coordination" &&
+          event.entity === "teammate" &&
+          event.state === "REPORT_SUBMITTED",
+      );
+      expect(terminal).toMatchObject({
+        providerSessionId: "original-bound-session",
+      });
+      const lastSeq =
+        boundary === "before-terminal"
+          ? (terminal?.seq ?? 0) - 1
+          : boundary === "after-terminal"
+            ? terminal?.seq
+            : submitted?.seq;
+      fs.writeFileSync(
+        file,
+        events
+          .filter((event) => event.seq <= (lastSeq ?? 0))
+          .map((event) => JSON.stringify(event))
+          .join("\n") + "\n",
+      );
+      const recovered = await runTeamworkCoordinator(input);
+      const receipt =
+        recovered.status === "RECONCILIATION_REQUIRED"
+          ? await reconcileTeamworkBatch({
+              plan,
+              taskRoot: env.taskRoot,
+              cwd: env.projectDir,
+              execute: true,
+              reason: "Verified original bound session and report exit",
+            })
+          : recovered;
+      expect(receipt.status).toBe("AWAITING_REVIEW");
+      expect(dispatch).toHaveBeenCalledOnce();
+      const terminals = (
+        await readTeamworkEvents({ sessionId: plan.sessionId })
+      ).filter(
+        (event) =>
+          event.kind === "coordination" && event.action === "terminal_observed",
+      );
+      expect(terminals).toHaveLength(1);
+      if (boundary !== "before-terminal")
+        expect(terminals[0]).toEqual(terminal);
     },
   );
 
@@ -6437,6 +6625,404 @@ describe("TeamworkSession teammate coordinator", () => {
         cwd: env.projectDir,
       });
       expect(state.leases).toHaveLength(0);
+    },
+  );
+
+  it("reads unchanged shared-history context after native task relocation without relaxing current dispatch", async () => {
+    installTeammateAssets(env.projectDir);
+    const source = path.join(env.taskRoot, "historical-note.md");
+    fs.writeFileSync(source, "Original archived context.\n");
+    const oldRoot = env.taskRoot;
+    const raw = constructTeamworkPlan({
+      cwd: env.projectDir,
+      taskRoot: oldRoot,
+      output: path.join(oldRoot, "history-plan.json"),
+      host,
+      draft: {
+        schema_version: 4,
+        task_id: "task-1",
+        batch_id: "archived-history",
+        session_id: "parallel",
+        phase_id: "decision_space_construction_and_merging",
+        task_route_revision: "1",
+        input_revision: "1",
+        requested_capacity: 1,
+        plan_summary: "Read original archived shared history",
+        assignments: ["work-a", "work-b"].map((assignment_id) => ({
+          assignment_id,
+          summary: "Review",
+          scope: "fixture",
+          input: "Cite the original context",
+          selection_reason: "Fixed fixture",
+          source_digest: sourceDigest,
+          acceptance: ["Cite a source"],
+          max_retries: 0,
+          reuse_group: "shared",
+          history_visibility: "reuse_group",
+          context_files: [path.relative(env.projectDir, source)],
+        })),
+      },
+    });
+    let successor: TeammateDispatchContext | undefined;
+    await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: oldRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        async dispatch(context) {
+          writeReport(oldRoot, context);
+          await recordReportExit(oldRoot, context, true, undefined, true);
+          if (context.reuse) successor = context;
+          return {
+            providerSessionId:
+              context.reuse?.threadId ??
+              `fixture-thread-${context.attemptId.replaceAll(".", "-")}`,
+          };
+        },
+        async wait() {
+          return { kind: "report", terminal: true };
+        },
+        async continue() {
+          throw new Error("no continuation");
+        },
+      },
+    });
+    expect(successor?.reuse).toBeDefined();
+    if (!successor?.reuse)
+      throw new Error("fixture did not reuse its original native thread");
+    const archived = path.join(
+      env.projectDir,
+      ".trellis/tasks/completed/2026-12",
+      path.basename(oldRoot),
+    );
+    fs.mkdirSync(path.dirname(archived), { recursive: true });
+    fs.renameSync(oldRoot, archived);
+    env.taskRoot = archived;
+    const taskFile = path.join(archived, "task.json");
+    const task = JSON.parse(fs.readFileSync(taskFile, "utf8"));
+    fs.writeFileSync(
+      taskFile,
+      JSON.stringify({ ...task, status: "completed" }),
+    );
+    const check = () =>
+      assertTeamworkReuseChain({
+        plan: successor.plan,
+        taskRoot: archived,
+        assignment: successor.assignment,
+        reuse: successor.reuse as NonNullable<TeammateDispatchContext["reuse"]>,
+        events,
+      });
+    const events = await readTeamworkEvents({
+      sessionId: "parallel",
+      cwd: env.projectDir,
+    });
+    expect(check).not.toThrow();
+    expect(() => assertTeamworkPlanCurrent(successor.plan, archived)).toThrow(
+      "physical task directory",
+    );
+    fs.writeFileSync(
+      path.join(archived, "historical-note.md"),
+      "Changed archived context.\n",
+    );
+    expect(check).toThrow("context changed");
+  });
+
+  it.each(["reviewable", "undispatched"] as const)(
+    "reconstructs the same mixed reconciliation receipt and includes every member: %s",
+    async (kind) => {
+      const ids =
+        kind === "undispatched"
+          ? ["work-a", "work-b", "work-c"]
+          : ["work-a", "work-b"];
+      const raw = createPlan(env.taskRoot, ids);
+      raw.requested_capacity = 1;
+      raw.plan_hash = computeTeamworkPlanHash(raw);
+      const dispatch = vi.fn(async (context: TeammateDispatchContext) => {
+        if (context.assignment.assignmentId === "work-a")
+          writeReport(env.taskRoot, context);
+      });
+      const input = {
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config: {
+          ...config,
+          teammate: { ...config.teammate, maxConcurrency: 1 },
+        },
+        runtime: {
+          dispatch,
+          async wait(context: TeammateDispatchContext) {
+            return context.assignment.assignmentId === "work-a"
+              ? { kind: "report" as const, terminal: true as const }
+              : {
+                  kind: "reconciliation" as const,
+                  reason: "original B exit is unknown",
+                };
+          },
+          async continue() {
+            throw new Error("must not redispatch");
+          },
+        },
+      };
+      const receipt = await runTeamworkCoordinator(input);
+      expect(receipt.status).toBe("RECONCILIATION_REQUIRED");
+      expect(receipt.assignments[0]).toMatchObject({
+        status: "AWAITING_REVIEW",
+      });
+      expect(Object.keys(receipt.retryCounts)).toEqual(ids);
+      expect(await runTeamworkCoordinator(input)).toEqual(receipt);
+      expect(dispatch).toHaveBeenCalledTimes(2);
+      const result = await buildBatchResult(
+        validateTeamworkPlan(raw, env.taskRoot),
+        receipt,
+        env.taskRoot,
+        env.projectDir,
+      );
+      expect(
+        result.reports.map((item) => item.association.assignmentId),
+      ).toEqual(ids);
+      expect(result.reports[1]).toMatchObject({
+        disposition: "unconfirmed",
+        validation: "not_run",
+      });
+    },
+  );
+
+  it("keeps a result's receipt and dispositions at the same prefix after a later review", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a"]);
+    const receipt = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        async dispatch(context) {
+          writeReport(env.taskRoot, context);
+        },
+        async wait() {
+          return { kind: "report", terminal: true };
+        },
+        async continue() {
+          throw new Error("no continuation");
+        },
+      },
+    });
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    const initial = await buildBatchResult(
+      plan,
+      receipt,
+      env.taskRoot,
+      env.projectDir,
+    );
+    const digest = initial.reports[0].artifact?.sha256;
+    if (!digest) throw new Error("fixture report has no digest");
+    const accepted = await reviewTeamworkReport({
+      plan,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      assignmentId: "work-a",
+      reportSha256: digest,
+      decision: "accepted",
+      reason: "Verified original source",
+    });
+    expect(accepted.status).toBe("ALL_ACCEPTED");
+    const originalView = await buildBatchResult(
+      plan,
+      receipt,
+      env.taskRoot,
+      env.projectDir,
+    );
+    expect(originalView).toMatchObject({
+      disposition: "AWAITING_REVIEW",
+      reports: [{ disposition: "pending", validation: "passed" }],
+    });
+    expect(
+      await buildBatchResult(plan, accepted, env.taskRoot, env.projectDir),
+    ).toMatchObject({
+      disposition: "ALL_ACCEPTED",
+      reports: [{ disposition: "accepted" }],
+    });
+    const taskFile = path.join(env.taskRoot, "task.json");
+    const task = JSON.parse(fs.readFileSync(taskFile, "utf8"));
+    task.meta.task_workflow.phases[plan.phaseId].input_revision = "2";
+    fs.writeFileSync(taskFile, JSON.stringify(task));
+    expect(
+      (
+        await reviewTeamworkReport({
+          plan,
+          taskRoot: env.taskRoot,
+          cwd: env.projectDir,
+          assignmentId: "work-a",
+          reportSha256: digest,
+          decision: "accepted",
+          reason: "Verified original source",
+        })
+      ).status,
+    ).toBe("ALL_ACCEPTED");
+  });
+
+  it("keeps an independent historical report readable but rejects a new decision after its own context changes", async () => {
+    const source = path.join(env.projectDir, "review-source.md");
+    fs.writeFileSync(source, "Original review evidence.\n");
+    const raw = sharedPlan(["only"], 1, "review-source.md");
+    const receipt = await runTeamworkCoordinator({
+      plan: raw,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      guard,
+      config,
+      runtime: {
+        async dispatch(context) {
+          writeReport(env.taskRoot, context);
+          await recordReportExit(env.taskRoot, context, true, undefined, true);
+        },
+        async wait() {
+          return { kind: "report", terminal: true };
+        },
+        async continue() {
+          throw new Error("no continuation");
+        },
+      },
+    });
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    const result = await buildBatchResult(
+      plan,
+      receipt,
+      env.taskRoot,
+      env.projectDir,
+    );
+    const artifact = result.reports[0].artifact;
+    if (!artifact) throw new Error("fixture has no report");
+    fs.writeFileSync(source, "Changed evidence after collection.\n");
+    expect(
+      (await buildBatchResult(plan, receipt, env.taskRoot, env.projectDir))
+        .reports[0].validation,
+    ).toBe("passed");
+    await expect(
+      reviewTeamworkReport({
+        plan,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        assignmentId: "work-0",
+        reportSha256: artifact.sha256,
+        decision: "accepted",
+        reason: "Inspect the current evidence",
+      }),
+    ).rejects.toThrow(/context changed/);
+    expect(
+      fs.existsSync(path.join(path.dirname(artifact.path), "disposition.json")),
+    ).toBe(false);
+  });
+
+  it("observes an undispatched plan without inventing native execution or changing its event stream", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a"]);
+    const file = path.join(env.taskRoot, "plan.json");
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const before = await readTeamworkEvents({
+      sessionId: "parallel",
+      cwd: env.projectDir,
+    });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    await teamworkReconcile(file, { task: env.taskRoot, wait: "1" });
+    expect(JSON.parse(String(log.mock.lastCall?.[0]))).toMatchObject({
+      outcome: "pending",
+      state: null,
+      blockers: [
+        expect.stringContaining("No native batch or reservation facts"),
+      ],
+    });
+    expect(
+      await readTeamworkEvents({ sessionId: "parallel", cwd: env.projectDir }),
+    ).toEqual(before);
+    for (const reason of [undefined, "   "])
+      await expect(
+        teamworkReconcile("missing.json", {
+          task: env.taskRoot,
+          execute: true,
+          reason,
+        }),
+      ).rejects.toThrow(/--execute requires --reason/);
+  });
+
+  it.each(["accepted", "final_failed"] as const)(
+    "refuses a new %s review when its phase changes at the prepared publication boundary",
+    async (decision) => {
+      const raw = createPlan(env.taskRoot, ["work-a"]);
+      const receipt = await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(context) {
+            writeReport(env.taskRoot, context);
+          },
+          async wait() {
+            return { kind: "report", terminal: true };
+          },
+          async continue() {
+            throw new Error("no continuation");
+          },
+        },
+      });
+      const plan = validateTeamworkPlan(raw, env.taskRoot);
+      const initial = await buildBatchResult(
+        plan,
+        receipt,
+        env.taskRoot,
+        env.projectDir,
+      );
+      const artifact = initial.reports[0].artifact;
+      if (!artifact) throw new Error("fixture report has no digest");
+      const digest = artifact.sha256;
+      const attemptDirectory = path.dirname(artifact.path);
+      const originalSync = fs.fsyncSync;
+      let changed = false;
+      vi.spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+        originalSync(fd);
+        if (
+          !changed &&
+          fs
+            .readdirSync(attemptDirectory)
+            .some((name) => name.startsWith(".disposition.json."))
+        ) {
+          changed = true;
+          const file = path.join(env.taskRoot, "task.json");
+          const task = JSON.parse(fs.readFileSync(file, "utf8"));
+          task.meta.task_workflow.phases[plan.phaseId].input_revision = "2";
+          fs.writeFileSync(file, JSON.stringify(task));
+        }
+      });
+      await expect(
+        reviewTeamworkReport({
+          plan,
+          taskRoot: env.taskRoot,
+          cwd: env.projectDir,
+          assignmentId: "work-a",
+          reportSha256: digest,
+          decision,
+          reason: "Review original source",
+        }),
+      ).rejects.toThrow(/current active task phase/);
+      expect(changed).toBe(true);
+      expect(
+        fs.existsSync(path.join(attemptDirectory, "disposition.json")),
+      ).toBe(false);
+      const state = await readCoordinationState({
+        sessionId: "parallel",
+        cwd: env.projectDir,
+      });
+      expect(state.assignments[0].state).toBe("AWAITING_REVIEW");
     },
   );
 

@@ -221,6 +221,8 @@ export function createCliCoordinatorRuntime(
           : undefined;
       let inputSha256: string | undefined;
       let nativeTurnRecorded = false;
+      let nativeStart: Promise<void> | undefined;
+      let nativeStartFailed = false;
       const recordTurn = async (
         action:
           | "provider_turn_intent"
@@ -427,6 +429,8 @@ export function createCliCoordinatorRuntime(
       let startedAt: number | undefined;
       let starting: Promise<unknown> | undefined;
       let finishing: Promise<void> | undefined;
+      let evidenceClosed = false;
+      const outputAbort = new AbortController();
       const budget = context.assignment.executionBudgetSeconds;
       const used = consumed.get(context.assignment.assignmentId) ?? 0;
       const remaining = budget === undefined ? undefined : budget * 1000 - used;
@@ -447,8 +451,40 @@ export function createCliCoordinatorRuntime(
       async function finishOnce(outcome: AttemptWaitResult): Promise<void> {
         clearTimeout(startLimit);
         clearTimeout(executionLimit);
+        const stoppedAt = Date.now();
+        const stoppedClock = performance.now();
+        const confirmed = await stop();
+        outputAbort.abort();
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        const outputDrained = await Promise.race([
+          drained.then(() => true),
+          new Promise<false>((resolve) => {
+            drainTimer = setTimeout(() => resolve(false), 3000);
+          }),
+        ]);
+        clearTimeout(drainTimer);
+        evidenceClosed = true;
+        if (!outputDrained) {
+          settle({
+            kind: "reconciliation",
+            reason:
+              "Provider stopped but captured output did not finish committing; preserve the original attempt",
+          });
+          return;
+        }
+        if (
+          connectionId &&
+          submitted &&
+          nativeTurnRecorded &&
+          !adapter.turnIdentity?.(ctx)
+        )
+          outcome = {
+            kind: "reconciliation",
+            reason:
+              "Codex native turn evidence became contradictory while draining its original connection; preserve the original response and attempt",
+          };
         if (startedAt !== undefined && remaining !== undefined) {
-          const elapsed = performance.now() - startedAt;
+          const elapsed = Math.max(0, stoppedClock - startedAt);
           consumed.set(context.assignment.assignmentId, used + elapsed);
           if (outcome.kind === "report" && elapsed > remaining)
             outcome = {
@@ -468,8 +504,6 @@ export function createCliCoordinatorRuntime(
             terminal: true,
             reason: "provider never confirmed execution start",
           };
-        const stoppedAt = Date.now();
-        const confirmed = await stop();
         if (starting) {
           try {
             await starting;
@@ -533,6 +567,9 @@ export function createCliCoordinatorRuntime(
                 pid: child.pid,
                 launchIntentSha256: launchIntent.sha256,
                 claimSha256,
+                ...(adapter.turnRejection?.(ctx)
+                  ? { providerTurnRejection: adapter.turnRejection(ctx) }
+                  : {}),
                 ...(reportSha256 ? { reportSha256 } : {}),
                 ...(reportObserved ? { observedAt: stoppedAt } : {}),
                 ...(reportReadFailure
@@ -622,11 +659,21 @@ export function createCliCoordinatorRuntime(
             return;
           }
         }
-        if (connectionId && submitted && !nativeTurnRecorded && !starting)
+        if (
+          connectionId &&
+          submitted &&
+          (!nativeTurnRecorded || nativeStartFailed)
+        ) {
+          const rejected = adapter.turnRejection?.(ctx);
           outcome = {
             kind: "reconciliation",
-            reason: "Codex input delivery is unconfirmed",
+            reason: nativeStartFailed
+              ? "Codex confirmed a native turn but its original start fact could not be recorded"
+              : rejected
+                ? `Codex turn/start request ${rejected.requestId} was explicitly rejected${rejected.code === undefined ? "" : ` (code ${rejected.code})`}${rejected.conflictingTurnId ? "; conflicting turn evidence exists" : "; no confirmed native turn"}; reconcile the original response and exit, do not resend`
+                : "Codex input delivery is unconfirmed; no matching turn/start response was captured",
           };
+        }
         settle(
           confirmed
             ? {
@@ -639,11 +686,13 @@ export function createCliCoordinatorRuntime(
               },
         );
       }
-      function confirmExecution(): void {
-        if (remaining === undefined || starting || finishing) return;
+      function confirmExecution(
+        confirmedAt = Date.now(),
+        clock = performance.now(),
+      ): void {
+        if (remaining === undefined || starting || evidenceClosed) return;
         clearTimeout(startLimit);
-        startedAt = performance.now();
-        const confirmedAt = Date.now();
+        startedAt = clock;
         starting = (async () => {
           await onStarted?.();
           await recordCoordinationEvent({
@@ -669,6 +718,7 @@ export function createCliCoordinatorRuntime(
             reason: "provider execution start could not be recorded",
           }),
         );
+        if (finishing) return;
         executionLimit = setTimeout(
           () =>
             void finish({
@@ -679,6 +729,25 @@ export function createCliCoordinatorRuntime(
             }),
           Math.max(0, remaining),
         );
+      }
+      async function confirmNativeExecution(): Promise<void> {
+        if (!connectionId || evidenceClosed) return;
+        const native = adapter.turnIdentity?.(ctx);
+        if (!native) return;
+        nativeStart ??= (async () => {
+          const confirmedAt = Date.now();
+          const clock = performance.now();
+          try {
+            const { status: _status, ...identity } = native;
+            await recordTurn("provider_turn_started", identity);
+            nativeTurnRecorded = true;
+            confirmExecution(confirmedAt, clock);
+          } catch (error) {
+            nativeStartFailed = true;
+            throw error;
+          }
+        })();
+        await nativeStart;
       }
       function armExecutionStart(): void {
         if (remaining === undefined) return;
@@ -720,15 +789,10 @@ export function createCliCoordinatorRuntime(
       const drained = pumpStdout(
         adapter.output?.(child, ctx) ?? child.stdout,
         async (line) => {
+          if (evidenceClosed) return;
           const parsed = adapter.parseLine(line, ctx);
-          if (connectionId) {
-            const native = adapter.turnIdentity?.(ctx);
-            if (native && !nativeTurnRecorded) {
-              const { status: _status, ...identity } = native;
-              await recordTurn("provider_turn_started", identity);
-              nativeTurnRecorded = true;
-            }
-          }
+          await confirmNativeExecution();
+          if (evidenceClosed) return;
           if (parsed.side?.persistSessionId)
             await bindSession(parsed.side.persistSessionId);
           for (const reply of parsed.side?.reply ?? [])
@@ -774,8 +838,9 @@ export function createCliCoordinatorRuntime(
             }
             if (event.kind === "error")
               void finish({
-                kind: "failed",
-                terminal: true,
+                ...(event.payload?.requiresReconciliation === true
+                  ? { kind: "reconciliation" as const }
+                  : { kind: "failed" as const, terminal: true as const }),
                 reason: event.failure
                   ? `provider failure: ${event.failure.category}`
                   : String(event.payload?.message ?? "provider failed"),
@@ -783,13 +848,14 @@ export function createCliCoordinatorRuntime(
               });
           }
         },
-        async (error) => {
-          await finish({
+        (error) => {
+          void finish({
             kind: "failed",
             terminal: true,
             reason: error.message,
           });
         },
+        outputAbort.signal,
       );
       void drained.then(async () => {
         if (!stopPromise)
@@ -1082,7 +1148,10 @@ export function createCliCoordinatorRuntime(
                 }
               : undefined,
           );
-          if (adapter.provider === "codex") confirmExecution();
+          if (adapter.provider === "codex") {
+            if (connectionId) await confirmNativeExecution();
+            else confirmExecution();
+          }
         } else child.stdin.write(adapter.encodeUserMessage(input, ctx));
       } catch (error) {
         await finish({

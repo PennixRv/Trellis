@@ -215,6 +215,14 @@ it("measures only the current attempt, excluding review and queued time", () => 
   ).toBe(false);
 });
 
+it("includes a valid dot-prefixed session in owner activity", () => {
+  log(projectKey(cwd), ".visible", "thread", [
+    { kind: "spawned", as: "worker", provider: "codex" },
+  ]);
+  const view = readTeamworkActivity(cwd, "thread", 2);
+  expect(view.rows.some((row) => row.channel === ".visible")).toBe(true);
+});
+
 it("times the interactive turn, not the worker lifetime, and stops when idle", () => {
   const startedAt = Date.parse("2026-12-14T02:00:00Z");
   const events = [

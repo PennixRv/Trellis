@@ -6,8 +6,10 @@ import { isDeepStrictEqual } from "node:util";
 import {
   readCoordinationState,
   readTeamworkEvents,
-  recordCoordinationEvent,
+  appendEvent,
+  reduceCoordinationState,
   type CoordinationTeamworkEvent,
+  type TeamworkEvent,
 } from "@pennixrv/trellis-core/teamwork";
 import {
   attemptArtifactPath,
@@ -20,6 +22,7 @@ import {
 } from "./artifact.js";
 import {
   assertTeamworkReceiptDurable,
+  assertTerminalReceiptHistory,
   assertTeamworkReportDelivery,
   readPlanFile,
   terminalReceiptFromProjection,
@@ -142,6 +145,7 @@ export async function settleHistoricalTeamwork(input: {
           ...ref,
           throughSeq: baseSeq,
         });
+        assertTerminalReceiptHistory(plan, events);
         const state = projection.batches[0]?.state;
         const cleanupOnly =
           !!terminalTask &&
@@ -482,17 +486,52 @@ export async function settleHistoricalTeamwork(input: {
           throw new Error(
             "Historical settlement already recorded a different reason; retry the original decision",
           );
-        await recordCoordinationEvent({
-          ...ref,
+        const decision = {
+          kind: "coordination" as const,
+          batchId: plan.batchId,
           by: session ?? "main",
-          entity: "batch",
-          action: "historical_settled",
+          entity: "batch" as const,
+          action: "historical_settled" as const,
           planHash: plan.planHash,
           receiptId: `${plan.batchId}:HISTORICAL_SETTLED`,
           idempotencyKey: `${plan.batchId}:historical_settled`,
           reason,
           payload,
-        });
+        };
+        await appendEvent(
+          plan.sessionId,
+          (current: readonly TeamworkEvent[]) => {
+            const history = current.filter(
+              (event): event is CoordinationTeamworkEvent =>
+                event.kind === "coordination" && event.batchId === plan.batchId,
+            );
+            assertTerminalReceiptHistory(plan, history);
+            const original = history.find(
+              (event) => event.action === "historical_settled",
+            );
+            if (!original) {
+              if (history.at(-1)?.seq !== baseSeq)
+                throw new Error(
+                  "Historical preview changed before settlement append",
+                );
+              const prior = reduceCoordinationState(history);
+              const next = reduceCoordinationState([
+                ...history,
+                {
+                  ...decision,
+                  seq: (current.at(-1)?.seq ?? 0) + 1,
+                  ts: new Date().toISOString(),
+                },
+              ]);
+              if (next.invalidHistory.length > prior.invalidHistory.length)
+                throw new Error(
+                  "Historical settlement no longer matches its original event prefix",
+                );
+            }
+            return decision;
+          },
+          projectKey,
+        );
         return release();
       },
     );

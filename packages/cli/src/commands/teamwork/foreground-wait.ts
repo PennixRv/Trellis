@@ -4,6 +4,8 @@ import crypto from "node:crypto";
 import { writeFileAtomic } from "../../utils/atomic-write.js";
 import type { TeamworkPlan } from "./artifact.js";
 
+export const MAX_FOREGROUND_WAIT_BYTES = 65_536;
+
 /** A host guard projection, never a second scheduler or proof of process exit. */
 export function foregroundWaitFile(
   cwd: string,
@@ -47,6 +49,25 @@ export function recordForegroundWait(
 ): void {
   const file = foregroundWaitFile(cwd, plan);
   if (!file) return;
+  const payload = JSON.stringify({
+    schemaVersion: 1,
+    sessionId: plan.sessionId,
+    batchId: plan.batchId,
+    planHash: plan.planHash,
+    ownerPid: process.pid,
+    state: "waiting",
+    ...(location
+      ? {
+          planPath: path.resolve(location.planPath),
+          taskRoot: path.resolve(location.taskRoot),
+          deadline: plan.deadline,
+        }
+      : {}),
+  });
+  if (Buffer.byteLength(payload, "utf8") > MAX_FOREGROUND_WAIT_BYTES)
+    throw new Error(
+      `Foreground wait locator exceeds ${MAX_FOREGROUND_WAIT_BYTES} bytes; no teammate input was dispatched`,
+    );
   const relative = path.relative(cwd, path.dirname(file));
   let directory = cwd;
   for (const part of relative.split(path.sep)) {
@@ -57,24 +78,7 @@ export function recordForegroundWait(
   }
   if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink())
     throw new Error("Invalid foreground wait projection");
-  writeFileAtomic(
-    file,
-    JSON.stringify({
-      schemaVersion: 1,
-      sessionId: plan.sessionId,
-      batchId: plan.batchId,
-      planHash: plan.planHash,
-      ownerPid: process.pid,
-      state: "waiting",
-      ...(location
-        ? {
-            planPath: path.resolve(location.planPath),
-            taskRoot: path.resolve(location.taskRoot),
-            deadline: plan.deadline,
-          }
-        : {}),
-    }),
-  );
+  writeFileAtomic(file, payload);
 }
 
 export function clearForegroundWait(
@@ -91,7 +95,12 @@ export function clearForegroundWait(
       if (name !== waitName(plan)) continue;
       const file = path.join(directory, name);
       const stat = fs.lstatSync(file);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) continue;
+      if (
+        !stat.isFile() ||
+        stat.isSymbolicLink() ||
+        stat.size > MAX_FOREGROUND_WAIT_BYTES
+      )
+        continue;
       let value: Record<string, unknown> | null;
       try {
         value = JSON.parse(fs.readFileSync(file, "utf8")) as Record<
@@ -127,4 +136,8 @@ export function clearForegroundWait(
         throw error;
     }
   }
+  if (hasForegroundWait(cwd, plan))
+    throw new Error(
+      "Foreground wait cleanup is incomplete; preserve the original plan and inspect its conflicting or unreadable locator before retrying native reconcile",
+    );
 }

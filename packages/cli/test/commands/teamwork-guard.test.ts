@@ -388,6 +388,42 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
     expect(live[0].state.lifecycle).toBe("starting");
   });
 
+  it.each([".visible", "ordinary"])(
+    "retains capacity for an unresolved %s launch even without a PID",
+    async (session) => {
+      await createTeamworkSession(session, { by: "main" });
+      writeReservation(env.teamworkRoot, env.projectKey, session, "reserved");
+      const result = await enforceSpawnBudget({
+        projectKey: env.projectKey,
+        policy: { idleTimeoutMs: 0, maxLiveWorkers: 1 },
+        isSupervisorProcess: verifySupervisor,
+      });
+      expect(result.allowed).toBe(false);
+      expect(result.remaining).toMatchObject([
+        {
+          sessionId: session,
+          workerId: "reserved",
+          state: { lifecycle: "starting" },
+        },
+      ]);
+    },
+  );
+
+  it("counts a live worker in a valid dot-prefixed session against the same project budget", async () => {
+    await createTeamworkSession(".visible", { by: "main" });
+    await appendEvent(".visible", { kind: "spawned", by: "main", as: "w1" });
+    writeLivePid(env.teamworkRoot, env.projectKey, ".visible", "w1");
+    const result = await enforceSpawnBudget({
+      projectKey: env.projectKey,
+      policy: { idleTimeoutMs: 0, maxLiveWorkers: 1 },
+      isSupervisorProcess: verifySupervisor,
+    });
+    expect(result.allowed).toBe(false);
+    expect(result.remaining).toMatchObject([
+      { sessionId: ".visible", workerId: "w1" },
+    ]);
+  });
+
   it("charges terminal workers for capacity until the native process exits", async () => {
     await createTeamworkSession("c2", { by: "main" });
     await appendEvent(

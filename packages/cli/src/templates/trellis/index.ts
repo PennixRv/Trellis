@@ -150,6 +150,7 @@ export function getAllScripts(): Map<string, string> {
     "teamwork_historical_owner.py",
     readTemplate("scripts/teamwork_historical_owner.py"),
   );
+  scripts.set("teamwork_review.py", readTemplate("scripts/teamwork_review.py"));
   scripts.set(
     "teamwork_cleanup_window.py",
     readTemplate("scripts/teamwork_cleanup_window.py"),

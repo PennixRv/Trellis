@@ -68,6 +68,14 @@ describe("CLI and SDK project identity", () => {
     expect(logs).toEqual([]);
   });
 
+  it("lists valid dot-prefixed sessions without treating them as private storage markers", async () => {
+    await createTeamworkSession(".visible", { by: "main", quiet: true });
+    await teamworkSessionList({ json: true });
+    expect(JSON.parse(logs.at(-1) ?? "[]")).toMatchObject([
+      { name: ".visible" },
+    ]);
+  });
+
   it("creates via a relative alias and reads from its physical directory", async () => {
     const alias = path.join(tmp, "alias");
     fs.symlinkSync(

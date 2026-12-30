@@ -447,6 +447,52 @@ describe("unfiltered Teamwork event integrity", () => {
     expect(fs.readFileSync(file, "utf8")).toBe(body);
   });
 
+  it("keeps one execution start per attempt across keys and validates its finite fractional budget", async () => {
+    const start = {
+      kind: "coordination" as const,
+      by: "main",
+      text: "original",
+      batchId: "batch",
+      entity: "attempt" as const,
+      action: "execution_started" as const,
+      attemptId: "attempt",
+      assignmentId: "work",
+      teammateId: "teammate",
+      planHash: "a".repeat(64),
+      payload: { confirmedAt: 1234.5, remainingMs: 0.25 },
+    };
+    const original = JSON.stringify(row(1, start)) + "\n";
+    const file = seed(original);
+    expect(
+      (
+        await appendEvent("integrity", {
+          ...start,
+          idempotencyKey: "other-key",
+        })
+      ).seq,
+    ).toBe(1);
+    for (const payload of [
+      { confirmedAt: 1235, remainingMs: 0.25 },
+      { confirmedAt: 1234.5, remainingMs: 1 },
+    ])
+      await expect(
+        appendEvent("integrity", { ...start, payload }),
+      ).rejects.toThrow(/conflicting coordination fact/);
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
+    for (const payload of [
+      {},
+      { confirmedAt: 1 },
+      { confirmedAt: 1, remainingMs: 0 },
+      { confirmedAt: 1, remainingMs: -1 },
+      { confirmedAt: Infinity, remainingMs: 1 },
+      { confirmedAt: 1, remainingMs: NaN },
+    ])
+      await expect(
+        appendEvent("integrity", { ...start, payload }),
+      ).rejects.toThrow(/execution start requires/);
+    expect(parseTeamworkEvents(JSON.stringify(row(1)) + "\n")).toHaveLength(1);
+  });
+
   const cases: [string, string | Buffer][] = [
     [
       "bad middle JSON",

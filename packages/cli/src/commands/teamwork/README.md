@@ -27,10 +27,29 @@ history. They are distinct from verification of the report available now:
 - Schema-1 reports remain readable as `validation: "legacy"`. They do not
   acquire a synthetic schema-2 answer; their recorded review remains history.
 
+The receipt, assignment dispositions and report selection use the same validated
+event prefix. Every latest member appears in `reports`, including a failed
+unstarted member or an attempt with `disposition: "unconfirmed"` and
+`validation: "not_run"`. An unknown exit is not an execution failure.
+Current artifact verification is separate from the original review decision.
+
 Reviewing the identical report again is idempotent. Replacing its bytes and
 submitting their new digest cannot change the original disposition.
 Restore the exact reviewed artifact to recover its verified content; do
 not rewrite historical acceptance events to accommodate different bytes.
+
+First review rechecks the member's frozen context and current Task basis.
+The native Task owner verifies the active phase, revisions and ownership while
+publishing the prepared immutable disposition under its layout lock. Replaying
+an already published identical decision does not require today's phase to
+match the old phase. Archived shared-history reads may relocate task-local
+sources only after verifying the terminal task identity and original location;
+new dispatch still requires the original physical task directory.
+
+An entire managed `report.json`, including identity, evidence, JSON escaping
+and final newline, must fit **131,072 UTF-8 bytes**. The writer checks the final
+serialized size; the reader decodes strictly from the same bounded object.
+Version-2 evidence uses one normalized parse for both content and outer fields.
 
 Context manifests decode UTF-8 continuously across 64 KiB read boundaries,
 preserving referenced filenames and reasons for `inline`, `required` and
@@ -55,6 +74,27 @@ member starts spending it on confirmed execution, not while waiting for a
 slot, launching, or completing a provider handshake. A member timeout stops
 only that member. Old immutable schema-2 plans keep their original deadline.
 Transport timeouts and `reconcile --wait` are independent of execution time.
+
+Native turn-start evidence is persisted before the single execution start.
+Captured output drains before exit publication; a failed start fact or an
+uncompleted drain preserves reconciliation instead of fabricating a settled
+exit. A matching provider RPC rejection, no response and conflicting turn
+evidence have separate diagnostics; a rejection alone does not prove that no
+provider work was created or authorize replay.
+
+Capacity applies to one storage root and project bucket. Global Sessions use
+their own bucket; this is neither a machine-wide quota nor cross-bucket FIFO.
+Legal dot-prefixed names and launch reservations without a confirmed PID
+remain visible and count until their release is verified.
+
+`reconcile --execute` always requires a nonempty `--reason`, including cleanup
+of an already settled batch. An undispatched plan with no observable native
+facts remains `pending` with an explicit blocker; that absence does not prove
+that its original invocation never sent work. Foreground locators use the same
+65,536-byte UTF-8 limit in publication, Hook reads and cleanup. A conflicting
+or unreadable retained locator makes cleanup fail explicitly. Stop guidance
+keeps the original locator ahead of ordinary exit evidence without overriding
+an explicit user interruption.
 
 Use `teamwork resume PLAN --task TASK --assignment ID --attempt OLD --approval-ref REF`
 after a verified interrupted/expired Codex attempt, if no usable report exists.

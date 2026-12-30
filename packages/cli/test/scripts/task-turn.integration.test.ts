@@ -58,6 +58,54 @@ describe("native Codex turn evidence", () => {
     return output;
   }
 
+  it("keeps foreground wait provenance ahead of bounded exit evidence and preserves user interruption", () => {
+    start();
+    expect(record().status).toBe(0);
+    const directory = path.join(
+      root,
+      ".trellis/.runtime/teamwork-waits",
+      createHash("sha256").update("source").digest("hex"),
+    );
+    fs.mkdirSync(directory, { recursive: true });
+    const file = path.join(
+      directory,
+      createHash("sha256").update("s:b").digest("hex") + ".json",
+    );
+    const task = path.join(root, taskRef);
+    const plan = path.join(task, "original-plan.json");
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        schemaVersion: 1,
+        state: "waiting",
+        sessionId: "s",
+        batchId: "b",
+        planHash: "a".repeat(64),
+        ownerPid: process.pid,
+        planPath: plan,
+        taskRoot: task,
+      }),
+    );
+    const first = hook("Stop");
+    expect(first.decision).toBe("block");
+    expect(first.reason).toContain("original host wait handle");
+    expect(first.reason).toContain(
+      `trellis teamwork reconcile ${plan} --task ${task} --wait 30`,
+    );
+    expect(hook("Stop").decision).toBe("block");
+    expect(hook("Stop").systemMessage).toContain("original-plan.json");
+    start();
+    expect(record().status).toBe(0);
+    fs.unlinkSync(file);
+    expect(hook("Stop")).toEqual({});
+    start();
+    fs.writeFileSync(file, "{}");
+    hook("Interrupt");
+    expect(hook("Stop").continue).toBe(false);
+    expect(hook("Stop").systemMessage).toContain("interruption preserved");
+  });
+
+
   function task(...args: string[]) {
     return spawnSync("python3", [".trellis/scripts/task.py", ...args], {
       cwd: root,

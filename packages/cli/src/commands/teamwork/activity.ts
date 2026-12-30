@@ -158,12 +158,7 @@ function* channelEntries(
 ): Generator<string | fs.Dirent> {
   yield* priority;
   for (let entry = entries.readSync(); entry; entry = entries.readSync()) {
-    if (
-      priority.has(entry.name) ||
-      entry.name.startsWith(".") ||
-      !isSafeName(entry.name)
-    )
-      continue;
+    if (priority.has(entry.name) || !isSafeName(entry.name)) continue;
     yield entry;
   }
 }

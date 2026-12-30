@@ -444,4 +444,12 @@ program
 registerTeamworkCommand(program);
 registerTaskProgressCommand(program);
 
-program.parse();
+program.parseAsync().catch((error: unknown) => {
+  console.error(
+    chalk.red("Error:"),
+    error instanceof Error ? error.message : error,
+  );
+  if (process.env.DEBUG || process.env.TRELLIS_DEBUG)
+    console.error(error instanceof Error ? error.stack : error);
+  process.exitCode = 1;
+});

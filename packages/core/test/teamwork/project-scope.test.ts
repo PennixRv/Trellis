@@ -11,6 +11,7 @@ import {
   ensureBucketMarker,
 } from "../../src/teamwork/index.js";
 import { setupTeamworkSessionTmp, type TmpEnv } from "./setup.js";
+import { listSessionIdsInProject } from "../../src/teamwork/internal/store/paths.js";
 
 describe("project identity and historical buckets", () => {
   let env: TmpEnv;
@@ -24,6 +25,11 @@ describe("project identity and historical buckets", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     env.cleanup();
+  });
+
+  it("discovers the same valid dot-prefixed names accepted by creation", async () => {
+    await createTeamworkSession({ sessionId: ".visible", by: "main" });
+    expect(listSessionIdsInProject(projectKey(env.projectDir))).toContain(".visible");
   });
 
   function legacy(

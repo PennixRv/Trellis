@@ -778,6 +778,45 @@ def _start_formal_question(root: Path, context: dict, turn: dict, question: dict
     }
 
 
+def _foreground_wait_hint(root: Path, session: str) -> str:
+    directory = root / ".trellis/.runtime/teamwork-waits" / hashlib.sha256(session.encode()).hexdigest()
+    if not directory.exists() and not directory.is_symlink():
+        return ""
+    prefix = ("An outstanding Teamwork foreground locator remains. Continue the original host wait handle; "
+              "if unavailable, observe the same frozen batch without redispatching or adopting FIFO.")
+    try:
+        _runtime_path(root, directory / "locator.json")
+        if not directory.is_dir():
+            return prefix + " Its locator directory requires native inspection."
+        for index, file in enumerate(directory.glob("*.json")):
+            if index >= 64:
+                return prefix + " Too many locators; inspect the original native batch records."
+            _runtime_path(root, file)
+            if not stat.S_ISREG(file.lstat().st_mode) or file.stat().st_size > 65536:
+                return prefix + " Its locator is unreadable; preserve the original plan and task."
+            with file.open("rb") as stream:
+                content = stream.read(65537)
+            if len(content) > 65536:
+                return prefix + " Its locator is unreadable; preserve the original plan and task."
+            value = json.loads(content.decode("utf-8"))
+            if not isinstance(value, dict):
+                return prefix + " Its locator identity requires native inspection."
+            identity = f"{value.get('sessionId')}:{value.get('batchId')}"
+            if (value.get("schemaVersion") != 1 or value.get("state") != "waiting"
+                    or file.stem != hashlib.sha256(identity.encode()).hexdigest()):
+                return prefix + " Its locator identity requires native inspection."
+            from .task_move import _safe_path
+
+            plan = _safe_path(root, Path(value["planPath"]).relative_to(root).as_posix())
+            task = _safe_path(root, Path(value["taskRoot"]).relative_to(root).as_posix())
+            task.relative_to(root / ".trellis/tasks")
+            plan.relative_to(task)
+            return prefix + f" Recovery: trellis teamwork reconcile {shlex.quote(str(plan))} --task {shlex.quote(str(task))} --wait 30."
+    except (OSError, ValueError, KeyError, TypeError):
+        return prefix + " Its locator is unreadable; preserve the original plan and task for native reconcile."
+    return ""
+
+
 def stop(root: Path, event: dict) -> dict:
     key, session, turn_id = _identity(event, root)
     with layout_lock(root):
@@ -787,7 +826,9 @@ def stop(root: Path, event: dict) -> dict:
             return {"continue": False, "systemMessage": "Trellis: user interruption preserved; no automatic continuation."}
         evidence = turn.get("evidence")
         snapshot = _snapshot(root, context, turn)
-        if ((evidence is None or isinstance(evidence, dict) and evidence.get("kind") == NATIVE_TASKLESS_REPLY)
+        wait_hint = _foreground_wait_hint(root, session)
+        if (not wait_hint
+                and (evidence is None or isinstance(evidence, dict) and evidence.get("kind") == NATIVE_TASKLESS_REPLY)
                 and _taskless_eligible(context, turn, snapshot)):
             message = event.get("last_assistant_message")
             if isinstance(message, str) and message.strip() and len(message) <= 65536:
@@ -845,13 +886,16 @@ def stop(root: Path, event: dict) -> dict:
                     problem += (" Your previous final reply has already been delivered. Do not repeat the full reply "
                                 "or completed operations. If no work remains and the evidence is still correct, "
                                 "supply only the missing recorded result verbatim; reuse this evidence instead of recording it again.")
+        if wait_hint and (not isinstance(evidence, dict) or evidence.get("kind") != "user_stop"):
+            valid = False
+            problem = wait_hint
         if valid:
             if guarded_approval is not None:
                 context["approval_wait"] = guarded_approval
                 _save(path, context)
             return {}
         if turn["corrections"] >= MAX_CORRECTIONS:
-            return {"continue": False, "systemMessage": "TASK_TURN_PROTECTION_FAILED: correction limit reached; task remains unfinished. Inspect turn evidence before continuing manually."}
+            return {"continue": False, "systemMessage": "TASK_TURN_PROTECTION_FAILED: correction limit reached; task remains unfinished. Inspect turn evidence before continuing manually." + (" " + wait_hint if wait_hint else "")}
         reason = (f"Trellis turn guard: {problem} Continue independent authorized work. If a necessary choice is ready "
                   "and native synchronous input is allowed, ask directly without recording a wait. "
                   "Use native task.py turn evidence only when ending the turn; for a required text fallback "

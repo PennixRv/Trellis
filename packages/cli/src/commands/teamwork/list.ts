@@ -21,6 +21,7 @@ import {
   sessionDir,
   currentProjectBuckets,
   isTeamworkSessionInProject,
+  isSafeName,
   listProjects,
   projectDir,
 } from "./store/paths.js";
@@ -81,7 +82,7 @@ export async function teamworkSessionList(
     let names: string[];
     try {
       names = fs.readdirSync(dir).filter((n) => {
-        if (n.startsWith(".")) return false; // skip .bucket marker etc.
+        if (!isSafeName(n)) return false;
         try {
           return fs.statSync(path.join(dir, n)).isDirectory();
         } catch {

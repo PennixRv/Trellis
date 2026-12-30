@@ -7,6 +7,7 @@ import {
   clearForegroundWait,
   recordForegroundWait,
   foregroundWaitFile,
+  MAX_FOREGROUND_WAIT_BYTES,
 } from "../../src/commands/teamwork/foreground-wait.js";
 import type { TeamworkPlan } from "../../src/commands/teamwork/artifact.js";
 
@@ -134,6 +135,9 @@ it("provides a native locator and only admits matching, bounded recovery command
     `${command} --wait 30`,
   );
   expect(invoke(`${command} --wait 1`)).toBeUndefined();
+  expect(invoke(`${command} --execute`)?.permissionDecisionReason).toContain(
+    "--reason <text>",
+  );
   expect(
     invoke(`${command} --execute --reason 'verified exit'`),
   ).toBeUndefined();
@@ -162,13 +166,26 @@ it("provides a native locator and only admits matching, bounded recovery command
   );
   expect(invoke(`${command} --wait 1`)?.permissionDecision).toBe("deny");
   fs.writeFileSync(file, before);
+  const changedPlan = JSON.parse(before.toString("utf8"));
+  changedPlan.plan_hash = "b".repeat(64);
+  fs.writeFileSync(file, JSON.stringify(changedPlan));
+  expect(invoke(`${command} --wait 1`)?.permissionDecision).toBe("deny");
+  fs.writeFileSync(file, before);
+  const copy = path.join(task, "copy.json");
+  fs.copyFileSync(file, copy);
+  expect(
+    invoke(`trellis teamwork reconcile '${copy}' --task '${task}' --wait 1`)
+      ?.permissionDecision,
+  ).toBe("deny");
   const projection = foregroundWaitFile(root, plan);
   if (!projection) throw new Error("missing test projection");
   fs.writeFileSync(projection, "{}");
   expect(invoke(`${command} --wait 1`)).toBeUndefined();
   expect(invoke(`${command} --execute --reason recovery`)).toBeUndefined();
   expect(
-    invoke(`${command} --execute --reason recovery --confirm-unknown-process-exit`)?.permissionDecision,
+    invoke(
+      `${command} --execute --reason recovery --confirm-unknown-process-exit`,
+    )?.permissionDecision,
   ).toBe("deny");
   clearForegroundWait(root, plan, true);
   expect(fs.existsSync(projection)).toBe(false);
@@ -177,4 +194,101 @@ it("provides a native locator and only admits matching, bounded recovery command
   fs.renameSync(file, alternate);
   fs.symlinkSync(alternate, file);
   expect(invoke(`${command} --wait 1`)?.permissionDecision).toBe("deny");
+});
+
+it("uses the same UTF-8 byte bound for publication and cleanup, retaining conflicting evidence", () => {
+  process.env.CODEX_THREAD_ID = "owner";
+  const plan = {
+    sessionId: "s",
+    batchId: "b",
+    planHash: "a".repeat(64),
+    deadline: new Date().toISOString(),
+  } as TeamworkPlan;
+  recordForegroundWait(root, plan, {
+    planPath: "中".repeat(1600),
+    taskRoot: ".trellis/tasks/in_progress/task",
+  });
+  const file = foregroundWaitFile(root, plan);
+  if (!file) throw new Error("missing fixture locator");
+  const original = fs.readFileSync(file, "utf8");
+  expect(Buffer.byteLength(original)).toBeGreaterThan(4096);
+  fs.writeFileSync(
+    file,
+    original +
+      " ".repeat(MAX_FOREGROUND_WAIT_BYTES - Buffer.byteLength(original)),
+  );
+  clearForegroundWait(root, plan);
+  expect(fs.existsSync(file)).toBe(false);
+  expect(() =>
+    recordForegroundWait(root, plan, {
+      planPath: "中".repeat(MAX_FOREGROUND_WAIT_BYTES),
+      taskRoot: ".trellis/tasks/in_progress/task",
+    }),
+  ).toThrow(/exceeds 65536 bytes/);
+  expect(fs.existsSync(file)).toBe(false);
+  recordForegroundWait(root, plan);
+  const conflict = JSON.parse(fs.readFileSync(file, "utf8"));
+  conflict.planHash = "b".repeat(64);
+  fs.writeFileSync(file, JSON.stringify(conflict));
+  expect(() => clearForegroundWait(root, plan, true)).toThrow(
+    /cleanup is incomplete/,
+  );
+  expect(JSON.parse(fs.readFileSync(file, "utf8")).planHash).toBe(
+    "b".repeat(64),
+  );
+  fs.writeFileSync(file, "x".repeat(MAX_FOREGROUND_WAIT_BYTES + 1));
+  expect(() => clearForegroundWait(root, plan, true)).toThrow(
+    /cleanup is incomplete/,
+  );
+  fs.writeFileSync(file, "{}" + " ".repeat(5000));
+  clearForegroundWait(root, plan, true);
+  expect(fs.existsSync(file)).toBe(false);
+});
+
+it("accepts its canonical literal recovery hint for special characters without admitting shell execution", () => {
+  process.env.CODEX_THREAD_ID = "owner";
+  const task = path.join(root, ".trellis/tasks/in_progress/task;$literal");
+  const file = path.join(task, "plan.json");
+  const plan = {
+    sessionId: "s",
+    batchId: "b",
+    planHash: "a".repeat(64),
+  } as TeamworkPlan;
+  fs.mkdirSync(task, { recursive: true });
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      session_id: plan.sessionId,
+      batch_id: plan.batchId,
+      plan_hash: plan.planHash,
+    }),
+  );
+  recordForegroundWait(root, plan, { planPath: file, taskRoot: task });
+  const hook = path.resolve(
+    __dirname,
+    "../../src/templates/shared-hooks/guard-teamwork-wait.py",
+  );
+  const invoke = (command: string): Record<string, unknown> => {
+    const result = spawnSync("python3", [hook], {
+      encoding: "utf8",
+      env: { ...process.env, TRELLIS_HOOKS: "1" },
+      input: JSON.stringify({
+        cwd: root,
+        session_id: "owner",
+        tool_name: "Bash",
+        tool_input: { command },
+      }),
+    });
+    expect(result.status, result.stderr).toBe(0);
+    return result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : {};
+  };
+  const reason = String(invoke("echo unrelated").permissionDecisionReason);
+  const command = reason.split(" Recovery: ")[1];
+  expect(command).toContain("'");
+  expect(invoke(command)).toEqual({});
+  expect(invoke(command + "; echo bypass").permissionDecision).toBe("deny");
+  expect(
+    invoke(command.replace("'" + file + "'", `"${file}$(echo bypass)"`))
+      .permissionDecision,
+  ).toBe("deny");
 });

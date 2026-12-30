@@ -62,6 +62,7 @@ import {
   terminalTaskDirectory,
   teamworkTaskProject,
   verifyTeamworkTaskBasis,
+  publishTeamworkReview,
 } from "./task-relocation.js";
 import { isCleanupEligibleState } from "./cleanup-policy.js";
 import {
@@ -479,7 +480,7 @@ function receiptAtRecordedSequence(
   }
 }
 
-function assertTerminalReceiptHistory(
+export function assertTerminalReceiptHistory(
   plan: TeamworkPlan,
   events: TeamworkEvent[],
 ): void {
@@ -514,7 +515,7 @@ function assertTerminalReceiptHistory(
   }
 }
 
-function reconciliationReceipt(
+export function reconciliationReceipt(
   plan: TeamworkPlan,
   projection: Awaited<ReturnType<typeof readCoordinationState>>,
   capacity: number,
@@ -532,7 +533,9 @@ function reconciliationReceipt(
       return {
         assignmentId: item.assignmentId,
         status:
-          current?.state === "ACCEPTED" || current?.state === "FINAL_FAILED"
+          current?.state === "ACCEPTED" ||
+          current?.state === "FINAL_FAILED" ||
+          current?.state === "AWAITING_REVIEW"
             ? current.state
             : "UNKNOWN",
       };
@@ -921,6 +924,27 @@ export function assertTeamworkReuseChain(input: {
     throw new Error("Cross-pack reuse requires this original schema-4 plan");
   const cwd = teamworkTaskProject(input.taskRoot);
   if (!cwd) throw new Error("Provider reuse has no exact owning project");
+  let relocation: { from: string; to: string } | undefined;
+  if (terminalTaskDirectory(input.taskRoot) && plan.taskLocation) {
+    const task = readPlanFile(path.join(input.taskRoot, "task.json")) as {
+      id?: unknown;
+      status?: unknown;
+    };
+    const taskBase = fs.realpathSync(path.join(cwd, ".trellis", "tasks"));
+    const original = path.relative(taskBase, plan.taskLocation);
+    if (
+      task.id !== plan.taskId ||
+      (task.status !== "completed" && task.status !== "cancelled") ||
+      path.basename(plan.taskLocation) !== path.basename(input.taskRoot) ||
+      original === ".." ||
+      original.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(original)
+    )
+      throw new Error(
+        "Historical context relocation does not identify the original task",
+      );
+    relocation = { from: plan.taskLocation, to: input.taskRoot };
+  }
   const seen = new Set<string>();
   let current: TeammateReuseReference | undefined = input.reuse;
   let before = input.beforeSeq ?? Infinity;
@@ -944,7 +968,7 @@ export function assertTeamworkReuseChain(input: {
       throw new Error(
         "Provider reuse crosses a frozen sharing or execution boundary",
       );
-    assertTeammateContextCurrent(assignment.execution.launch, cwd);
+    assertTeammateContextCurrent(assignment.execution.launch, cwd, relocation);
     const facts = events.filter(
       (event): event is CoordinationTeamworkEvent =>
         event.kind === "coordination" &&
@@ -1640,17 +1664,16 @@ export async function runTeamworkCoordinator(
         states: batchStates,
       });
     }
-    const receipt: TeamworkReceipt = {
-      schemaVersion: 1,
-      batchId: plan.batchId,
-      status: "RECONCILIATION_REQUIRED",
-      assignments: plan.assignments.map((item) => ({
-        assignmentId: item.assignmentId,
-        status: final.get(item.assignmentId) ?? "UNKNOWN",
-      })),
+    const receipt = reconciliationReceipt(
+      plan,
+      await readCoordinationState({
+        sessionId: plan.sessionId,
+        batchId: plan.batchId,
+        projectKey,
+        cwd,
+      }),
       capacity,
-      retryCounts,
-    };
+    );
     await appendAction({
       sessionId: plan.sessionId,
       projectKey,
@@ -3605,15 +3628,43 @@ export async function reconcileTeamworkBatch(input: {
           assignmentId: planned.assignmentId,
           attemptId: attempt.attemptId,
           teammateId: teammate.teammateId,
+          ...(teammate.providerSessionId
+            ? { providerSessionId: teammate.providerSessionId }
+            : {}),
           terminal: true,
         };
-        await recordCoordinationEvent({
-          ...identity,
-          entity: "attempt",
-          action: "terminal_observed",
-          payload: { observedAt: delivery.payload?.observedAt },
-          idempotencyKey: `${plan.batchId}:terminal:${attempt.attemptId}`,
-        });
+        const terminalKey = `${plan.batchId}:terminal:${attempt.attemptId}`;
+        const originalTerminal = events.find(
+          (event) => event.idempotencyKey === terminalKey,
+        );
+        if (originalTerminal) {
+          if (
+            originalTerminal.kind !== "coordination" ||
+            originalTerminal.action !== "terminal_observed" ||
+            originalTerminal.batchId !== plan.batchId ||
+            originalTerminal.assignmentId !== planned.assignmentId ||
+            originalTerminal.attemptId !== attempt.attemptId ||
+            originalTerminal.teammateId !== teammate.teammateId ||
+            originalTerminal.terminal !== true ||
+            (originalTerminal.providerSessionId !== undefined &&
+              originalTerminal.providerSessionId !==
+                teammate.providerSessionId) ||
+            (originalTerminal.payload?.observedAt !== undefined &&
+              originalTerminal.payload.observedAt !==
+                delivery.payload?.observedAt)
+          )
+            throw new Error(
+              "Original terminal observation conflicts with its recovered delivery",
+            );
+        } else {
+          await recordCoordinationEvent({
+            ...identity,
+            entity: "attempt",
+            action: "terminal_observed",
+            payload: { observedAt: delivery.payload?.observedAt },
+            idempotencyKey: terminalKey,
+          });
+        }
         for (const [entity, id, state] of [
           ["teammate", teammate.teammateId, teammate.state],
           ["attempt", attempt.attemptId, attempt.state],
@@ -4123,8 +4174,14 @@ export async function reviewTeamworkReport(input: {
         (plan.ownerGeneration ?? 0)
       )
         throw new Error("Native task ownership changed during Teamwork review");
+      if (!fs.lstatSync(dispositionPath, { throwIfNoEntry: false })) {
+        assertTeamworkPlanCurrent(plan, taskRoot);
+        assertTeammateContextCurrent(assignment.execution.launch, cwd);
+      }
       writeTeammateDisposition({
         taskRoot,
+        publish: (staged, target) =>
+          publishTeamworkReview(taskRoot, plan, staged, target),
         briefPath: assignment.briefPath,
         identity: {
           taskId: plan.taskId,

@@ -307,7 +307,6 @@ export function scanLiveWorkers(
       ),
   );
   for (const entry of entries) {
-    if (entry.startsWith(".")) continue;
     // Stores created before name validation may hold directories with
     // now-invalid names (spaces, CJK, ...). They can never host workers —
     // skip them instead of letting workerFile/sessionDir throw mid-scan.
@@ -373,6 +372,10 @@ export function scanLiveWorkers(
       );
       if (
         !alive &&
+        !fs.lstatSync(
+          workerFile(entry, state.workerId, "reservation", project),
+          { throwIfNoEntry: false },
+        ) &&
         !fs.lstatSync(scopeFile, { throwIfNoEntry: false }) &&
         !fs.lstatSync(unknownExit, { throwIfNoEntry: false })
       )

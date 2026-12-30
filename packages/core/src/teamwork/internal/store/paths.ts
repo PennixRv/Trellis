@@ -194,7 +194,6 @@ export function listSessionIdsInProject(project: string): string[] {
     return [];
   }
   for (const entry of entries) {
-    if (entry.startsWith(".")) continue;
     // Pre-validation legacy dirs (spaces, CJK, ...) can never be valid
     // valid Teamwork Sessions; returning them would make the watcher's sessionDir/
     // eventsPath calls throw and kill cross-session discovery.

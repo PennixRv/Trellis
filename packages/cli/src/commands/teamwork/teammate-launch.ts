@@ -354,19 +354,31 @@ export function buildTeammateLaunchSpec(input: {
 export function assertTeammateContextCurrent(
   launch: TeammateLaunchSpec,
   cwd: string,
+  relocation?: { from: string; to: string },
 ): void {
   if (launch.reportVersion !== 2) return;
   const trustedRoots = resolveTrustedRoots(cwd);
+  const location = (file: string): string => {
+    if (!relocation) return file;
+    const original = path.resolve(relocation.from);
+    const relative = path.relative(original, path.resolve(cwd, file));
+    return relative !== "" &&
+      relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative)
+      ? path.resolve(relocation.to, relative)
+      : file;
+  };
   const actual = hash(
     launch.contextPaths
       .map(
         (file) =>
-          `${file}\0${readContextText(requireRegularFile(cwd, file, "teammate context file"), cwd, trustedRoots)}`,
+          `${file}\0${readContextText(requireRegularFile(cwd, location(file), "teammate context file"), cwd, trustedRoots)}`,
       )
       .concat(
         launch.contextManifests.map(
           (manifest) =>
-            `manifest\0${manifest}\0${readContextText(requireRegularFile(cwd, manifest, "teammate context manifest"), cwd, trustedRoots)}`,
+            `manifest\0${manifest}\0${readContextText(requireRegularFile(cwd, location(manifest), "teammate context manifest"), cwd, trustedRoots)}`,
         ),
       )
       .join("\0"),

@@ -501,6 +501,8 @@ unresolved items and deviations. Historical launches without this version keep
 their schema-1 report contract. Never synthesize a new valid answer from a
 legacy report.
 
+整份 managed `report.json`（包括身份、证据、JSON 转义和末尾换行）最多为 131072 个 UTF-8 字节，写入与读取使用同一边界。版本 2 的外层证据和 content 使用同一次规范化结果；摘要仍绑定原始字节。
+
 Agent callers use `run --json`, `batch --json`, or
 `wait --json --from <one-worker> --input-seq <seq>` for a targeted interactive send. All return one `trellis_result` envelope
 separating execution facts, content validation, model status and disposition.
@@ -509,6 +511,8 @@ the task workflow. Persistent results bind replies to `inputSeq`/`turnId`;
 batch results expose verified content, artifact paths and SHA-256. Cleanup
 must not invalidate returned content. Human run text and event waits remain
 compatible views; diagnostics must not pollute machine stdout.
+
+回执、成员处置及报告选择取同一已验证事件前缀。`reports` 列出每个最终成员，无尝试失败及退出未确认分别保留准确关联；未确认项使用 `disposition: "unconfirmed"`、`validation: "not_run"`，不伪报执行失败。原审阅决定与当前文件验证分开。
 
 Initialization instructions contain role rules and the mode result contract.
 Reference data travels with task input. Manifest `delivery` is `inline`
@@ -547,6 +551,8 @@ settlement and report review. Preview never releases it. Reconcile may release
 an unstarted hold only after proving that the coordinator is gone and that no
 batch evidence was written.
 
+容量限于同一存储根及项目桶，全局会话使用另一桶；不是全机配额，也不提供跨桶首次准入 FIFO。合法点前缀名称与尚无 PID 的原生启动预留同等识别，未知占用不按退出回收。
+
 ## Change and verification requirements
 
 ### Foreground host wait windows
@@ -574,6 +580,8 @@ automatic acceptance. Accepting a review report is not product or task
 acceptance, and must not wait for the suggested fixes. Narrative agreement
 and implementation do not update the receipt or activity projection.
 
+首次审阅同时复核本成员当前来源及 Task 接受依据。准备好的不可变处置由 Task 原生入口在同一布局锁内核对活动阶段、修订和所有者代次后发布，不在检查返回后由另一个未持锁的写者提交。已经发布的完全相同决定仍可在阶段变化后幂等补齐，不重签历史。
+
 ### Lost foreground host handle recovery
 
 `reconcile <plan> --task <task> --wait <seconds>` observes the same batch for an
@@ -587,12 +595,16 @@ batch result builder for reports/artifact identities. Missing receipt append
 remains pending; conflicting durable facts fail closed. Concurrent/repeated or
 interrupted observers never change execution counts or resource ownership.
 
+仅有计划而无可观察批次／预留时，观察仍返回 `pending` 并明确缺事实，不推断从未派发。所有 `--execute` 分支在读取计划前统一要求非空 `--reason`；缺参给出准确诊断，不误导反复观察，也不打印未处理的堆栈。
+
 Foreground schema-1 projections may add plan/task/deadline locators. The shared
 guard admits only narrowly parsed recovery commands matching the protected
 identity and safe paths. Missing legacy locators require explicit original
 inputs; corrupt/symlinked records do not authorize arbitrary reads or writes.
 The guard has no host-handle mapping and does not prove a continuation belongs
 to the batch. CLI validation is independent from Hook permission.
+
+等待定位记录的发布、读取及清理共用 65536 字节上限。可读记录的观察同样匹配准确哈希和路径，只有缺损记录才允许受限定位；特殊字符路径使用同一解析器可接受的规范字面量引用。清理后仍有冲突、超限或不可读定位时显式失败，不提前报告已清除。Stop 纠偏给出原计划观察入口，并在普通有界退出证据之前核对未清等待；真实用户中断保持优先。
 
 Under the existing capacity lock, a verified absent reservation owner permits
 previewing a nonterminal recovery transition without writes. Explicit execute
@@ -613,6 +625,8 @@ settlement; all other malformed reservation failures remain errors.
 终态任务的旧 schema 2 批次没有所有者代次时，已失败的尝试可能在 `FINAL_FAILED` 后才记录退出。须核对原计划、尝试、队员及唯一匹配的进程启动和退出，保留失败结论。已提交报告仍要求退出先于终止。
 
 历史结清持有项目 worker 锁和 Task CLI 布局锁；仍可审查的交接任务在两者之间另取批次 review 锁。单条 `historical_settled` 事件一并记录原裁决或保留未采纳、理由及 `HISTORICAL_SETTLED` 回执；同步事件日志并回读后才解除匹配的占用。已结批次仅余预留时，核对原尝试退出、报告和持久回执，使用 `--execute --reason <text>` 清理，不再裁决。原报告、已有裁决、任务接受结果和未结的其他批次不变。历史终态不是当前接受或失败重试依据，自动或显式证据清理不得借该终态删除原报告。
+
+历史预览先核原回执与其各自事件前缀；首次追加 `historical_settled` 时，在原事件锁内再核旧回执、原批末序号和拟追加投影。冲突不产生新决定；相同原决定仍由已有幂等键续办。归档后的共享来源按已核实的终态任务 ID、原位置和当前位置重定位读取，摘要保留冻结路径；内容变化仍拒绝，新派发的物理目录要求不变。
 
 旧容量核销与报告结算分开。已完成或已取消任务的过期 schema 2 批次，只有唯一旧预留、单次本地 Codex 派发、原报告、未决回执、原租约和唯一已结束的 Linux 启动区间相互印证时，才可用 `reconcile PLAN --task TASK_DIR --retire-legacy-capacity` 预览。执行须同时提供预览摘要、`--execute` 和 `--reason`。`historical_capacity_retired` 在事件锁内核对原序列，持久回读后才清除匹配预留。保留 `UNKNOWN`、原报告及事件；不得将其作为退出、采纳、重试或删除证据的依据。中断时沿相同摘要和理由恢复，不降级到不识别该事件的版本。
 

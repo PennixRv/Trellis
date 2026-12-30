@@ -17,6 +17,7 @@ import { canonicalJson } from "./canonical-json.js";
 import { readContextBytes } from "./context-loader.js";
 
 export type ReportStatus = "complete" | "blocked" | "incomplete" | "error";
+export const MAX_TEAMMATE_REPORT_BYTES = 128 * 1024;
 
 export type { CoordinationMode } from "./coordination.js";
 
@@ -397,8 +398,17 @@ function writeImmutableJson(
   filePath: string,
   value: unknown,
   idempotent = false,
+  publish: (staged: string, target: string) => void = fs.linkSync,
 ): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  if (idempotent && fs.lstatSync(filePath, { throwIfNoEntry: false })) {
+    if (
+      fs.lstatSync(filePath).isFile() &&
+      fs.readFileSync(filePath, "utf8") === JSON.stringify(value) + "\n"
+    )
+      return;
+    throw new Error(`artifact already exists: ${filePath}`);
+  }
   const temporary = path.join(
     path.dirname(filePath),
     `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
@@ -413,7 +423,7 @@ function writeImmutableJson(
     }
     // linkSync is exclusive on the destination and therefore preserves the
     // write-once contract even when another coordinator races this attempt.
-    fs.linkSync(temporary, filePath);
+    publish(temporary, filePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
       if (
@@ -1183,16 +1193,18 @@ export function validateTeammateReport(
   const sourceDigest = boundedText(value.source_digest, "report.source_digest");
   if (!Array.isArray(value.evidence))
     throw new Error("report.evidence must be an array");
-  const evidence = value.evidence.map((entry, index) => {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry))
-      throw new Error(`report.evidence[${index}] must be an object`);
-    const item = entry as Record<string, unknown>;
-    return {
-      id: id(item.id, `report.evidence[${index}].id`),
-      locator: boundedText(item.locator, `report.evidence[${index}].locator`),
-      summary: boundedText(item.summary, `report.evidence[${index}].summary`),
-    };
-  });
+  const evidence =
+    content?.evidence ??
+    value.evidence.map((entry, index) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry))
+        throw new Error(`report.evidence[${index}] must be an object`);
+      const item = entry as Record<string, unknown>;
+      return {
+        id: id(item.id, `report.evidence[${index}].id`),
+        locator: boundedText(item.locator, `report.evidence[${index}].locator`),
+        summary: boundedText(item.summary, `report.evidence[${index}].summary`),
+      };
+    });
   if (evidence.length === 0)
     throw new Error("report.evidence must include at least one item");
   const report: TeammateReport = {
@@ -1900,6 +1912,29 @@ export function writeTeammateReport(input: {
     input.identity,
     input.sourceDigest,
   );
+  const payload = {
+    ...report.content,
+    schema_version: report.schemaVersion,
+    task_id: report.taskId,
+    batch_id: report.batchId,
+    assignment_id: report.assignmentId,
+    attempt_id: report.attemptId,
+    teammate_id: report.teammateId,
+    plan_hash: report.planHash,
+    phase_id: report.phaseId,
+    task_route_revision: report.taskRouteRevision,
+    input_revision: report.inputRevision,
+    status: report.status,
+    source_digest: report.sourceDigest,
+    evidence: report.evidence,
+  };
+  if (
+    Buffer.byteLength(JSON.stringify(payload) + "\n", "utf8") >
+    MAX_TEAMMATE_REPORT_BYTES
+  )
+    throw new Error(
+      `teammate report exceeds ${MAX_TEAMMATE_REPORT_BYTES} UTF-8 JSON bytes`,
+    );
   writeImmutableJson(
     attemptArtifactPath(
       input.taskRoot,
@@ -1907,22 +1942,7 @@ export function writeTeammateReport(input: {
       input.identity.attemptId,
       "report.json",
     ),
-    {
-      ...report.content,
-      schema_version: report.schemaVersion,
-      task_id: report.taskId,
-      batch_id: report.batchId,
-      assignment_id: report.assignmentId,
-      attempt_id: report.attemptId,
-      teammate_id: report.teammateId,
-      plan_hash: report.planHash,
-      phase_id: report.phaseId,
-      task_route_revision: report.taskRouteRevision,
-      input_revision: report.inputRevision,
-      status: report.status,
-      source_digest: report.sourceDigest,
-      evidence: report.evidence,
-    },
+    payload,
   );
 }
 
@@ -1949,6 +1969,7 @@ export function writeTeammateDisposition(input: {
   sourceDigest: string;
   status: TeammateDispositionStatus;
   reason?: string;
+  publish?: (staged: string, target: string) => void;
   review?: {
     plan_hash: string;
     phase_id: string;
@@ -1994,6 +2015,7 @@ export function writeTeammateDisposition(input: {
       ...(input.review ? { review: input.review } : {}),
     },
     input.review !== undefined,
+    input.publish,
   );
 }
 
@@ -2073,14 +2095,19 @@ export function readTeammateReport(input: {
       "could not inspect teammate report",
     );
   }
-  if (!stat.isFile() || stat.size > 128 * 1024)
+  if (!stat.isFile() || stat.size > MAX_TEAMMATE_REPORT_BYTES)
     throw new TeammateReportReadError(
       "storage",
       "teammate report must be a regular file under 131072 bytes",
     );
   let raw: Buffer;
   try {
-    raw = readContextBytes(reportPath, input.taskRoot, [], 128 * 1024);
+    raw = readContextBytes(
+      reportPath,
+      input.taskRoot,
+      [],
+      MAX_TEAMMATE_REPORT_BYTES,
+    );
   } catch (error) {
     if (isMissingFile(error))
       throw new TeammateReportReadError(

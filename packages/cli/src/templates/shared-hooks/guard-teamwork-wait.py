@@ -15,6 +15,8 @@ import stat
 import sys
 from pathlib import Path
 
+MAX_FOREGROUND_WAIT_BYTES = 65_536
+
 
 def safe_path(value: str, root: Path) -> Path:
     candidate = Path(os.path.abspath(root / value))
@@ -38,9 +40,10 @@ def read_record(file: Path, limit: int) -> dict:
 
 
 def recovery_arguments(command: str) -> tuple[str, str, str] | None:
-    if any(character in command for character in "$`;\n\r&|<>"):
-        return None
     argv = shlex.split(command)
+    # Special characters are allowed only in canonical literal shell arguments.
+    if any(character in command for character in "$`;\n\r&|<>") and command != shlex.join(argv):
+        return None
     if argv[:3] != ["trellis", "teamwork", "reconcile"] or len(argv) < 6:
         return None
     plan = argv[3]
@@ -69,14 +72,14 @@ def recovery_arguments(command: str) -> tuple[str, str, str] | None:
             return None
     if "--confirm-unknown-process-exit" in options and "--execute" not in options:
         return None
-    if "--execute" in options and not str(options.get("--reason", "")).strip():
-        return None
     if "--retain-historical-reports" in options:
         digest = str(options["--retain-historical-reports"])
         if ("--execute" not in options or "--confirm-unknown-process-exit" in options
                 or len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest)):
             return None
-    mode = "manual" if "--confirm-unknown-process-exit" in options else "verify" if "--execute" in options else "observe"
+    mode = ("missing_reason" if "--execute" in options and not str(options.get("--reason", "")).strip()
+            else "manual" if "--confirm-unknown-process-exit" in options
+            else "verify" if "--execute" in options else "observe")
     return plan, task, mode
 
 
@@ -112,7 +115,7 @@ def decision(payload: dict) -> dict | None:
         state: dict = {}
         try:
             safe_path(str(record), root)
-            state = read_record(record, 4096)
+            state = read_record(record, MAX_FOREGROUND_WAIT_BYTES)
             if state.get("schemaVersion") != 1 or state.get("state") != "waiting":
                 raise ValueError("unsupported foreground projection")
             session_id, batch_id, plan_hash = (state.get(key) for key in ("sessionId", "batchId", "planHash"))
@@ -152,9 +155,7 @@ def decision(payload: dict) -> dict | None:
                     session_id, batch_id = plan.get("session_id"), plan.get("batch_id")
                     if isinstance(session_id, str) and session_id and isinstance(batch_id, str) and batch_id:
                         expected = hashlib.sha256(f"{session_id}:{batch_id}".encode()).hexdigest() + ".json"
-                        if arguments[2] == "observe" and any(record.name == expected for record in records):
-                            return None
-                        if arguments[2] == "verify" and expected in unreadable:
+                        if arguments[2] in {"observe", "verify"} and expected in unreadable:
                             record = safe_path(str(directory / expected), root)
                             info = record.lstat()
                             damaged = unreadable[expected]
@@ -162,13 +163,15 @@ def decision(payload: dict) -> dict | None:
                                 ("sessionId", session_id), ("batchId", batch_id), ("planHash", plan.get("plan_hash"))))
                             paths_agree = all(key not in damaged or safe_path(damaged[key], root) == expected_path for key, expected_path in (
                                 ("planPath", plan_path), ("taskRoot", task_path)))
-                            if stat.S_ISREG(info.st_mode) and info.st_size <= 4096 and identity_agrees and paths_agree:
+                            if stat.S_ISREG(info.st_mode) and info.st_size <= MAX_FOREGROUND_WAIT_BYTES and identity_agrees and paths_agree:
                                 # Native reconcile still verifies the frozen plan, owner and exit.
                                 return None
                 matches = [state for state in states if state["sessionId"] == plan.get("session_id") and state["batchId"] == plan.get("batch_id") and state["planHash"] == plan.get("plan_hash")]
                 if len(matches) == 1:
                     state = matches[0]
                     if ("planPath" not in state or safe_path(state["planPath"], root) == plan_path) and ("taskRoot" not in state or safe_path(state["taskRoot"], root) == task_path):
+                        if arguments[2] == "missing_reason":
+                            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "Native reconciliation --execute requires --reason <text>. Keep this original frozen plan and task; supply the evidence-backed disposition reason. This is a parameter error, not a request to repeat foreground observation or redispatch."}}
                         return None
         except (OSError, ValueError, TypeError):
             pass
