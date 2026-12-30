@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.78",
+  "description": "统一收敛两轮工作流审查：Teamwork、独立工作树委派、只读活动及打包指引",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "严格冻结输入及共享历史许可；准确报告结算、退出和引用保全；委派授权、物理身份、实际集成树和安全恢复；当前与历史独立分页及原工作包身份；Paseo 0.23.2自有消费者兼容；按收益派发和Codex 6.1 Sol teammate默认配置",
+  "migrations": [],
+  "notes": "No migration required."
+}
