@@ -138,13 +138,13 @@ export function registerTaskProgressCommand(program: Command): void {
   task
     .command("delegation")
     .description(
-      "Read the current controller's delegation view, or explicitly archive a closed attempt",
+      "Read the controller's delegation view; archive sessions in the native Paseo menu",
     )
     .requiredOption("--thread <thread>", "Codex controller thread")
     .requiredOption("--server-id <id>", "Paseo daemon identity")
     .option("--activity", "read the version 2 controller activity projection")
-    .option("--task <id>", "Exact child task for archive")
-    .option("--archive <attempt>", "Exact accepted attempt to archive")
+    .option("--task <id>", "retired archive input; use the native Paseo menu")
+    .option("--archive <attempt>", "retired input; no archive will be sent")
     .action(
       (opts: {
         thread: string;
@@ -153,12 +153,19 @@ export function registerTaskProgressCommand(program: Command): void {
         task?: string;
         archive?: string;
       }) => {
-        if (Boolean(opts.task) !== Boolean(opts.archive))
-          throw new Error("--task and --archive must be supplied together");
-        if (opts.activity && opts.archive)
-          throw new Error("--activity is read-only");
-        if (!fs.existsSync(path.join(process.cwd(), ".trellis", "tasks"))) {
-          if (opts.archive) throw new Error("No Trellis controller");
+        if (opts.task || opts.archive)
+          throw new Error(
+            "Archive input is retired; use the native Paseo menu. No archive was sent.",
+          );
+        try {
+          if (
+            !fs
+              .statSync(path.join(process.cwd(), ".trellis", "tasks"))
+              .isDirectory()
+          )
+            throw new Error("Trellis tasks path is not a directory");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           console.log(
             JSON.stringify(
               opts.activity
@@ -193,20 +200,17 @@ export function registerTaskProgressCommand(program: Command): void {
               "--server-id",
               opts.serverId,
               ...(opts.activity ? ["--view-version", "2"] : []),
-              ...(opts.archive && opts.task
-                ? ["--task", opts.task, "--archive", opts.archive]
-                : []),
             ],
             {
               encoding: "utf8",
-              timeout: opts.archive ? 125_000 : 3_000,
+              timeout: 3_000,
               maxBuffer: 256 * 1024,
             },
           );
           process.stdout.write(out);
         } catch (error) {
           process.stderr.write(
-            `Trellis delegation view or archive unavailable; refresh before retrying: ${error instanceof Error ? error.message : String(error)}\n`,
+            `Trellis delegation view unavailable; refresh before retrying: ${error instanceof Error ? error.message : String(error)}\n`,
           );
           process.exitCode = 1;
         }

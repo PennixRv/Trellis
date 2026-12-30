@@ -39,6 +39,58 @@ function writeTask(directory: string, status: string): void {
 }
 
 describe("task progress", () => {
+  it.each([
+    ["--task", "child"],
+    ["--archive", "attempt"],
+    ["--task", "child", "--archive", "attempt"],
+  ])(
+    "rejects retired archive inputs without a native side effect: %j",
+    async (...retired) => {
+      const project = makeProject();
+      vi.spyOn(process, "cwd").mockReturnValue(project);
+      const program = new Command();
+      registerTaskProgressCommand(program);
+      await expect(
+        program.parseAsync([
+          "node",
+          "trellis",
+          "task",
+          "delegation",
+          "--thread",
+          "controller",
+          "--server-id",
+          "daemon",
+          ...retired,
+        ]),
+      ).rejects.toThrow("Archive input is retired");
+      expect(execFileSync).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not present an inaccessible controller directory as complete empty activity", async () => {
+    const project = makeProject();
+    vi.spyOn(process, "cwd").mockReturnValue(project);
+    vi.spyOn(fs, "statSync").mockImplementation(() => {
+      throw Object.assign(new Error("access denied"), { code: "EACCES" });
+    });
+    const program = new Command();
+    registerTaskProgressCommand(program);
+    await expect(
+      program.parseAsync([
+        "node",
+        "trellis",
+        "task",
+        "delegation",
+        "--thread",
+        "controller",
+        "--server-id",
+        "daemon",
+        "--activity",
+      ]),
+    ).rejects.toThrow("access denied");
+    expect(execFileSync).not.toHaveBeenCalled();
+  });
+
   it("uses the saved project launcher for the native delegation call", async () => {
     const project = makeProject();
     fs.writeFileSync(

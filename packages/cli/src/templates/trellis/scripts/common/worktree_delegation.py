@@ -1091,6 +1091,7 @@ def _retire_with_claim(record: dict, path: Path, request: dict, evidence: dict) 
 
 
 def _validated_input_candidates(record: dict, path: Path) -> list[dict]:
+    from .task_workflow import TaskWorkflowError
     if record.get("quarantined") or not record.get("inputs"):
         fail("quarantined or inputless attempt cannot be accepted as integrated")
     for item in record["inputs"]:
@@ -1107,7 +1108,12 @@ def _validated_input_candidates(record: dict, path: Path) -> list[dict]:
         if not report:
             fail("every consumed input batch needs its own candidate before acceptance")
         if item["stage"] != "prepare":
-            git(Path(record["worktree_path"]), "merge-base", "--is-ancestor", report["head_commit"], "HEAD")
+            try:
+                git(Path(record["worktree_path"]), "merge-base", "--is-ancestor", report["head_commit"], "HEAD")
+            except TaskWorkflowError as error:
+                raise TaskWorkflowError("TASK_DELEGATE_WITHHELD",
+                    f"historical input {item['id']} HEAD is no longer an ancestor; "
+                    "append repair commits within this binding, or retain the source for owner review/new binding") from error
             if report["kind"] == "result":
                 clean_result(record, report, path)
         candidates.append(report)

@@ -2645,6 +2645,40 @@ print('second safety finished before first RPC returned')
                 with self.assertRaisesRegex(TaskWorkflowError, "conflicting candidates"):
                     capsule._project(self.root, self.child, {}, record, "local")
 
+    def test_same_binding_rework_appends_commits_and_identifies_rewritten_historical_input(self):
+        record = self.modern_record()
+        first = {"id": "first", "stage": "execute", "delivery": "consumed", "turn_id": "first-turn"}
+        latest = {"id": "repair", "stage": "followup", "delivery": "consumed", "turn_id": "repair-turn"}
+        record["inputs"] = [first, latest]
+
+        def publish(item):
+            report = self.modern_report(record, item, "result")
+            report.update(changed_paths=["source.py"], source_commits=self.git(
+                "rev-list", "--reverse", record["binding"]["base_commit"] + "..HEAD").splitlines())
+            location = self.target / ".trellis-delegation" / record["attempt_id"] / item["id"] / "result.json"
+            d.save(location, report)
+            return location
+
+        (self.target / "source.py").write_text("value = 2\n")
+        self.git("add", "source.py")
+        self.git("-c", "commit.gpgsign=false", "commit", "-m", "first delivery")
+        original = publish(first)
+        original_bytes = original.read_bytes()
+        (self.target / "source.py").write_text("value = 3\n")
+        self.git("add", "source.py")
+        self.git("-c", "commit.gpgsign=false", "commit", "-m", "append repair")
+        publish(latest)
+        path = d.runtime_path(self.root, self.child.name)
+        self.assertEqual(len(d._validated_input_candidates(record, path)), 2)
+        old_head = self.git("rev-parse", "HEAD")
+        rewritten = self.git("commit-tree", self.git("rev-parse", "HEAD^{tree}"),
+                             "-p", record["binding"]["base_commit"], "-m", "rewritten fixture history")
+        self.git("update-ref", "refs/heads/main", rewritten, old_head)
+        publish(latest)
+        with self.assertRaisesRegex(TaskWorkflowError, "historical input first HEAD.*append repair commits"):
+            d._validated_input_candidates(record, path)
+        self.assertEqual(original.read_bytes(), original_bytes)
+
     def test_preparation_continuation_keeps_latest_readiness_and_business_followup_separate(self):
         record = self.modern_record()
         first = {"id": "first", "stage": "prepare", "delivery": "consumed", "turn_id": "first-turn"}
