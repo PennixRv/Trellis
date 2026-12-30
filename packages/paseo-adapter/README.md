@@ -21,6 +21,13 @@ absolute local socket or a WebSocket on localhost, 127.0.0.1 or ::1. Capability 
 `sdk_version` from the informational `daemon_version`.
 Bottom-level approval/context settings use native defaults.
 
+Capability output also declares `creation_lifecycle` from the connected daemon
+and `timeline_input_sources` from this adapter's projection. New delegation
+requires both before allocating a workspace. Creation and resource visibility
+do not establish readiness: the controller checks the first preparation
+input's actual provider, model, mode, effort, nonarchived state and completed
+initialization.
+
 In a Pennix deployment, admission and new work read `pennix config paseo --json`
 and must use its single configured local instance. Missing/incompatible policy
 is an explicit failure, not a fallback to another home. Bound safety operations
@@ -30,6 +37,8 @@ original home. Standalone use without Lifecycle retains native home selection.
 `prepare-workspace` supports explicit `target_mode: "directory"` as well as the
 default worktree mode. `prepare-agent` accepts an explicit UUID `agent_id` and
 can omit the initial prompt so the controller can publish identity first.
+New controllers also supply a UUID `workspace_id` to `prepare-workspace`;
+the adapter forwards it as the SDK's caller-selected `workspaceId`.
 `execute` and `followup` send `messageId` with native `queue` behavior, including
 when already busy; their receipt does not prove consumption or completion.
 
@@ -55,6 +64,24 @@ archived Agents cannot provide the inventories needed for new acceptance or reus
 proves that every writer has stopped. `reuse-agent` requires a closed matching
 agent with no queued input or background work; the controller separately owns
 new authorization, context switching and whether reuse is permitted.
+
+Timeline projection distinguishes peer messages, Agent notifications, change
+notifications and scheduled input from ordinary tools, retaining source kinds,
+message IDs, sequence positions and turns without their bodies. A row without a
+turn is unresolved, not consumed or proven rejected. An independent complete
+queue can still authorize withdrawal of that controller's exact queued IDs.
+Neither a single timeline projection nor a send receipt proves exactly-once
+provider execution across a restart.
+
+The current native background inventory does not identify an item's originating
+delegation input. The controller therefore does not stop every background item
+on an Agent as a side effect of interrupting one package. It disables dispatch,
+preserves the claim and reports remaining work; exact item handling and runtime
+closure use native Paseo before reconciliation. The adapter's explicit
+`stop-background` operation remains available for an independently scoped call.
+Safety requests may include the frozen `native_cwd` spelling alongside the
+canonical `cwd`: existing paths must resolve to the same checkout, while a
+missing path must match that original spelling exactly.
 
 Before allocating an attempt, the controller can issue `writer-queue` with an
 explicit `attempt_id: null`, a valid binding revision and the verified daemon

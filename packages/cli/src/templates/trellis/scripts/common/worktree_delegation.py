@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,12 @@ def controller_transaction(root: Path):
     lock = layout_lock(root)
     lock.__enter__()
 
+    def owners(child_dir, *, safety):
+        from .task_continuity import _load_owner, _ownership_path
+        _, _, _, parent_dir = contract.task_inputs(child_dir, require_authorization=not safety)
+        return [_load_owner(_ownership_path(root, directory.relative_to(root).as_posix()))
+                for directory in (parent_dir, child_dir)]
+
     def rpc(record, operation, payload, *, native_record=None) -> dict:
         nonlocal lock
         path = runtime_path(root, record["control_task_name"])
@@ -83,7 +90,12 @@ def controller_transaction(root: Path):
             record["cancel_requested"] = True
         if not safety and record.get("cancel_requested"):
             fail("cancellation is pending; no additional business inputs may be sent")
-        expected = {key: record.get(key) for key in identity_keys}
+        protected = (*identity_keys, "status", "intent", "send_pending", "safety_intent", "pending_retirement",
+                     "execution_permission", "cancel_requested", "quarantined", "daemon_identity",
+                     "inputs", "withdrawals", "native_closure", "queue_evidence", "timeline_epoch",
+                     "independent_foreign_turns", "unresolved_foreign_inputs")
+        expected = copy.deepcopy({key: record.get(key) for key in protected})
+        original_owners = owners(child_dir, safety=safety)
         save(path, record)
         lock.__exit__(None, None, None)
         lock = None
@@ -105,11 +117,28 @@ def controller_transaction(root: Path):
             evidence = {"pages": len(pages) if isinstance(pages, list) else None,
                         "epoch": epoch if isinstance(epoch, str) and len(epoch) <= 128 else None}
         latest = read(path)
-        if (any(latest.get(key) != value for key, value in expected.items())
+        authority_error = None
+        try:
+            current(root, _task_dir(record["control_task_name"]), require_authorization=not safety)
+            owner_changed = owners(_task_dir(record["control_task_name"]), safety=safety) != original_owners
+        except TaskWorkflowError as error:
+            authority_error = error.code
+            owner_changed = True
+        if (owner_changed or any(latest.get(key) != value for key, value in expected.items())
                 or latest.get("status") == "retired" and record.get("status") != "retired"):
-            latest.setdefault("late_receipts", []).append({"operation": operation, "observation": evidence})
+            receipt = {"operation": operation, "attempt_id": expected["attempt_id"],
+                       "binding_revision": expected["binding"]["binding_revision"],
+                       "intent": expected["intent"],
+                       "request": {key: payload[key] for key in (
+                           "agent_id", "workspace_id", "client_message_id", "previous_attempt_id") if key in payload},
+                       "observation": evidence}
+            if authority_error:
+                receipt["authority_error"] = authority_error
+            receipts = latest.setdefault("late_receipts", [])
+            if receipt not in receipts:
+                receipts.append(receipt)
             save(path, latest)
-            fail("resource mapping changed during RPC; late receipt preserved without granting writes")
+            fail("controller authority or operation changed during RPC; late receipt preserved without granting writes")
         for key, value in latest.items():
             if record.get(key) != value:
                 record[key] = value
@@ -128,21 +157,41 @@ def controller_transaction(root: Path):
             lock.__exit__(None, None, None)
 
 
+def _clear_unsubmitted_agent(root: Path, record: dict, path: Path) -> None:
+    expected = {"agent_id": record.get("agent_id"), "attempt_id": record["attempt_id"],
+                "binding_revision": record["binding"]["binding_revision"]}
+    agent_id = expected["agent_id"]
+    if (record.get("agent_not_submitted") != expected or record.get("inputs")
+            or not isinstance(agent_id, str) or not SAFE_ID.fullmatch(agent_id)):
+        fail("no exact unsubmitted Agent proof; preserve the creation identity")
+    locator = root / ".trellis/.runtime/delegation-agents" / agent_id / "context.json"
+    if locator.resolve() != locator.absolute():
+        fail("redirected unsubmitted Agent locator; preserve its proof")
+    if locator.exists():
+        if read(locator) != {"version": 1, "kind": "delegation_agent_locator", "agent_id": agent_id,
+                             "context_ref": str(path.with_name("context.json"))}:
+            fail("unsubmitted Agent locator belongs to another mapping")
+        locator.unlink()
+    record.update(agent_id=None, intent=None, status="workspace_created")
+    record.pop("agent_not_submitted")
+    save(path, record)
+
+
 def prepare_agent(root: Path, child_dir: Path, record: dict, path: Path, *, rpc=None):
     from .task_workflow import TaskWorkflowError
     rpc = rpc or adapter
     modern = record["binding"].get("format_version") == 3
+    codegraph = "codegraph" in record["requirements"].get("required_tools", [])
+    tool = shutil.which("codegraph") if codegraph else None
+    if codegraph and not tool:
+        fail("required CodeGraph executable is unavailable to the controller")
+    tool_payload = {"codegraph_command": str(Path(tool).resolve(strict=True))} if tool else {}
     if modern and not record.get("agent_id"):
         record["agent_id"] = str(uuid.uuid4())
     context = projection(root, child_dir, record, path)
     role = Path(read(path.with_name("context.json"))["role_ref"]).read_text(encoding="utf8")
     if role.startswith("---\n"):
         role = role.split("\n---\n", 1)[1].lstrip("\n")
-    codegraph = "codegraph" in record["requirements"].get("required_tools", [])
-    tool = shutil.which("codegraph") if codegraph else None
-    if codegraph and not tool:
-        fail("required CodeGraph executable is unavailable to the controller")
-    tool_payload = {"codegraph_command": str(Path(tool).resolve(strict=True))} if tool else {}
     record["intent"] = "prepare-agent"
     save(path, record)
     creation = {"agent_id": record["agent_id"]} if modern else {"prompt": f"prepare：读取 {context}，只准备并提交 ready.json；当前 agent_id 映射由主控落盘，身份不完整时只报告阻断。"}
@@ -150,8 +199,14 @@ def prepare_agent(root: Path, child_dir: Path, record: dict, path: Path, *, rpc=
         agent = rpc(record, "prepare-agent", {"workspace_id": record["workspace_id"], "cwd": record["worktree_path"], "model": record["settings"]["model"], "effort": record["settings"]["effort"], "role": role, "context": str(context), **creation, "codegraph": codegraph, **tool_payload, "labels": {"trellis.control": record["control_project_id"], "trellis.child": record["binding"]["child_task_id"], "trellis.attempt": record["attempt_id"]}})["agent"]
     except TaskWorkflowError as error:
         if error.code == "TASK_DELEGATE_AGENT_NOT_SUBMITTED":
-            record.update(agent_id=None, intent=None)
-            save(path, record)
+            if modern:
+                record["agent_not_submitted"] = {"agent_id": record["agent_id"], "attempt_id": record["attempt_id"],
+                                                 "binding_revision": record["binding"]["binding_revision"]}
+                save(path, record)
+                _clear_unsubmitted_agent(root, record, path)
+            else:
+                record.update(agent_id=None, intent=None)
+                save(path, record)
         raise
     if not agent or not agent.get("id") or agent.get("workspaceId") != record["workspace_id"]:
         fail("agent creation outcome unknown; preserve intent")
@@ -405,6 +460,9 @@ def run(args):
                     raise TaskWorkflowError("TASK_DELEGATE_ADMISSION_REQUIRED", "current route dependency admission is not ready")
             record, path = current(root, child_dir, require_authorization=not safety_control)
             record["control_task_name"] = child_dir.name
+            if record.get("agent_not_submitted") and (
+                    operation == "start" or operation == "reconcile" and not args.recover and args.disposition == "retained"):
+                _clear_unsubmitted_agent(root, record, path)
             b = record["binding"]
             if record.get("pending_retirement") and operation not in {"inspect", "reconcile"}:
                 fail("retirement is pending; reconcile before starting or sending any other action")
@@ -440,6 +498,9 @@ def run(args):
                 package_admission(root, child_dir, record, path, allocate=True)
                 observed = rpc(record, "capability", {"cwd": b["target_locator"]})
                 record["daemon_identity"] = observed["identity"]
+                if observed.get("creation_lifecycle") is not True or observed.get("timeline_input_sources") is not True:
+                    fail("native creation lifecycle and complete input-source projection are required before allocating resources")
+                record["timeline_input_sources"] = True
                 if observed.get("timeline_batch") is True:
                     record["timeline_batch"] = True
                 if observed.get("features") != {"queue": True, "queue_management": True, "background_work": True, "runtime_close": True}:

@@ -44,6 +44,8 @@ def projection(root: Path, child_dir: Path, record: dict, path: Path):
     save(path.with_name("context.json"), context)
     if b.get("format_version") == 3 and record.get("agent_id"):
         locator = root / ".trellis/.runtime/delegation-agents" / record["agent_id"] / "context.json"
+        if locator.resolve() != locator.absolute():
+            fail("redirected stable Agent locator")
         save(locator, {"version": 1, "kind": "delegation_agent_locator", "agent_id": record["agent_id"],
                        "context_ref": str(path.with_name("context.json"))})
         return locator
@@ -111,6 +113,7 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
     inputs = {item["id"]: item for item in record.get("inputs", [])}
     seen, turns, foreign_turns = set(), {}, set()
     foreign_positions = {}
+    unassigned_foreign = []
     cursor, epoch = None, None
     buffered = []
     while True:
@@ -135,12 +138,22 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
             fail("native timeline epoch changed while reading; preserve pending inputs")
         epoch = page["epoch"]
         for entry in page["entries"]:
-            if entry.get("kind") != "user_message":
+            user_message = entry.get("kind") == "user_message"
+            native_message = entry.get("kind") == "native_message"
+            if not user_message and not native_message:
                 continue
+            if native_message and entry.get("source_kind") not in {
+                    "agent_message", "agent_notification", "change_request", "schedule"}:
+                fail("native input provenance is unavailable; preserve pending inputs")
             ids, turn = entry.get("message_ids"), entry.get("turn_id")
-            if not isinstance(ids, list) or not isinstance(turn, str) or not turn:
+            if (not isinstance(ids, list) or any(not isinstance(key, str) or not key for key in ids)
+                    or turn is not None and not isinstance(turn, str)):
                 fail("native user message/turn association is unavailable")
-            controlled = [key for key in ids if key in inputs]
+            controlled = [key for key in ids if key in inputs] if user_message else []
+            if not turn:
+                if not controlled or len(controlled) != len(ids):
+                    unassigned_foreign.append({"message_ids": ids, "seq_start": entry.get("seq_start")})
+                continue
             if not controlled or len(controlled) != len(ids):
                 foreign_turns.add(turn)
                 position = entry.get("seq_start")
@@ -173,14 +186,20 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
     prior_epoch = record.get("timeline_epoch")
     if set(inputs) != {item["id"] for item in record.get("inputs", [])}:
         fail("input inventory changed during observation; refresh without sending")
-    if prior_epoch is not None and prior_epoch != epoch:
-        # The complete new projection must independently prove every previously consumed message.
-        if any(item.get("turn_id") and key not in turns for key, item in inputs.items()):
-            fail("replacement timeline cannot prove previously consumed inputs")
     for key, item in inputs.items():
+        if not item.get("consumption") and prior_epoch is not None and item.get("turn_id"):
+            item["consumption"] = {"turn_id": item["turn_id"], "first_epoch": prior_epoch}
         if key in turns:
-            if key in queued:
-                fail("input is both queued and consumed; retry observation without sending")
+            original = item.get("consumption")
+            if (key in queued or item.get("delivery") == "withdrawn"
+                    or original and original["turn_id"] != turns[key]):
+                item.setdefault("delivery_conflict", {"original": original, "observed_turn": turns[key],
+                                                     "observed_epoch": epoch, "queued": key in queued})
+            if item.get("delivery_conflict"):
+                item["delivery"] = "unknown"
+                item.pop("turn_id", None)
+                continue
+            item.setdefault("consumption", {"turn_id": turns[key], "first_epoch": epoch})
             item.update({"delivery": "consumed", "turn_id": turns[key],
                          "foreign_input": turns[key] in foreign_turns})
         else:
@@ -193,6 +212,8 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
     record["timeline_epoch"] = epoch
     boundary = record.get("reuse_timeline_boundary") or {}
     prior_end = boundary.get("seq") if boundary.get("epoch") == epoch else None
+    record["unresolved_foreign_inputs"] = [entry for entry in unassigned_foreign
+        if type(prior_end) is not int or type(entry["seq_start"]) is not int or entry["seq_start"] > prior_end]
     controlled_turns = set(turns.values())
     record["independent_foreign_turns"] = sorted(turn for turn, position in foreign_positions.items()
         if turn not in controlled_turns and (position is None or type(prior_end) is not int or position > prior_end))
@@ -207,19 +228,25 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
     package_admission(root, child_dir, record, path)
     if record.get("intent") or record.get("cancel_requested") or record.get("quarantined") or record.get("pending_retirement"):
         fail("pending operation or quarantine prevents new input")
+    if record["binding"].get("format_version") == 3 and record.get("timeline_input_sources") is not True:
+        fail("source-aware adapter admission is missing; preserve this attempt before a new binding")
+    contract.candidate_paths(record)
     if stage == "prepare" and record.get("inputs") and not instructions.strip():
         fail("preparation input already exists; use an explicit authorized clarification")
     tree = assert_worktree(record)
     observed = native_lifecycle(record, require_setup=stage == "execute", rpc=rpc)["agents"][0]
-    if stage != "prepare" or record.get("inputs"):
-        runtime = observed.get("runtimeInfo") or {}
-        model = runtime.get("model") or observed.get("model")
-        mode = runtime.get("modeId") or observed.get("currentModeId")
-        effort = runtime.get("thinkingOptionId") or observed.get("effectiveThinkingOptionId") or observed.get("thinkingOptionId")
-        if (observed.get("provider") != "codex" or observed.get("status") not in {"idle", "running", "error"}
-                or model != record["settings"]["model"] or mode != "full-access"
-                or effort != record["settings"]["effort"]):
-            fail("native provider/model/mode/effort is unavailable or drifted before business input")
+    runtime = observed.get("runtimeInfo") or {}
+    model = runtime.get("model") or observed.get("model")
+    mode = runtime.get("modeId") or observed.get("currentModeId")
+    effort = runtime.get("thinkingOptionId") or observed.get("effectiveThinkingOptionId") or observed.get("thinkingOptionId")
+    if (observed.get("provider") != "codex" or observed.get("status") not in {"idle", "running", "error"}
+            or observed.get("archivedAt")
+            or model != record["settings"]["model"] or mode != "full-access"
+            or effort != record["settings"]["effort"]):
+        fail("native provider/model/mode/effort is unavailable or drifted before business input")
+    if stage == "prepare" and not record.get("inputs") and (
+            observed.get("status") != "idle" or observed.get("activeTurn")):
+        fail("initial preparation requires completed native creation and an idle Agent without a turn")
     if record.get("intent") or record.get("cancel_requested") or record.get("quarantined") or record.get("pending_retirement"):
         fail("input preflight became stale; preserve the pending operation without sending")
     package_admission(root, child_dir, record, path)
@@ -249,18 +276,22 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
         contract.require_preparation(record, ready)
         if stage == "followup" and not any(item["stage"] == "execute" for item in record.get("inputs", [])):
             fail("followup cannot bypass the first prepared execution input")
-    if record.get("inputs"):
-        refresh_delivery(record, path, rpc=rpc)
-        if record.get("intent") or record.get("cancel_requested") or record.get("quarantined") or record.get("pending_retirement"):
-            fail("input preflight became stale; preserve the pending operation without sending")
-        package_admission(root, child_dir, record, path)
-        if stage == "execute":
-            contract.source_clean(record, path)
-            if git(tree, "rev-parse", "HEAD") != record["binding"]["base_commit"]:
-                fail("first business write requires the exact approved HEAD")
-        if stage == "prepare" and any(item.get("delivery") not in {"queued", "consumed"}
-                                      or item.get("foreign_input") for item in record["inputs"]):
-            fail("preparation delivery is unresolved or contaminated; reconcile before clarifying")
+    queue = refresh_delivery(record, path, rpc=rpc)
+    if record.get("intent") or record.get("cancel_requested") or record.get("quarantined") or record.get("pending_retirement"):
+        fail("input preflight became stale; preserve the pending operation without sending")
+    package_admission(root, child_dir, record, path)
+    controlled = {item["id"] for item in record.get("inputs", [])}
+    if (queue["held"] or any(item.get("held") is True or item.get("id") not in controlled
+                            for item in queue["items"])):
+        fail("native queue is held or contains foreign input; preserve it without sending")
+    if record.get("independent_foreign_turns") or record.get("unresolved_foreign_inputs") or any(
+            item.get("delivery") not in {"queued", "consumed"} or item.get("foreign_input")
+            for item in record.get("inputs", [])):
+        fail("input delivery is unresolved or contaminated; reconcile before sending")
+    if stage == "execute":
+        contract.source_clean(record, path)
+        if git(tree, "rev-parse", "HEAD") != record["binding"]["base_commit"]:
+            fail("first business write requires the exact approved HEAD")
     if stage != "prepare":
         ready = candidate(record, "ready", current_head=stage == "execute")
         if not ready or ready.get("missing") != []:
@@ -396,7 +427,7 @@ def _batch_candidate(record: dict, tree: Path, directories: list[Path], items: l
             value, name = found, path.stem
     if value is None:
         return None
-    if items and name == "result" and record.get("independent_foreign_turns"):
+    if items and name == "result" and (record.get("independent_foreign_turns") or record.get("unresolved_foreign_inputs")):
         fail("a separate foreign turn occurred during this binding; retain for owner review instead of accepting the candidate")
     b = record["binding"]
     expected = {"version": 1, "kind": name, "attempt_id": record["attempt_id"], "binding_revision": b["binding_revision"], "base_commit": b["base_commit"], "workspace_id": record["workspace_id"], "agent_id": record["agent_id"]}
@@ -433,6 +464,11 @@ def _batch_candidate(record: dict, tree: Path, directories: list[Path], items: l
 def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False,
                  verify_only: bool = False, rpc=None):
     rpc = rpc or adapter
+    if cancel:
+        record.update({"cancel_requested": True, "execution_permission": "none"})
+        if any(item.get("delivery") != "consumed" for item in record.get("inputs", [])):
+            record["quarantined"] = True
+        save(path, record)
     observed = rpc(record, "observe", agent_payload(record)).get("agent") or {}
     pending = record.get("safety_intent", {})
     if observed.get("id") != record["agent_id"]:
@@ -442,12 +478,6 @@ def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False
         fail("reconciliation cannot stop a native writer; confirm closure or explicitly approve delegate-interrupt")
     if cancel and pending and not already_closed:
         fail("previous stop outcome remains unknown; observe native closure without replaying it")
-    if cancel:
-        record.update({"cancel_requested": True, "execution_permission": "none"})
-        # Unknown or unconsumed cancellation cannot resume on the same Agent.
-        if any(item.get("delivery") != "consumed" for item in record.get("inputs", [])):
-            record["quarantined"] = True
-        save(path, record)
     refresh_delivery(record, path, rpc=rpc)
     if record.get("safety_intent") and not already_closed:
         fail("previous stop outcome remains unknown; observe native closure without replaying it")
@@ -488,18 +518,10 @@ def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False
         turn = (current.get("activeTurn") or {}).get("id")
         if current.get("id") != record["agent_id"] or (turn and turn != boundary["turn_id"]):
             fail("native turn changed during interruption; preserve the checkout claim")
-    for item in work["items"]:
-        if not cancel or record.get("safety_intent") or item.get("can_stop") is not True or not item.get("stop_token"):
-            fail("background writer remains; preserve the checkout claim")
-        intent = {**boundary, "operation": "stop-background", "item_id": item["id"],
-                  "started_at": item.get("started_at")}
-        record["safety_intent"] = intent
-        save(path, record)
-        rpc(record, "stop-background", {**agent_payload(record), "item_id": item["id"], "stop_token": item["stop_token"]})
-        if record.get("safety_intent") != intent:
-            fail("background stop intent changed; preserve the current stop record")
-        record.pop("safety_intent")
-        save(path, record)
+    if work["items"]:
+        if cancel:
+            fail("background input ownership is unverified; stop exact items through native Paseo before closure; checkout claim retained")
+        fail("background writer remains; preserve the checkout claim")
     if cancel:
         refresh_delivery(record, path, rpc=rpc)
         work = rpc(record, "background", agent_payload(record))

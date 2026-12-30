@@ -198,6 +198,7 @@ export async function perform(request, api, client, identity, tools = {}) {
     const cwd = text(p.cwd);
     const info = client.getLastServerInfoMessage();
     return { identity, sdk_version: metadata.dependencies['@getpaseo/client'], daemon_version: info.version, protocol: 1, timeline_batch: true,
+      timeline_input_sources: true, creation_lifecycle: info.features?.creationLifecycle === true,
       features: { queue: info.features?.nonAgentMessageQueue === true, queue_management: info.features?.agentMessageQueue === true, background_work: info.features?.agentBackgroundWork === true,
         runtime_close: typeof tools.canClose === 'function' && await tools.canClose() },
       models: await api.providers.listModels('codex', { cwd }), modes: await api.providers.listModes('codex', { cwd }) };
@@ -294,8 +295,17 @@ export async function perform(request, api, client, identity, tools = {}) {
         has_older: page.hasOlder, has_newer: page.hasNewer, start_cursor: page.startCursor, end_cursor: page.endCursor,
         entries: page.entries.map(row => {
         if (!row?.item || !Number.isInteger(row.seqStart) || !Number.isInteger(row.seqEnd)) refuse('invalid_response');
-        return { kind: row.item.type, turn_id: row.turnId ?? null, seq_start: row.seqStart, seq_end: row.seqEnd,
-          message_ids: row.item.type === 'user_message' ? [...new Set([row.item.clientMessageId, row.item.messageId].filter(id => typeof id === 'string'))] : [] };
+        const item = row.item;
+        const prefix = item.type === 'tool_call' && typeof item.callId === 'string'
+          ? ['paseo-agent-message:', 'paseo-change-request:', 'paseo-system:'].find(value => item.callId.startsWith(value)) : null;
+        if (item.agentMessage && !prefix) refuse('invalid_response');
+        const source = prefix === 'paseo-agent-message:' ? (item.agentMessage ? 'agent_message' : 'agent_notification')
+          : prefix === 'paseo-change-request:' ? 'change_request' : 'schedule';
+        const ids = prefix ? [item.callId.slice(prefix.length)]
+          : item.type === 'user_message' ? [...new Set([item.clientMessageId, item.messageId].filter(id => typeof id === 'string' && id))] : [];
+        if (prefix && !ids[0]) refuse('invalid_response');
+        return { kind: prefix ? 'native_message' : item.type, ...(prefix ? { source_kind: source } : {}),
+          turn_id: row.turnId ?? null, seq_start: row.seqStart, seq_end: row.seqEnd, message_ids: ids };
         }) };
     }
     const first = await projectPage(p.direction ?? (p.cursor ? 'after' : 'tail'), p.cursor);

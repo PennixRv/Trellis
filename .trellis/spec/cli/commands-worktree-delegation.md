@@ -54,6 +54,8 @@ Public timeline rows may map multiple messages to one turn. Queued/idle,
 same HEAD, a free-text delivery assertion, and an empty queue do not prove
 consumption. Preserve unresolved operations; never probe by resending them.
 
+分配工作区前核原生`creationLifecycle`及adapter完整输入来源能力；首次prepare不再跳过实际配置、非归档及初始化完成校验。缺本地必需工具时不先发布UUID locator；已证实未提交的Agent只回收准确locator，回收失败保留绑定证明供原入口续办，未知创建不得清ID或重发。
+
 Before the first execute, `delegate-followup --instructions-ref` may add a new
 preparation input without raising preparation permission. Current preparation
 blocked reports are visible through wait/inspect. Reuse the same frozen inputs,
@@ -79,6 +81,10 @@ authority. Daemon reidentification preserves old/new identity evidence; it must
 not silently change the instance for new writes. Recheck auto-archive policy
 and native labels before business input and acceptance.
 
+锁外RPC返回时重核原Task主控所有权、当前有效许可、准确意图／消息及输入／撤回／实例事实。迟到回执只补原操作证据，不清新意图、恢复已撤输入或替换新owner；其他子任务的安全操作仍可并行。重复同一迟到事实不反复追加。
+
+原生Agent消息、通知、变更通知及schedule按公开来源标记与ID识别，不因其呈现为tool_call而漏掉，也不把普通工具误认外来输入。业务续发拒绝未知投递、外来轮、外部队列和held项，正常同包忙队列保持可用。首次消费固定原turn；换epoch但同关联可重识，换turn或已消费ID重新排队保存冲突，不把旧候选自动归给新轮。缺turn的行保留未决，不作消费／明确拒绝证明；独立完整队列仍可供准确撤回自有项。
+
 业务发送和接受核原生workspaceDirectory、Agent cwd及实际执行git-dir；节点重读另核原checkout claim。保存原生路径原值与规范路径：目录存在时核同一物理对象，安全观察的目录已消失时只认已冻结的准确原值及资源ID，不接受陌生缺失路径或已改指他处的别名。旧记录缺原值时不猜补。
 
 发布任何候选写入指令前检查候选根、attempt、input及文件的类型和链接；每条输入的准确路径在其冻结context内。包级locator不指定当前回合路径；首条输入前只核准备身份，不补造报告。节点写入前仍须复查并安全原子发布；发布前检查不是文件系统沙箱。
@@ -89,7 +95,7 @@ and native labels before business input and acceptance.
 
 Cancellation with unconsumed or unknown inputs quarantines the old Agent.
 Withdraw only owned message IDs and respect already_dispatching/not_found.
-Only explicit interruption may stop provider background work by exact item/token.
+本包禁发与隔离先于原生观察落盘，观察失败不恢复发送。当前原生后台清单没有逐输入归属，主控不把取消一个包扩大为停止整个Agent的所有后台项；保留claim，准确项目先由原生Paseo处理，再核原生关闭。adapter保留显式准确item／token操作供已有授权范围调用，不据Agent归属补造输入级证明。
 The controller stops dispatch, records the observed turn and queue, and never
 issues an ID-only cancellation or close. Reconciliation observes an already-closed Agent
 and never sends a stop or close request, even when the Agent appears idle.

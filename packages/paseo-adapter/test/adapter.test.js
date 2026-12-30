@@ -65,6 +65,11 @@ test('admission uses the connected daemon identity and operation capabilities', 
     const result = await perform(request('capability', { cwd: '/fixture' }), api, { getLastServerInfoMessage: () => info }, { server_id: 'same-host' });
     assert.equal(result.daemon_version, version);
     assert.equal(result.sdk_version, '0.19.1');
+    assert.equal(result.timeline_input_sources, true);
+    assert.equal(result.creation_lifecycle, false);
+    const capable = await perform(request('capability', { cwd: '/fixture' }), api,
+      { getLastServerInfoMessage: () => ({ ...info, features: { creationLifecycle: true } }) }, {});
+    assert.equal(capable.creation_lifecycle, true);
   }
   for (const version of [undefined, null, ''])
     assert.throws(() => verifyDaemonInfo({ serverId: 'same-host', version }, 'same-host'), { category: 'unsupported' });
@@ -509,6 +514,37 @@ test('timeline projects native batch message IDs, turn IDs and gap signals, neve
     assert.deepEqual(response.pages.map(page => page.start_cursor.seq), [4, 1]);
     assert.equal(calls, 2);
     assert.throws(() => validate(request('timeline', { cursor: { epoch: 'epoch', seq: -1 } })), { category: 'invalid_input' });
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('timeline retains native input origins without treating ordinary tools as messages', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'adapter-native-inputs-'));
+  try {
+    const ref = { id: 'agent', refresh: async () => {}, current: () => ({ id: 'agent', cwd, labels: nativeLabels }) };
+    const api = { agents: { ref: () => ref } };
+    const items = [
+      { type: 'tool_call', callId: 'paseo-agent-message:peer', agentMessage: { text: 'private peer prompt' } },
+      { type: 'tool_call', callId: 'paseo-agent-message:notice', detail: { text: 'private notice' } },
+      { type: 'tool_call', callId: 'paseo-change-request:change' },
+      { type: 'tool_call', callId: 'paseo-system:schedule' },
+      { type: 'tool_call', callId: 'normal-tool', name: 'agent_message' },
+    ];
+    const page = { error: null, epoch: 'epoch', reset: false, staleCursor: false, gap: false,
+      hasOlder: false, hasNewer: false, startCursor: null, endCursor: null };
+    const client = { fetchAgentTimeline: async () => ({ ...page,
+      entries: items.map((item, i) => ({ item, turnId: 'turn', seqStart: i, seqEnd: i })) }) };
+    const input = validate(request('timeline', { agent_id: 'agent', cwd }));
+    const result = await perform(input, api, client, {});
+    assert.deepEqual(result.entries.map(row => [row.kind, row.source_kind, row.message_ids]), [
+      ['native_message', 'agent_message', ['peer']],
+      ['native_message', 'agent_notification', ['notice']],
+      ['native_message', 'change_request', ['change']],
+      ['native_message', 'schedule', ['schedule']],
+      ['tool_call', undefined, []],
+    ]);
+    assert.equal(JSON.stringify(result).includes('private'), false);
+    items[0].callId = 'unrecognized-peer';
+    await assert.rejects(perform(input, api, client, {}), { category: 'invalid_response' });
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
