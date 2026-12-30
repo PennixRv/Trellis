@@ -27,6 +27,7 @@ import {
   projectKey,
   workerFile,
 } from "../../src/commands/teamwork/store/paths.js";
+import * as supervisorIdentity from "../../src/commands/teamwork/supervisor-identity.js";
 
 const noop = (): void => undefined;
 const verifySupervisor = (): boolean => true;
@@ -496,6 +497,7 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
   });
 
   it("cleanupExpiredIdleWorkers writes shutdown-reason sidecar and signals SIGTERM", async () => {
+    vi.spyOn(supervisorIdentity, "verifySupervisorProcess").mockReturnValue(true);
     await createTeamworkSession("c3", { by: "main" });
     await appendEvent(
       "c3",
@@ -546,6 +548,7 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
   });
 
   it("enforceSpawnBudget requests idle shutdown without spending its slot before exit", async () => {
+    vi.spyOn(supervisorIdentity, "verifySupervisorProcess").mockReturnValue(true);
     await createTeamworkSession("c4", { by: "main" });
     await appendEvent(
       "c4",
@@ -571,6 +574,7 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
   });
 
   it("cleanupExpiredIdleWorkers removes shutdown-reason sidecar when SIGTERM fails", async () => {
+    vi.spyOn(supervisorIdentity, "verifySupervisorProcess").mockReturnValue(true);
     await createTeamworkSession("c4b", { by: "main" });
     await appendEvent(
       "c4b",
@@ -609,12 +613,13 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
     ).toBe(false);
   });
 
-  it("cleanupExpiredIdleWorkers does not signal unverified supervisor pids", async () => {
+  it.each([false, true])("cleanupExpiredIdleWorkers rejects absent or stale supervisor proof (previously verified=%s)", async (previouslyVerified) => {
+    vi.spyOn(supervisorIdentity, "verifySupervisorProcess").mockReturnValue(false);
     const live = {
       sessionId: "c4c",
       workerId: "stale",
       supervisorPid: process.pid,
-      supervisorVerified: false,
+      supervisorVerified: previouslyVerified,
       state: {
         workerId: "stale",
         lifecycle: "running",
@@ -627,7 +632,7 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
         lastSeq: 1,
       },
     } satisfies LiveWorker;
-    const killSpy = vi.spyOn(process, "kill");
+    const killSpy = vi.spyOn(process, "kill").mockReturnValue(true);
 
     const result = await cleanupExpiredIdleWorkers([live], 60_000, {
       project: env.projectKey,
@@ -636,7 +641,9 @@ describe("scanLiveWorkers + enforceSpawnBudget (integration)", () => {
 
     expect(result.killed).toHaveLength(0);
     expect(result.failed).toHaveLength(0);
-    expect(killSpy).not.toHaveBeenCalled();
+    if (previouslyVerified)
+      expect(killSpy.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
+    else expect(killSpy).not.toHaveBeenCalled();
   });
 
   it("enforceSpawnBudget rejects when budget is still exhausted post-cleanup", async () => {

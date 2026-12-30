@@ -276,3 +276,10 @@ are known. The runtime event log is the source of truth for coordination
 state; sidecar process files are diagnostic evidence. The hidden
 `teamwork __supervisor` and `__parse-trace` commands are runtime internals,
 not user-facing dispatch entry points.
+
+Before signalling, native kill and idle cleanup recheck the original project,
+configuration path, launch UUID and any recorded process birth identity.
+A same-named worker in another project or a stale scan is not ownership proof.
+Old supervisors without this proof are retained, not silently adopted or
+overridden with `--force`. Let existing work finish before upgrading; missing
+identity does not authorize an alternate unverified signal path.

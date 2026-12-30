@@ -312,6 +312,36 @@ export async function inspectEvidenceReferences(
         result.complete = false;
         if (!result.issues.includes(message)) result.issues.push(message);
       };
+      const resolveProjectTarget = (absolute: string): string | undefined => {
+        if (candidates.has(absolute)) return absolute;
+        const parts = path.relative(tasksRoot, absolute).split(path.sep);
+        let archivedMatch: string | undefined;
+        for (const target of archivedTargets) {
+          const active =
+            parts.length >= 2 &&
+            ["planning", "in_progress", "cancelled"].includes(parts[0]) &&
+            parts[1] === target.name;
+          const terminal =
+            parts.length >= 3 &&
+            ["completed", "archive"].includes(parts[0]) &&
+            parts[2] === target.name;
+          const legacy = parts.length >= 2 && parts[0] === target.name;
+          if (!active && !terminal && !legacy) continue;
+          const mapped = path.resolve(
+            target.root,
+            ...parts.slice(active ? 2 : terminal ? 3 : 1),
+          );
+          if (!candidates.has(mapped)) continue;
+          if (archivedMatch && archivedMatch !== mapped) {
+            addIssue(
+              `Ambiguous archived evidence reference: ${path.relative(cwd, absolute)}`,
+            );
+            return undefined;
+          }
+          archivedMatch = mapped;
+        }
+        return archivedMatch;
+      };
       const page = readEvidenceWalkPage(cwd, state.walk);
       for (const issue of state.walk.issues) addIssue(issue);
       for (const relative of page.documents) {
@@ -393,32 +423,7 @@ export async function inspectEvidenceReferences(
           const direct = paths.find((candidate) => candidates.has(candidate));
           if (direct) return direct;
 
-          const absolute = path.resolve(cwd, raw);
-          const relative = path.relative(tasksRoot, absolute);
-          const parts = relative.split(path.sep);
-          let archivedMatch: string | undefined;
-          for (const target of archivedTargets) {
-            const active =
-              parts.length >= 2 &&
-              ["planning", "in_progress", "cancelled"].includes(parts[0]) &&
-              parts[1] === target.name;
-            const terminal =
-              parts.length >= 3 &&
-              ["completed", "archive"].includes(parts[0]) &&
-              parts[2] === target.name;
-            if (!active && !terminal) continue;
-            const suffix = parts.slice(active ? 2 : 3);
-            const mapped = path.resolve(target.root, ...suffix);
-            if (!candidates.has(mapped)) continue;
-            if (archivedMatch && archivedMatch !== mapped) {
-              addIssue(
-                `Ambiguous archived evidence reference: ${path.relative(cwd, absolute)}`,
-              );
-              return undefined;
-            }
-            archivedMatch = mapped;
-          }
-          return archivedMatch;
+          return resolveProjectTarget(path.resolve(cwd, raw));
         };
         const record = (target: string, role: string, hard: boolean): void => {
           const list = hard ? result.protected : result.mentions;
@@ -590,7 +595,12 @@ export async function inspectEvidenceReferences(
       }
       if (result.complete) {
         try {
-          protectSharedHistory(cwd, candidates, state);
+          await protectSharedHistory(
+            cwd,
+            candidates,
+            state,
+            resolveProjectTarget,
+          );
         } catch (error) {
           addIssue(error instanceof Error ? error.message : String(error));
         }

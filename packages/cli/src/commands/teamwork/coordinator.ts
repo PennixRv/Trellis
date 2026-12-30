@@ -3388,9 +3388,9 @@ export async function reconcileTeamworkBatch(input: {
       birth.startsWith(`${pid}:`);
     const launcherAlive = launcherKnown && readProcessIdentity(pid) === birth;
     if (typeof scope === "string" && typeof boot === "string") {
-      const state = await providerScopeState(scope, boot);
       // A still-running systemd-run child may not have registered the scope yet.
       const launcherGone = launcherKnown && processBirthGone(pid, birth);
+      const state = await providerScopeState(scope, boot);
       exited = state === "exited" && launcherGone;
       if (exited)
         independentlyExited.set(attempt.attemptId, {

@@ -43,6 +43,7 @@ const plan = z
     taskId: text,
     batchId: text,
     planHash: digest,
+    sourceFiles: z.array(text).optional(),
     assignments: z.array(
       z
         .object({

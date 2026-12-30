@@ -1505,14 +1505,19 @@ export function registerTeamworkCommand(program: Command): void {
 
   // Hidden: supervisor entry point invoked by `teamwork spawn` via fork.
   teamwork
-    .command("__supervisor <teamwork-session> <teammate> <config>")
+    .command("__supervisor <teamwork-session> <teammate> <config> [launch-id]")
     .description(
       "[internal] supervisor process entry point — do not invoke directly",
     )
     .action(
-      async (sessionId: string, teammateName: string, configPath: string) => {
+      async (
+        sessionId: string,
+        teammateName: string,
+        configPath: string,
+        launchId?: string,
+      ) => {
         try {
-          await runSupervisor(sessionId, teammateName, configPath);
+          await runSupervisor(sessionId, teammateName, configPath, launchId);
         } catch (err) {
           console.error(
             chalk.red("Supervisor error:"),

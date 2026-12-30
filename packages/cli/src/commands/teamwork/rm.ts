@@ -485,11 +485,21 @@ export interface PruneOptions {
   scope?: string;
 }
 
+interface PruneResult {
+  digest: string;
+  removed: number;
+  candidates: SessionPreview[];
+  results?: {
+    name: string;
+    project: string;
+    result?: SessionPreview;
+    error?: string;
+  }[];
+}
+
 export async function teamworkSessionPrune(
   opts: PruneOptions,
-): Promise<
-  { digest: string; removed: number; candidates: SessionPreview[] } | undefined
-> {
+): Promise<PruneResult | undefined> {
   // The filter flags are mutually exclusive — combining them gives a
   // silently-ignored second filter under the else-if chain below. Catch
   // that up front so the user knows which one would have applied.
@@ -653,8 +663,12 @@ export async function teamworkSessionPrune(
     );
 
   let removed = 0;
+  const results: NonNullable<PruneResult["results"]> = [];
   for (const c of candidates) {
-    if (!c.preview.eligible) continue;
+    if (!c.preview.eligible) {
+      results.push({ name: c.name, project: c.project, result: c.preview });
+      continue;
+    }
     try {
       const result = await teamworkSessionRm(c.name, {
         project: c.project,
@@ -662,19 +676,23 @@ export async function teamworkSessionPrune(
         confirm: c.preview.digest,
         exclusiveWindow: opts.exclusiveWindow,
       });
+      results.push({ name: c.name, project: c.project, result });
       if (result.status === "removed") removed++;
     } catch (err) {
-      console.error(
-        `  failed to remove ${c.name}: ${err instanceof Error ? err.message : err}`,
-      );
+      const error = err instanceof Error ? err.message : String(err);
+      results.push({ name: c.name, project: c.project, error });
+      console.error(`  failed to remove ${c.name}: ${error}`);
     }
   }
-  console.log(`\nRemoved ${removed}/${deletable.length} Teamwork session(s)`);
-  return {
+  const result: PruneResult = {
     digest,
     removed,
     candidates: candidates.map((item) => item.preview),
+    results,
   };
+  console.log(JSON.stringify(result));
+  console.log(`\nRemoved ${removed}/${deletable.length} Teamwork session(s)`);
+  return result;
 }
 
 function hasLiveWorker(dir: string): boolean {

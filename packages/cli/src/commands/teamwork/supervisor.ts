@@ -31,6 +31,10 @@ import type { ReasoningEffort } from "./profiles.js";
 import { appendEvent } from "./store/events.js";
 import { readProcessIdentity } from "./process-identity.js";
 import {
+  supervisorIdentitySuffix,
+  writeSupervisorIdentity,
+} from "./supervisor-identity.js";
+import {
   providerScopeForHost,
   providerScopeState,
   scopedProviderCommand,
@@ -291,11 +295,18 @@ export async function runSupervisor(
   sessionId: string,
   workerName: string,
   configPath: string,
+  launchId: string = randomUUID(),
 ): Promise<void> {
   const config = readConfig(configPath);
 
   // Self-pid file lets `trellis teamwork kill` find us.
   const project = process.env.TRELLIS_TEAMWORK_PROJECT;
+  writeSupervisorIdentity(sessionId, workerName, {
+    pid: process.pid,
+    configPath,
+    launchId,
+    project,
+  });
   fs.writeFileSync(
     workerFile(sessionId, workerName, "pid", project),
     String(process.pid),
@@ -654,7 +665,10 @@ export async function runSupervisor(
           as: workerName,
           provider: config.provider,
           pid: child.pid,
-          ...(providerGuardToken ? { meta: { providerGuardToken } } : {}),
+          meta: {
+            supervisorLaunchId: launchId,
+            ...(providerGuardToken ? { providerGuardToken } : {}),
+          },
           inboxPolicy: config.inboxPolicy ?? DEFAULT_INBOX_POLICY,
           ...(config.agent ? { agent: config.agent } : {}),
           ...(config.contextFiles && config.contextFiles.length > 0
@@ -823,6 +837,7 @@ export async function cleanupSupervisorRuntime(
   // the current run inlined the prompt and would otherwise leave a stale one).
   for (const suffix of [
     "pid",
+    supervisorIdentitySuffix,
     "worker-pid",
     "worker-identity",
     "config",

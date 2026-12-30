@@ -303,11 +303,16 @@ supports `--raw`, `--follow`, `--last`, `--since`, `--kind`, `--from`, `--to`,
 kinds; it is not a user-defined tag. Read forum summaries and thread
 projections through the CLI before inspecting raw event storage.
 
-Remove settled runtime state deliberately. `rm <name>` stops live teammates
-before deleting one session. `prune` is a dry-run by default and supports one
-of `--ephemeral`, `--empty`, `--idle <duration>`, or `--all`, plus `--keep`;
-pass `--yes` to perform the deletion. Never use session cleanup as a task
-archive operation.
+Remove settled runtime state deliberately. `rm <name>` previews one session;
+live or unresolved teammates block removal rather than being stopped.
+`prune` previews a set using one of `--ephemeral`, `--empty`, `--idle <duration>`,
+or `--all`, plus `--keep`. Continue incomplete scans with the exact native
+cursor before confirming. Deletion requires the current `--confirm` digest
+and `--exclusive-window <agreement-ref>` for an actual, still-effective external
+writer pause; prune additionally requires `--yes`. Read every per-session
+result and preserve partial deletion's native continuation. Authorized
+kill/reconcile remains separate. Never use session cleanup as a task archive
+operation.
 
 ## Result handling
 

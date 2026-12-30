@@ -56,6 +56,14 @@ preserving referenced filenames and reasons for `inline`, `required` and
 `on-demand` delivery. Inline text, file input and streamed stdin likewise
 preserve complete multibyte characters.
 
+## 引用保全与进程清理
+
+计划发布、写入式reconcile及证据删除先进入同一项目维护窗口，再进入各自的Task布局／worker锁；只读预检和观察不占此窗口。发布复核冻结输入原字节，确认删除时重新扫描全部引用。活动计划的冻结context、留存报告和未启动的恢复计划保护准确祖先；终态计划本身不产生永久保留义务。共享报告、launch intent和claim须与原生交付事实一致，缺失或矛盾时保留证据。
+
+`rm`和`prune`不停止活进程。确认删除须匹配预览摘要及当前有效的外部停写约定；`prune --yes`逐项返回实际回执、错误和部分删除的原生续办参数，不能用汇总数量代替这些结果。
+
+`kill`及空闲清理在发信号前重验project、原配置路径、launch UUID及已保存的进程出生身份。supervisor在provider启动前写自己的证明，不能拿同名邻居或旧扫描结果作依据。旧进程缺此证明时不会自动补认领或放宽`--force`；升级前先让旧工作完成。该检查不等同于内核原子信号接口。
+
 ## Recovery keeps execution and review separate
 
 After a coordinator restart, durable assignment dispositions and confirmed

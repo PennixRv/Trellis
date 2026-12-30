@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTeamworkSession } from "../../src/commands/teamwork/create.js";
 import { teamworkSessionKill } from "../../src/commands/teamwork/kill.js";
 import { readProcessIdentity } from "../../src/commands/teamwork/process-identity.js";
+import { supervisorIdentitySuffix, writeSupervisorIdentity } from "../../src/commands/teamwork/supervisor-identity.js";
 import {
   teamworkSessionPrune,
   teamworkSessionRm,
@@ -21,10 +22,13 @@ import {
   eventsPath,
   lockPath,
   projectDir,
+  projectKey,
   sessionDir,
   workerFile,
 } from "../../src/commands/teamwork/store/paths.js";
 import { isCleanupEligibleState } from "../../src/commands/teamwork/cleanup-policy.js";
+import * as processScope from "../../src/commands/teamwork/process-scope.js";
+import * as sessionEvents from "../../src/commands/teamwork/store/events.js";
 import {
   acquireProviderSessionGuard,
   releaseProviderSessionGuard,
@@ -100,9 +104,11 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
     }
     expect(signal).not.toHaveBeenCalled();
   });
-  it.skipIf(process.platform === "win32")(
-    "stops a verified supervisor through the graceful path",
-    async () => {
+  it.skipIf(process.platform === "win32").each([false, true])(
+    "stops a verified supervisor and retains evidence until its exit is durable (write failure=%s)",
+    async (writeFailure) => {
+      const launchId = randomUUID();
+      const configPath = workerFile("cleanup", "teammate", "config");
       child = spawn(
         process.execPath,
         [
@@ -113,19 +119,96 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
           "__supervisor",
           "cleanup",
           "teammate",
+          configPath,
+          launchId,
         ],
         { stdio: "ignore" },
       );
       await once(child, "spawn");
+      if (!child.pid) throw new Error("missing fixture supervisor PID");
+      writeSupervisorIdentity("cleanup", "teammate", { pid: child.pid, configPath, launchId });
       fs.writeFileSync(
         workerFile("cleanup", "teammate", "pid"),
         String(child.pid),
       );
+      const spawned = await appendEvent("cleanup", {
+        kind: "spawned", by: "main", as: "teammate", pid: child.pid,
+        meta: { supervisorLaunchId: launchId },
+      });
+      fs.writeFileSync(workerFile("cleanup", "teammate", processScope.workerScopeSuffix), JSON.stringify({
+        unit: `trellis-provider-${randomUUID()}.scope`,
+        boot: randomUUID(),
+      }));
+      vi.spyOn(processScope, "providerScopeState").mockResolvedValue("exited");
+      const append = sessionEvents.appendEvent;
+      const writer = vi.spyOn(sessionEvents, "appendEvent").mockImplementation(async (...args) => {
+        if (writeFailure && args[1].processExit === true)
+          throw new Error("fixture: exit persistence failed");
+        return append(...args);
+      });
+      if (writeFailure) {
+        await expect(teamworkSessionKill("cleanup", { as: "teammate" })).rejects.toThrow("exit persistence failed");
+        expect(fs.existsSync(workerFile("cleanup", "teammate", "pid"))).toBe(true);
+        expect(fs.existsSync(workerFile("cleanup", "teammate", supervisorIdentitySuffix))).toBe(true);
+        expect((await readTeamworkEvents("cleanup")).some((event) => event.processExit === true)).toBe(false);
+        writer.mockRestore();
+      }
       await teamworkSessionKill("cleanup", { as: "teammate" });
       expect(child.signalCode).toBe("SIGTERM");
       expect(fs.existsSync(workerFile("cleanup", "teammate", "pid"))).toBe(
         false,
       );
+      expect(fs.existsSync(workerFile("cleanup", "teammate", supervisorIdentitySuffix))).toBe(false);
+      expect((await readTeamworkEvents("cleanup")).at(-1)).toMatchObject({
+        worker: "teammate", spawnSeq: spawned.seq, processExit: true,
+      });
+    },
+  );
+  it.skipIf(process.platform !== "linux")(
+    "preserves a matching supervisor name when the recorded birth belongs to another incarnation",
+    async () => {
+      const launchId = randomUUID();
+      const configPath = workerFile("cleanup", "teammate", "config");
+      child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--",
+        "teamwork", "__supervisor", "cleanup", "teammate", configPath, launchId], { stdio: "ignore" });
+      await once(child, "spawn");
+      if (!child.pid) throw new Error("missing fixture PID");
+      writeSupervisorIdentity("cleanup", "teammate", { pid: child.pid, configPath, launchId });
+      const file = workerFile("cleanup", "teammate", supervisorIdentitySuffix);
+      const proof = JSON.parse(fs.readFileSync(file, "utf8"));
+      proof.processIdentity = `${child.pid}:00000000-0000-4000-8000-000000000000:1`;
+      fs.writeFileSync(file, JSON.stringify(proof));
+      fs.writeFileSync(workerFile("cleanup", "teammate", "pid"), String(child.pid));
+      const signals = vi.spyOn(process, "kill");
+      await expect(teamworkSessionKill("cleanup", { as: "teammate" })).rejects.toThrow(/supervisor process identity/);
+      expect(signals.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
+      expect(child.exitCode).toBeNull();
+      expect(fs.existsSync(file)).toBe(true);
+    },
+  );
+  it.skipIf(process.platform === "win32")(
+    "does not signal another project's same-named supervisor from a stale PID and copied proof",
+    async () => {
+      const launchId = randomUUID();
+      const configPath = workerFile("cleanup", "teammate", "config");
+      child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--",
+        "teamwork", "__supervisor", "cleanup", "teammate", configPath, launchId], { stdio: "ignore" });
+      await once(child, "spawn");
+      if (!child.pid) throw new Error("missing fixture supervisor PID");
+      writeSupervisorIdentity("cleanup", "teammate", { pid: child.pid, configPath, launchId });
+      const other = path.join(root, "other-project");
+      fs.mkdirSync(other);
+      await createTeamworkSession("cleanup", { cwd: other, quiet: true });
+      const project = projectKey(other);
+      fs.writeFileSync(workerFile("cleanup", "teammate", "pid", project), String(child.pid));
+      fs.copyFileSync(
+        workerFile("cleanup", "teammate", supervisorIdentitySuffix),
+        workerFile("cleanup", "teammate", supervisorIdentitySuffix, project),
+      );
+      const signals = vi.spyOn(process, "kill");
+      await expect(teamworkSessionKill("cleanup", { as: "teammate", project })).rejects.toThrow(/supervisor process identity/);
+      expect(signals.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
+      expect(child.exitCode).toBeNull();
     },
   );
   it("preserves an orphan when its birth identity is missing or mismatched", async () => {
@@ -150,8 +233,30 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
       ),
     ).toBe(false);
   });
+  it("does not attribute a new launch's scope to an older spawned generation", async () => {
+    await appendEvent("cleanup", {
+      kind: "spawned", by: "main", as: "teammate", pid: 2147483646,
+      meta: { supervisorLaunchId: randomUUID() },
+    });
+    const launchId = randomUUID();
+    writeSupervisorIdentity("cleanup", "teammate", {
+      pid: 2147483647,
+      configPath: workerFile("cleanup", "teammate", "config"),
+      launchId,
+    });
+    fs.writeFileSync(workerFile("cleanup", "teammate", "pid"), "2147483647");
+    fs.writeFileSync(workerFile("cleanup", "teammate", "reservation"), JSON.stringify({ sessionId: "cleanup", worker: "teammate", launchId }));
+    fs.writeFileSync(workerFile("cleanup", "teammate", processScope.workerScopeSuffix), JSON.stringify({
+      unit: `trellis-provider-${randomUUID()}.scope`, boot: randomUUID(),
+    }));
+    const scope = vi.spyOn(processScope, "providerScopeState").mockResolvedValue("active");
+    await expect(teamworkSessionKill("cleanup", { as: "teammate" })).rejects.toThrow("matching worker generation");
+    expect(scope).not.toHaveBeenCalled();
+    expect((await readTeamworkEvents("cleanup")).some((event) => event.processExit === true)).toBe(false);
+    expect(fs.existsSync(workerFile("cleanup", "teammate", "reservation"))).toBe(true);
+  });
   it.skipIf(process.platform !== "linux")(
-    "terminates a verified orphan before deleting its runtime evidence",
+    "preserves missing group proof after terminating an exact orphan until independent exit confirmation",
     async () => {
       const pid = await orphan();
       const spawned = await appendEvent("cleanup", { kind: "spawned", by: "main", as: "teammate", pid });
@@ -161,17 +266,31 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
         workerFile("cleanup", "teammate", "worker-identity"),
         identity,
       );
-      await teamworkSessionKill("cleanup", { as: "teammate" });
+      await expect(teamworkSessionKill("cleanup", { as: "teammate" })).rejects.toThrow("Provider group exit unverified");
       expect(child?.signalCode).toBe("SIGKILL");
+      expect(fs.existsSync(workerFile("cleanup", "teammate", "worker-pid"))).toBe(true);
+      expect((await readTeamworkEvents("cleanup")).some((event) => event.processExit === true)).toBe(false);
+      const unlink = fs.unlinkSync;
+      const lockDuringCleanup: boolean[] = [];
+      vi.spyOn(fs, "unlinkSync").mockImplementation((file) => {
+        if (String(file) === workerFile("cleanup", "teammate", "reservation"))
+          lockDuringCleanup.push(fs.existsSync(workerFile("cleanup", "teammate", "spawnlock")));
+        return unlink(file);
+      });
+      await teamworkSessionKill("cleanup", {
+        as: "teammate",
+        confirmUnknownProcessExit: "fixture: independently confirmed no descendant remains",
+      });
       expect(
         fs.existsSync(workerFile("cleanup", "teammate", "worker-pid")),
       ).toBe(false);
       expect((await readTeamworkEvents("cleanup")).at(-1)).toMatchObject({
-        kind: "error",
+        kind: "killed",
         worker: "teammate",
         processExit: true,
         spawnSeq: spawned.seq,
       });
+      expect(lockDuringCleanup).toEqual([true]);
     },
   );
   it("prune retains pending launches, child-only PIDs, and corrupt events", async () => {
@@ -241,6 +360,48 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
     expect(console.log).toHaveBeenCalledWith(
       "\nRemoved 1/1 Teamwork session(s)",
     );
+  });
+  it("returns and prints each confirmation checkpoint when prune only partially removes one session", async () => {
+    await createTeamworkSession("neighbor", { by: "main" });
+    const dir = sessionDir("cleanup");
+    fs.writeFileSync(workerFile("cleanup", "teammate", "log"), "Original diagnostic.");
+    const preview = await teamworkSessionPrune({ all: true });
+    const original = preview?.candidates.find(item => item.name === "cleanup");
+    if (!preview || !original) throw new Error("missing original prune preview");
+    const second = original.files.filter(item => item.path !== "events.jsonl")
+      .map(item => item.path).sort()[1];
+    if (!second) throw new Error("fixture lacks a second non-log file");
+    const unlink = fs.unlinkSync.bind(fs);
+    const fault = vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
+      if (String(file) === path.join(dir, second))
+        throw Object.assign(new Error("second removal failed"), { code: "EIO" });
+      unlink(file);
+    });
+    const confirmed = await teamworkSessionPrune({
+      all: true, yes: true, confirm: preview.digest,
+      exclusiveWindow: "fixture: external writers paused",
+    });
+    fault.mockRestore();
+    expect(confirmed?.removed).toBe(1);
+    const partial = confirmed?.results?.find(item => item.name === "cleanup")?.result;
+    expect(partial?.status).toBe("partial");
+    expect(partial?.failed).toContainEqual({ path: second, reason: "second removal failed" });
+    expect(partial?.continuation?.argv).toEqual(expect.arrayContaining([
+      "--confirm", original.digest, "--continue", partial?.scan?.next_cursor,
+    ]));
+    const printed = vi.mocked(console.log).mock.calls
+      .filter(([value]) => typeof value === "string" && value.includes('"results"'))
+      .map(([value]) => JSON.parse(String(value)));
+    expect(printed.at(-1)?.results).toContainEqual(expect.objectContaining({
+      name: "cleanup", result: expect.objectContaining({ status: "partial" }),
+    }));
+    expect(fs.existsSync(sessionDir("neighbor"))).toBe(false);
+    expect(fs.existsSync(dir)).toBe(true);
+    const resumed = await teamworkSessionRm("cleanup", {
+      confirm: original.digest, continue: partial?.scan?.next_cursor ?? undefined,
+      exclusiveWindow: "fixture: external writers paused",
+    });
+    expect(resumed.status).toBe("removed");
   });
   it("keeps protected sessions out of prune deletion counts", async () => {
     const docs = path.join(root, "docs");

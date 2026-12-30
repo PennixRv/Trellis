@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 
 import {
   readTeamworkEvents,
@@ -359,6 +360,7 @@ async function spawnLocked(
   );
 
   const supervisorBinary = resolveCliEntry();
+  const launchId = randomUUID();
   const reservationPath = workerFile(
     sessionId,
     resolved.as,
@@ -370,6 +372,7 @@ async function spawnLocked(
     JSON.stringify({
       sessionId: sessionId,
       worker: resolved.as,
+      launchId,
       createdAt: new Date().toISOString(),
     }),
     "utf-8",
@@ -383,6 +386,7 @@ async function spawnLocked(
       sessionId,
       resolved.as,
       configPath,
+      launchId,
     ],
     {
       detached: true,

@@ -12,7 +12,6 @@
  * sends OS signals through pid files.
  */
 
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -41,6 +40,7 @@ import {
   workerScopeSuffix,
 } from "./process-scope.js";
 import { readCoordinationConfig } from "./coordination.js";
+import { verifySupervisorProcess } from "./supervisor-identity.js";
 import { parseTeammateYamlConfig } from "./teammate-config.js";
 
 /** Built-in default idle-cleanup TTL for spawned teammates (5 minutes). */
@@ -338,7 +338,7 @@ export function scanLiveWorkers(
         supervisorAlive &&
         (opts.isSupervisorProcess
           ? opts.isSupervisorProcess(supervisorPid, entry, state.workerId)
-          : isSupervisorProcess(supervisorPid, entry, state.workerId));
+          : isSupervisorProcess(supervisorPid, entry, state.workerId, project));
       out.push({
         sessionId: entry,
         workerId: state.workerId,
@@ -384,7 +384,7 @@ export function scanLiveWorkers(
         alive &&
         (opts.isSupervisorProcess
           ? opts.isSupervisorProcess(supervisorPid, entry, state.workerId)
-          : isSupervisorProcess(supervisorPid, entry, state.workerId));
+          : isSupervisorProcess(supervisorPid, entry, state.workerId, project));
       out.push({
         sessionId: entry,
         workerId: state.workerId,
@@ -448,31 +448,9 @@ export function isSupervisorProcess(
   pid: number,
   sessionId: string,
   worker: string,
+  project?: string,
 ): boolean {
-  if (process.platform === "win32") return false;
-  try {
-    const command = execFileSync("ps", ["-p", String(pid), "-o", "command="], {
-      encoding: "utf-8",
-      timeout: 1000,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    const pattern = new RegExp(
-      [
-        "(?:^|\\s)teamwork\\s+__supervisor\\s+",
-        escapeRegExp(sessionId),
-        "\\s+",
-        escapeRegExp(worker),
-        "(?:\\s|$)",
-      ].join(""),
-    );
-    return pattern.test(command);
-  } catch {
-    return false;
-  }
-}
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return verifySupervisorProcess(pid, sessionId, worker, project);
 }
 
 /**
@@ -524,7 +502,13 @@ export async function cleanupExpiredIdleWorkers(
       if (
         live.supervisorPid === undefined ||
         live.supervisorVerified !== true ||
-        !pidAlive(live.supervisorPid)
+        !pidAlive(live.supervisorPid) ||
+        !isSupervisorProcess(
+          live.supervisorPid,
+          live.sessionId,
+          live.workerId,
+          project,
+        )
       ) {
         continue;
       }

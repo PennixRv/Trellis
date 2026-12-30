@@ -48,7 +48,7 @@ using the same native adapter support set before starting a provider process.
 | `interrupt <name> [text]` | Request replacement instructions for a named teammate using inline, stdin, or file input. |
 | `kill <name>` | Stop one teammate, with graceful shutdown by default and an explicit force option. |
 | `run [name]` | Create an ephemeral session, run one teammate with a prompt, wait for completion, print the answer, then clean up. |
-| `rm <name>` / `prune` | Stop live teammates and remove a session, or preview/select stale sessions for cleanup. `prune` is dry-run unless deletion is explicitly requested. |
+| `rm <name>` / `prune` | Preview/select settled, unreferenced sessions for cleanup; never stop live teammates. Deletion requires the current confirmation digest and exclusive writer-window agreement; `prune` also requires `--yes`. |
 | `post <name> <action>` | Add or update a forum thread, including status, labels, assignees, summary, and context. |
 | `forum <name>` / `thread <name> <thread>` / `thread rename <name> <old> <new>` | List forum threads, inspect a thread timeline, or rename a thread. |
 | `context add|delete|list <name>` | Add, remove, or project session- or thread-level context entries. |
@@ -249,7 +249,7 @@ The CLI owns provider invocation and process-specific behavior. Files under `pac
 - bucket、session及受管叶不能用symlink或文件hardlink获得另一个锁身份，未知物理对象
   保留并拒绝读取／写入。调用者显式选择的存储根别名仍可指向同一根，项目cwd别名仍沿
   原canonical身份解析，不把它们等同于session命名别名。
-- Session deletion is an explicit CLI operation. It stops active teammates before removing the session directory; batch artifact cleanup follows the task's retention rule.
+- Session deletion is an explicit CLI operation. Live or unresolved teammates block deletion; native kill/reconcile is a separate authorized operation. Batch artifact cleanup follows the task's retention rule.
 
 ## Event and persistence contract
 
@@ -379,12 +379,16 @@ cursor只有确实缺失才从0开始，非法／不可读或超出原流的标�
 `rm` 默认返回预览；删除同时要求精确`--confirm`摘要及`--exclusive-window <ref>`。
 后者引用操作者当前有效的外部证据写入方停写约定，不能由worker锁或旧设计选择推定。原生确认期间持有项目维护锁、已有Task布局OS锁及Teamwork锁；跨页仍须维持同一外部约定，改变约定或输入须重新预览。普通项目没有Task目录或原生Task脚本时不为取锁创建Task项目，但出现新的Task入口将使窗口失效。
 
+冻结计划发布与写入式reconcile也先持有同一项目维护锁，再进入各自的Task布局／worker锁边界，避免与清理倒序嵌套；只读预检和`reconcile --wait`不占此维护窗口。发布在该锁内复核当前Task及冻结context原字节；清理确认重新发现并核验全部引用，不能只信预览时的依赖图。
+
 只有已证明无活动、无恢复及无证据引用依赖的session才可删除；没有独占约定的
 confirm保留预览。`prune --yes`同时要求当前汇总摘要与独占约定，只累计实际删除，
 部分扫描的session保留并返回准确cwd、project及`rm --continue`参数。进度cursor不
 参与汇总确认摘要。create的`--force`保留参数兼容，但不能覆盖非空session。
 run成功后保留session及清理定位，不隐式声明窗口；扫描失败也不改变模型工作的
 成功结果。
+
+`prune`的执行结果逐个保留候选的实际`rm`回执或错误，并输出机器可读汇总。部分删除的原摘要、cursor及续办参数不能被总计替代；一个候选失败不抹去其他候选的实际成功。
 
 attempt stderr 与 report、工作日志同归冻结 attempt 目录。旧诊断只在 ID 与
 关联可证明时由对应批次清理；未知诊断保留。空前台等待目录由 guard 内原生退出。
@@ -401,14 +405,18 @@ attempt stderr 与 report、工作日志同归冻结 attempt 目录。旧诊断�
 `files`仍是原预览选择。文件已缺失但没有准确删除事实时报告unknown，不补报成功；
 失败后沿原confirm、窗口及cursor继续，不能将已删集合泛化为任意缺失。
 
+冻结计划的`contextPaths`与`contextManifests`按项目根解释，保护准确的attempt证据引用；活动计划自身和留存报告持有依赖，终态任务只保留仍有报告的依赖。已发布、尚未启动的恢复计划持有原失败attempt及其祖先。原生报告交付、launch intent和claim摘要仍须与原事件相符；缺失后继intent不能使已交付的共享报告丢失祖先保护。终态、未交付的诊断文件不冒充已提交报告；来源无法验证时保留并报告不确定。
+
 `rm`逐个记录原生文件删除，最后才删除创建日志；全部原文件退役后释放本次session锁，在项目worker锁仍持有时仅用rmdir退役空目录，不递归删除新增成员。空目录失败或最终检查点退役失败沿原cursor恢复；目录已缺失但after事实缺失时同样报告unknown。仍有准确归属的原生provider线程租约时，保留其session原始证据，先沿原生kill／reconcile核销，不删除或借用其他持有者的租约。
 
-`kill` 在每次向 supervisor 发信号前核验命令身份；PID 必须为正安全整数。
+`kill`及空闲清理在实际向supervisor发信号前重新核验准确project、config路径和原启动身份，而非复用扫描时的`supervisorVerified`。PID须为正安全整数；supervisor在启动provider前写自己的私有证明，包含可用的Linux birth identity及原生launch UUID，命令行也须匹配原配置与UUID。已有birth identity发生变化时不能仅凭UUID放行。旧进程缺证明或身份不明时保留、不发送信号；升级前先完成旧工作，不按同名进程补认领。此检查不宣称具有内核原子信号接口的保证。
 supervisor 已退出而子进程仍存活时，只有 Linux birth identity 与保存的
 `worker-identity` 一致才终止孤儿进程。身份缺失、宿主不支持核验、权限错误或进程
 未退出时拒绝清理并保留恢复文件。`rm`不主动终止队员，与spawn共用项目锁；
 `prune` 保留启动中、存活、不可读或损坏的现场，在锁内复查事件全文摘要与运行态，
 只报告实际删除数量。身份无法核验时不能用 `--force` 绕过。
+
+交互式退出还须匹配原reservation／supervisor证明与`spawned.meta.supervisorLaunchId`；旧记录没有该身份时，至少核当前原worker PID与spawned一致，不能借旧代次替新启动结清。缺scope与显式未知scope同样保留，须在supervisor已停止后沿既有独立退出确认处置；两种scope记录并存视为冲突。核实原启动者不再派生且scope退出后，即使原优雅停机未能写终态，CLI也先持久化准确代次的退出，再退役线程保护和文件；持久化失败保留。spawnlock只由原锁holder在整个回调结束后释放。
 
 `run` 在 spawn 前读取事件序号，并从该序号等待结果，不能漏掉启动期间的终态。
 Core 在写入 `error`、`progress` 事件前脱敏已知凭据格式；CLI 渲染历史诊断时同样

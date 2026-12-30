@@ -37,6 +37,10 @@ import {
 import { assertFrozenCoordination } from "./coordination.js";
 import { resolveTeammateRuntimeConfig } from "./teammate-config.js";
 import { writeFileAtomic } from "../../utils/atomic-write.js";
+import {
+  getTransactionPaths,
+  withAblationProjectLock,
+} from "../../utils/ablation-store.js";
 import { withLock } from "./store/lock.js";
 import {
   assertTeamworkParentReleased,
@@ -335,53 +339,61 @@ function recoveryExecutionBudget(
 function publishTeamworkPlan(
   plan: Record<string, unknown>,
   pending: { file: string; data: string }[],
-  input: { taskRoot: string; output: string; dryRun?: boolean },
+  input: { cwd: string; taskRoot: string; output: string; dryRun?: boolean },
 ): Record<string, unknown> {
-  const targets = [
-    ...pending,
-    { file: input.output, data: `${JSON.stringify(plan, null, 2)}\n` },
-  ];
-  for (const target of targets) {
-    if (fs.existsSync(target.file))
-      throw new Error(
-        `immutable Teamwork artifact already exists: ${target.file}`,
-      );
-    let current = path.resolve(target.file);
-    while (current !== path.dirname(current)) {
-      if (fs.existsSync(current) && fs.lstatSync(current).isSymbolicLink())
-        throw new Error(
-          `Teamwork artifact path contains a symlink: ${target.file}`,
-        );
-      current = path.dirname(current);
-    }
-  }
-  if (Buffer.byteLength(JSON.stringify(plan)) > 2 * 1024 * 1024)
-    throw new Error("Teamwork plan exceeds 2097152 bytes");
-  validateTeamworkPlan(plan, input.taskRoot, undefined, {
-    briefContents: new Map(
-      pending.map((entry) => [
-        path.relative(input.taskRoot, entry.file),
-        entry.data,
-      ]),
-    ),
-  });
-  if (input.dryRun) return plan;
-  const written: string[] = [];
-  try {
+  const publish = (): Record<string, unknown> => {
+    const targets = [
+      ...pending,
+      { file: input.output, data: `${JSON.stringify(plan, null, 2)}\n` },
+    ];
     for (const target of targets) {
-      fs.mkdirSync(path.dirname(target.file), { recursive: true });
-      // Exclusive publication preserves a concurrently created plan or brief.
-      const reservation = fs.openSync(target.file, "wx", 0o600);
-      fs.closeSync(reservation);
-      written.push(target.file);
-      writeFileAtomic(target.file, target.data);
+      if (fs.existsSync(target.file))
+        throw new Error(
+          `immutable Teamwork artifact already exists: ${target.file}`,
+        );
+      let current = path.resolve(target.file);
+      while (current !== path.dirname(current)) {
+        if (fs.existsSync(current) && fs.lstatSync(current).isSymbolicLink())
+          throw new Error(
+            `Teamwork artifact path contains a symlink: ${target.file}`,
+          );
+        current = path.dirname(current);
+      }
     }
-    validateTeamworkPlan(plan, input.taskRoot);
-    return plan;
-  } catch (error) {
-    for (const file of written.reverse()) fs.unlinkSync(file);
-    throw error;
-  }
+    if (Buffer.byteLength(JSON.stringify(plan)) > 2 * 1024 * 1024)
+      throw new Error("Teamwork plan exceeds 2097152 bytes");
+    const current = validateTeamworkPlan(plan, input.taskRoot, undefined, {
+      briefContents: new Map(
+        pending.map((entry) => [
+          path.relative(input.taskRoot, entry.file),
+          entry.data,
+        ]),
+      ),
+    });
+    if (input.dryRun) return plan;
+    assertTeamworkPlanCurrent(current, input.taskRoot);
+    for (const assignment of current.assignments)
+      assertTeammateContextCurrent(assignment.execution.launch, input.cwd);
+    const written: string[] = [];
+    try {
+      for (const target of targets) {
+        fs.mkdirSync(path.dirname(target.file), { recursive: true });
+        // Exclusive publication preserves a concurrently created plan or brief.
+        const reservation = fs.openSync(target.file, "wx", 0o600);
+        fs.closeSync(reservation);
+        written.push(target.file);
+        writeFileAtomic(target.file, target.data);
+      }
+      validateTeamworkPlan(plan, input.taskRoot);
+      return plan;
+    } catch (error) {
+      for (const file of written.reverse()) fs.unlinkSync(file);
+      throw error;
+    }
+  };
+  return input.dryRun
+    ? publish()
+    : withAblationProjectLock(getTransactionPaths(input.cwd), publish);
 }
 
 /** A new linked round retries only explicitly selected failed assignments. */
@@ -750,7 +762,7 @@ export async function prepareTeamworkResume(input: {
             data: `${JSON.stringify(resumed, null, 2)}\n`,
           },
         ],
-        { taskRoot, output },
+        { cwd, taskRoot, output },
       );
       return { planPath: output, planHash };
     },

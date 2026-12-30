@@ -2,6 +2,12 @@ import fs from "node:fs";
 import { isSupervisorProcess } from "./guard.js";
 import { readProcessIdentity } from "./process-identity.js";
 import {
+  readSupervisorIdentity,
+  supervisorIdentitySuffix,
+} from "./supervisor-identity.js";
+import { readContextBytes } from "./context-loader.js";
+import path from "node:path";
+import {
   providerScopeState,
   readProviderScope,
   stopProviderScope,
@@ -89,21 +95,65 @@ async function killLocked(
   if (
     supervisorPid &&
     alive(supervisorPid) &&
-    !isSupervisorProcess(supervisorPid, sessionId, opts.as)
+    !isSupervisorProcess(supervisorPid, sessionId, opts.as, project)
   ) {
     throw new Error(
       "Cannot verify supervisor process identity; recovery files preserved",
     );
   }
   const lost = !supervisorPid || !alive(supervisorPid);
+  const original = readSupervisorIdentity(sessionId, opts.as, project);
+  const originalScope = readProviderScope(scopeFile);
+  if (originalScope && fs.lstatSync(unknownExitFile, { throwIfNoEntry: false }))
+    throw new Error(
+      "Conflicting provider scope evidence; recovery files preserved",
+    );
+  const originalWorkerPid = fs.existsSync(workerPidPath)
+    ? Number(fs.readFileSync(workerPidPath, "utf8").trim())
+    : undefined;
+  const reservationFile = workerFile(
+    sessionId,
+    opts.as,
+    "reservation",
+    project,
+  );
+  const reservation = fs.lstatSync(reservationFile, { throwIfNoEntry: false });
+  if (original && original.pid !== supervisorPid)
+    throw new Error(
+      "Missing matching supervisor launch; recovery files preserved",
+    );
+  if (reservation) {
+    const value: unknown = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(
+        readContextBytes(
+          reservationFile,
+          path.dirname(reservationFile),
+          [],
+          4096,
+        ),
+      ),
+    );
+    if (
+      !value ||
+      typeof value !== "object" ||
+      Array.isArray(value) ||
+      !original?.launchId ||
+      (value as Record<string, unknown>).sessionId !== sessionId ||
+      (value as Record<string, unknown>).worker !== opts.as ||
+      (value as Record<string, unknown>).launchId !== original.launchId
+    )
+      throw new Error(
+        "Missing matching worker generation; recovery files preserved",
+      );
+  }
   let forced = false;
   if (!lost && opts.force) {
     // Also kill the teammate process so it doesn't become an orphan.
     await terminateRecordedChild(sessionId, opts.as, project);
-    signalSupervisor(supervisorPid, "SIGKILL", sessionId, opts.as);
+    signalSupervisor(supervisorPid, "SIGKILL", sessionId, opts.as, project);
     forced = true;
   } else if (!lost) {
-    signalSupervisor(supervisorPid, "SIGTERM", sessionId, opts.as);
+    signalSupervisor(supervisorPid, "SIGTERM", sessionId, opts.as, project);
   }
 
   // Wait for supervisor to actually exit
@@ -114,7 +164,7 @@ async function killLocked(
 
   if (!lost && alive(supervisorPid)) {
     await terminateRecordedChild(sessionId, opts.as, project);
-    signalSupervisor(supervisorPid, "SIGKILL", sessionId, opts.as);
+    signalSupervisor(supervisorPid, "SIGKILL", sessionId, opts.as, project);
     const forcedDeadline = Date.now() + KILL_GRACE_MS;
     while (alive(supervisorPid) && Date.now() < forcedDeadline)
       await sleep(POLL_INTERVAL_MS);
@@ -124,26 +174,35 @@ async function killLocked(
   }
 
   await terminateRecordedChild(sessionId, opts.as, project);
-  await finishRecordedScope(scopeFile, workerPidPath);
-  const unknown = fs.lstatSync(unknownExitFile, { throwIfNoEntry: false });
-  if (unknown && (!lost || !opts.confirmUnknownProcessExit?.trim()))
-    throw new Error(
-      "Provider group exit unverified; confirm the process exit after the supervisor is stopped",
-    );
   const events = await readTeamworkEvents(sessionId, project);
   const spawned = events
     .filter((event) => event.kind === "spawned" && event.as === opts.as)
     .at(-1);
   const spawnSeq = spawned?.seq;
+  if (
+    spawnSeq === undefined ||
+    (original?.launchId
+      ? spawned?.meta?.supervisorLaunchId !== original.launchId
+      : reservation !== undefined ||
+        originalWorkerPid === undefined ||
+        spawned?.pid !== originalWorkerPid)
+  )
+    throw new Error(
+      "Missing matching worker generation; recovery files preserved",
+    );
+  if (originalScope) await finishRecordedScope(originalScope);
+  const unknown = !originalScope;
+  if (unknown && (!lost || !opts.confirmUnknownProcessExit?.trim()))
+    throw new Error(
+      "Provider group exit unverified; confirm the process exit after the supervisor is stopped",
+    );
   const exited = events.some(
     (event) =>
       event.worker === opts.as &&
       event.spawnSeq === spawnSeq &&
       event.processExit === true,
   );
-  if (!exited && (lost || forced)) {
-    if (spawnSeq === undefined)
-      throw new Error("Missing worker generation; recovery files preserved");
+  if (!exited) {
     const exit = {
       by: "cli:kill",
       worker: opts.as,
@@ -166,7 +225,9 @@ async function killLocked(
               ? `Provider group exit explicitly confirmed: ${opts.confirmUnknownProcessExit}`
               : opts.force
                 ? "forced by CLI"
-                : "grace expired, supervisor SIGKILL'd by CLI",
+                : forced
+                  ? "grace expired, supervisor SIGKILL'd by CLI"
+                  : "supervisor stopped; original provider scope exit verified",
             ...(forced ? { signal: "SIGKILL" } : {}),
           },
       project,
@@ -187,11 +248,7 @@ async function killLocked(
       binding?.kind === "session_bound" &&
       readProviderSessionGuard(binding.sessionId)
     ) {
-      if (
-        typeof token !== "string" ||
-        !create?.cwd ||
-        (!exited && !forced && !lost)
-      )
+      if (typeof token !== "string" || !create?.cwd)
         throw new Error(
           "Missing original Codex exit or identity evidence; recovery files preserved",
         );
@@ -212,17 +269,14 @@ async function killLocked(
 }
 
 async function finishRecordedScope(
-  file: string,
-  launcherFile: string,
+  scope: NonNullable<ReturnType<typeof readProviderScope>>,
 ): Promise<void> {
-  const scope = readProviderScope(file);
-  if (!scope) return;
   const state = await providerScopeState(scope.unit, scope.boot);
   if (state === "active") {
     await stopProviderScope(scope.unit);
     if ((await providerScopeState(scope.unit, scope.boot)) === "exited") return;
   }
-  if (state === "exited" && fs.existsSync(launcherFile)) return;
+  if (state === "exited") return;
   throw new Error(
     "Cannot prove the teammate process scope exited; capacity and recovery files preserved",
   );
@@ -233,9 +287,10 @@ function signalSupervisor(
   signal: NodeJS.Signals,
   sessionId: string,
   worker: string,
+  project: string,
 ): void {
   if (!alive(pid)) return;
-  if (!isSupervisorProcess(pid, sessionId, worker))
+  if (!isSupervisorProcess(pid, sessionId, worker, project))
     throw new Error(
       "Cannot verify supervisor process identity; recovery files preserved",
     );
@@ -304,11 +359,11 @@ function cleanupFiles(
   // here too (unconditionally, so a prior oversized run leaves nothing).
   for (const suffix of [
     "pid",
+    supervisorIdentitySuffix,
     "worker-pid",
     "worker-identity",
     "config",
     "system-prompt.md",
-    "spawnlock",
     "reservation",
     unknownProviderExitSuffix,
     workerScopeSuffix,

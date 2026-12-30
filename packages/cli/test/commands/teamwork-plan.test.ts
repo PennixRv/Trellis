@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getTransactionPaths, withAblationProjectLock } from "../../src/utils/ablation-store.js";
 
 import { installTeammateAssets } from "../helpers/teammate-assets.js";
 import { resolveTeammateProfile } from "../../src/commands/teamwork/profiles.js";
@@ -71,7 +72,10 @@ describe("configurable professional roles and immutable plans", () => {
       }),
     );
   });
-  afterEach(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
 
   function draft() {
     return {
@@ -97,6 +101,44 @@ describe("configurable professional roles and immutable plans", () => {
       ],
     };
   }
+
+  it("shares the existing cleanup maintenance lock while keeping dry-run read-only", () => {
+    const input = {
+      draft: draft(), cwd, taskRoot, output: path.join(taskRoot, "plan.json"),
+      host: CLI_TEAMMATE_HOST,
+    };
+    withAblationProjectLock(getTransactionPaths(cwd), () => {
+      expect(() => constructTeamworkPlan(input)).toThrow(/maintenance operation.*in progress/);
+      expect(() => constructTeamworkPlan({ ...input, dryRun: true })).not.toThrow();
+      expect(fs.existsSync(input.output)).toBe(false);
+    });
+    constructTeamworkPlan(input);
+    expect(fs.existsSync(input.output)).toBe(true);
+  });
+
+  it("refuses publication when cleanup removed a source after freezing but before the shared lock", () => {
+    const source = path.join(cwd, "original.md");
+    fs.writeFileSync(source, "Original source.\n");
+    const raw = draft();
+    const input = {
+      draft: { ...raw, assignments: [{ ...raw.assignments[0], context_files: ["original.md"] }] },
+      cwd, taskRoot, output: path.join(taskRoot, "plan.json"), host: CLI_TEAMMATE_HOST,
+    };
+    const lock = getTransactionPaths(cwd).lockFile;
+    const open = fs.openSync.bind(fs);
+    let removed = false;
+    vi.spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+      if (file === lock && flags === "wx") {
+        removed = true;
+        fs.unlinkSync(source);
+      }
+      return open(file, flags, mode);
+    });
+    expect(() => constructTeamworkPlan(input)).toThrow(/missing|ENOENT|not.*file/i);
+    expect(removed).toBe(true);
+    expect(fs.existsSync(input.output)).toBe(false);
+    expect(fs.existsSync(path.join(taskRoot, "teammates", "b1"))).toBe(false);
+  });
 
   it("freezes schema-4 sharing independently of work identities and per-member budgets", () => {
     const source = draft();

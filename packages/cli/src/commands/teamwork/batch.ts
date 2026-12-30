@@ -80,6 +80,10 @@ import { assertTeamworkPlanLineage } from "./lineage.js";
 import { planEvidenceRetirement } from "./evidence-retirement.js";
 import { withEvidenceWindow } from "./evidence-window.js";
 import {
+  getTransactionPaths,
+  withAblationProjectLock,
+} from "../../utils/ablation-store.js";
+import {
   evidenceFileFingerprint,
   readEvidenceContinuation,
   type EvidenceScanCheckpoint,
@@ -554,194 +558,204 @@ export async function teamworkReconcile(
     return;
   }
   const lock = path.join(bucket, ".worker-guard.lock");
-  const handle = await acquireLock(lock);
-  try {
-    const record = findBatchReservation(bucket, plan.sessionId, plan.batchId);
-    const reservation = record?.value;
-    let coordinatorExited = false;
-    if (reservation) {
-      if (reservation.planHash !== plan.planHash)
-        throw new Error("Capacity reservation does not match the frozen plan");
-      const owner = batchOwnerState(reservation);
-      if (owner !== "exited")
-        throw new Error(
-          owner === "alive"
-            ? "Batch coordinator is still alive; use the original invocation"
-            : "Cannot verify the original coordinator process; preserve its reservation",
-        );
-      coordinatorExited = true;
-    }
-    const state = await readCoordinationState({
-      sessionId: plan.sessionId,
-      batchId: plan.batchId,
-      projectKey: ref.project,
-      cwd,
-    });
-    const batch = state.batches.find((entry) => entry.batchId === plan.batchId);
-    if (retire !== undefined || batch?.capacityRetired) {
-      if (!terminal || (options.execute && retire === undefined))
-        throw new Error(
-          "Historical capacity retirement requires a terminal task and explicit disposition",
-        );
-      console.log(
-        JSON.stringify(
-          await retireLegacyCapacity({
-            plan,
-            planPath,
-            taskRoot: path.resolve(options.task),
-            cwd,
-            projectKey: ref.project,
-            bucket,
-            record,
-            digest: typeof retire === "string" ? retire : undefined,
-            reason: options.reason?.trim(),
-          }),
-        ),
-      );
-      return;
-    }
-    const historicalCandidate =
-      batch?.state === "AWAITING_REVIEW" ||
-      batch?.state === "HISTORICAL_SETTLED";
-    let changedOwner = false;
-    if (!terminal && (options.execute || historicalCandidate)) {
-      try {
-        changedOwner =
-          teamworkOwnerGeneration(path.resolve(options.task), plan.taskId) !==
-          (plan.ownerGeneration ?? 0);
-      } catch (error) {
-        if (options.execute) throw error;
+  await withAblationProjectLock(getTransactionPaths(cwd), async () => {
+    const handle = await acquireLock(lock);
+    try {
+      const record = findBatchReservation(bucket, plan.sessionId, plan.batchId);
+      const reservation = record?.value;
+      let coordinatorExited = false;
+      if (reservation) {
+        if (reservation.planHash !== plan.planHash)
+          throw new Error(
+            "Capacity reservation does not match the frozen plan",
+          );
+        const owner = batchOwnerState(reservation);
+        if (owner !== "exited")
+          throw new Error(
+            owner === "alive"
+              ? "Batch coordinator is still alive; use the original invocation"
+              : "Cannot verify the original coordinator process; preserve its reservation",
+          );
+        coordinatorExited = true;
       }
-    }
-    const terminalCleanup =
-      terminal &&
-      !!record &&
-      (batch?.state === "ALL_ACCEPTED" ||
-        batch?.state === "SETTLED_WITH_FAILURE");
-    if (
-      ((changedOwner || terminal) && historicalCandidate) ||
-      terminalCleanup
-    ) {
-      if (options.confirmUnknownProcessExit)
-        throw new Error(
-          "Historical settlement requires durable exit evidence, not manual confirmation",
+      const state = await readCoordinationState({
+        sessionId: plan.sessionId,
+        batchId: plan.batchId,
+        projectKey: ref.project,
+        cwd,
+      });
+      const batch = state.batches.find(
+        (entry) => entry.batchId === plan.batchId,
+      );
+      if (retire !== undefined || batch?.capacityRetired) {
+        if (!terminal || (options.execute && retire === undefined))
+          throw new Error(
+            "Historical capacity retirement requires a terminal task and explicit disposition",
+          );
+        console.log(
+          JSON.stringify(
+            await retireLegacyCapacity({
+              plan,
+              planPath,
+              taskRoot: path.resolve(options.task),
+              cwd,
+              projectKey: ref.project,
+              bucket,
+              record,
+              digest: typeof retire === "string" ? retire : undefined,
+              reason: options.reason?.trim(),
+            }),
+          ),
         );
-      console.log(
-        JSON.stringify(
-          await settleHistoricalTeamwork({
-            plan,
-            planFile: planPath,
-            taskRoot: path.resolve(options.task),
-            cwd,
-            projectKey: ref.project,
-            execute: options.execute,
-            reason: options.reason,
-            retainReports: options.retainHistoricalReports,
-            removeReservation: () => {
-              if (record) {
-                fs.unlinkSync(record.file);
-                if (findBatchReservation(bucket, plan.sessionId, plan.batchId))
-                  throw new Error(
-                    "Historical reservation still exists after settlement",
-                  );
-              }
-            },
-          }),
-        ),
-      );
-      return;
-    }
-    if (terminal && options.execute)
-      throw new Error(
-        "Terminal task requires a verified historical settlement; preserve unresolved capacity",
-      );
-    if (
-      options.retainHistoricalReports !== undefined ||
-      (options.execute && changedOwner)
-    )
-      throw new Error(
-        "Teamwork reconciliation belongs to another native task owner generation or is not a historical review batch",
-      );
-    if (batch?.state === "HISTORICAL_SETTLED") {
-      if (options.execute)
-        throw new Error(
-          "Only the current historical settlement owner can finish cleanup",
+        return;
+      }
+      const historicalCandidate =
+        batch?.state === "AWAITING_REVIEW" ||
+        batch?.state === "HISTORICAL_SETTLED";
+      let changedOwner = false;
+      if (!terminal && (options.execute || historicalCandidate)) {
+        try {
+          changedOwner =
+            teamworkOwnerGeneration(path.resolve(options.task), plan.taskId) !==
+            (plan.ownerGeneration ?? 0);
+        } catch (error) {
+          if (options.execute) throw error;
+        }
+      }
+      const terminalCleanup =
+        terminal &&
+        !!record &&
+        (batch?.state === "ALL_ACCEPTED" ||
+          batch?.state === "SETTLED_WITH_FAILURE");
+      if (
+        ((changedOwner || terminal) && historicalCandidate) ||
+        terminalCleanup
+      ) {
+        if (options.confirmUnknownProcessExit)
+          throw new Error(
+            "Historical settlement requires durable exit evidence, not manual confirmation",
+          );
+        console.log(
+          JSON.stringify(
+            await settleHistoricalTeamwork({
+              plan,
+              planFile: planPath,
+              taskRoot: path.resolve(options.task),
+              cwd,
+              projectKey: ref.project,
+              execute: options.execute,
+              reason: options.reason,
+              retainReports: options.retainHistoricalReports,
+              removeReservation: () => {
+                if (record) {
+                  fs.unlinkSync(record.file);
+                  if (
+                    findBatchReservation(bucket, plan.sessionId, plan.batchId)
+                  )
+                    throw new Error(
+                      "Historical reservation still exists after settlement",
+                    );
+                }
+              },
+            }),
+          ),
         );
-      console.log(JSON.stringify(await readSettledTeamworkReceipt(plan, cwd)));
-      return;
-    }
-    if (
-      record &&
-      coordinatorExited &&
-      !state.batches.some((batch) => batch.batchId === plan.batchId)
-    ) {
-      const events = await readTeamworkEvents(plan.sessionId, ref.project);
-      const hasBatchEvidence = events.some(
-        (event) =>
-          event.kind === "coordination" && event.batchId === plan.batchId,
-      );
-      if (hasBatchEvidence)
+        return;
+      }
+      if (terminal && options.execute)
         throw new Error(
-          "Unprojected batch evidence exists; preserve the original reservation",
+          "Terminal task requires a verified historical settlement; preserve unresolved capacity",
         );
-      assertNoUnobservedAttempts(plan, path.resolve(options.task));
-      if (!options.execute) {
+      if (
+        options.retainHistoricalReports !== undefined ||
+        (options.execute && changedOwner)
+      )
+        throw new Error(
+          "Teamwork reconciliation belongs to another native task owner generation or is not a historical review batch",
+        );
+      if (batch?.state === "HISTORICAL_SETTLED") {
+        if (options.execute)
+          throw new Error(
+            "Only the current historical settlement owner can finish cleanup",
+          );
+        console.log(
+          JSON.stringify(await readSettledTeamworkReceipt(plan, cwd)),
+        );
+        return;
+      }
+      if (
+        record &&
+        coordinatorExited &&
+        !state.batches.some((batch) => batch.batchId === plan.batchId)
+      ) {
+        const events = await readTeamworkEvents(plan.sessionId, ref.project);
+        const hasBatchEvidence = events.some(
+          (event) =>
+            event.kind === "coordination" && event.batchId === plan.batchId,
+        );
+        if (hasBatchEvidence)
+          throw new Error(
+            "Unprojected batch evidence exists; preserve the original reservation",
+          );
+        assertNoUnobservedAttempts(plan, path.resolve(options.task));
+        if (!options.execute) {
+          console.log(
+            JSON.stringify({
+              status: "ready",
+              disposition: "release_unstarted_reservation",
+            }),
+          );
+          return;
+        }
+        if (!options.reason?.trim())
+          throw new Error(
+            "Releasing an unstarted reservation requires an explicit disposition reason",
+          );
+        clearForegroundWait(cwd, plan, true);
+        releaseTaskRelocation(path.resolve(options.task), plan);
+        fs.unlinkSync(record.file);
         console.log(
           JSON.stringify({
-            status: "ready",
-            disposition: "release_unstarted_reservation",
+            status: "released",
+            disposition: "unstarted_reservation",
           }),
         );
         return;
       }
-      if (!options.reason?.trim())
-        throw new Error(
-          "Releasing an unstarted reservation requires an explicit disposition reason",
-        );
-      clearForegroundWait(cwd, plan, true);
-      releaseTaskRelocation(path.resolve(options.task), plan);
-      fs.unlinkSync(record.file);
-      console.log(
-        JSON.stringify({
-          status: "released",
-          disposition: "unstarted_reservation",
-        }),
-      );
-      return;
+      const result = await reconcileTeamworkBatch({
+        plan,
+        cwd,
+        taskRoot: path.resolve(options.task),
+        execute: options.execute,
+        reason: options.reason,
+        confirmUnknownProcessExit: options.confirmUnknownProcessExit,
+        coordinatorExited,
+        retainCapacity: reservation
+          ? (unverified) => {
+              if (unverified < (reservation.remaining ?? reservation.capacity))
+                writeBatchReservation(bucket, {
+                  ...reservation,
+                  remaining: unverified,
+                });
+            }
+          : undefined,
+      });
+      if (
+        options.execute &&
+        "schemaVersion" in result &&
+        result.status !== "RECONCILIATION_REQUIRED"
+      ) {
+        await assertTeamworkReceiptDurable(plan, result, cwd);
+        clearForegroundWait(cwd, plan, true);
+        if (isCleanupEligibleState(result.status))
+          releaseTaskRelocation(path.resolve(options.task), plan);
+        if (record) fs.unlinkSync(record.file);
+      }
+      console.log(JSON.stringify(result));
+    } finally {
+      releaseLock(lock, handle);
     }
-    const result = await reconcileTeamworkBatch({
-      plan,
-      cwd,
-      taskRoot: path.resolve(options.task),
-      execute: options.execute,
-      reason: options.reason,
-      confirmUnknownProcessExit: options.confirmUnknownProcessExit,
-      coordinatorExited,
-      retainCapacity: reservation
-        ? (unverified) => {
-            if (unverified < (reservation.remaining ?? reservation.capacity))
-              writeBatchReservation(bucket, {
-                ...reservation,
-                remaining: unverified,
-              });
-          }
-        : undefined,
-    });
-    if (
-      options.execute &&
-      "schemaVersion" in result &&
-      result.status !== "RECONCILIATION_REQUIRED"
-    ) {
-      await assertTeamworkReceiptDurable(plan, result, cwd);
-      clearForegroundWait(cwd, plan, true);
-      if (isCleanupEligibleState(result.status))
-        releaseTaskRelocation(path.resolve(options.task), plan);
-      if (record) fs.unlinkSync(record.file);
-    }
-    console.log(JSON.stringify(result));
-  } finally {
-    releaseLock(lock, handle);
-  }
+  });
 }
 
 function pendingBatchCleanup(
