@@ -199,6 +199,8 @@ def frozen_input(record: dict, record_path: Path, item: dict) -> dict:
         if item.get(f"{field}_ref") != str(source) or digest(source.read_bytes()) != item.get(f"{field}_sha256"):
             fail("delegated assigned input bytes changed; wait for controller revalidation")
     assigned = read(directory / "context.json")
+    if item.get("candidate_policy") and assigned.get("candidate_policy") != item["candidate_policy"]:
+        fail("delegated candidate policy differs from the frozen assigned input")
     if (assigned.get("input_id") != item["id"] or assigned.get("stage") != item["stage"]
             or assigned.get("binding") != record["binding"]
             or assigned.get("attempt_id") != record["attempt_id"]

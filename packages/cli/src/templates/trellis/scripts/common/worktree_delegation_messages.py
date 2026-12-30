@@ -112,6 +112,7 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
     rpc = rpc or adapter
     inputs = {item["id"]: item for item in record.get("inputs", [])}
     seen, turns, foreign_turns = set(), {}, set()
+    positions = {}
     foreign_positions = {}
     unassigned_foreign = []
     cursor, epoch = None, None
@@ -161,11 +162,14 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
                 foreign_positions[turn] = max(position, previous_position) if (
                     type(position) is int and type(previous_position) is int) else (
                     position if type(position) is int and turn not in foreign_positions else None)
-            for key in controlled:
+            for index, key in enumerate(controlled):
                 previous = turns.get(key)
                 if previous and previous != turn:
                     fail("one input is associated with multiple native turns")
                 turns[key] = turn
+                position = entry.get("seq_start")
+                if type(position) is int:
+                    positions.setdefault(key, {"seq": position, "index": index})
         if not page["has_older"]:
             if buffered:
                 fail("native timeline returned pages beyond its oldest page; preserve pending inputs")
@@ -200,6 +204,8 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
                 item.pop("turn_id", None)
                 continue
             item.setdefault("consumption", {"turn_id": turns[key], "first_epoch": epoch})
+            if key in positions:
+                item["consumption"].setdefault("position", positions[key])
             item.update({"delivery": "consumed", "turn_id": turns[key],
                          "foreign_input": turns[key] in foreign_turns})
         else:
@@ -329,7 +335,7 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
     paths = contract.candidate_paths(record, key)
     if stage != "prepare":
         record["execution_permission"] = "implementation"
-    item = {"id": key, "stage": stage, "delivery": "unknown", "turn_id": None}
+    item = {"id": key, "stage": stage, "delivery": "unknown", "turn_id": None, "candidate_policy": "batch_last"}
     if stage == "followup":
         item.update(after_input_ids=[old["id"] for old in record["inputs"] if old["stage"] != "prepare"],
                     predecessor=predecessor)
@@ -337,7 +343,7 @@ def send_input(root: Path, child_dir: Path, record: dict, path: Path, stage: str
     projection(root, child_dir, record, path)
     context_path = path.parent / "inputs" / record["attempt_id"] / key / "context.json"
     context = read(path.with_name("context.json"))
-    context.update({"input_id": key, "stage": stage, **paths})
+    context.update({"input_id": key, "stage": stage, "candidate_policy": item["candidate_policy"], **paths})
     save(context_path, context)
     prompt = f"{stage}: read the frozen input context at {context_path}. Write only the assigned candidate; do not ask the user.\n{instructions}"
     prompt_path = context_path.with_name("prompt.txt")
@@ -413,6 +419,7 @@ def current_candidates(record: dict) -> dict:
 def _batch_candidate(record: dict, tree: Path, directories: list[Path], items: list[dict], *, legacy_kind=None):
     value = None
     name = None
+    found_paths = []
     for candidate_dir in directories:
         if candidate_dir.resolve() != candidate_dir or (tree / ".trellis-delegation").is_symlink():
             fail("redirected candidate directory")
@@ -422,11 +429,26 @@ def _batch_candidate(record: dict, tree: Path, directories: list[Path], items: l
             if legacy_kind and path.stem != legacy_kind:
                 continue
             found = read(path)
+            found_paths.append(path)
             if value is not None and (path.stem != name or found != value):
                 fail("conflicting candidates for one consumed native input batch")
             value, name = found, path.stem
     if value is None:
         return None
+    if any(item.get("candidate_policy") == "batch_last" for item in items):
+        directory = directories[0]
+        if len(items) > 1:
+            ordered = []
+            for item, directory in zip(items, directories):
+                position = (item.get("consumption") or {}).get("position") or {}
+                if type(position.get("seq")) is not int or type(position.get("index")) is not int:
+                    fail("candidate batch has no verified native input order")
+                ordered.append(((position["seq"], position["index"]), directory))
+            if len({entry[0] for entry in ordered}) != len(ordered):
+                fail("candidate batch native input order is ambiguous")
+            _, directory = max(ordered, key=lambda entry: entry[0])
+        if len(found_paths) != 1 or found_paths[0].parent != directory:
+            fail("new candidate batch must have one report at its native last input")
     if items and name == "result" and (record.get("independent_foreign_turns") or record.get("unresolved_foreign_inputs")):
         fail("a separate foreign turn occurred during this binding; retain for owner review instead of accepting the candidate")
     b = record["binding"]

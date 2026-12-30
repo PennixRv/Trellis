@@ -115,7 +115,8 @@ class Delegation(unittest.TestCase):
                 "input_id": current["id"], "stage": current["stage"], "binding": record["binding"],
                 "attempt_id": record["attempt_id"], "agent_id": record["agent_id"],
                 "workspace_id": record["workspace_id"], "target": record["worktree_path"],
-                "execution_permission": "preparation" if current["stage"] == "prepare" else "implementation"})
+                "execution_permission": "preparation" if current["stage"] == "prepare" else "implementation",
+                **({"candidate_policy": current["candidate_policy"]} if current.get("candidate_policy") else {})})
             (directory / "prompt.txt").write_text("fixture assigned input: " + current["id"])
             current.update(context_ref=str(directory / "context.json"), prompt_ref=str(directory / "prompt.txt"),
                            context_sha256=d.digest((directory / "context.json").read_bytes()),
@@ -271,9 +272,9 @@ class Delegation(unittest.TestCase):
             if operation == "queue":
                 return {"held": False, "items": [{"id": key} for key in queued]}
             if operation == "timeline":
-                entries = [{"kind": "user_message", "message_ids": [item["id"]],
+                entries = [{"kind": "user_message", "message_ids": [item["id"]], "seq_start": index,
                             "turn_id": turn or item.get("turn_id") or item["id"]}
-                           for item in record.get("inputs", []) if item["id"] not in queued]
+                           for index, item in enumerate(record.get("inputs", [])) if item["id"] not in queued]
                 if foreign:
                     entries.append({"kind": "user_message", "message_ids": ["foreign"], "turn_id": turn})
                 return {"epoch": "epoch", "entries": entries, "reset": False, "stale_cursor": False,
@@ -639,6 +640,35 @@ class Delegation(unittest.TestCase):
         self.assertEqual(d.candidate(record, "result", input_id="first")["input_ids"], ["first", "second"])
         d.refresh_delivery(record, path, rpc=self.native_delivery(record, foreign=True))
         with self.assertRaisesRegex(TaskWorkflowError, "consumption evidence"):
+            d.candidate(record, "result")
+
+    def test_new_candidate_batches_require_one_file_at_the_verified_native_last_input(self):
+        record = self.modern_record()
+        first = {"id": "first", "stage": "execute", "delivery": "unknown", "candidate_policy": "batch_last"}
+        second = {"id": "second", "stage": "followup", "delivery": "unknown", "candidate_policy": "batch_last"}
+        record["inputs"] = [first, second]
+        path = d.runtime_path(self.root, self.child.name)
+        d.refresh_delivery(record, path, rpc=self.native_delivery(record, turn="batch"))
+        self.modern_report(record, first, "result", ["first", "second"])
+        first_path = Path(contract.candidate_paths(record, "first")["result_path"])
+        second_path = Path(contract.candidate_paths(record, "second")["result_path"])
+        with self.assertRaisesRegex(TaskWorkflowError, "native last input"):
+            d.candidate(record, "result")
+        self.modern_report(record, second, "result", ["first", "second"])
+        with self.assertRaisesRegex(TaskWorkflowError, "one report"):
+            d.candidate(record, "result")
+        legacy = copy.deepcopy(record)
+        for item in legacy["inputs"]:
+            item.pop("candidate_policy")
+        self.assertEqual(d.candidate(legacy, "result")["input_ids"], ["first", "second"])
+        first_path.unlink()
+        self.assertEqual(d.candidate(record, "result")["input_ids"], ["first", "second"])
+        second_path.unlink()
+        first["consumption"]["position"]["seq"] = 20
+        self.modern_report(record, first, "result", ["first", "second"])
+        self.assertEqual(d.candidate(record, "result")["input_ids"], ["first", "second"])
+        second["consumption"].pop("position")
+        with self.assertRaisesRegex(TaskWorkflowError, "verified native input order"):
             d.candidate(record, "result")
 
     def test_delivery_does_not_reuse_stale_turn_or_accept_mixed_input(self):

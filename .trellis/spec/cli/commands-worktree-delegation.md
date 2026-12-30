@@ -47,12 +47,14 @@ Create the native UUID without an initial prompt, save identity and a stable
 Agent locator, then send the preparation input. One input ID is the native
 messageId. Store the exact prompt and immutable input context before sending.
 Candidate version 2 uses per-input paths and an exact consumed input batch.
-One native turn has one outcome across all of its input directories. Repeated
-identical copies are allowed; conflicting kinds or contents block the attempt
+One native turn has one outcome across all of its input directories. Historical
+inputs without a candidate policy retain their original identical-copy rule; conflicting kinds or contents block the attempt
 even if a later turn is ready. A blocked report on a separate turn is history.
 Public timeline rows may map multiple messages to one turn. Queued/idle,
 same HEAD, a free-text delivery assertion, and an empty queue do not prove
 consumption. Preserve unresolved operations; never probe by resending them.
+
+新分配输入在冻结context中明确`candidate_policy: "batch_last"`；同一消费批次只允许一个候选文件，位置为已核原生顺序的最后输入，不能用派发列表或ID字典序猜。多输入批次须有准确seq与同一行内的位置；首项独写、重复同值或不明顺序均拒绝。旧历史不重写或追加策略。
 
 分配工作区前核原生`creationLifecycle`及adapter完整输入来源能力；首次prepare不再跳过实际配置、非归档及初始化完成校验。缺本地必需工具时不先发布UUID locator；已证实未提交的Agent只回收准确locator，回收失败保留绑定证明供原入口续办，未知创建不得清ID或重发。
 

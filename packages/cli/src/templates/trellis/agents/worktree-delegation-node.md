@@ -29,6 +29,8 @@ binding format 3 使用候选 version 2。候选目录为本树 `.trellis-delega
 
 原生可能把多个排队输入合入同一回合。逐一读取本回合实际提供的冻结 input context，`input_ids` 只列本回合实际处理的受控输入，结果写到其中最后一个输入的指定路径。不要重复覆盖历史回合报告，也不要伪造原生 turn ID；消息与 turn 的投递证据由主控读取公开 timeline。没有源码改动也提交本轮 no-op result，不沿用旧 HEAD 的旧报告。
 
+新输入明确`candidate_policy: "batch_last"`时，本消费批次只写末项的一份候选，不在首项或每项复制同一报告；顺序按本回合实际收到的输入，不按ID排序。无法确认实际输入集合或最后一项时返回阻断，不伪造原生顺序或修改旧历史来满足检查。
+
 ready 增加 `missing` 数组；只有实际满足全部必需项时才为空。observations 记录规则/Skills 来源、必需工具的实际探测、Git 和设置摘要；不保存凭据、完整配置或历史。身份映射尚未完整时只报告阻断，等待主控核验后恢复准备。
 
 可放行的ready在`observations.git`记录`{"checkout":"准确物理工作树","head_commit":"binding.base_commit"}`，在`observations.settings`记录已核实的`provider`、`model`、`effort`、`mode`。`rules`、`skills`、`tools`分别是按requirements原必需项名称索引的对象；每项包含`status: "passed"`、非空`locator`及`summary`。工具项另给准确物理`checkout`和实际`probe`，例如本树原生查询及结果出处；仅列可执行路径不算探测。未实际满足时填写`missing`或返回blocked，不伪造通过。未要求的项不必补造；这些自报证据仍由主控审查，不是宿主独立证明。
