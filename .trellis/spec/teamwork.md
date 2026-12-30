@@ -388,6 +388,13 @@ command原claim绑定→process_started原intent绑定→同PID／scope／boot�
 变更意图不能生成新的REPORT_SUBMITTED或review摘要。已提交报告还须与原terminal和
 提交序号及摘要一致；拒绝报告同样核原对象，不能以替代报告生成final_failed裁决。
 证据不完整的收集进入RECONCILIATION_REQUIRED，保留原lease及材料。
+Exit `reportSha256` proves the observed bytes, not successful content validation.
+The original exit may retain a fixed, non-sensitive `reportReadFailure` category.
+After validating that same delivery chain and the current context, incomplete,
+invalid or credential-bearing content fails only its member through the existing
+FAILED/FINAL_FAILED path. Identity, source, byte-digest and storage uncertainty
+still require reconciliation. A confirmed provider exit with a missing report is
+a member failure, not a fabricated report submission; it has no report digest.
 原启动、scope退出及报告摘要完整而dispatch确认后缀未落盘时，reconcile可从
 ASSIGNED直接记录带terminal／摘要的REPORT_SUBMITTED和REPORT_PENDING，再进入
 待审；不补造RUNNING，不重新派发。Core拒绝缺terminal或摘要的快速报告转换。

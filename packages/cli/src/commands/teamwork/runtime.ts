@@ -38,6 +38,7 @@ import {
   attemptArtifactPath,
   batchDeadline,
   readTeammateReport,
+  TeammateReportReadError,
   writeTeammateLaunchIntent,
 } from "./artifact.js";
 import {
@@ -473,11 +474,12 @@ export function createCliCoordinatorRuntime(
           }
         }
         let reportSha256: string | undefined;
-        if (
+        let reportReadFailure: TeammateReportReadError | undefined;
+        const reportObserved =
           confirmed &&
           outcome.kind === "report" &&
-          stoppedAt <= batchDeadline(context.plan)
-        ) {
+          stoppedAt <= batchDeadline(context.plan);
+        if (reportObserved) {
           try {
             assertTeammateContextCurrent(context.launch, cwd);
             const report = readTeammateReport({
@@ -496,13 +498,13 @@ export function createCliCoordinatorRuntime(
               },
               sourceDigest: context.assignment.sourceDigest,
             });
-            if (
-              context.launch.reportVersion !== 2 ||
-              report.schemaVersion === 2
-            )
-              reportSha256 = report.artifact.sha256;
-          } catch {
-            // Normal collection still reports the exact validation failure to the owner.
+            reportSha256 = report.artifact.sha256;
+          } catch (error) {
+            if (error instanceof TeammateReportReadError) {
+              // A digest proves the original bytes, not that their content was accepted.
+              reportSha256 = error.reportSha256;
+              reportReadFailure = error;
+            }
           }
         }
         if (confirmed && child.pid) {
@@ -523,8 +525,10 @@ export function createCliCoordinatorRuntime(
                 pid: child.pid,
                 launchIntentSha256: launchIntent.sha256,
                 claimSha256,
-                ...(reportSha256
-                  ? { reportSha256, observedAt: stoppedAt }
+                ...(reportSha256 ? { reportSha256 } : {}),
+                ...(reportObserved ? { observedAt: stoppedAt } : {}),
+                ...(reportReadFailure
+                  ? { reportReadFailure: reportReadFailure.kind }
                   : {}),
                 ...(scope
                   ? { processScope: scope.unit, processScopeBoot: scope.boot }
@@ -574,6 +578,17 @@ export function createCliCoordinatorRuntime(
               );
           }
         }
+        if (reportReadFailure?.kind === "missing")
+          outcome = {
+            kind: "failed",
+            terminal: true,
+            reason: reportReadFailure.message,
+          };
+        else if (reportReadFailure?.kind === "storage")
+          outcome = {
+            kind: "reconciliation",
+            reason: reportReadFailure.message,
+          };
         if (outcome.kind === "report") {
           try {
             assertTeammateContextCurrent(context.launch, cwd);

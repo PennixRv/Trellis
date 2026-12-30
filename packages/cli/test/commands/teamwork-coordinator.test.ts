@@ -602,6 +602,124 @@ describe("TeamworkSession teammate coordinator", () => {
     });
   }
 
+  it.each(["incomplete", "invalid", "credential"] as const)(
+    "settles a delivered %s report without cancelling another member",
+    async (failure) => {
+      const raw = sharedPlan(["first-line", "second-line"], 2);
+      const contexts: TeammateDispatchContext[] = [];
+      const cancel = vi.fn();
+      const receipt = await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(context) {
+            contexts.push(context);
+            writeReport(env.taskRoot, context);
+            if (context.assignment.assignmentId === "work-0") {
+              const file = path.join(
+                env.taskRoot,
+                path.dirname(context.assignment.briefPath),
+                "attempts",
+                context.attemptId,
+                "report.json",
+              );
+              const report = JSON.parse(fs.readFileSync(file, "utf8"));
+              if (failure === "invalid") report.answer = "";
+              if (failure === "credential")
+                report.answer = "Bearer synthetic-sensitive-test-value";
+              fs.writeFileSync(
+                file,
+                failure === "incomplete" ? "{" : JSON.stringify(report),
+              );
+            }
+            await recordReportExit(env.taskRoot, context);
+          },
+          async wait() {
+            return { kind: "report", terminal: true };
+          },
+          async continue() {
+            throw new Error("no second input");
+          },
+          cancel,
+        },
+      });
+      expect(receipt.status, JSON.stringify(receipt)).toBe("AWAITING_REVIEW");
+      expect(receipt.assignments).toEqual([
+        { assignmentId: "work-0", status: "FINAL_FAILED" },
+        { assignmentId: "work-1", status: "AWAITING_REVIEW" },
+      ]);
+      expect(contexts).toHaveLength(2);
+      expect(cancel).not.toHaveBeenCalled();
+      const events = await readTeamworkEvents({
+        sessionId: "parallel",
+        cwd: env.projectDir,
+      });
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          kind: "coordination",
+          entity: "assignment",
+          assignmentId: "work-0",
+          state: "FINAL_FAILED",
+          payload: expect.objectContaining({ reportState: "invalid" }),
+        }),
+      );
+      expect(JSON.stringify(events)).not.toContain("synthetic-sensitive");
+    },
+  );
+
+  it.each(["binding", "source", "digest", "exit"] as const)(
+    "retains reconciliation for a report with %s uncertainty",
+    async (failure) => {
+      const raw = sharedPlan(["first-line"], 1);
+      const receipt = await runTeamworkCoordinator({
+        plan: raw,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        guard,
+        config,
+        runtime: {
+          async dispatch(context) {
+            writeReport(env.taskRoot, context);
+            const file = path.join(
+              env.taskRoot,
+              path.dirname(context.assignment.briefPath),
+              "attempts",
+              context.attemptId,
+              "report.json",
+            );
+            if (failure === "binding" || failure === "source") {
+              const report = JSON.parse(fs.readFileSync(file, "utf8"));
+              if (failure === "binding")
+                report.assignment_id = "another-assignment";
+              else report.source_digest = "d".repeat(64);
+              report.answer = "";
+              fs.writeFileSync(file, JSON.stringify(report));
+            }
+            if (failure !== "exit")
+              await recordReportExit(env.taskRoot, context);
+            if (failure === "digest") fs.writeFileSync(file, "{");
+          },
+          async wait() {
+            return { kind: "report", terminal: true };
+          },
+          async continue() {
+            throw new Error("no second input");
+          },
+        },
+      });
+      expect(receipt.status).toBe("RECONCILIATION_REQUIRED");
+      expect(receipt.assignments).not.toContainEqual({
+        assignmentId: "work-0",
+        status: "FINAL_FAILED",
+      });
+    },
+  );
+
   it("reports schema-4 reuse as conditional native admission, not a successful process probe", async () => {
     sharedPlan(["research-line", "research-line"], 2);
     const output = vi.spyOn(console, "log").mockImplementation(() => undefined);

@@ -76,13 +76,26 @@ it("accepts a versioned content report under the managed mode contract", () => {
   expect(validateTeammateReport(report, identity, sourceDigest).status).toBe(
     "complete",
   );
-  expect(
-    validateTeammateReport(
-      { ...report, answer: "Example authorization: Bearer <redacted>." },
-      identity,
-      sourceDigest,
-    ).status,
-  ).toBe("complete");
+  for (const answer of [
+    "Example authorization: Bearer <redacted>.",
+    "Example authorization: Bearer <redacted>",
+    "Example authorization: Bearer <token>",
+    "Bearer 认证说明不包含实际令牌。",
+  ]) {
+    expect(
+      validateTeammateReport({ ...report, answer }, identity, sourceDigest)
+        .status,
+    ).toBe("complete");
+  }
+  for (const answer of [
+    "Authorization: Bearer synthetic-token-for-this-test",
+    "Authorization: Bearer synthetic-token-for-this-test\n",
+    "Authorization: Bearer synthetic-token-for-this-test，后续说明",
+  ]) {
+    expect(() =>
+      validateTeammateReport({ ...report, answer }, identity, sourceDigest),
+    ).toThrow(/credential/);
+  }
   expect(
     validateTeammateReport(report, identity, sourceDigest).content?.answer,
   ).toBe(report.answer);

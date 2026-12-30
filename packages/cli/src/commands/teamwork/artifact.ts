@@ -202,7 +202,7 @@ export interface TeammateQueueFact {
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SECRET =
-  /(-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk|gh[pousr])_[A-Za-z0-9]{20,}\b|\bBearer\s+(?!<(?:redacted|token|placeholder)>(?:\s|[.,;:!?)]|$))\S+)/i;
+  /(-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk|gh[pousr])_[A-Za-z0-9]{20,}\b|\bBearer\s+[A-Za-z0-9._~+/-]+=*)/i;
 
 function id(value: unknown, field: string): string {
   if (typeof value !== "string" || !ID.test(value))
@@ -333,10 +333,14 @@ function lineagePath(taskRoot: string, value: unknown): string {
   return path.relative(taskRoot, safePath(taskRoot, relative));
 }
 
+class CredentialContentError extends Error {}
+
 function rejectSecrets(value: unknown, field: string): void {
   const raw = JSON.stringify(value);
   if (raw && SECRET.test(raw))
-    throw new Error(`${field} appears to contain a credential`);
+    throw new CredentialContentError(
+      `${field} appears to contain a credential`,
+    );
 }
 
 export function attemptArtifactPath(
@@ -1069,36 +1073,6 @@ export function validateTeammateReport(
   if (!input || typeof input !== "object" || Array.isArray(input))
     throw new Error("teammate report must be an object");
   const value = input as Record<string, unknown>;
-  if (value.schema_version !== 1 && value.schema_version !== 2)
-    throw new Error("teammate report schema_version must be 1 or 2");
-  if (value.schema_version === 2) {
-    const allowed = new Set([
-      ...Object.keys(teammateContentSchema.shape),
-      "task_id",
-      "batch_id",
-      "assignment_id",
-      "attempt_id",
-      "teammate_id",
-      "plan_hash",
-      "phase_id",
-      "task_route_revision",
-      "input_revision",
-      "source_digest",
-    ]);
-    if (Object.keys(value).some((key) => !allowed.has(key)))
-      throw new Error("teammate report contains unknown fields");
-  }
-  const content =
-    value.schema_version === 2
-      ? teammateContentSchema.parse(
-          Object.fromEntries(
-            Object.keys(teammateContentSchema.shape).map((key) => [
-              key,
-              value[key],
-            ]),
-          ),
-        )
-      : undefined;
   for (const key of [
     "task_id",
     "batch_id",
@@ -1131,8 +1105,46 @@ export function validateTeammateReport(
                         : "inputRevision"
       ];
     if (value[key] !== expected)
-      throw new Error(`report.${key} does not match the assigned identity`);
+      throw new TeammateReportReadError(
+        "binding",
+        `report.${key} does not match the assigned identity`,
+      );
   }
+  if (value.source_digest !== expectedSourceDigest)
+    throw new TeammateReportReadError(
+      "binding",
+      "report source digest does not match the assigned brief",
+    );
+  if (value.schema_version !== 1 && value.schema_version !== 2)
+    throw new Error("teammate report schema_version must be 1 or 2");
+  if (value.schema_version === 2) {
+    const allowed = new Set([
+      ...Object.keys(teammateContentSchema.shape),
+      "task_id",
+      "batch_id",
+      "assignment_id",
+      "attempt_id",
+      "teammate_id",
+      "plan_hash",
+      "phase_id",
+      "task_route_revision",
+      "input_revision",
+      "source_digest",
+    ]);
+    if (Object.keys(value).some((key) => !allowed.has(key)))
+      throw new Error("teammate report contains unknown fields");
+  }
+  const content =
+    value.schema_version === 2
+      ? teammateContentSchema.parse(
+          Object.fromEntries(
+            Object.keys(teammateContentSchema.shape).map((key) => [
+              key,
+              value[key],
+            ]),
+          ),
+        )
+      : undefined;
   const status = value.status;
   if (
     status !== "complete" &&
@@ -1142,8 +1154,6 @@ export function validateTeammateReport(
   )
     throw new Error("report.status is invalid");
   const sourceDigest = boundedText(value.source_digest, "report.source_digest");
-  if (sourceDigest !== expectedSourceDigest)
-    throw new Error("report source digest does not match the assigned brief");
   if (!Array.isArray(value.evidence))
     throw new Error("report.evidence must be an array");
   const evidence = value.evidence.map((entry, index) => {
@@ -1962,8 +1972,15 @@ export function writeTeammateDisposition(input: {
 
 export class TeammateReportReadError extends Error {
   constructor(
-    readonly kind: "missing" | "storage" | "incomplete",
+    readonly kind:
+      | "missing"
+      | "storage"
+      | "incomplete"
+      | "invalid"
+      | "credential"
+      | "binding",
     message: string,
+    readonly reportSha256?: string,
   ) {
     super(message);
     this.name = "TeammateReportReadError";
@@ -2058,15 +2075,32 @@ export function readTeammateReport(input: {
     throw new TeammateReportReadError(
       "incomplete",
       "teammate report is not complete JSON",
+      sha256,
     );
   }
-  rejectSecrets(report, "teammate report");
-  return {
-    ...validateTeammateReport(
+  try {
+    const validated = validateTeammateReport(
       report,
       { ...input.identity, attemptId: input.attemptId },
       input.sourceDigest,
-    ),
-    artifact: { path: reportPath, sha256 },
-  };
+    );
+    rejectSecrets(report, "teammate report");
+    return { ...validated, artifact: { path: reportPath, sha256 } };
+  } catch (error) {
+    const kind =
+      error instanceof TeammateReportReadError
+        ? error.kind
+        : error instanceof CredentialContentError
+          ? "credential"
+          : "invalid";
+    throw new TeammateReportReadError(
+      kind,
+      error instanceof TeammateReportReadError
+        ? error.message
+        : kind === "credential"
+          ? "teammate report appears to contain a credential"
+          : "teammate report content is invalid",
+      sha256,
+    );
+  }
 }

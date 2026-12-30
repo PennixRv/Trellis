@@ -2356,7 +2356,16 @@ export async function runTeamworkCoordinator(
         reportSha256,
       });
     } catch (error) {
-      if (plan.schemaVersion >= 3) throw error;
+      if (plan.schemaVersion >= 3) {
+        if (
+          !(error instanceof TeammateReportReadError) ||
+          !["incomplete", "invalid", "credential"].includes(error.kind) ||
+          error.reportSha256 !== reportSha256
+        )
+          throw error;
+        assertTeamworkPlanCurrent(plan, input.taskRoot);
+        assertTeammateContextCurrent(context.launch, cwd);
+      }
       await fail(
         activeWork,
         error instanceof Error ? error.message : String(error),

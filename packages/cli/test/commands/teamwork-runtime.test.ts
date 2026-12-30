@@ -3,6 +3,7 @@ import { PassThrough } from "node:stream";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -11,17 +12,21 @@ import { createCliCoordinatorRuntime } from "../../src/commands/teamwork/runtime
 import type { TeammateDispatchContext } from "../../src/commands/teamwork/coordinator.js";
 import { readCoordinationConfig } from "../../src/commands/teamwork/coordination.js";
 import { writeTeammateClaim } from "../../src/commands/teamwork/artifact.js";
+import { createTeamworkSession } from "../../src/commands/teamwork/create.js";
+import { readTeamworkEvents } from "@pennixrv/trellis-core/teamwork";
 
-const { spawnMock, appendEventMock } = vi.hoisted(() => ({
-  spawnMock: vi.fn(),
-  appendEventMock: vi.fn(),
-}));
+const { spawnMock, appendEventMock, execFileMock, execFileSyncMock } =
+  vi.hoisted(() => ({
+    spawnMock: vi.fn(),
+    appendEventMock: vi.fn(),
+    execFileMock: vi.fn(),
+    execFileSyncMock: vi.fn(),
+  }));
 
 vi.mock("node:child_process", () => ({
   spawn: spawnMock,
-  execFileSync: () => {
-    throw new Error("no user scope in this fixture");
-  },
+  execFile: execFileMock,
+  execFileSync: execFileSyncMock,
 }));
 vi.mock("../../src/commands/teamwork/store/events.js", () => ({
   appendEvent: appendEventMock,
@@ -56,11 +61,104 @@ function publishClaim(
 afterEach(() => {
   vi.restoreAllMocks();
   vi.resetAllMocks();
+  vi.unstubAllEnvs();
   for (const root of temporary.splice(0))
     fs.rmSync(root, { recursive: true, force: true });
 });
 
 describe("CLI Teamwork coordinator runtime", () => {
+  it.skipIf(
+    process.platform !== "linux" ||
+      !fs.existsSync("/sys/fs/cgroup/cgroup.controllers"),
+  )(
+    "records rejected report bytes and a safe category in the original exit fact",
+    async () => {
+      execFileSyncMock.mockReturnValue("/user.slice/app.slice");
+      execFileMock.mockImplementation(
+        (
+          _command: unknown,
+          _args: unknown,
+          _options: unknown,
+          callback: (error: null, stdout: string) => void,
+        ): void =>
+          callback(
+            null,
+            "LoadState=not-found\nActiveState=inactive\nControlGroup=\n",
+          ),
+      );
+      const child = Object.assign(new EventEmitter(), {
+        pid: 1234,
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+      }) as unknown as WorkerChild;
+      child.kill = vi.fn(() => {
+        queueMicrotask(() => child.emit("close", 0, null));
+        return true;
+      });
+      spawnMock.mockReturnValue(child);
+      const taskRoot = fs.mkdtempSync(
+        path.join(os.tmpdir(), "trellis-rejected-report-"),
+      );
+      temporary.push(taskRoot);
+      vi.stubEnv("TRELLIS_TEAMWORK_ROOT", path.join(taskRoot, "runtime"));
+      await createTeamworkSession("rejected-report", {
+        cwd: taskRoot,
+        quiet: true,
+      });
+      const context = {
+        plan: {
+          schemaVersion: 3,
+          sessionId: "rejected-report",
+          coordinationMode: "general",
+          coordinationDigest: readCoordinationConfig(taskRoot).configDigest,
+          batchId: "batch",
+          taskId: "task",
+          planHash: "a".repeat(64),
+        },
+        assignment: {
+          briefPath: "brief.json",
+          assignmentId: "work",
+          sourceDigest: "b".repeat(64),
+          briefDigest: "c".repeat(64),
+        },
+        attemptId: "attempt",
+        teammateId: "worker",
+        profile: { provider: "claude", options: {} },
+        launch: { instructions: "Read-only review.", context: "" },
+      } as unknown as TeammateDispatchContext;
+      publishClaim(taskRoot, context);
+      const report = path.join(taskRoot, "attempts", "attempt", "report.json");
+      fs.writeFileSync(report, "{");
+      const runtime = createCliCoordinatorRuntime(taskRoot, taskRoot);
+      await runtime.dispatch(context);
+      child.stdout.write(
+        JSON.stringify({ type: "result", result: "done" }) + "\n",
+      );
+      expect(await runtime.wait(context)).toMatchObject({
+        kind: "report",
+        terminal: true,
+      });
+      const events = await readTeamworkEvents({
+        sessionId: "rejected-report",
+        cwd: taskRoot,
+      });
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          kind: "coordination",
+          action: "process_exited",
+          payload: expect.objectContaining({
+            pid: 1234,
+            reportReadFailure: "incomplete",
+            reportSha256: crypto.createHash("sha256").update("{").digest("hex"),
+            observedAt: expect.any(Number),
+          }),
+        }),
+      );
+      await runtime.shutdown("test complete");
+    },
+  );
+
   it("closes admission when policy changes after reservation", () => {
     const runtime = createCliCoordinatorRuntime(
       "/tmp",
@@ -269,8 +367,9 @@ describe("CLI Teamwork coordinator runtime", () => {
         }) + "\n",
       );
       expect(await runtime.wait(context)).toMatchObject({
-        kind: isError ? "failed" : "report",
+        kind: "failed",
         terminal: true,
+        ...(!isError ? { reason: "teammate report is missing" } : {}),
       });
       expect(appendEventMock).toHaveBeenCalledWith(
         "diagnostic-session",
