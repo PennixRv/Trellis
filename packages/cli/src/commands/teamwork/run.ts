@@ -85,6 +85,8 @@ export async function teamworkSessionRun(opts: RunOptions): Promise<void> {
   let failure: unknown;
   let finalText: string | undefined;
   try {
+    if ((opts.as ?? opts.agent) === "main")
+      throw new Error("run worker identity must differ from its sender 'main'");
     const text = await resolveTeamworkSessionTextBody(
       { text: opts.message, textFile: opts.textFile, stdin: opts.stdin },
       {
@@ -123,6 +125,8 @@ export async function teamworkSessionRun(opts: RunOptions): Promise<void> {
     result.association.worker = workerName;
     result.execution.provider = spawned.provider ?? opts.provider;
     result.execution.requestedModel = spawned.model ?? opts.model;
+    if (workerName === "main")
+      throw new Error("run worker identity must differ from its sender 'main'");
 
     const input = await teamworkSessionSend(name, {
       as: "main",
@@ -331,12 +335,14 @@ async function readFinalMessage(
       (e) =>
         e.kind === "message" &&
         e.by === workerName &&
+        e.to === undefined &&
+        e.origin !== "cli" &&
+        e.origin !== "api" &&
         e.seq > inputSeq &&
         e.seq < terminal.seq &&
-        (e.inputSeq === undefined || e.inputSeq === inputSeq) &&
-        (e.turnId === undefined ||
-          terminal.turnId === undefined ||
-          e.turnId === terminal.turnId) &&
+        (terminal.turnId !== undefined
+          ? e.inputSeq === inputSeq && e.turnId === terminal.turnId
+          : e.inputSeq === undefined || e.inputSeq === inputSeq) &&
         (e.spawnSeq === undefined ||
           terminal.spawnSeq === undefined ||
           e.spawnSeq === terminal.spawnSeq),

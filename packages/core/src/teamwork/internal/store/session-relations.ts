@@ -118,12 +118,13 @@ async function readStore(): Promise<RelationStore | null> {
 }
 
 /** Internal binding writer: exact Teamwork metadata only, never inferred history. */
-export async function recordSessionBinding(
+export async function recordSessionBinding<T>(
   events: TeamworkEvent[],
   binding: AppendablePartial,
-): Promise<void> {
+  commit: () => Promise<T>,
+): Promise<T> {
   const owner = events.find((event) => event.kind === "create")?.ownerSessionId;
-  if (owner === undefined) return;
+  if (owner === undefined) return commit();
   const spawned = [...events]
     .reverse()
     .find((event) => event.kind === "spawned" && event.as === binding.worker);
@@ -141,7 +142,7 @@ export async function recordSessionBinding(
     binding.batchId === undefined
       ? spawned?.provider
       : (assigned?.payload as Record<string, unknown> | undefined)?.provider;
-  if (provider !== "codex") return;
+  if (provider !== "codex") return commit();
   if (!validIdentity(owner) || !validIdentity(binding.sessionId)) {
     throw new Error("Invalid owned Codex session binding");
   }
@@ -150,7 +151,7 @@ export async function recordSessionBinding(
   const root = teamworkRoot();
   await fsp.mkdir(root, { recursive: true, mode: 0o700 });
   // One user-level lock keeps bindings consistent across project buckets.
-  await withLock(path.join(root, ".session-relations.lock"), async () => {
+  return withLock(path.join(root, ".session-relations.lock"), async () => {
     const now = new Date().toISOString();
     const store = (await readStore()) ?? {
       schemaVersion: 1,
@@ -164,8 +165,10 @@ export async function recordSessionBinding(
       if (previous.parentSessionId !== parentSessionId) {
         throw new Error("Conflicting session parent ownership");
       }
-      return;
     }
+    // Publish derived ownership only after its canonical binding has committed.
+    const result = await commit();
+    if (previous) return result;
     store.relations.push({
       parentSessionId,
       sessionId,
@@ -183,6 +186,7 @@ export async function recordSessionBinding(
     } finally {
       await fsp.rm(temporary, { force: true });
     }
+    return result;
   });
 }
 

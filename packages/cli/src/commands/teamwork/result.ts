@@ -111,14 +111,18 @@ export function buildInteractiveResult(
     typeof terminal.inputSeq !== "number" ||
     typeof terminal.turnId !== "string"
   ) {
+    result.execution.stopped =
+      terminal.processExit === true || terminal.notStarted === true;
     result.execution.reason =
       terminal.kind === "error"
         ? terminal.message
         : terminal.kind === "killed"
           ? terminal.reason
-          : terminal.kind === "done" && terminal.processExit
-            ? "Worker exited before turn completion"
-            : "Turn did not finish successfully";
+          : terminal.kind === "interrupted"
+            ? `Control request outcome: ${terminal.outcome}`
+            : terminal.kind === "done" && terminal.processExit
+              ? "Worker exited before turn completion"
+              : "Turn did not finish successfully";
     if (terminal.kind === "killed")
       result.execution.status =
         terminal.processExit === false ? "uncertain" : "cancelled";
@@ -145,6 +149,16 @@ export function buildInteractiveResult(
   );
   const legacyStart =
     start &&
+    start.spawnSeq === undefined &&
+    terminal.spawnSeq === undefined &&
+    !events.some(
+      (other) =>
+        other.kind === "message" &&
+        other.by === worker &&
+        other.seq > start.seq &&
+        other.seq < terminal.seq &&
+        (other.inputSeq !== undefined || other.turnId !== undefined),
+    ) &&
     !events.some(
       (other) =>
         other.kind === "turn_started" &&
@@ -159,6 +173,11 @@ export function buildInteractiveResult(
       (event) =>
         event.kind === "message" &&
         event.by === worker &&
+        event.to === undefined &&
+        event.origin !== "cli" &&
+        event.origin !== "api" &&
+        (terminal.spawnSeq === undefined ||
+          event.spawnSeq === terminal.spawnSeq) &&
         event.seq > inputSeq &&
         event.seq < terminal.seq &&
         ((event.turnId === turnId && event.inputSeq === inputSeq) ||

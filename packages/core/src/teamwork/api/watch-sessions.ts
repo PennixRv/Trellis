@@ -77,6 +77,7 @@ export async function* watchTeamworkSessions(
   let done = false;
   let discovery: ReturnType<typeof setInterval> | undefined;
   let cleaned = false;
+  let failure: unknown;
 
   const notify = (): void => {
     if (wake) {
@@ -145,9 +146,13 @@ export async function* watchTeamworkSessions(
           queue.push({ sessionId: ref, event: ev, cursor: { ...cursor } });
           notify();
         }
-      } catch {
-        // Watcher ended (abort / fs error). Discovery may restart it
-        // while the parent watcher is still active.
+      } catch (error) {
+        if (!controller.signal.aborted && !done) {
+          failure = error;
+          done = true;
+          cleanup();
+          notify();
+        }
       } finally {
         active.delete(key);
         controllers.delete(key);
@@ -182,6 +187,7 @@ export async function* watchTeamworkSessions(
         wake = resolve;
       });
     }
+    if (failure !== undefined) throw failure;
     // Drain anything that landed during the final wake.
     while (queue.length > 0) {
       yield queue.shift() as CrossTeamworkEvent;

@@ -224,13 +224,20 @@ it("times the interactive turn, not the worker lifetime, and stops when idle", (
       provider: "codex",
       ts: "2026-12-14T01:00:00Z",
     },
-    { kind: "turn_started", worker: "worker", turnId: "turn" },
+    { kind: "message", by: "main", to: "worker", text: "work" },
+    { kind: "turn_started", worker: "worker", turnId: "turn", inputSeq: 3 },
   ];
   const bucket = projectKey(cwd);
   log(bucket, "live", "thread", events);
   log(bucket, "idle", "thread", [
     ...events,
-    { kind: "turn_finished", worker: "worker", turnId: "turn" },
+    {
+      kind: "turn_finished",
+      worker: "worker",
+      turnId: "turn",
+      inputSeq: 3,
+      outcome: "done",
+    },
   ]);
   const view = readTeamworkActivity(cwd, "thread", 2);
   expect(

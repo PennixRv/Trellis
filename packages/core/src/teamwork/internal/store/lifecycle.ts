@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { withLock } from "./lock.js";
 import { eventsPath, lockPath } from "./paths.js";
-import type { TeamworkEvent } from "./events.js";
+import { validateEvent, type TeamworkEvent } from "./events.js";
 
 // The log is authoritative. This read cache never supplies execution proof.
 const retained = new Set([
@@ -44,7 +44,7 @@ function sameSource(left: Stamp, right: Stamp): boolean {
 }
 
 interface Cursor {
-  version: 1;
+  version: 2;
   source: Stamp;
   index: Stamp;
   offset: number;
@@ -102,7 +102,7 @@ function readCursor(file: string, source: Stamp): Cursor | undefined {
     ) as Cursor;
     const index = fs.lstatSync(eventIndexPath(file));
     if (
-      cursor.version === 1 &&
+      cursor.version === 2 &&
       sameSource(cursor.source, source) &&
       Number.isSafeInteger(cursor.offset) &&
       cursor.offset >= 0 &&
@@ -139,10 +139,11 @@ function scanPage(
     end = content.indexOf(10, start)
   ) {
     try {
-      const event = JSON.parse(
-        content.subarray(start, end).toString(),
-      ) as TeamworkEvent;
-      if (event?.seq !== seq + 1 || typeof event.kind !== "string") break;
+      const event: unknown = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(content.subarray(start, end)),
+      );
+      validateEvent(event);
+      if (event.seq !== seq + 1) break;
       seq = event.seq;
       if (retained.has(event.kind)) records.push(event);
     } catch {
@@ -235,7 +236,7 @@ export function recordTeamworkLifecycle(
       writeSnapshot(indexPath, bytes);
     }
     const next: Cursor = {
-      version: 1,
+      version: 2,
       source: stamp(source),
       index: stamp(fs.lstatSync(indexPath)),
       offset: page.offset,

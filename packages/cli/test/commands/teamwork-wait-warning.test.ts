@@ -314,6 +314,66 @@ describe("teamworkSessionWait kind union (CLI)", () => {
     });
   });
 
+  it("reports a current handshake failure without consuming its append-only backlog", async () => {
+    const session = "wait-handshake-failed";
+    await createTeamworkSession(session, { by: "main" });
+    const worker = await appendEvent(session, {
+      kind: "spawned",
+      by: "main",
+      as: "worker",
+    });
+    const input = await appendEvent(session, {
+      kind: "message",
+      by: "main",
+      to: "worker",
+      text: "still queued",
+    });
+    await appendEvent(session, {
+      kind: "error",
+      by: "supervisor:worker",
+      worker: "worker",
+      spawnSeq: worker.seq,
+      processExit: true,
+      message: "handshake failed",
+    });
+    await teamworkSessionWait(session, {
+      as: "main",
+      from: "worker",
+      json: true,
+      inputSeq: input.seq,
+      timeoutMs: 1000,
+    });
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls.at(-1)?.[0])),
+    ).toMatchObject({
+      association: { inputSeq: input.seq },
+      execution: { status: "error", stopped: true, reason: "handshake failed" },
+    });
+    expect(
+      (await readTeamworkEvents(session)).some(
+        (event) => event.kind === "turn_started",
+      ),
+    ).toBe(false);
+  });
+
+  it("refuses an exact input addressed to another worker", async () => {
+    await createTeamworkSession("wrong-recipient", { by: "main" });
+    const input = await appendEvent("wrong-recipient", {
+      kind: "message",
+      by: "main",
+      to: "other",
+      text: "not yours",
+    });
+    await expect(
+      teamworkSessionWait("wrong-recipient", {
+        as: "main",
+        from: "worker",
+        json: true,
+        inputSeq: input.seq,
+      }),
+    ).rejects.toThrow("does not target this worker");
+  });
+
   it("invalid CSV member surfaces the existing invalid-kind error", async () => {
     await createTeamworkSession("wait-bad", { by: "main" });
     await expect(
@@ -323,6 +383,82 @@ describe("teamworkSessionWait kind union (CLI)", () => {
         timeoutMs: 1000,
       }),
     ).rejects.toThrow(/Invalid --kind 'nope'/);
+  });
+
+  it("returns a confirmed startup rejection before the exact queued input begins", async () => {
+    const session = "wait-not-started";
+    await createTeamworkSession(session, { by: "main" });
+    const input = await appendEvent(session, {
+      kind: "message",
+      by: "main",
+      to: "worker",
+      text: "queued",
+    });
+    await appendEvent(session, {
+      kind: "error",
+      by: "supervisor:worker",
+      worker: "worker",
+      notStarted: true,
+      message: "handshake rejected",
+    });
+    await teamworkSessionWait(session, {
+      as: "main",
+      from: "worker",
+      json: true,
+      inputSeq: input.seq,
+      timeoutMs: 1000,
+    });
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls.at(-1)?.[0])),
+    ).toMatchObject({
+      association: { inputSeq: input.seq },
+      execution: {
+        status: "error",
+        stopped: true,
+        reason: "handshake rejected",
+      },
+    });
+  });
+
+  it("does not rewrite an exact turn association from a different terminal turn", async () => {
+    const session = "wait-wrong-turn";
+    await createTeamworkSession(session, { by: "main" });
+    const input = await appendEvent(session, {
+      kind: "message",
+      by: "main",
+      to: "worker",
+      text: "current",
+    });
+    await appendEvent(session, {
+      kind: "turn_started",
+      by: "worker",
+      worker: "worker",
+      inputSeq: input.seq,
+      turnId: "correct",
+    });
+    for (const turnId of ["wrong", "correct"]) {
+      await appendEvent(session, {
+        kind: "turn_finished",
+        by: "worker",
+        worker: "worker",
+        inputSeq: input.seq,
+        turnId,
+        outcome: "aborted",
+      });
+    }
+    await teamworkSessionWait(session, {
+      as: "main",
+      from: "worker",
+      json: true,
+      inputSeq: input.seq,
+      timeoutMs: 1000,
+    });
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls.at(-1)?.[0])),
+    ).toMatchObject({
+      association: { inputSeq: input.seq, turnId: "correct" },
+      execution: { status: "error" },
+    });
   });
 
   it("--all with a kind union waits for one matching event per listed agent", async () => {

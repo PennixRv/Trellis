@@ -33,6 +33,8 @@ export function matchesInboxPolicy(
   rejected?: ReadonlySet<number>,
 ): ev is MessageTeamworkEvent {
   if (ev.kind !== "message") return false;
+  if (ev.origin === "worker" || ev.turnId !== undefined || ev.inputSeq !== undefined)
+    return false;
   if (ev.by === workerId || rejected?.has(ev.seq)) return false;
   if (ev.workerGenerations !== undefined &&
       !ev.workerGenerations.some(target => target.workerId === workerId && target.spawnSeq === spawnSeq))

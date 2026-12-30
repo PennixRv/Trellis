@@ -6,6 +6,8 @@ import {
   postThread,
   readTeamworkEvents,
   sendMessage,
+  recordCoordinationEvent,
+  readCoordinationState,
 } from "../../src/teamwork/index.js";
 import { appendEvent } from "../../src/teamwork/internal/store/events.js";
 import { eventsPath } from "../../src/teamwork/internal/store/paths.js";
@@ -20,6 +22,27 @@ describe("durable idempotency", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     env.cleanup();
+  });
+
+  it("admits competing transitions against the exact locked projection", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    const base = {
+      sessionId: "c", by: "main", batchId: "batch",
+      entity: "batch" as const, action: "state_transition" as const,
+    };
+    const original = await recordCoordinationEvent({
+      ...base, state: "PREPARED", idempotencyKey: "prepared",
+    });
+    const results = await Promise.allSettled([
+      recordCoordinationEvent({ ...base, state: "VALIDATING_PLAN" }),
+      recordCoordinationEvent({ ...base, state: "CANCEL_PENDING" }),
+    ]);
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter(result => result.status === "rejected")).toHaveLength(1);
+    expect((await readCoordinationState({ sessionId: "c" })).invalidHistory).toEqual([]);
+    expect(await recordCoordinationEvent({
+      ...base, state: "PREPARED", idempotencyKey: "prepared",
+    })).toEqual(original);
   });
 
   describe("sendMessage", () => {

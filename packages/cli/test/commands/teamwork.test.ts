@@ -46,6 +46,7 @@ import {
   readTeamworkEvents,
 } from "../../src/commands/teamwork/store/events.js";
 import { matchesEventFilter } from "../../src/commands/teamwork/store/filter.js";
+import * as watchStore from "../../src/commands/teamwork/store/watch.js";
 import {
   teamworkRoot,
   eventsPath,
@@ -63,6 +64,7 @@ describe("Teamwork Session storage and forums", () => {
   let oldRoot: string | undefined;
   let oldProject: string | undefined;
   let originalStdin: typeof process.stdin;
+  let originalExitCode: typeof process.exitCode;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-teamwork-test-"));
@@ -71,6 +73,7 @@ describe("Teamwork Session storage and forums", () => {
     oldRoot = process.env.TRELLIS_TEAMWORK_ROOT;
     oldProject = process.env.TRELLIS_TEAMWORK_PROJECT;
     originalStdin = process.stdin;
+    originalExitCode = process.exitCode;
     process.env.TRELLIS_TEAMWORK_ROOT = path.join(tmpDir, "teamwork");
     delete process.env.TRELLIS_TEAMWORK_PROJECT;
     vi.spyOn(process, "cwd").mockReturnValue(projectDir);
@@ -79,6 +82,7 @@ describe("Teamwork Session storage and forums", () => {
   });
 
   afterEach(() => {
+    process.exitCode = originalExitCode;
     vi.restoreAllMocks();
     if (oldRoot === undefined) delete process.env.TRELLIS_TEAMWORK_ROOT;
     else process.env.TRELLIS_TEAMWORK_ROOT = oldRoot;
@@ -98,6 +102,38 @@ describe("Teamwork Session storage and forums", () => {
     expect(
       fs.existsSync(eventsPath("root-check", projectKey(projectDir))),
     ).toBe(true);
+  });
+
+  it("follows from the printed snapshot without losing an event committed before subscription", async () => {
+    const session = "follow-gap";
+    await createTeamworkSession(session, { by: "main" });
+    vi.mocked(console.log).mockClear();
+    const watch = watchStore.watchEvents;
+    vi.spyOn(watchStore, "watchEvents").mockImplementation(
+      (name, filter, opts) =>
+        (async function* () {
+          await appendEvent(name, {
+            kind: "message",
+            by: "main",
+            text: "in the gap",
+          });
+          for await (const event of watch(name, filter, opts)) {
+            yield event;
+            return;
+          }
+        })(),
+    );
+    const listeners = process.listenerCount("SIGINT");
+    await teamworkSessionMessages(session, { raw: true, follow: true });
+    expect(
+      vi
+        .mocked(console.log)
+        .mock.calls.map(([line]) => JSON.parse(String(line))),
+    ).toMatchObject([
+      { kind: "create", seq: 1 },
+      { kind: "message", seq: 2, text: "in the gap" },
+    ]);
+    expect(process.listenerCount("SIGINT")).toBe(listeners);
   });
 
   it("renders teammate lifecycle labels in Teamwork messages", async () => {
@@ -207,6 +243,15 @@ describe("Teamwork Session storage and forums", () => {
     expect(boardOutput).toContain("issue-1 [processed] Teamwork forum mode");
 
     vi.mocked(console.log).mockClear();
+    await teamworkSessionMessages("roadmap", { scope: "global", last: 1 });
+    expect(
+      vi
+        .mocked(console.log)
+        .mock.calls.map(([line]) => String(line))
+        .join("\n"),
+    ).not.toContain("showing threads");
+
+    vi.mocked(console.log).mockClear();
     await teamworkSessionMessages("roadmap", {
       scope: "global",
       kind: "create",
@@ -263,6 +308,21 @@ describe("Teamwork Session storage and forums", () => {
     expect(fs.existsSync(eventsPath("local", "_global"))).toBe(false);
   });
 
+  it.each([" , ", "main"])(
+    "rejects an empty or self recipient without publishing an input: %s",
+    async (to) => {
+      await createTeamworkSession("bad-target", { by: "main" });
+      await expect(
+        teamworkSessionSend("bad-target", { as: "main", to, text: "work" }),
+      ).rejects.toThrow(/recipient|own message/);
+      expect(
+        (await readTeamworkEvents("bad-target")).filter(
+          (event) => event.kind === "message",
+        ),
+      ).toEqual([]);
+    },
+  );
+
   it("writes undeliverable events for strict CLI delivery mode", async () => {
     await createTeamworkSession("strict-send", { by: "main" });
 
@@ -284,6 +344,10 @@ describe("Teamwork Session storage and forums", () => {
       reason: "worker-unknown",
       origin: "cli",
     });
+    expect(process.exitCode).toBe(1);
+    expect(vi.mocked(console.error).mock.calls.flat().join(" ")).toContain(
+      "undeliverable to: ghost",
+    );
   });
 
   it("posts thread event text from a file with send-compatible trimming", async () => {
@@ -762,16 +826,30 @@ describe("Teamwork Session storage and forums", () => {
     });
     const interrupt = vi.fn(async () => "interrupted");
     const deliverMessage = vi.fn();
-    await runInboxWatcher({
+    const abort = new AbortController();
+    const watching = runInboxWatcher({
       sessionId,
       workerName: "worker",
       workerSpawnSeq: current.seq,
       turnTracker: tracker,
       ctx: undefined,
       child: { stdin: { write: vi.fn() } } as never,
-      signal: AbortSignal.timeout(100),
+      signal: abort.signal,
       adapter: { isReady: () => true, interrupt, deliverMessage } as never,
     });
+    try {
+      await vi.waitFor(() =>
+        expect(
+          fs.readFileSync(
+            workerFile(sessionId, "worker", "interrupt-cursor"),
+            "utf8",
+          ),
+        ).toBe(String(request.seq)),
+      );
+    } finally {
+      abort.abort();
+      await watching;
+    }
     expect(interrupt).not.toHaveBeenCalled();
     expect(deliverMessage).not.toHaveBeenCalled();
     expect(tracker.current()).toBe(turn);
@@ -783,7 +861,138 @@ describe("Teamwork Session storage and forums", () => {
     ).toBe(String(request.seq));
   });
 
-  it.each(["interrupted", "no-active-turn"] as const)(
+  it("does not execute an interrupt already assigned to an injected runtime", async () => {
+    const session = "runtime-control";
+    await createTeamworkSession(session, { by: "main" });
+    const request = await appendEvent(session, {
+      kind: "interrupt_requested",
+      by: "main",
+      worker: "worker",
+      executor: "runtime",
+      message: "redirect",
+      turnId: "t1",
+    });
+    const abort = new AbortController();
+    const interrupt = vi.fn();
+    const deliverMessage = vi.fn();
+    const watching = runInboxWatcher({
+      sessionId: session,
+      workerName: "worker",
+      ctx: undefined,
+      child: { stdin: { write: vi.fn() } } as never,
+      signal: abort.signal,
+      adapter: { isReady: () => true, interrupt, deliverMessage } as never,
+    });
+    try {
+      await vi.waitFor(() =>
+        expect(
+          fs.readFileSync(
+            workerFile(session, "worker", "interrupt-cursor"),
+            "utf8",
+          ),
+        ).toBe(String(request.seq)),
+      );
+    } finally {
+      abort.abort();
+      await watching;
+    }
+    expect(interrupt).not.toHaveBeenCalled();
+    expect(deliverMessage).not.toHaveBeenCalled();
+  });
+
+  it("closes input admission synchronously when shutdown is claimed", () => {
+    const abort = new AbortController();
+    const shutdown = createShutdown({
+      sessionId: "closing",
+      workerName: "worker",
+      log: { write: () => undefined },
+      getChild: () => {
+        throw new Error("claim must not touch the child");
+      },
+      graceMs: 5,
+      onClosing: () => abort.abort(),
+    });
+    expect(shutdown.claim("crash")).toBe(true);
+    expect(abort.signal.aborted).toBe(true);
+    expect(shutdown.claim("crash")).toBe(false);
+  });
+
+  it("serializes initial submission, replacement priority and queued input without repeating context", async () => {
+    const sessionId = "serialized-inputs";
+    await createTeamworkSession(sessionId, { by: "main" });
+    await appendEvent(sessionId, {
+      kind: "spawned",
+      by: "main",
+      as: "worker",
+      provider: "codex",
+    });
+    await teamworkSessionSend(sessionId, {
+      as: "main",
+      to: "worker",
+      text: "first input",
+    });
+    const tracker = new TurnTracker();
+    const abort = new AbortController();
+    let release!: () => void;
+    let submitted = false;
+    const first = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const delivered: string[] = [];
+    const interrupt = vi.fn(async () => {
+      expect(submitted).toBe(true);
+      return "interrupted";
+    });
+    const watcher = runInboxWatcher({
+      sessionId,
+      workerName: "worker",
+      ctx: undefined,
+      child: { stdin: { write: vi.fn() } } as never,
+      signal: abort.signal,
+      turnTracker: tracker,
+      context: "shared context",
+      adapter: {
+        isReady: () => true,
+        interrupt,
+        async deliverMessage(text: string) {
+          expect(tracker.first()).toBe(tracker.current());
+          delivered.push(text);
+          if (delivered.length === 1) {
+            await first;
+            submitted = true;
+          }
+        },
+      } as never,
+    });
+    try {
+      await vi.waitUntil(() => delivered.length === 1);
+      await teamworkSessionSend(sessionId, {
+        as: "main",
+        to: "worker",
+        text: "queued input",
+      });
+      await teamworkSessionInterrupt(sessionId, {
+        as: "main",
+        to: "worker",
+        text: "replacement input",
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      release();
+      await vi.waitUntil(() => delivered.length === 2);
+      expect(delivered[0]).toContain("shared context");
+      expect(delivered[1]).toBe("replacement input");
+      tracker.finish();
+      await vi.waitUntil(() => delivered.length === 3);
+      expect(delivered[2]).toBe("queued input");
+      expect(interrupt).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      abort.abort();
+      await watcher;
+    }
+  });
+
+  it.each(["interrupted", "no-active-turn", "queued"] as const)(
     "records provider %s without fabricating a completed turn",
     async (outcome) => {
       await createTeamworkSession("confirmed-interrupt", { by: "main" });
@@ -854,7 +1063,12 @@ describe("Teamwork Session storage and forums", () => {
           (event) => event.kind === "interrupted",
         ),
       );
-      if (outcome === "interrupted")
+      if (outcome === "queued") {
+        expect(tracker.current()).toBe(turn);
+        expect(deliver).not.toHaveBeenCalled();
+        tracker.finish();
+      }
+      if (outcome !== "no-active-turn")
         await vi.waitUntil(() => deliver.mock.calls.length === 1);
       abort.abort();
       await watcher;
@@ -866,7 +1080,7 @@ describe("Teamwork Session storage and forums", () => {
       expect(
         events.find((event) => event.kind === "interrupted"),
       ).toMatchObject({ method: "provider", outcome });
-      if (outcome === "interrupted")
+      if (outcome !== "no-active-turn")
         expect(deliver).toHaveBeenCalledWith("redirect", undefined, false);
       else expect(deliver).not.toHaveBeenCalled();
     },

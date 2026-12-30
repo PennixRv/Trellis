@@ -54,7 +54,7 @@ describe("normalized teammate results", () => {
       kind: "turn_finished",
       by: "w",
       worker: "w",
-      seq: 8,
+      seq: 11,
       inputSeq: 5,
       turnId: "t2",
       outcome: "done",
@@ -66,11 +66,19 @@ describe("normalized teammate results", () => {
         seq: 2,
         text: JSON.stringify({ ...report, answer: "old" }),
       }),
-      event({ kind: "message", by: "other", seq: 6, text: "unrelated" }),
+      event({
+        kind: "turn_started",
+        by: "w",
+        worker: "w",
+        seq: 6,
+        turnId: "t2",
+        inputSeq: 5,
+      }),
+      event({ kind: "message", by: "other", seq: 7, text: "unrelated" }),
       event({
         kind: "message",
         by: "w",
-        seq: 6,
+        seq: 8,
         turnId: "t2",
         inputSeq: 5,
         text: JSON.stringify(report),
@@ -78,13 +86,24 @@ describe("normalized teammate results", () => {
       event({
         kind: "message",
         by: "w",
-        seq: 7,
+        seq: 9,
         turnId: "t3",
         inputSeq: 6,
         text: "another turn",
       }),
+      event({
+        kind: "message",
+        by: "w",
+        to: "another-member",
+        origin: "cli",
+        seq: 10,
+        text: JSON.stringify({
+          ...report,
+          answer: "unrelated same-name speech",
+        }),
+      }),
       end,
-      event({ kind: "message", by: "w", seq: 10, text: "next turn" }),
+      event({ kind: "message", by: "w", seq: 12, text: "next turn" }),
     ];
     const result = buildInteractiveResult("s", "w", end, events);
     expect(result.association).toMatchObject({ inputSeq: 5, turnId: "t2" });

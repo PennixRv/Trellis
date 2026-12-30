@@ -232,6 +232,7 @@ export async function applyParseResult(
       kind: ev.kind,
       by: workerName,
       ...(ev.payload ?? {}),
+      origin: "worker",
       ...(spawnSeq === undefined ? {} : { spawnSeq }),
       ...(ev.kind === "done" || ev.kind === "error"
         ? { processExit: false }

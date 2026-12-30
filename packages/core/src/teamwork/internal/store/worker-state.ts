@@ -140,12 +140,30 @@ function blankWorker(id: string, ev: TeamworkEvent): WorkerAcc {
   };
 }
 
+export function isWorkerProcessExit(
+  event: TeamworkEvent,
+  workerId: string,
+  spawnSeq?: number,
+): boolean {
+  if (
+    identifyWorker(event)?.id !== workerId ||
+    (event.spawnSeq !== undefined && event.spawnSeq !== spawnSeq)
+  )
+    return false;
+  if (event.kind === "killed") return event.processExit !== false;
+  if (event.kind !== "done" && event.kind !== "error") return false;
+  if (event.processExit === true || event.notStarted === true) return true;
+  return event.processExit !== false &&
+    (event.synthesized === true ||
+      (event.kind === "error" && event.by.startsWith("supervisor:")));
+}
+
 /**
  * Project durable Teamwork Session events into the worker registry. Pure — only
  * the event log feeds the projection (no pid files, no inbox cursors).
  */
 export function reduceWorkerRegistry(
-  events: TeamworkEvent[],
+  events: readonly TeamworkEvent[],
   sessionId?: TeamworkSessionRef,
 ): WorkerRegistry {
   const acc = new Map<string, WorkerAcc>();
@@ -235,8 +253,7 @@ export function reduceWorkerRegistry(
         delete w.activeTurnId;
         delete w.activeTurnStartedAt;
         if (
-          ev.processExit === true ||
-          (ev as { synthesized?: unknown }).synthesized === true
+          isWorkerProcessExit(ev, w.workerId, w.spawnSeq)
         ) {
           w.lifecycle = "done";
           w.terminal = true;
@@ -259,11 +276,7 @@ export function reduceWorkerRegistry(
         delete w.activeTurnId;
         delete w.activeTurnStartedAt;
         if (
-          ev.processExit === true ||
-          ev.notStarted === true ||
-          (ev.processExit !== false &&
-            ((ev as { synthesized?: unknown }).synthesized === true ||
-              ev.by.startsWith("supervisor:")))
+          isWorkerProcessExit(ev, w.workerId, w.spawnSeq)
         ) {
           w.lifecycle = "error";
           w.terminal = true;

@@ -4,6 +4,7 @@ import {
   WorkerInboxError,
   createTeamworkSession,
   readWorkerInbox,
+  listWorkers,
   sendMessage,
   spawnWorker,
   watchWorkerInbox,
@@ -119,6 +120,26 @@ describe("readWorkerInbox", () => {
 
     const msgs = await readWorkerInbox({ sessionId: "c", workerId: "w" });
     expect(msgs.map((m) => m.event.text)).toEqual(["to-w", "broadcast"]);
+  });
+
+  it("never routes native replies or managed output back into another worker", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    await spawnWorker(
+      { sessionId: "c", cwd: env.projectDir, by: "main", workerId: "w",
+        systemPrompt: "x", inboxPolicy: "broadcastAndExplicit" },
+      fakeRuntime,
+    );
+    await sendMessage({ sessionId: "c", by: "main", text: "broadcast instruction" });
+    await appendEvent("c", {
+      kind: "message", by: "other", origin: "worker", text: "managed reply",
+    });
+    await appendEvent("c", {
+      kind: "message", by: "other", to: "w", turnId: "old-turn",
+      inputSeq: 1, text: "legacy native reply",
+    });
+    expect((await readWorkerInbox({ sessionId: "c", workerId: "w" }))
+      .map(item => item.event.text)).toEqual(["broadcast instruction"]);
+    expect((await listWorkers({ sessionId: "c" }))[0].pendingMessageCount).toBe(1);
   });
 
   it("respects afterSeq and limit", async () => {
@@ -492,7 +513,7 @@ describe("watchWorkerInbox", () => {
     expect(fromStartMsgs.map((m) => m.event.text)).toEqual(["a", "b"]);
   });
 
-  it("fromStart replays only the current worker generation", async () => {
+  it("fromStart agrees with reads and retains unbound append-only backlog across generations", async () => {
     await createTeamworkSession({ sessionId: "c", by: "main" });
     await spawnWorker(
       {
@@ -536,13 +557,50 @@ describe("watchWorkerInbox", () => {
       signal: ac.signal,
     });
     await sendMessage({ sessionId: "c", by: "main", to: "w", text: "new" });
-    const msgs = await takeN(gen, 2);
+    expect((await readWorkerInbox({ sessionId: "c", workerId: "w" }))
+      .map(item => item.event.text)).toEqual(["old", "between-generations", "new"]);
+    expect((await listWorkers({ sessionId: "c" }))[0].pendingMessageCount).toBe(3);
+    const msgs = await takeN(gen, 3);
     ac.abort();
     await gen.return(undefined);
     expect(msgs.map((m) => m.event.text)).toEqual([
+      "old",
       "between-generations",
       "new",
     ]);
+  });
+
+  it("keeps shutdown intent and old exits out of the current generation's terminal boundary", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    const worker = await spawnWorker(
+      { sessionId: "c", cwd: env.projectDir, by: "main",
+        workerId: "w", systemPrompt: "x" },
+      fakeRuntime,
+    );
+    const ac = new AbortController();
+    const watcher = await watchWorkerInbox({
+      sessionId: "c", workerId: "w", signal: ac.signal,
+    });
+    await appendEvent("c", {
+      kind: "killed", by: "supervisor:w", worker: "w",
+      spawnSeq: worker.spawnSeq, processExit: false,
+    });
+    await appendEvent("c", {
+      kind: "error", by: "supervisor:w", worker: "w",
+      spawnSeq: worker.spawnSeq, processExit: false, message: "diagnostic",
+    });
+    await appendEvent("c", {
+      kind: "killed", by: "supervisor:w", worker: "w",
+      spawnSeq: 1, processExit: true,
+    });
+    await sendMessage({ sessionId: "c", by: "main", to: "w", text: "still live" });
+    expect((await watcher.next()).value?.event.text).toBe("still live");
+    await appendEvent("c", {
+      kind: "error", by: "cli:kill", worker: "w",
+      spawnSeq: worker.spawnSeq, processExit: true, message: "confirmed exit",
+    });
+    expect((await watcher.next()).done).toBe(true);
+    ac.abort();
   });
 
   it("rejects watching a terminal worker", async () => {

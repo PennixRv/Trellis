@@ -59,6 +59,15 @@ describe("CLI and SDK project identity", () => {
     );
   });
 
+  it("rejects a corrupt session summary instead of presenting an unchecked prefix as complete", async () => {
+    await createTeamworkSession("bad-summary", { by: "main", quiet: true });
+    fs.appendFileSync(eventsPath("bad-summary"), '{"seq":2,"kind":"message"');
+    await expect(teamworkSessionList({ json: true })).rejects.toThrow(
+      "event log",
+    );
+    expect(logs).toEqual([]);
+  });
+
   it("creates via a relative alias and reads from its physical directory", async () => {
     const alias = path.join(tmp, "alias");
     fs.symlinkSync(

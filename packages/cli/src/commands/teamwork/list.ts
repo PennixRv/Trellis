@@ -12,6 +12,7 @@ import chalk from "chalk";
 
 import {
   isCreateEvent,
+  readTeamworkEvents,
   reduceTeamworkSessionMetadata,
   type TeamworkEvent,
   type CreateTeamworkEvent,
@@ -98,7 +99,7 @@ export async function teamworkSessionList(
         !isTeamworkSessionInProject(name, project, cwd)
       )
         continue;
-      const s = summarize(name, project);
+      const s = await summarize(name, project);
       if (s) summaries.push(s);
     }
   }
@@ -149,40 +150,23 @@ export async function teamworkSessionList(
   }
 }
 
-function summarize(
+async function summarize(
   name: string,
   project: string,
-): TeamworkSessionSummary | null {
+): Promise<TeamworkSessionSummary | null> {
   const dir = sessionDir(name, project);
   const eventsFile = path.join(dir, "events.jsonl");
   if (!fs.existsSync(eventsFile)) return null;
 
-  // Read events to find: createdAt + task, last event ts/kind, total
-  // count. TeamworkSessions stay small (no auto-rotation; ~few MB at worst), so
-  // a single full readFile per `list` invocation is fine.
   let firstEvent: CreateTeamworkEvent | null = null;
   let lastEvent: TeamworkEvent | null = null;
   let totalEvents = 0;
-  const events: TeamworkEvent[] = [];
-
-  try {
-    const allText = fs.readFileSync(eventsFile, "utf-8");
-    const lines = allText.split("\n").filter((l) => l.trim());
-    totalEvents = lines.length;
-    for (const line of lines) {
-      try {
-        events.push(JSON.parse(line) as TeamworkEvent);
-      } catch {
-        // skip corrupted lines
-      }
-    }
-    if (events.length > 0) {
-      const first = events[0];
-      firstEvent = isCreateEvent(first) ? first : null;
-      lastEvent = events[events.length - 1];
-    }
-  } catch {
-    return null;
+  const events = await readTeamworkEvents(name, project);
+  totalEvents = events.length;
+  if (events.length > 0) {
+    const first = events[0];
+    firstEvent = isCreateEvent(first) ? first : null;
+    lastEvent = events[events.length - 1];
   }
 
   // Worker counts: scan *.pid files in dir, probe each pid.

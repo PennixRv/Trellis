@@ -62,6 +62,7 @@ export async function teamworkSessionWait(
   }
   let expectedSpawnSeq: number | undefined;
   let expectedTurn: string | undefined;
+  let interruptReplacement = false;
   if (opts.inputSeq !== undefined) {
     const initial = await readTeamworkEvents(sessionId, ref.project);
     const input = initial.find((event) => event.seq === opts.inputSeq);
@@ -69,6 +70,14 @@ export async function teamworkSessionWait(
       throw new Error(
         "--input-seq must identify an original message or interrupt request",
       );
+    if (
+      input.kind === "message" &&
+      input.to !== undefined &&
+      !(Array.isArray(input.to) ? input.to : [input.to]).includes(
+        resultWorker ?? "",
+      )
+    )
+      throw new Error("--input-seq does not target this worker");
     expectedSpawnSeq =
       input.kind === "message"
         ? input.workerGenerations?.find(
@@ -77,6 +86,11 @@ export async function teamworkSessionWait(
         : input.worker === resultWorker
           ? input.spawnSeq
           : undefined;
+    if (input.kind === "interrupt_requested") {
+      if (input.worker !== resultWorker)
+        throw new Error("--input-seq does not target this worker");
+      interruptReplacement = Boolean(input.message?.trim());
+    }
     if (
       input.kind === "message" &&
       input.workerGenerations &&
@@ -89,7 +103,14 @@ export async function teamworkSessionWait(
     self: opts.as,
     from: opts.json ? undefined : fromList,
     kind: opts.json
-      ? ["turn_started", "turn_finished", "done", "error", "killed"]
+      ? [
+          "turn_started",
+          "turn_finished",
+          "interrupted",
+          "done",
+          "error",
+          "killed",
+        ]
       : parseTeamworkEventKinds(opts.kind),
     to: opts.to ?? opts.as, // default: broadcasts to me + explicit-to-me
     thread: opts.thread ? normalizeThreadKey(opts.thread) : undefined,
@@ -131,22 +152,56 @@ export async function teamworkSessionWait(
           }
           continue;
         }
+        if (ev.kind === "done" && ev.processExit !== true) continue;
         if (
-          ev.kind === "done" &&
-          (opts.inputSeq === undefined || ev.processExit !== true)
+          opts.inputSeq !== undefined &&
+          expectedSpawnSeq === undefined &&
+          ev.processExit === true &&
+          typeof ev.spawnSeq === "number"
+        ) {
+          const history = await readTeamworkEvents(sessionId, ref.project);
+          const consumer = history.find(
+            (event) =>
+              event.kind === "turn_started" &&
+              event.worker === worker &&
+              event.inputSeq === opts.inputSeq,
+          );
+          const latest = [...history]
+            .reverse()
+            .find((event) => event.kind === "spawned" && event.as === worker);
+          if (consumer?.kind === "turn_started") {
+            expectedSpawnSeq = consumer.spawnSeq;
+            expectedTurn = consumer.turnId;
+          } else if (latest?.seq === ev.spawnSeq) {
+            // Failure ends this observation, not the retained append-only backlog.
+            expectedSpawnSeq = ev.spawnSeq;
+          }
+        }
+        if (
+          ev.kind === "interrupted" &&
+          (opts.inputSeq === undefined ||
+            ev.inputSeq !== opts.inputSeq ||
+            (interruptReplacement &&
+              (ev.outcome === "interrupted" || ev.outcome === "queued")))
         )
           continue;
         if (
           opts.inputSeq !== undefined &&
-          ((ev.spawnSeq !== undefined &&
-            expectedSpawnSeq !== undefined &&
-            ev.spawnSeq !== expectedSpawnSeq) ||
+          ((ev.kind === "turn_finished" &&
+            expectedTurn !== undefined &&
+            ev.turnId !== expectedTurn) ||
+            (ev.spawnSeq !== undefined &&
+              expectedSpawnSeq !== undefined &&
+              ev.spawnSeq !== expectedSpawnSeq) ||
             (ev.kind === "killed" && ev.processExit === false) ||
             (ev.inputSeq !== opts.inputSeq &&
               !(
-                ev.processExit === true &&
-                expectedSpawnSeq !== undefined &&
-                ev.spawnSeq === expectedSpawnSeq
+                (ev.processExit === true || ev.notStarted === true) &&
+                ((expectedSpawnSeq !== undefined &&
+                  ev.spawnSeq === expectedSpawnSeq) ||
+                  (expectedSpawnSeq === undefined &&
+                    expectedTurn === undefined &&
+                    ev.notStarted === true))
               )))
         )
           continue;

@@ -30,6 +30,14 @@ export async function teamworkSessionSend(
     emptyMessage: "Empty message",
   });
   const to = parseCsv(opts.to);
+  if (opts.to !== undefined && !to?.length)
+    throw new Error(
+      "Explicit --to must name a recipient; omit --to for a broadcast",
+    );
+  if (to?.includes(opts.as))
+    throw new Error(
+      "A worker cannot consume its own message; choose a different --as or --to",
+    );
   const scope: TeamworkSessionScope | undefined = parseTeamworkSessionScope(
     opts.scope,
   );
@@ -45,5 +53,17 @@ export async function teamworkSessionSend(
     origin: "cli",
   });
   if (!opts.quiet) console.log(JSON.stringify(event));
+  if (deliveryMode && deliveryMode !== "appendOnly" && to?.length) {
+    const unavailable = to.filter(
+      (target) =>
+        !event.workerGenerations?.some((worker) => worker.workerId === target),
+    );
+    if (unavailable.length) {
+      console.error(
+        `Input ${event.seq} was persisted but is undeliverable to: ${unavailable.join(", ")}`,
+      );
+      process.exitCode = 1;
+    }
+  }
   return event;
 }

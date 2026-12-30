@@ -311,14 +311,15 @@ async function spawnLocked(
     }
   }
   if (
-    [workerScopeSuffix, unknownProviderExitSuffix].some((suffix) =>
-      fs.lstatSync(workerFile(sessionId, resolved.as, suffix, project), {
-        throwIfNoEntry: false,
-      }),
+    ["reservation", workerScopeSuffix, unknownProviderExitSuffix].some(
+      (suffix) =>
+        fs.lstatSync(workerFile(sessionId, resolved.as, suffix, project), {
+          throwIfNoEntry: false,
+        }),
     )
   )
     throw new Error(
-      `Teammate '${resolved.as}' has a retained process scope; reconcile it with native Teamwork kill before reusing the name`,
+      `Teammate '${resolved.as}' has a retained launch or process scope; reconcile the original execution evidence before reusing the name`,
     );
 
   const spawnedBy =

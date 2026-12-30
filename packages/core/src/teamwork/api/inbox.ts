@@ -1,12 +1,14 @@
 import {
   readTeamworkEvents as readEventsInternal,
-  type TeamworkEvent,
   type MessageTeamworkEvent,
   type TurnStartedTeamworkEvent,
 } from "../internal/store/events.js";
 import { matchesInboxPolicy, rejectedInboxSequences } from "../internal/store/inbox.js";
 import { watchEvents } from "../internal/store/watch.js";
-import { reduceWorkerRegistry } from "../internal/store/worker-state.js";
+import {
+  reduceWorkerRegistry,
+  isWorkerProcessExit,
+} from "../internal/store/worker-state.js";
 import { resolveTeamworkSession } from "./resolve.js";
 import type { TeamworkSessionAddressOptions } from "./types.js";
 
@@ -32,7 +34,6 @@ export class WorkerInboxError extends Error {
     this.workerId = workerId;
   }
 }
-
 function defaultMessage(
   code: WorkerInboxErrorCode,
   sessionId: string,
@@ -213,7 +214,6 @@ export async function watchWorkerInbox(
 
   const policy = worker.inboxPolicy;
   const lastSeq = events.length > 0 ? events[events.length - 1].seq : 0;
-  const generationFloorSeq = findGenerationFloorSeq(events, input.workerId);
   const watchOpts: {
     project: string;
     signal?: AbortSignal;
@@ -221,9 +221,9 @@ export async function watchWorkerInbox(
   } = { project: ref.project };
   if (input.signal !== undefined) watchOpts.signal = input.signal;
   if (input.fromStart) {
-    watchOpts.sinceSeq = generationFloorSeq;
+    watchOpts.sinceSeq = 0;
   } else if (input.sinceSeq !== undefined) {
-    watchOpts.sinceSeq = Math.max(input.sinceSeq, generationFloorSeq);
+    watchOpts.sinceSeq = input.sinceSeq;
   } else {
     watchOpts.sinceSeq = lastSeq;
   }
@@ -248,7 +248,12 @@ async function* inboxWatchGenerator(
     { includeNonMeaningful: true, includeProgress: false },
     watchOpts,
   )) {
-    if (isTerminalForWorker(ev, workerId)) return;
+    if (
+      ev.seq > (spawnSeq ?? 0) &&
+      (isWorkerProcessExit(ev, workerId, spawnSeq) ||
+        (ev.kind === "spawned" && ev.as === workerId))
+    )
+      return;
     if (matchesInboxPolicy(ev, workerId, policy, spawnSeq, rejected)) {
       yield {
         workerId,
@@ -258,51 +263,4 @@ async function* inboxWatchGenerator(
       };
     }
   }
-}
-
-function isTerminalForWorker(ev: TeamworkEvent, workerId: string): boolean {
-  if (ev.kind === "killed") {
-    return resolveWorkerId(ev) === workerId;
-  }
-  if (ev.kind === "done") {
-    if ((ev as { synthesized?: unknown }).synthesized !== true) return false;
-    return resolveWorkerId(ev) === workerId;
-  }
-  if (ev.kind === "error") {
-    const synthesized = (ev as { synthesized?: unknown }).synthesized === true;
-    const fromSupervisor = ev.by.startsWith("supervisor:");
-    if (!synthesized && !fromSupervisor) return false;
-    return resolveWorkerId(ev) === workerId;
-  }
-  return false;
-}
-
-function findGenerationFloorSeq(events: TeamworkEvent[], workerId: string): number {
-  let lastTerminalSeq = 0;
-  let generationFloorSeq = 0;
-  for (const ev of events) {
-    if (isTerminalForWorker(ev, workerId)) {
-      lastTerminalSeq = ev.seq;
-      continue;
-    }
-    if (isSpawnedForWorker(ev, workerId)) {
-      generationFloorSeq = lastTerminalSeq;
-    }
-  }
-  return generationFloorSeq;
-}
-
-function isSpawnedForWorker(ev: TeamworkEvent, workerId: string): boolean {
-  return ev.kind === "spawned" && (ev as { as?: string }).as === workerId;
-}
-
-function resolveWorkerId(ev: TeamworkEvent): string {
-  const explicit =
-    (ev as { worker?: string }).worker ?? (ev as { as?: string }).as;
-  if (explicit) return explicit;
-  return stripSupervisor(ev.by);
-}
-
-function stripSupervisor(by: string): string {
-  return by.startsWith("supervisor:") ? by.slice("supervisor:".length) : by;
 }

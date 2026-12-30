@@ -456,19 +456,19 @@ export function terminalReceiptFromProjection(
   };
 }
 
-async function receiptAtRecordedSequence(
+function receiptAtRecordedSequence(
   plan: TeamworkPlan,
   event: CoordinationTeamworkEvent,
-  projectKey: string,
-  cwd: string,
-): Promise<boolean> {
-  const prefix = await readCoordinationState({
-    sessionId: plan.sessionId,
-    batchId: plan.batchId,
-    projectKey,
-    cwd,
-    throughSeq: event.seq,
-  });
+  events: TeamworkEvent[],
+): boolean {
+  const prefix = reduceCoordinationState(
+    events.filter(
+      (prior) =>
+        prior.kind === "coordination" &&
+        prior.batchId === plan.batchId &&
+        prior.seq <= event.seq,
+    ),
+  );
   try {
     return isDeepStrictEqual(
       event.payload,
@@ -492,7 +492,12 @@ function assertTerminalReceiptHistory(
     )
       continue;
     const prefix = reduceCoordinationState(
-      events.filter((prior) => prior.seq <= event.seq),
+      events.filter(
+        (prior) =>
+          prior.seq <= event.seq &&
+          prior.kind === "coordination" &&
+          prior.batchId === plan.batchId,
+      ),
     );
     let expected: TeamworkReceipt;
     try {
@@ -1211,12 +1216,7 @@ async function recoverExistingBatch(input: {
     if (
       latest?.kind === "coordination" &&
       !current &&
-      !(await receiptAtRecordedSequence(
-        input.plan,
-        latest,
-        projectKey,
-        input.cwd,
-      ))
+      !receiptAtRecordedSequence(input.plan, latest, events)
     ) {
       return recordRecoveryReconciliation({
         ...input,
@@ -2931,19 +2931,17 @@ export async function assertTeamworkReceiptDurable(
     planHash: plan.planHash,
     cwd,
   });
-  const [state, events] = await Promise.all([
-    readCoordinationState({
-      sessionId: plan.sessionId,
-      batchId: plan.batchId,
-      projectKey,
-      ...(cwd ? { cwd } : {}),
-    }),
-    readTeamworkEvents({
-      sessionId: plan.sessionId,
-      projectKey,
-      ...(cwd ? { cwd } : {}),
-    }),
-  ]);
+  const events = await readTeamworkEvents({
+    sessionId: plan.sessionId,
+    projectKey,
+    ...(cwd ? { cwd } : {}),
+  });
+  const state = reduceCoordinationState(
+    events.filter(
+      (event) =>
+        event.kind === "coordination" && event.batchId === plan.batchId,
+    ),
+  );
   const expected = terminalReceiptFromProjection(plan, state);
   assertTerminalReceiptHistory(plan, events);
   if (!isDeepStrictEqual(receipt, expected))
@@ -3873,12 +3871,17 @@ export async function readSettledTeamworkReceipt(
     planHash: plan.planHash,
     cwd,
   });
-  const state = await readCoordinationState({
+  const events = await readTeamworkEvents({
     sessionId: plan.sessionId,
-    batchId: plan.batchId,
     projectKey,
     cwd,
   });
+  const state = reduceCoordinationState(
+    events.filter(
+      (event) =>
+        event.kind === "coordination" && event.batchId === plan.batchId,
+    ),
+  );
   const batch = state.batches.find((entry) => entry.batchId === plan.batchId);
   if (
     !batch ||
@@ -3903,11 +3906,6 @@ export async function readSettledTeamworkReceipt(
     await assertTeamworkReceiptDurable(plan, receipt, cwd);
     return receipt;
   }
-  const events = await readTeamworkEvents({
-    sessionId: plan.sessionId,
-    projectKey,
-    cwd,
-  });
   assertTerminalReceiptHistory(plan, events);
   const latest = events
     .filter(
@@ -3920,8 +3918,7 @@ export async function readSettledTeamworkReceipt(
     .at(-1);
   if (latest?.kind !== "coordination") return undefined;
   if (isDeepStrictEqual(latest.payload, receipt)) return receipt;
-  if (await receiptAtRecordedSequence(plan, latest, projectKey, cwd))
-    return undefined;
+  if (receiptAtRecordedSequence(plan, latest, events)) return undefined;
   throw new Error(
     `batch '${plan.batchId}' has a saved receipt inconsistent with its coordination facts`,
   );

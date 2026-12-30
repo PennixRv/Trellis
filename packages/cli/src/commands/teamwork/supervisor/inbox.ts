@@ -74,7 +74,9 @@ export async function runInboxWatcher(args: InboxWatcherArgs): Promise<void> {
       `inbox delivery outcome is unknown for input ${unresolved.inputSeq}; reconcile before replay`,
     );
   }
-  const shared: { interrupting?: Promise<void> } = {};
+  const shared: { delivery?: Promise<void>; contextSent: boolean } = {
+    contextSent: false,
+  };
   const lanes = new AbortController();
   const scoped = {
     ...args,
@@ -94,7 +96,7 @@ async function runInboxLane(
   args: InboxWatcherArgs,
   control: boolean,
   cursor: number,
-  shared: { interrupting?: Promise<void> },
+  shared: { delivery?: Promise<void>; contextSent: boolean },
 ): Promise<void> {
   const { sessionId, workerName, adapter, ctx, child, signal } = args;
   const generation =
@@ -105,7 +107,6 @@ async function runInboxLane(
   // Resume from persisted cursor: first-time spawn → 0 (read full backlog);
   // respawn after kill → last forwarded seq (no replay).
   const cursorName = control ? "interrupt-cursor" : "inbox-cursor";
-  let contextSent = false;
   const rejected = control
     ? undefined
     : rejectedInboxSequences(await readTeamworkEvents(sessionId), workerName);
@@ -139,17 +140,40 @@ async function runInboxLane(
     } else if ((ev as { worker?: string }).worker !== workerName) {
       continue;
     }
+    if (
+      ev.kind === "interrupt_requested" &&
+      ev.executor !== undefined &&
+      ev.executor !== "supervisor"
+    ) {
+      if (ev.executor !== "runtime")
+        throw new Error(
+          "Unknown interrupt executor; reconcile the original control request",
+        );
+      writeInboxCursor(sessionId, workerName, cursorName, ev.seq);
+      continue;
+    }
 
     const text = ((ev as { text?: string }).text ?? "").trim();
     const interruptText = ((ev as { message?: string }).message ?? "").trim();
     const isInterrupt = ev.kind === "interrupt_requested";
-    if (!text && (!isInterrupt || !interruptText)) continue;
+    if (!isInterrupt && !text) continue;
     if (
       isInterrupt &&
       args.workerSpawnSeq !== undefined &&
       ev.spawnSeq !== undefined &&
       ev.spawnSeq !== args.workerSpawnSeq
     ) {
+      await appendEvent(sessionId, {
+        kind: "interrupted",
+        by: workerName,
+        worker: workerName,
+        spawnSeq: ev.spawnSeq,
+        inputSeq: ev.seq,
+        ...(ev.turnId ? { turnId: ev.turnId } : {}),
+        outcome: "no-active-turn",
+        method: "none",
+        reason: "user",
+      });
       writeInboxCursor(sessionId, workerName, cursorName, ev.seq);
       continue;
     }
@@ -163,6 +187,7 @@ async function runInboxLane(
         ...generation,
         by: workerName,
         worker: workerName,
+        inputSeq: ev.seq,
         ...(targetTurn ? { turnId: targetTurn } : {}),
         outcome: "no-active-turn",
         method: "none",
@@ -198,24 +223,37 @@ async function runInboxLane(
       }
     }
 
-    if (!isInterrupt) {
-      await waitForActiveTurnToFinish(args.turnTracker, signal);
-      await shared.interrupting;
-      await waitForActiveTurnToFinish(args.turnTracker, signal);
+    let releaseDelivery: (() => void) | undefined;
+    for (;;) {
+      if (!isInterrupt)
+        await waitForActiveTurnToFinish(args.turnTracker, signal);
+      while (shared.delivery) await shared.delivery;
       if (signal.aborted) return;
+      if (!isInterrupt && args.turnTracker?.current()) continue;
+      shared.delivery = new Promise<void>((resolve) => {
+        releaseDelivery = resolve;
+      });
+      break;
     }
 
     let turn: ReturnType<TurnTracker["begin"]> | undefined;
-    let releaseInterrupt: (() => void) | undefined;
     try {
       if (isInterrupt) {
         if (args.turnTracker?.current()?.turnId !== targetTurn) {
+          await appendEvent(sessionId, {
+            kind: "interrupted",
+            ...generation,
+            by: workerName,
+            worker: workerName,
+            inputSeq: ev.seq,
+            ...(targetTurn ? { turnId: targetTurn } : {}),
+            outcome: "no-active-turn",
+            method: "none",
+            reason: "user",
+          });
           writeInboxCursor(sessionId, workerName, cursorName, ev.seq);
           continue;
         }
-        shared.interrupting = new Promise<void>((resolve) => {
-          releaseInterrupt = resolve;
-        });
         const outcome = adapter.interrupt
           ? await adapter.interrupt(ctx)
           : args.turnTracker?.current()
@@ -244,21 +282,24 @@ async function runInboxLane(
           ...generation,
           by: workerName,
           worker: workerName,
+          inputSeq: ev.seq,
           ...(targetTurn ? { turnId: targetTurn } : {}),
           reason: "user",
           method: adapter.interrupt ? "provider" : "stdin",
           outcome,
         });
-        if (adapter.interrupt && outcome !== "interrupted") {
+        if (!interruptText || outcome === "no-active-turn") {
           writeInboxCursor(sessionId, workerName, cursorName, ev.seq);
           continue;
         }
-        if (!adapter.interrupt && outcome === "queued") {
-          child.stdin.write(adapter.encodeInterruptMessage("", ctx));
+        if (outcome === "queued") {
+          if (!adapter.interrupt)
+            child.stdin.write(adapter.encodeInterruptMessage("", ctx));
           await waitForActiveTurnToFinish(args.turnTracker, signal);
           if (signal.aborted) return;
         }
       }
+      signal.throwIfAborted();
       turn = args.turnTracker?.begin(ev.seq);
       if (turn) {
         await appendEvent(sessionId, {
@@ -271,16 +312,17 @@ async function runInboxLane(
         });
       }
       const input =
-        args.context && !contextSent
+        args.context && !shared.contextSent
           ? buildTaskInput(isInterrupt ? interruptText : text, args.context)
           : isInterrupt
             ? interruptText
             : text;
+      signal.throwIfAborted();
       args.beforeDeliver?.();
       if (adapter.deliverMessage)
         await adapter.deliverMessage(input, ctx, false);
       else child.stdin.write(adapter.encodeUserMessage(input, ctx));
-      contextSent = true;
+      shared.contextSent = true;
       cursor = ev.seq;
     } catch (error) {
       await appendEvent(sessionId, {
@@ -294,9 +336,9 @@ async function runInboxLane(
       }).catch(() => undefined);
       throw error;
     } finally {
-      if (releaseInterrupt) {
-        shared.interrupting = undefined;
-        releaseInterrupt();
+      if (releaseDelivery) {
+        shared.delivery = undefined;
+        releaseDelivery();
       }
     }
     try {

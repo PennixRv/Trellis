@@ -753,6 +753,9 @@ export function createCliCoordinatorRuntime(
                   kind: event.kind,
                   by: context.teammateId,
                   ...(event.payload ?? {}),
+                  origin: "worker",
+                  batchId: context.plan.batchId,
+                  attemptId: context.attemptId,
                 },
                 projectKey,
               );

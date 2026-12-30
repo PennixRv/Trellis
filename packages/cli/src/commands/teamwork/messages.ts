@@ -6,7 +6,7 @@ import { redactDiagnostic } from "@pennixrv/trellis-core/teamwork";
 import {
   parseTeamworkEventKind,
   readTeamworkEvents,
-  readTeamworkSessionMetadata,
+  reduceTeamworkSessionMetadata,
   type TeamworkEvent,
 } from "./store/events.js";
 import { matchesEventFilter } from "./store/filter.js";
@@ -60,7 +60,7 @@ export async function teamworkSessionMessages(
   const actionFilter: ThreadAction | undefined = opts.action
     ? parseThreadAction(opts.action)
     : undefined;
-  const metadata = await readTeamworkSessionMetadata(sessionId, ref.project);
+  const metadata = reduceTeamworkSessionMetadata(all);
   if (metadata.type === "chat" && (threadFilter || actionFilter)) {
     throw new Error(
       `Teamwork Session '${sessionId}' is type 'chat'. --thread/--action require a forum Teamwork Session.`,
@@ -89,7 +89,9 @@ export async function teamworkSessionMessages(
     !kindFilter &&
     !actionFilter &&
     !opts.from &&
-    !opts.to;
+    !opts.to &&
+    opts.last === undefined &&
+    opts.since === undefined;
   if (threadBoardView) {
     console.log(
       "Forum Teamwork Session: showing threads. Use --thread <key> for timeline, --raw for event log.",
@@ -101,12 +103,18 @@ export async function teamworkSessionMessages(
 
   if (opts.follow) {
     const abort = new AbortController();
-    process.on("SIGINT", () => abort.abort());
-    for await (const ev of watchEvents(sessionId, filter, {
-      signal: abort.signal,
-      project: ref.project,
-    })) {
-      printEvent(ev, opts.raw ?? false);
+    const stop = (): void => abort.abort();
+    process.on("SIGINT", stop);
+    try {
+      for await (const ev of watchEvents(sessionId, filter, {
+        signal: abort.signal,
+        project: ref.project,
+        sinceSeq: Math.max(opts.since ?? 0, all.at(-1)?.seq ?? 0),
+      })) {
+        printEvent(ev, opts.raw ?? false);
+      }
+    } finally {
+      process.off("SIGINT", stop);
     }
   }
 }

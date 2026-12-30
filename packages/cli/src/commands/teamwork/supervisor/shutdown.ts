@@ -67,6 +67,7 @@ export interface CreateShutdownArgs {
    *  returns, so we read the child handle at shutdown time. */
   getChild: () => Child;
   getSpawnSeq?: () => number | undefined;
+  onClosing?: () => void;
   graceMs: number;
   /** Recorded on the `killed` event for the timeout reason. */
   timeoutMs?: number;
@@ -153,6 +154,7 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
   const claim = (reason: ShutdownReason): boolean => {
     if (shutdownReason) return false;
     shutdownReason = reason;
+    args.onClosing?.();
     return true;
   };
 
@@ -171,13 +173,13 @@ export function createShutdown(args: CreateShutdownArgs): ShutdownController {
       await killedPromise.catch(() => undefined);
       return;
     }
-    shutdownReason ??= reason;
+    claim(reason);
     requestSignal ??= signal;
     writeDiagnostic(
       `[supervisor] shutting down worker (reason=${shutdownReason}, signal=${requestSignal})\n`,
     );
     startKillLadder(getChild());
-    killedPromise = writeKilled(shutdownReason, requestSignal);
+    killedPromise = writeKilled(shutdownReason ?? reason, requestSignal);
     try {
       await killedPromise;
     } catch (error) {

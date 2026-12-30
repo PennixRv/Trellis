@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
 
 import {
   teamworkSessionCursorKey,
@@ -18,6 +20,7 @@ import {
   type WorkerState,
 } from "../../src/teamwork/index.js";
 import { appendEvent } from "../../src/teamwork/internal/store/events.js";
+import { eventsPath, projectKey, workerFile } from "../../src/teamwork/internal/store/paths.js";
 import { setupTeamworkSessionTmp, type TmpEnv } from "./setup.js";
 
 const fakeRuntime: WorkerRuntime = {
@@ -134,6 +137,32 @@ describe("sendMessage delivery modes", () => {
     expect(events.some((e) => e.kind === "undeliverable")).toBe(false);
   });
 
+  it.each([[], "", " \t "])("rejects an explicitly empty recipient instead of broadcasting: %j", async (to) => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    await expect(sendMessage({ sessionId: "c", by: "main", to, text: "not broadcast" }))
+      .rejects.toThrow("targets must not be empty");
+    expect((await readTeamworkEvents({ sessionId: "c" })).filter(event => event.kind === "message")).toEqual([]);
+    expect(await sendMessage({ sessionId: "c", by: "main", text: "actual broadcast" }))
+      .toMatchObject({ kind: "message", text: "actual broadcast" });
+  });
+
+  it("records a strict self-target as undeliverable while preserving other recipients", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    for (const workerId of ["sender", "receiver"]) {
+      await spawnWorker(
+        { sessionId: "c", cwd: env.projectDir, by: "main", workerId, systemPrompt: "x" },
+        fakeRuntime,
+      );
+    }
+    const input = await sendMessage({
+      sessionId: "c", by: "sender", to: ["sender", "receiver"],
+      text: "work", deliveryMode: "requireRunningWorker",
+    });
+    expect(input.workerGenerations?.map(worker => worker.workerId)).toEqual(["receiver"]);
+    expect((await readTeamworkEvents({ sessionId: "c" })).filter(event => event.kind === "undeliverable"))
+      .toMatchObject([{ messageSeq: input.seq, targetWorker: "sender", reason: "self-target" }]);
+  });
+
   it("requireKnownWorker signals undeliverable for unknown targets", async () => {
     await createTeamworkSession({ sessionId: "c", by: "main" });
     const msg = await sendMessage({
@@ -211,6 +240,23 @@ describe("sendMessage delivery modes", () => {
     });
     const events = await readTeamworkEvents({ sessionId: "c" });
     expect(events.some((e) => e.kind === "undeliverable")).toBe(false);
+  });
+
+  it("replays the original strict delivery decision after the worker registry changes", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    const input = {
+      sessionId: "c", by: "main", to: "w", text: "strict input",
+      idempotencyKey: "original-send", deliveryMode: "requireRunningWorker" as const,
+    };
+    const original = await sendMessage(input);
+    await appendEvent("c", { kind: "spawned", by: "main", as: "w" });
+    expect(await sendMessage(input)).toEqual(original);
+    expect(await readWorkerInbox({ sessionId: "c", workerId: "w" })).toEqual([]);
+    const events = await readTeamworkEvents({ sessionId: "c" });
+    expect(events.filter(event => event.kind === "undeliverable")).toHaveLength(1);
+    await expect(sendMessage({ ...input, text: "changed input" })).rejects.toThrow(
+      /conflicting business payload/,
+    );
   });
 
   it("never delivers a strict message to a later same-named worker", async () => {
@@ -320,6 +366,75 @@ describe("spawnWorker / interrupt APIs", () => {
     expect(events.filter((e) => e.kind === "interrupted")).toHaveLength(0);
   });
 
+  it("admits only one concurrent start for the same worker", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const start = vi.fn(async (input: Parameters<WorkerRuntime["start"]>[0]) => {
+      await gate;
+      return fakeRuntime.start(input);
+    });
+    const input = {
+      sessionId: "c", cwd: env.projectDir, by: "main", workerId: "w", systemPrompt: "x",
+    };
+    const first = spawnWorker(input, { start });
+    await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+    const second = spawnWorker(input, { start });
+    const settled = Promise.allSettled([first, second]);
+    release();
+    const results = await settled;
+    expect(results[0].status).toBe("fulfilled");
+    expect(results[1].status).toBe("rejected");
+    expect(start).toHaveBeenCalledOnce();
+    const events = await readTeamworkEvents({ sessionId: "c" });
+    expect(events.filter(event => event.kind === "spawned")).toHaveLength(1);
+    expect((results[0] as PromiseFulfilledResult<WorkerState>).value.spawnSeq).toBe(2);
+  });
+
+  it("retains the exact launch handle and original fact when event publication fails", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    const file = eventsPath("c");
+    const open = fsp.open.bind(fsp);
+    const fault = vi.spyOn(fsp, "open").mockImplementation(async (...args) => {
+      if (args[0] === file && typeof args[1] === "number" && args[1] & fs.constants.O_APPEND)
+        throw new Error("injected event publication failure");
+      return open(...args);
+    });
+    const start = vi.fn(fakeRuntime.start);
+    const input = {
+      sessionId: "c", cwd: env.projectDir, by: "main", workerId: "w", systemPrompt: "x",
+    };
+    const failure = await spawnWorker(input, { start }).catch(error => error as Error);
+    expect(failure).toMatchObject({
+      cause: { handle: { workerId: "w", pid: 4242 }, spawned: { kind: "spawned", as: "w" } },
+    });
+    fault.mockRestore();
+    const held = JSON.parse(fs.readFileSync(workerFile("c", "w", "reservation"), "utf8"));
+    expect(held).toMatchObject({
+      source: "core", worker: "w", handle: { pid: 4242 },
+      spawned: { idempotencyKey: expect.stringMatching(/^spawn:/), as: "w" },
+    });
+    await expect(spawnWorker({ ...input, systemPrompt: "different" }, { start }))
+      .rejects.toThrow("different request");
+    expect(await spawnWorker(input, { start })).toMatchObject({ workerId: "w", spawnSeq: 2 });
+    expect(start).toHaveBeenCalledOnce();
+    expect(fs.existsSync(workerFile("c", "w", "reservation"))).toBe(false);
+    expect((await readTeamworkEvents({ sessionId: "c" })).filter(event => event.kind === "spawned")).toHaveLength(1);
+  });
+
+  it("does not relaunch when the runtime rejects without proving whether it started", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    const start = vi.fn(async () => { throw new Error("lost start acknowledgement"); });
+    const input = {
+      sessionId: "c", cwd: env.projectDir, by: "main", workerId: "w", systemPrompt: "x",
+    };
+    await expect(spawnWorker(input, { start })).rejects.toThrow("publication is incomplete");
+    await expect(spawnWorker(input, { start })).rejects.toThrow("unresolved");
+    expect(start).toHaveBeenCalledOnce();
+    expect(fs.existsSync(workerFile("c", "w", "reservation"))).toBe(true);
+    expect((await readTeamworkEvents({ sessionId: "c" })).some(event => event.kind === "spawned")).toBe(false);
+  });
+
   it("interruptWorker does not send a stop or record an interrupt for an idle worker", async () => {
     await createTeamworkSession({ sessionId: "c", by: "main" });
     await spawnWorker(
@@ -374,6 +489,47 @@ describe("spawnWorker / interrupt APIs", () => {
       fakeRuntime,
     );
     expect(result.delivery).toBe("interrupted-current-turn");
+  });
+
+  it("replays the original keyed runtime interrupt and refuses a changed request or executor", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    await spawnWorker(
+      { sessionId: "c", cwd: env.projectDir, by: "main", workerId: "w", systemPrompt: "x" },
+      fakeRuntime,
+    );
+    await appendEvent("c", {
+      kind: "turn_started", by: "w", worker: "w", inputSeq: 0, turnId: "t1",
+    });
+    const interrupt = vi.fn(fakeRuntime.interrupt);
+    const input = { sessionId: "c", by: "main", workerId: "w", message: "redirect", idempotencyKey: "control-1" };
+    const first = await interruptWorker(input, { start: fakeRuntime.start, interrupt });
+    expect(await interruptWorker(input, { start: fakeRuntime.start, interrupt })).toEqual(first);
+    expect(interrupt).toHaveBeenCalledOnce();
+    expect(first.event).toMatchObject({ kind: "interrupted", inputSeq: expect.any(Number) });
+    expect((await readTeamworkEvents({ sessionId: "c" })).find(event => event.kind === "interrupt_requested"))
+      .toMatchObject({ executor: "runtime" });
+    await expect(interruptWorker({ ...input, message: "different" }, { start: fakeRuntime.start, interrupt }))
+      .rejects.toThrow("conflicting business payload");
+    await expect(requestInterrupt(input)).rejects.toThrow("conflicting business payload");
+    expect(interrupt).toHaveBeenCalledOnce();
+  });
+
+  it("does not repeat an unconfirmed keyed runtime action or deduplicate independent requests by text", async () => {
+    await createTeamworkSession({ sessionId: "c", by: "main" });
+    await spawnWorker(
+      { sessionId: "c", cwd: env.projectDir, by: "main", workerId: "w", systemPrompt: "x" },
+      fakeRuntime,
+    );
+    await appendEvent("c", {
+      kind: "turn_started", by: "w", worker: "w", inputSeq: 0, turnId: "t1",
+    });
+    const interrupt = vi.fn(async () => { throw new Error("lost acknowledgement"); });
+    const input = { sessionId: "c", by: "main", workerId: "w", idempotencyKey: "unknown-control" };
+    await expect(interruptWorker(input, { start: fakeRuntime.start, interrupt })).rejects.toThrow("lost acknowledgement");
+    await expect(interruptWorker(input, { start: fakeRuntime.start, interrupt })).rejects.toThrow("unknown");
+    expect(interrupt).toHaveBeenCalledOnce();
+    const independent = { sessionId: "c", by: "main", workerId: "w", message: "same text" };
+    expect((await requestInterrupt(independent)).seq).not.toBe((await requestInterrupt(independent)).seq);
   });
 });
 
@@ -433,7 +589,7 @@ describe("listWorkers / watchWorkers", () => {
       fakeRuntime,
     );
     const ac = new AbortController();
-    const gen = watchWorkers({ sessionId: "c", signal: ac.signal });
+    const gen = watchWorkers({ sessionId: "c", sinceSeq: 0, signal: ac.signal });
 
     const first = await gen.next();
     expect((first.value as WorkerState[])[0].workerId).toBe("w");
@@ -489,6 +645,15 @@ describe("watchTeamworkSessions cross-sessionId fan-in", () => {
     expect(sessionIds).toEqual(new Set(["a", "b"]));
     const last = events[events.length - 1] as CrossTeamworkEvent;
     expect(Object.keys(last.cursor).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("surfaces corruption instead of silently restarting beyond unread history", async () => {
+    await createTeamworkSession({ sessionId: "broken", by: "main" });
+    fs.appendFileSync(eventsPath("broken"), "{broken}\n");
+    const gen = watchTeamworkSessions({
+      scope: { projectKey: projectKey(env.projectDir) },
+    });
+    await expect(gen.next()).rejects.toThrow(/event log/);
   });
 
   it("discovers Teamwork Sessions created after the watcher starts", async () => {

@@ -7,12 +7,14 @@ import {
   createTeamworkSession,
   findUnacknowledgedWorkerTurn,
   readTeamworkEvents,
+  readTeamworkLifecycle,
 } from "../../src/teamwork/index.js";
 import {
   readJsonlForward,
   readJsonlTail,
 } from "../../src/teamwork/internal/store/jsonl.js";
-import { eventsPath } from "../../src/teamwork/internal/store/paths.js";
+import { eventsPath, lockPath } from "../../src/teamwork/internal/store/paths.js";
+import { acquireLock, releaseLock } from "../../src/teamwork/internal/store/lock.js";
 import { setupTeamworkSessionTmp, type TmpEnv } from "./setup.js";
 
 function measureReads(file: string) {
@@ -55,6 +57,45 @@ describe("Teamwork bounded snapshot reads", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     env.cleanup();
+  });
+
+  it("waits for the writer's commit before validating a segmented event", async () => {
+    await createTeamworkSession({ sessionId: "writing", by: "main" });
+    const file = eventsPath("writing");
+    const lock = lockPath("writing");
+    const held = await acquireLock(lock);
+    const line = JSON.stringify({
+      seq: 2, ts: new Date().toISOString(), kind: "message", by: "main", text: "中文",
+    }) + "\n";
+    fs.appendFileSync(file, line.slice(0, -8));
+    let settled = false;
+    const reading = readTeamworkEvents({ sessionId: "writing" }).finally(() => {
+      settled = true;
+    });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(settled).toBe(false);
+      fs.appendFileSync(file, line.slice(-8));
+    } finally {
+      releaseLock(lock, held);
+    }
+    expect((await reading).at(-1)).toMatchObject({ seq: 2, text: "中文" });
+  });
+
+  it("does not call a lifecycle scan complete after a structurally invalid event", async () => {
+    await createTeamworkSession({ sessionId: "invalid-lifecycle", by: "main" });
+    const file = eventsPath("invalid-lifecycle");
+    fs.appendFileSync(file, JSON.stringify({
+      seq: 2, ts: new Date().toISOString(), kind: "progress", by: "",
+    }) + "\n");
+    const fd = fs.openSync(file, "r");
+    try {
+      expect(readTeamworkLifecycle(file, fd, fs.fstatSync(fd), 65536)).toMatchObject({
+        complete: false, revision: 1,
+      });
+    } finally {
+      fs.closeSync(fd);
+    }
   });
 
   async function largeHistory(sessionId: string): Promise<string> {

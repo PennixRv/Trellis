@@ -85,7 +85,7 @@ export async function* watchWorkers(
     project: string;
     sinceSeq: number;
     signal?: AbortSignal;
-  } = { project: ref.project, sinceSeq: input.sinceSeq ?? lastSeq };
+  } = { project: ref.project, sinceSeq: Math.max(input.sinceSeq ?? 0, lastSeq) };
   if (input.signal) watchOpts.signal = input.signal;
 
   for await (const ev of watchEvents(

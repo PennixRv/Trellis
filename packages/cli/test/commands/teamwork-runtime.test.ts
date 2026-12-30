@@ -514,6 +514,9 @@ describe("CLI Teamwork coordinator runtime", () => {
         {
           kind: "progress",
           by: "diagnostic-worker",
+          origin: "worker",
+          batchId: "diagnostic-batch",
+          attemptId: "diagnostic-attempt",
           detail: { tool: "Read", input_summary: '{"file":"brief.json"}' },
         },
         "diagnostic-project",
@@ -523,6 +526,9 @@ describe("CLI Teamwork coordinator runtime", () => {
         {
           kind: "message",
           by: "diagnostic-worker",
+          origin: "worker",
+          batchId: "diagnostic-batch",
+          attemptId: "diagnostic-attempt",
           text: "report artifact was not written",
         },
         "diagnostic-project",

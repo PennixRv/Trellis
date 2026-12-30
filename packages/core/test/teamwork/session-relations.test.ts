@@ -8,10 +8,12 @@ import {
   appendEvent,
   createTeamworkSession,
   listSessionDescendants,
+  readTeamworkEvents,
 } from "../../src/teamwork/index.js";
 import {
   sessionDir,
   teamworkRoot,
+  eventsPath,
 } from "../../src/teamwork/internal/store/paths.js";
 import { setupTeamworkSessionTmp, type TmpEnv } from "./setup.js";
 
@@ -103,6 +105,48 @@ describe("owned Codex billing membership", () => {
         0o777,
     ).toBe(0o600);
   });
+
+  it.each(["event-open", "relation-rename"] as const)(
+    "keeps uncommitted bindings out of ownership and repairs exact replay after %s failure",
+    async (failure) => {
+      await createTeamworkSession({
+        sessionId: "atomic-binding", by: "main", ownerSessionId: "root",
+      });
+      await appendEvent("atomic-binding", {
+        kind: "spawned", by: "main", as: "worker", provider: "codex",
+      });
+      const binding = {
+        kind: "session_bound" as const, by: "worker", worker: "worker",
+        sessionId: "exact-child", idempotencyKey: "original-binding",
+      };
+      const open = fsp.open.bind(fsp);
+      const rename = fsp.rename.bind(fsp);
+      const spy = failure === "event-open"
+        ? vi.spyOn(fsp, "open").mockImplementation((...args) => {
+            if (args[0] === eventsPath("atomic-binding") &&
+                typeof args[1] === "number" &&
+                (args[1] & fs.constants.O_APPEND) !== 0)
+              return Promise.reject(new Error("canonical open failed"));
+            return open(...args);
+          })
+        : vi.spyOn(fsp, "rename").mockImplementation((...args) => {
+            if (args[1] === path.join(teamworkRoot(), ".session-relations.json"))
+              return Promise.reject(new Error("derived publication failed"));
+            return rename(...args);
+          });
+      await expect(appendEvent("atomic-binding", binding)).rejects.toThrow(/failed/);
+      expect((await descendants()).sessionIds).toEqual([]);
+      const observed = await readTeamworkEvents({ sessionId: "atomic-binding" });
+      expect(observed.filter(event => event.kind === "session_bound"))
+        .toHaveLength(failure === "event-open" ? 0 : 1);
+      spy.mockRestore();
+      const committed = await appendEvent("atomic-binding", binding);
+      expect(await appendEvent("atomic-binding", binding)).toEqual(committed);
+      expect((await descendants()).sessionIds).toEqual(["exact-child"]);
+      expect((await readTeamworkEvents({ sessionId: "atomic-binding" }))
+        .filter(event => event.kind === "session_bound")).toHaveLength(1);
+    },
+  );
 
   it("records managed batch Codex bindings without confusing another batch or provider", async () => {
     await createTeamworkSession({

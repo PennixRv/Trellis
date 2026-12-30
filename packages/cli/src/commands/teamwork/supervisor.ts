@@ -432,12 +432,14 @@ export async function runSupervisor(
   // create the controller and attach listeners synchronously, with no
   // await between spawn() and child.on("error").
   let workerSpawnSeq: number | undefined;
+  const abort = new AbortController();
   const shutdown = createShutdown({
     sessionId,
     workerName,
     log,
     getChild: () => child,
     getSpawnSeq: () => workerSpawnSeq,
+    onClosing: () => abort.abort(),
     graceMs: SHUTDOWN_GRACE_MS,
     timeoutMs: config.timeoutMs,
     ...(config.idleTimeoutMs !== undefined
@@ -711,7 +713,6 @@ export async function runSupervisor(
   // Start BEFORE adapter.handshake() so messages arriving during the
   // handshake window are captured. The adapter's `isReady()` is checked
   // inside runInboxWatcher; codex blocks there until thread/start lands.
-  const abort = new AbortController();
   process.on("exit", () => abort.abort());
   void runSupervisorInbox(
     {
@@ -727,6 +728,10 @@ export async function runSupervisor(
       context: config.context,
       isAdmissionReady: () => nativeAdmissionReady,
       beforeDeliver: () => {
+        if (shutdown.isShuttingDown())
+          throw new Error(
+            "Supervisor is closing; no new input may be delivered",
+          );
         if (adapter.provider !== "codex") return;
         if (!sessionGuard)
           throw new Error("Native Codex thread has no admission guard");

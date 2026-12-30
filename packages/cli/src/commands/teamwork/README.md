@@ -77,40 +77,42 @@ Partial coverage does not establish inactivity.
 
 Complete JSON at EOF is readable even without its final newline. The next
 append preserves that event and adds the delimiter before allocating the next
-sequence. Only an unparseable final fragment is removed. The sequence sidecar
-is repaired against the committed JSONL tail, so a visible EOF event's sequence
-is not reused. Keyed replay keeps the original event.
+sequence. An invalid fragment, invalid UTF-8, bad event field or sequence gap
+is preserved and rejected; it is never silently removed or skipped by `list`.
+The sequence sidecar is derived from the validated JSONL tail, not independent
+proof against a whole-line truncation. Keyed replay keeps the original event
+only while its original history remains available.
 
-Sequence recovery and limited latest/before-cursor pages scan backwards in
-64 KiB chunks. `afterSeq` pages instead stream forwards and stop as soon as
-the oldest requested page is full. They do not scan the remaining suffix or
-discard a newer page to recover the older one. Without an index, a forward
-page still reads the prefix up to its cursor.
+Ordinary event reads, sequence reads and watch snapshots share the canonical
+session lock with writers. Each validates the full unfiltered snapshot before
+returning a bounded page, including `limit: 0`; pagination does not hide a
+damaged suffix. Reads use chunks of at most 64 KiB. This is a chunk bound, not
+a per-page I/O bound. The decoder's idempotency and coordination identity maps
+can grow with history, and repeated full validation can hold the session lock
+longer for large logs.
 
-The inbox restart guard scans backwards only through events newer than its
-saved cursor. It stops at a matching ambiguous turn start or at the cursor,
-without materializing the history before watch replay. The Core predicate
-`findUnacknowledgedWorkerTurn` returns that durable fact; it does not claim
-the worker process is live or approve replay. Watches keep their existing
-ascending replay/follow order and cancellation behavior.
+The inbox restart guard likewise validates the full original before checking
+for unacknowledged turn starts. `findUnacknowledgedWorkerTurn` returns a durable
+ambiguity; it neither proves process liveness nor approves replay.
+`appendOnly` inputs remain eligible backlog across same-name restarts until
+consumed. Strict sends bind the target generation at append; native worker
+output is never a new inbox instruction.
 
-Forward and reverse snapshot readers retain fragments of one unfinished record
-and scan each chunk once. A record spanning chunks is joined once when its
-boundary is known, rather than copying and rescanning its growing prefix on
-each read. Watches share Core's incremental reader and read at most 64 KiB per
-chunk. Large individual records still require their own decoding space;
-read-all APIs intentionally return the full history.
+`messages --follow` resumes after its printed snapshot or the explicit
+`--since` lower bound, whichever is later. `watchWorkers` emits the current
+snapshot and then only newer events. A damaged child stream fails cross-session
+watching rather than silently skipping its unread history; preserve the
+returned cursor and reconcile the original evidence before resuming.
+Forum windows (`--last` or `--since`) show events, not an incomplete thread
+history presented as the current board.
 
 `packages/core/test/teamwork/read-bounds.test.ts` measures actual file-handle
 reads and record concatenations:
 
-- In a 40,000-event, **12,388,908-byte** history, each of the first three
-  `afterSeq` pages with `limit: 1` reads **65,536 bytes**, not the remaining
-  history. Latest/before-cursor pages also read one chunk in that fixture.
-- A recent inbox restart check reads **65,536 bytes**, both when it finds an
-  ambiguous start and when it stops at the saved cursor. A match behind a
-  **310,070-byte** suffix reads **327,680 bytes**: that suffix plus less than
-  one chunk.
+- In a 40,000-event history exceeding 12 MB, each `afterSeq`, latest and
+  before-cursor page validates all original bytes, even for `limit: 1`.
+- Recent and deep inbox restart checks also read the full snapshot, regardless
+  of whether they find an ambiguous start.
 - A **2,100,019-byte** UTF-8 record is concatenated exactly once per snapshot
   direction, with and without its final newline. Closing a page or predicate
   iterator closes its file handle and stops further reads.

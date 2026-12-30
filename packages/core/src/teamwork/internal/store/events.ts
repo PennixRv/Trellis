@@ -249,7 +249,7 @@ export type InterruptOutcome =
   | "failed";
 
 /** Why a message could not be delivered to a targeted worker. */
-export type UndeliverableReason = "worker-terminal" | "worker-unknown";
+export type UndeliverableReason = "worker-terminal" | "worker-unknown" | "self-target";
 
 export interface UndeliverableTeamworkEvent extends BaseTeamworkEvent<"undeliverable"> {
   targetWorker: string;
@@ -259,6 +259,7 @@ export interface UndeliverableTeamworkEvent extends BaseTeamworkEvent<"undeliver
 
 export interface InterruptRequestedTeamworkEvent extends BaseTeamworkEvent<"interrupt_requested"> {
   worker: string;
+  executor?: "supervisor" | "runtime";
   turnId?: string | null;
   reason?: InterruptReason;
   message?: string;
@@ -512,10 +513,8 @@ export async function readLastSeq(
   name: string,
   project?: string,
 ): Promise<number> {
-  const file = eventsPath(name, project);
-  let last = 0;
-  for await (const event of readValidatedEvents(file)) last = event.seq;
-  return last;
+  const page = await readTeamworkEvents(name, project, { limit: 1 });
+  return page.at(-1)?.seq ?? 0;
 }
 
 export interface AppendablePartial {
@@ -539,11 +538,13 @@ export interface AppendablePartial {
  */
 export async function appendEvent(
   name: string,
-  partial: AppendablePartial,
+  source:
+    | AppendablePartial
+    | ((events: readonly TeamworkEvent[]) => AppendablePartial),
   project?: string,
   assertCurrent?: (events: readonly TeamworkEvent[]) => void,
 ): Promise<TeamworkEvent> {
-  validateEventBase(partial);
+  if (typeof source !== "function") validateEventBase(source);
   const priorDirectory = fs.lstatSync(sessionDir(name, project), {
     throwIfNoEntry: false,
   });
@@ -555,17 +556,19 @@ export async function appendEvent(
   return withLock(lockPath(name, project), async () => {
     assertSessionDirectory(dir, identity);
     const prior = fs.lstatSync(jsonl, { throwIfNoEntry: false });
-    const wire = JSON.parse(
-      JSON.stringify(
-        partial.kind === "error" || partial.kind === "progress"
-          ? redactDiagnostic(partial)
-          : partial,
-      ),
-    ) as AppendablePartial;
-    let existing: TeamworkEvent | undefined;
+    const frozen = typeof source === "function"
+      ? source
+      : JSON.parse(
+          JSON.stringify(
+            source.kind === "error" || source.kind === "progress"
+              ? redactDiagnostic(source)
+              : source,
+          ),
+        ) as AppendablePartial;
+    const candidates: TeamworkEvent[] = [];
     let lastSeq = 0;
     const history =
-      partial.kind === "session_bound" || assertCurrent
+      typeof source === "function" || source.kind === "session_bound" || assertCurrent
         ? ([] as TeamworkEvent[])
         : undefined;
     const observeIdentity = createCoordinationIdentityGuard();
@@ -573,17 +576,11 @@ export async function appendEvent(
       lastSeq = priorEvent.seq;
       history?.push(priorEvent);
       if (
-        wire.idempotencyKey !== undefined &&
-        priorEvent.idempotencyKey === wire.idempotencyKey
+        typeof frozen !== "function" &&
+        frozen.idempotencyKey !== undefined &&
+        priorEvent.idempotencyKey === frozen.idempotencyKey
       ) {
-        if (
-          !isDeepStrictEqual(businessPayload(priorEvent), businessPayload(wire))
-        ) {
-          throw new Error(
-            `Idempotency key '${wire.idempotencyKey}' was already used for ${priorEvent.kind}; conflicting business payload for ${wire.kind}`,
-          );
-        }
-        existing ??= priorEvent;
+        candidates.push(priorEvent);
       }
     }
     assertSessionDirectory(dir, identity);
@@ -598,6 +595,27 @@ export async function appendEvent(
       throw new Error(
         `Teamwork event log changed its physical identity or bytes: ${jsonl}`,
       );
+    const partial = typeof frozen === "function" ? frozen(history ?? []) : frozen;
+    validateEventBase(partial);
+    const wire = JSON.parse(
+      JSON.stringify(
+        partial.kind === "error" || partial.kind === "progress"
+          ? redactDiagnostic(partial)
+          : partial,
+      ),
+    ) as AppendablePartial;
+    if (typeof source === "function" && wire.idempotencyKey !== undefined)
+      candidates.push(...(history ?? []).filter(
+        event => event.idempotencyKey === wire.idempotencyKey,
+      ));
+    let existing: TeamworkEvent | undefined;
+    for (const candidate of candidates) {
+      if (!isDeepStrictEqual(businessPayload(candidate), businessPayload(wire)))
+        throw new Error(
+          `Idempotency key '${wire.idempotencyKey}' was already used for ${candidate.kind}; conflicting business payload for ${wire.kind}`,
+        );
+      existing ??= candidate;
+    }
     if (existing !== undefined) {
       if (!prior) throw new Error("Teamwork event log changed before replay");
       if (
@@ -608,6 +626,12 @@ export async function appendEvent(
         await syncHistoricalSettlement(jsonl);
       assertSessionDirectory(dir, identity);
       assertEventFile(jsonl, prior);
+      if (existing.kind === "session_bound" && history)
+        return recordSessionBinding(
+          history.filter(event => event.seq < existing.seq),
+          existing,
+          async () => existing,
+        );
       return existing;
     }
 
@@ -625,63 +649,68 @@ export async function appendEvent(
       assertEventFile(jsonl, prior);
       return replay;
     }
-    if (partial.kind === "session_bound" && history) {
-      await recordSessionBinding(history, partial);
-    }
-    const handle = await fsp.open(
-      jsonl,
-      fs.constants.O_RDWR |
-        fs.constants.O_APPEND |
-        fs.constants.O_NOFOLLOW |
-        (prior ? 0 : fs.constants.O_CREAT | fs.constants.O_EXCL),
-      0o600,
-    );
-    let written: fs.Stats;
-    try {
-      const opened = await handle.stat();
-      assertSessionDirectory(dir, identity);
-      assertEventFile(jsonl, opened);
-      if (
-        prior &&
-        (opened.dev !== prior.dev ||
-          opened.ino !== prior.ino ||
-          opened.size !== prior.size ||
-          opened.mtimeMs !== prior.mtimeMs ||
-          opened.ctimeMs !== prior.ctimeMs)
-      )
-        throw new Error(`Teamwork event log changed before append: ${jsonl}`);
-      let delimiter = "";
-      if (opened.size) {
-        const byte = Buffer.alloc(1);
-        const { bytesRead } = await handle.read(byte, 0, 1, opened.size - 1);
-        if (bytesRead !== 1)
-          throw new Error("Teamwork event log changed before EOF delimiter");
-        if (byte[0] !== 0x0a) delimiter = "\n";
+    const commit = async (): Promise<TeamworkEvent> => {
+      const handle = await fsp.open(
+        jsonl,
+        fs.constants.O_RDWR |
+          fs.constants.O_APPEND |
+          fs.constants.O_NOFOLLOW |
+          (prior ? 0 : fs.constants.O_CREAT | fs.constants.O_EXCL),
+        0o600,
+      );
+      let written: fs.Stats;
+      try {
+        const opened = await handle.stat();
+        assertSessionDirectory(dir, identity);
+        assertEventFile(jsonl, opened);
+        if (
+          prior &&
+          (opened.dev !== prior.dev ||
+            opened.ino !== prior.ino ||
+            opened.size !== prior.size ||
+            opened.mtimeMs !== prior.mtimeMs ||
+            opened.ctimeMs !== prior.ctimeMs)
+        )
+          throw new Error(`Teamwork event log changed before append: ${jsonl}`);
+        let delimiter = "";
+        if (opened.size) {
+          const byte = Buffer.alloc(1);
+          const { bytesRead } = await handle.read(byte, 0, 1, opened.size - 1);
+          if (bytesRead !== 1)
+            throw new Error("Teamwork event log changed before EOF delimiter");
+          if (byte[0] !== 0x0a) delimiter = "\n";
+        }
+        assertSessionDirectory(dir, identity);
+        assertEventFile(jsonl, opened);
+        await handle.writeFile(
+          delimiter + JSON.stringify(event) + "\n",
+          "utf8",
+        );
+        written = await handle.stat();
+        assertEventFile(jsonl, written);
+        if (
+          event.kind === "coordination" &&
+          (event.action === "historical_settled" ||
+            event.action === "historical_capacity_retired")
+        )
+          await handle.sync();
+      } finally {
+        await handle.close();
       }
       assertSessionDirectory(dir, identity);
-      assertEventFile(jsonl, opened);
-      await handle.writeFile(delimiter + JSON.stringify(event) + "\n", "utf8");
-      written = await handle.stat();
+      await writeSidecar(sidecar, event.seq);
+      assertSessionDirectory(dir, identity);
       assertEventFile(jsonl, written);
-      if (
-        event.kind === "coordination" &&
-        (event.action === "historical_settled" ||
-          event.action === "historical_capacity_retired")
-      )
-        await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    assertSessionDirectory(dir, identity);
-    await writeSidecar(sidecar, event.seq);
-    assertSessionDirectory(dir, identity);
-    assertEventFile(jsonl, written);
-    try {
-      recordTeamworkLifecycle(jsonl, prior);
-    } catch {
-      // Readers fall back to the canonical log if the optional cache lags.
-    }
-    return event;
+      try {
+        recordTeamworkLifecycle(jsonl, prior);
+      } catch {
+        // Readers fall back to the canonical log if the optional cache lags.
+      }
+      return event;
+    };
+    return partial.kind === "session_bound" && history
+      ? recordSessionBinding(history, partial, commit)
+      : commit();
   });
 }
 
@@ -758,7 +787,7 @@ function validateEventBase(partial: AppendablePartial): void {
   }
 }
 
-function validateEvent(value: unknown): asserts value is TeamworkEvent {
+export function validateEvent(value: unknown): asserts value is TeamworkEvent {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("event must be an object");
   }
@@ -815,6 +844,13 @@ function validateEvent(value: unknown): asserts value is TeamworkEvent {
       )
         throw new Error(`invalid session binding ${key}`);
   }
+  if (
+    event.kind === "interrupt_requested" &&
+    event.executor !== undefined &&
+    event.executor !== "supervisor" &&
+    event.executor !== "runtime"
+  )
+    throw new Error("invalid interrupt executor");
   if (event.kind === "coordination") {
     if (
       !isCoordinationAction(event.action) ||
@@ -1084,6 +1120,19 @@ async function readAllEvents(file: string): Promise<TeamworkEvent[]> {
 }
 
 export async function readTeamworkEvents(
+  name: string,
+  project?: string,
+  pagination?: ReadTeamworkEventsPagination,
+): Promise<TeamworkEvent[]> {
+  if (!fs.existsSync(sessionDir(name, project)))
+    return readTeamworkEventsUnlocked(name, project, pagination);
+  return withLock(lockPath(name, project), () =>
+    readTeamworkEventsUnlocked(name, project, pagination),
+  );
+}
+
+/** The caller must already hold this session's canonical lock. */
+async function readTeamworkEventsUnlocked(
   name: string,
   project?: string,
   pagination?: ReadTeamworkEventsPagination,

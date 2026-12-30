@@ -98,4 +98,25 @@ describe("generic agent role admission", () => {
       }
     },
   );
+
+  it("preserves an unresolved launch reservation without overwriting or launching it again", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "trellis-retained-launch-"));
+    vi.stubEnv("TRELLIS_TEAMWORK_ROOT", path.join(cwd, "sessions"));
+    vi.stubEnv("TRELLIS_TEAMWORK_PROJECT", "fixture");
+    installTeammateAssets(cwd);
+    try {
+      await createTeamworkSession("held-launch", { by: "main", cwd, quiet: true });
+      const file = workerFile("held-launch", "reviewer", "reservation", projectKey(cwd));
+      const original = JSON.stringify({ source: "core", worker: "reviewer", launchId: "retained" });
+      fs.writeFileSync(file, original);
+      vi.mocked(spawn).mockClear();
+      await expect(teamworkSessionSpawn("held-launch", {
+        cwd, provider: "codex", as: "reviewer", quiet: true,
+      })).rejects.toThrow("retained launch");
+      expect(spawn).not.toHaveBeenCalled();
+      expect(fs.readFileSync(file, "utf8")).toBe(original);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });

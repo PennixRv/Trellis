@@ -158,6 +158,27 @@ adapters or shell-specific process behavior; the `WorkerRuntime` is
 injected. Do not move `packages/cli/src/commands/teamwork/supervisor.ts`
 wholesale into Core.
 
+`spawnWorker` shares the native per-worker spawn lock with CLI launch/kill.
+It rejects an active same-name worker before calling the injected runtime.
+A private `.reservation` records the launch identity before the side effect,
+then retains the original runtime handle and keyed `spawned` payload until
+publication completes. The prompt is represented by a digest solely to bind
+an exact recovery request without retaining another prompt body.
+Retrying the same call after publication failure completes only that original
+fact; it does not call `runtime.start` again. Changed input or an unresolved
+start without a recorded handle is refused. Such an unknown start remains the
+injected runtime owner's responsibility to inspect; Core cannot infer its exit
+or safely stop another process. Errors retain the known handle and original
+fact in `cause`. Success returns the generation at its own committed prefix,
+not a later same-name registration.
+
+Interrupt intent and execution are separate: `requestInterrupt` queues to the
+supervisor, while `interruptWorker` records `executor: "runtime"` and calls
+only its injected owner. Both accept an optional stable `idempotencyKey`.
+The latter replays a confirmed result, refuses an unknown prior action instead
+of invoking it twice, and preserves `queued`, `unsupported` and `failed`
+outcomes rather than reporting all of them as `no-active-turn`.
+
 ---
 
 ## Build and typecheck contract

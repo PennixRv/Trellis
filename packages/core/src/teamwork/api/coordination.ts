@@ -121,16 +121,24 @@ export async function recordCoordinationEvent(
     ...(input.outcome ? { outcome: input.outcome } : {}),
     ...(input.payload ? { payload: input.payload } : {}),
   };
-  const check = input.action === "historical_capacity_retired"
-    ? (events: readonly TeamworkEvent[]): void => {
-        const projection = reduceCoordinationState(events);
-        if (projection.invalidHistory.length || projection.lastSeq !== input.payload?.baseSeq)
-          throw new Error("Historical capacity preview changed before append");
-        const proposed = { ...partial, seq: projection.lastSeq + 1, ts: new Date().toISOString() } as CoordinationTeamworkEvent;
-        if (reduceCoordinationState([...events, proposed]).invalidHistory.length)
-          throw new Error("Historical capacity retirement does not match the original lease");
-      }
-    : undefined;
+  const check = (events: readonly TeamworkEvent[]): void => {
+    const projection = reduceCoordinationState(events);
+    if (
+      input.action === "historical_capacity_retired" &&
+      (projection.invalidHistory.length || projection.lastSeq !== input.payload?.baseSeq)
+    )
+      throw new Error("Historical capacity preview changed before append");
+    const proposed = {
+      ...partial,
+      seq: projection.lastSeq + 1,
+      ts: new Date().toISOString(),
+    } as CoordinationTeamworkEvent;
+    const next = reduceCoordinationState([...events, proposed]);
+    if (next.invalidHistory.length > projection.invalidHistory.length)
+      throw new Error(
+        `Coordination mutation rejected: ${next.invalidHistory.slice(projection.invalidHistory.length).join("; ")}`,
+      );
+  };
   return (await appendEvent(input.sessionId, partial, ref.project, check)) as CoordinationTeamworkEvent;
 }
 

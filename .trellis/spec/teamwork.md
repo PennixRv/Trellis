@@ -281,6 +281,20 @@ Recovery reuses a matching recorded reconciliation receipt instead of
 rewriting it with a newly worded reason. Watch reads share the native session
 lock so an active writer's split append is not mistaken for damaged history.
 
+普通读取及`list`也沿同一会话锁取得严格快照，不跳过坏行。
+生命周期派生索引逐条核事件字段及连续序号；旧校验版本的缓存重建，未覆盖尾部不报完整。
+这些校验不能证明合法前缀没有被外部整行截断，`.seq`也不承担该证明。
+`messages --follow`以初次未过滤快照末尾和显式`--since`的较大值续读；
+`watchWorkers`先给当前快照，只应用其后事件。跨会话监听遇无法读取的子流会报错，
+不在修复后悄悄跳到新尾部。论坛的局部窗口显示事件，不把局部归约显示为当前完整看板。
+
+严格发送与中断请求在追加锁内确定worker代次及原轮次；严格发送的同键恢复复用
+首次提交前缀，补原始失败事实，不按后来的注册表重算。受控协调写入在同一锁内
+拒绝新增无效转移；某批次回执按该批次的序号前缀核对，不把另批次的业务转移问题
+混成当前回执错误，原流的形状／身份损坏仍是会话级阻断。
+Codex关系索引在原`session_bound`提交后发布；同键恢复可以补齐派生索引，
+不同父关系仍在原事件写入前拒绝。
+
 领域身份独立于transport幂等键：同批次planHash、attempt的assignment／teammate／
 provider线程及retryCount、teammate的attempt／线程一旦出现就不能改指。省略字段
 保留原绑定；managed session_bound参与同一检查。claim／command／receipt及同attempt
@@ -326,8 +340,28 @@ child退出不等于整个provider scope排空，scope未确认仍保留容量�
 过时turn结束不能清当前active turn；跨代次的终态／控制请求不能作用于当前worker。
 stdout在落盘await前捕获原turn，不能在await后重新取新turn替它结束。
 
+普通投递与控制投递共享一次提交门禁，关闭被认领时同步撤销新输入准入。
+控制替代输入不被普通积压抢先；provider只确认`queued`时保留当前轮，不补造中止，
+待原轮实际结束后才提交替代输入。无活跃轮或旧代控制写准确处置及原请求序号。
+预投递的`appendOnly`积压保留既有跨重启语义，读取、监听及待处理计数一致；
+严格代次消息不跨代，`origin: "worker"`及原生回复不回流为新指令。
+显式空目标不是广播，自发自收不会被收件策略接受；CLI在写入前明确拒绝，
+Core严格多目标发送保留其他合法目标并给自身目标写`self-target`不可达事实。
+严格CLI发送仍输出原message回执，但不可达目标另给准确诊断及非零退出码，
+该回执只证明持久化，不表示提供方已接收。`run`的worker不得与固定main发件人同名。
+
+控制请求用既有事件的可选`executor`区分supervisor与注入式runtime；
+旧无字段仍由supervisor消费，runtime请求不被supervisor重复执行。
+Core控制API可选`idempotencyKey`：同键复用原输入及结果，冲突拒绝；
+runtime动作已提交但结果未知时不重执行。两个无键同文请求仍是独立命令。
+CLI重复输入没有自动恰好一次保证，不按相同正文猜测去重。
+
 精确`wait --json --input-seq`核原输入及worker代次，忽略旧代退出和当前停止意图；
 同代实际退出可唤醒没有匹配turn结果的等待，但不能返回另一轮正文。
+明确`notStarted`的启动拒绝也能结束尚未进入轮次的准确输入等待；
+控制请求的拒绝／无活跃轮有明确结果，已接受的替代输入继续等其新轮。
+无绑定的appendOnly输入可报告当前代次已确认失败，但不因此消费或删除原积压；
+历史中已有另代实际接收或更新代次时，不把旧代退出归入该输入。
 run消费实际send回执的inputSeq，只取该输入之后、对应完成之前的正文；
 发题前的done／报告不算回答，启动前已发生的同worker错误仍须报告。
 

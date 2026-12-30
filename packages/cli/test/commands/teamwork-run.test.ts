@@ -94,6 +94,20 @@ describe("one-shot Teamwork startup barrier", () => {
     process.exitCode = previousExitCode;
     fs.rmSync(root, { recursive: true, force: true });
   });
+  it("rejects a worker named main before creating or starting anything", async () => {
+    await expect(
+      teamworkSessionRun({
+        name: "identity-collision",
+        provider: "codex",
+        as: "main",
+        message: "work",
+      }),
+    ).rejects.toThrow("identity must differ");
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(fs.existsSync(sessionDir("identity-collision"))).toBe(false);
+  });
+
   it("does not adopt a report completed before its prompt was sent", async () => {
     mocks.spawn.mockImplementation(async (name: string) => {
       await appendEvent(name, {

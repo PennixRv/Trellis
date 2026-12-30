@@ -6,8 +6,7 @@ import {
   type TeamworkEvent,
 } from "./events.js";
 import { matchesEventFilter, type TeamworkEventFilter } from "./filter.js";
-import { withLock } from "./lock.js";
-import { lockPath, sessionDir } from "./paths.js";
+import { sessionDir } from "./paths.js";
 
 export type WatchFilter = TeamworkEventFilter;
 
@@ -31,9 +30,7 @@ export async function* watchEvents(
     opts.sinceSeq ??
     (opts.fromStart
       ? 0
-      : await withLock(lockPath(sessionId, opts.project), () =>
-          readLastSeq(sessionId, opts.project),
-        ));
+      : await readLastSeq(sessionId, opts.project));
 
   let resolveNext: (() => void) | null = null;
 
@@ -71,12 +68,10 @@ export async function* watchEvents(
     while (true) {
       if (opts.signal?.aborted) return;
 
-      const fresh = await withLock(lockPath(sessionId, opts.project), () =>
-        readTeamworkEvents(sessionId, opts.project, {
-          afterSeq: cursor,
-          limit: Number.MAX_SAFE_INTEGER,
-        }),
-      );
+      const fresh = await readTeamworkEvents(sessionId, opts.project, {
+        afterSeq: cursor,
+        limit: Number.MAX_SAFE_INTEGER,
+      });
       for (const ev of fresh) {
         cursor = ev.seq;
         if (matchesEventFilter(ev, filter)) yield ev;

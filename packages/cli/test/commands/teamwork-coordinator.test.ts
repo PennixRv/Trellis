@@ -5972,7 +5972,8 @@ describe("TeamworkSession teammate coordinator", () => {
           continue: vi.fn(),
         },
       });
-      vi.spyOn(process, "kill").mockImplementation(() => {
+      vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+        if (pid === process.pid && signal === 0) return true;
         throw Object.assign(new Error("gone"), { code: "ESRCH" });
       });
       const request = {
@@ -6686,6 +6687,100 @@ describe("TeamworkSession teammate coordinator", () => {
       expect(batchGuard.release).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each(["before", "after"])(
+    "keeps a sibling batch's invalid transition separate from the current receipt: %s",
+    async (position) => {
+      const plan = createPlan(env.taskRoot, ["work-a"]);
+      const sibling = async (): Promise<void> => {
+        for (const state of ["PREPARED", "ALL_ACCEPTED"]) {
+          await appendEvent("parallel", {
+            kind: "coordination",
+            by: "main",
+            entity: "batch",
+            action: "state_transition",
+            batchId: "invalid-sibling",
+            state,
+          });
+        }
+      };
+      const receipt = await runTeamworkCoordinator({
+        plan,
+        taskRoot: env.taskRoot,
+        cwd: env.projectDir,
+        host,
+        config,
+        guard: {
+          acquire: async () => undefined,
+          release: async () => undefined,
+        },
+        runtime: {
+          async dispatch(context) {
+            if (position === "before") await sibling();
+            writeReport(env.taskRoot, context);
+          },
+          async wait() {
+            return { kind: "report" as const, terminal: true as const };
+          },
+          async continue() {
+            throw new Error("no continuation");
+          },
+        },
+      });
+      expect(receipt.status).toBe("AWAITING_REVIEW");
+      if (position === "after") await sibling();
+      expect(
+        await readSettledTeamworkReceipt(
+          validateTeamworkPlan(plan, env.taskRoot),
+          env.projectDir,
+        ),
+      ).toEqual(receipt);
+    },
+  );
+
+  it("returns a settled receipt from one validated snapshot without rereading a later damaged log", async () => {
+    const plan = createPlan(env.taskRoot, ["work-a"]);
+    const receipt = await runTeamworkCoordinator({
+      plan,
+      taskRoot: env.taskRoot,
+      cwd: env.projectDir,
+      host,
+      config,
+      guard: { acquire: async () => undefined, release: async () => undefined },
+      runtime: {
+        async dispatch(context) {
+          writeReport(env.taskRoot, context);
+        },
+        async wait() {
+          return { kind: "report" as const, terminal: true as const };
+        },
+        async continue() {
+          throw new Error("no continuation");
+        },
+      },
+    });
+    const file = eventsPath("parallel", projectKey(env.projectDir));
+    const open = fsp.open.bind(fsp);
+    let snapshots = 0;
+    vi.spyOn(fsp, "open").mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      if (args[0] === file && args[1] === "r" && ++snapshots === 2) {
+        const close = handle.close.bind(handle);
+        vi.spyOn(handle, "close").mockImplementation(async () => {
+          await close();
+          fs.appendFileSync(file, "damaged after the captured snapshot");
+        });
+      }
+      return handle;
+    });
+    expect(
+      await readSettledTeamworkReceipt(
+        validateTeamworkPlan(plan, env.taskRoot),
+        env.projectDir,
+      ),
+    ).toEqual(receipt);
+    expect(snapshots).toBe(2);
+  });
 
   it("reconstructs a missing terminal receipt only from validated durable facts", async () => {
     const plan = createPlan(env.taskRoot, ["work-a"]);
