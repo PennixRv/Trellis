@@ -91,6 +91,8 @@ adapter在所有响应前回读原ready实例的PID／开始时间、启动标�
 
 原生Agent消息、通知、变更通知及schedule按公开来源标记与ID识别，不因其呈现为tool_call而漏掉，也不把普通工具误认外来输入。业务续发拒绝未知投递、外来轮、外部队列和held项，正常同包忙队列保持可用。首次消费固定原turn；换epoch但同关联可重识，换turn或已消费ID重新排队保存冲突，不把旧候选自动归给新轮。缺turn的行保留未决，不作消费／明确拒绝证明；独立完整队列仍可供准确撤回自有项。
 
+`delivery_observation`明确时间线epoch／端点、所覆盖输入、另一次完整队列读取及仍未重识的输入ID，`atomic_snapshot: false`；同一daemon身份不等于一次原子快照。发送返回但投递未明时保持unknown，不能用旧观察或空队列放行新输入；准确queued和consumed仍按各自证据允许同范围排队。已映射且尚未提交Agent的workspace-only可在同home重启后仅重识：核原workspace ID、Git／claim、干净基线和完整Agent缺席；不创建Agent、不派发输入，不把未知Agent创建降格为缺席。
+
 业务发送和接受核原生workspaceDirectory、Agent cwd及实际执行git-dir；节点重读另核原checkout claim。保存原生路径原值与规范路径：目录存在时核同一物理对象，安全观察的目录已消失时只认已冻结的准确原值及资源ID，不接受陌生缺失路径或已改指他处的别名。旧记录缺原值时不猜补。
 
 发布任何候选写入指令前检查候选根、attempt、input及文件的类型和链接；每条输入的准确路径在其冻结context内。包级locator不指定当前回合路径；首条输入前只核准备身份，不补造报告。节点写入前仍须复查并安全原子发布；发布前检查不是文件系统沙箱。
@@ -109,6 +111,8 @@ Before ordinary acceptance, recheck current task authority after native reads;
 retention may preserve contaminated but resolved inputs without accepting them.
 Verify closed/no turn/empty queue/empty background work before releasing
 the checkout claim. Unknown external writers need actual controller evidence.
+
+pending_retirement恢复无论仍持claim、claim缺失还是已有新owner，均重核原Agent／输入／后台、源码、候选及集成事实，不因检查返回false跳过现场。claim释放在原git-dir锁内把准确owner文件原子改名为本attempt／control的释放回执，恢复区分已证实释放、无证明缺失及异主占用；重取本attempt的claim会消费它自己的旧回执。不能删除异主claim，不能用缺失文件伪造释放证明。claim已不归本attempt时，回执明确复核的是原批准快照，不代表取得新owner的源码写入权或证明新写者已停；旧缺回执现场仍须完整复核并如实记录未证实释放。
 
 Normal closed, owner-accepted agents may be explicitly reused for a separately
 approved same-checkout package with matching runtime/role configuration and a
@@ -179,7 +183,7 @@ bind/start implementations may be removed.
 | --- | --- | --- |
 | Parent package attachment | Controller, before native phase acceptance | freeze/current admission |
 | Runtime record, input prompt/context and Agent locator | `worktree_delegation.py` | controller commands, delegated hook, closure/continuity/move gates |
-| Checkout claim | Controller under git-dir record lock | all controller roots targeting that checkout |
+| Checkout claim and exact release receipt | Controller under git-dir record lock | all controller roots targeting that checkout |
 | Per-input version-2 candidate | Bound delegated Agent | candidate/Git/owner acceptance |
 | Exact acceptance or owner takeover result | Controller | reconciliation and downstream package admission |
 

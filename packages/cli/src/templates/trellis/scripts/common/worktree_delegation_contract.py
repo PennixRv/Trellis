@@ -533,6 +533,7 @@ def checkout_claim(record: dict, path: Path, *, release=False, check=False, reti
         if retirement_pending and tree.exists():
             fail("checkout changed while retirement was pending; preserve the native mapping")
         record["claim_missing_after_native_closure"] = True
+        record["checkout_claim_observation"] = {"state": "git_dir_missing", "release_proven": False}
         return False
     if retirement_pending and not directory.is_dir():
         fail("recorded checkout git-dir is unavailable; do not recreate it during retirement")
@@ -544,21 +545,38 @@ def checkout_claim(record: dict, path: Path, *, release=False, check=False, reti
     from .task_continuity import _record_lock
     owner = {key: record[key] for key in ("control_project_id", "attempt_id")}
     owner.update({"record_ref": str(path), "binding_revision": record["binding"]["binding_revision"]})
+    if (any(not isinstance(owner[key], str) or not SAFE_ID.fullmatch(owner[key])
+            for key in ("control_project_id", "attempt_id")) or len(owner["control_project_id"]) > 64):
+        fail("unsafe checkout release identity")
+    released = directory / f"trellis-delegation-released-{owner['attempt_id']}-{owner['control_project_id']}.json"
     with _record_lock(claim):
-        if claim.exists():
+        proven = released.exists() or released.is_symlink()
+        if proven and read(released) != owner:
+            fail("checkout release receipt belongs to a different binding; preserve it")
+        if claim.exists() or claim.is_symlink():
             if read(claim) != owner:
+                record["checkout_claim_observation"] = {"state": "foreign", "release_proven": proven}
                 if retirement_pending:
                     return False
                 fail("another controller owns this checkout; death/idle does not release ownership")
+            record["checkout_claim_observation"] = {"state": "owned", "release_proven": False}
             if release:
-                claim.unlink()
+                # Move the exact claim under the same lock so a crash cannot turn
+                # a release into an indistinguishable manually missing claim.
+                claim.replace(released)
+                record["checkout_claim_observation"] = {"state": "released", "release_proven": True}
             return True
         elif release or check:
+            record["checkout_claim_observation"] = {"state": "released" if proven else "missing",
+                                                    "release_proven": proven}
             if not retirement_pending:
                 fail("checkout ownership claim is missing; preserve resources")
             return False
         else:
+            if proven:
+                released.unlink()
             save(claim, owner)
+            record["checkout_claim_observation"] = {"state": "owned", "release_proven": False}
             return True
 
 

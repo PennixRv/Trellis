@@ -95,7 +95,8 @@ def controller_transaction(root: Path):
                      "inputs", "withdrawals", "native_closure", "queue_evidence", "timeline_epoch",
                      "independent_foreign_turns", "unresolved_foreign_inputs",
                      "agent_creation_key", "workspace_creation_key", "reuse_not_submitted",
-                     "reuse_source", "reuse_session_id", "reuse_timeline_boundary", "launch_tools", "timeline_endpoint")
+                     "reuse_source", "reuse_session_id", "reuse_timeline_boundary", "launch_tools", "timeline_endpoint",
+                     "checkout_claim_observation", "delivery_observation")
         expected = copy.deepcopy({key: record.get(key) for key in protected})
         original_owners = owners(child_dir, safety=safety)
         save(path, record)
@@ -285,6 +286,10 @@ def _require_reuse_binding(record: dict, agent: dict) -> None:
 def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=None):
     rpc = rpc or adapter
     modern = record["binding"].get("format_version") == 3
+    workspace_only = (modern and record.get("workspace_id") and not record.get("agent_id")
+                      and record.get("status") == "workspace_created" and not record.get("intent"))
+    if workspace_only and args.agent_id:
+        fail("known workspace-only recovery cannot adopt an unallocated Agent")
     if record.get("workspace_not_submitted") is True:
         fail("workspace creation was not submitted; retain the attempt before any new binding")
     if not record.get("attempt_id") or (not record.get("intent") and not modern):
@@ -351,7 +356,7 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
             fail("native attempt agent exists; map its exact ID instead of asserting absence")
         file_ref(child_dir, args.delivery_evidence_ref)
         adopted["status"] = "workspace_created"
-    elif record["intent"] != "prepare-workspace":
+    elif record["intent"] != "prepare-workspace" and not workspace_only:
         fail("unknown agent creation must be mapped before any new agent is created")
     else:
         adopted["status"] = "workspace_created"
@@ -361,8 +366,16 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
         if record.get("status") == "retired":
             adopted.update({"status": "retired", "execution_permission": "none"})
         if not agent_id:
-            if record.get("intent") != "prepare-workspace":
+            if record.get("intent") != "prepare-workspace" and not workspace_only:
                 fail("recovery requires the exact preallocated native Agent identity")
+        if workspace_only:
+            if git(tree, "rev-parse", "HEAD") != record["binding"]["base_commit"]:
+                fail("workspace-only recovery requires its exact approved starting HEAD")
+            source_clean(adopted, path)
+            checkout_claim(adopted, path, check=True)
+            evidence["workspace_only_scan"] = workspace_absence(
+                {**adopted, "daemon_identity": observed.get("identity")},
+                rpc=lambda _probe, operation, payload: rpc(record, operation, payload))
         if not args.execute:
             return {"status": "observed", "readiness": {"mapping": "verified", "delivery": "not_checked"},
                     "recovery": evidence, "adopted": adopted}
@@ -818,9 +831,13 @@ def run(args):
                 if record.get("pending_retirement"):
                     if not args.execute or record["pending_retirement"] != retirement_request:
                         fail("retirement is pending; retry the same approved reconciliation request")
-                    if checkout_claim(record, path, check=True, retirement_pending=True):
-                        _recheck_pending_retirement(record, path, rpc=rpc)
-                        contract.task_inputs(child_dir, require_authorization=False)
+                    owned = checkout_claim(record, path, check=True, retirement_pending=True)
+                    _recheck_pending_retirement(record, path, rpc=rpc)
+                    contract.task_inputs(child_dir, require_authorization=False)
+                    record["closure_evidence"]["retirement_recheck"] = {
+                        "scope": "held_checkout" if owned else "approved_snapshot",
+                        "claim": record["checkout_claim_observation"],
+                    }
                     if args.disposition == "integrated":
                         current(root, child_dir)
                         if b.get("format_version") == 3:
@@ -1052,7 +1069,9 @@ def _validated_input_candidates(record: dict, path: Path) -> list[dict]:
 
 def _recheck_pending_retirement(record: dict, path: Path, *, rpc) -> None:
     evidence = record["closure_evidence"]
-    if evidence.get("resource_absent") is True and record.get("workspace_not_submitted") is True:
+    if evidence.get("resource_absent") is True and not record.get("agent_id") and not record.get("workspace_id") and (
+            record.get("workspace_not_submitted") is True or record.get("workspace_creation_failure")
+            and contract.creation_failure(record, {"creation_failure": record["workspace_creation_failure"]}, "workspace")):
         return
     tree = Path(record["worktree_path"])
     if record.get("agent_id"):
@@ -1099,6 +1118,7 @@ def _recheck_pending_retirement(record: dict, path: Path, *, rpc) -> None:
 
 def _finish_retirement(record: dict, path: Path) -> None:
     checkout_claim(record, path, release=True, retirement_pending=True)
+    record["closure_evidence"]["claim_release"] = record["checkout_claim_observation"]
     record.update(status="retired", intent=None)
     record.pop("pending_retirement")
     save(path, record)

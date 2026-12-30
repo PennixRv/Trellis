@@ -240,6 +240,13 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
         if turn not in controlled_turns and (position is None or type(prior_end) is not int or position > prior_end))
     record["timeline_pages"] = len(seen) + 1
     record["queue_evidence"] = queue
+    record["delivery_observation"] = {
+        "timeline_epoch": epoch, "timeline_endpoint": endpoint,
+        "input_ids": list(inputs),
+        "queue_coverage": "separate_complete_read", "atomic_snapshot": False,
+        "unresolved_input_ids": [key for key, item in inputs.items()
+                                 if item.get("delivery") not in {"queued", "consumed", "withdrawn"}],
+    }
     save(path, record)
     return queue
 

@@ -407,7 +407,27 @@ class Delegation(unittest.TestCase):
         with self.assertRaisesRegex(TaskWorkflowError, "another controller"):
             d.checkout_claim(foreign, path)
         d.checkout_claim(record, path, release=True)
+        self.assertEqual(record["checkout_claim_observation"], {"state": "released", "release_proven": True})
+        self.assertFalse(d.checkout_claim(record, path, check=True, retirement_pending=True))
+        self.assertEqual(record["checkout_claim_observation"]["release_proven"], True)
         d.checkout_claim(foreign, path)
+        self.assertFalse(d.checkout_claim(record, path, check=True, retirement_pending=True))
+        self.assertEqual(record["checkout_claim_observation"], {"state": "foreign", "release_proven": True})
+
+    def test_missing_claim_does_not_become_a_release_receipt_or_delete_a_foreign_claim(self):
+        record = self.modern_record()
+        path = d.runtime_path(self.root, self.child.name)
+        d.checkout_claim(record, path)
+        claim = Path(record["checkout_git_dir"]) / "trellis-delegation-owner.json"
+        claim.unlink()
+        self.assertFalse(d.checkout_claim(record, path, check=True, retirement_pending=True))
+        self.assertEqual(record["checkout_claim_observation"], {"state": "missing", "release_proven": False})
+        foreign = {**record, "attempt_id": "another-owner"}
+        d.checkout_claim(foreign, path)
+        saved = claim.read_bytes()
+        self.assertFalse(d.checkout_claim(record, path, release=True, retirement_pending=True))
+        self.assertEqual(record["checkout_claim_observation"], {"state": "foreign", "release_proven": False})
+        self.assertEqual(claim.read_bytes(), saved)
 
     def test_package_dependencies_capacity_and_resources_have_distinct_admission(self):
         record, upstream, upstream_child, commit = self.dependency_fixture()
@@ -880,6 +900,51 @@ class Delegation(unittest.TestCase):
             with patch.object(d, "adapter", return_value=observed):
                 d.recover(self.root, self.child, d.read(path), path, args)
         self.assertEqual(len(d.read(path)["recovery_receipts"]), 1)
+
+    def test_known_workspace_only_restart_recovery_rechecks_identity_claim_and_complete_absence(self):
+        old = {"home": "/same-home", "server_id": "old", "pid": 1}
+        new = {"home": "/same-home", "server_id": "new", "pid": 2}
+        record = self.modern_record()
+        record.update(status="workspace_created", intent=None, daemon_identity=old)
+        record.pop("agent_id")
+        path = d.runtime_path(self.root, self.child.name)
+        d.checkout_claim(record, path)
+        d.save(path, record)
+        args = argparse.Namespace(workspace_id=None, agent_id=None, execute=False,
+                                  reason="mapped workspace restart", approval_ref="approved")
+        occupied = False
+        calls = []
+        def native(current, operation, _payload):
+            calls.append(operation)
+            self.assertEqual(operation, "inspect")
+            self.assertEqual(current["daemon_identity"], old)
+            return {"identity": new, "workspaces": [{"id": "workspace", "workspaceDirectory": str(self.target)}],
+                    "agents": [self.agent_binding({**record, "agent_id": "neighbor"})] if occupied else [],
+                    "page_info": {"complete": True, "next_cursor": None}}
+        preview = d.recover(self.root, self.child, record, path, args, rpc=native)
+        self.assertEqual(preview["status"], "observed")
+        self.assertEqual(preview["recovery"]["workspace_only_scan"]["identity"], new)
+        self.assertEqual(d.read(path), record)
+        occupied = True
+        with self.assertRaisesRegex(TaskWorkflowError, "still contains an Agent"):
+            d.recover(self.root, self.child, record, path, args, rpc=native)
+        occupied = False
+        dirty = self.target / "source.py"
+        original = dirty.read_text()
+        dirty.write_text("changed\n")
+        with self.assertRaisesRegex(TaskWorkflowError, "unpreserved changes"):
+            d.recover(self.root, self.child, record, path, args, rpc=native)
+        dirty.write_text(original)
+        args.execute = True
+        recovered = d.recover(self.root, self.child, record, path, args, rpc=native)
+        self.assertEqual(recovered["status"], "workspace_created")
+        self.assertEqual(recovered["daemon_identity"], new)
+        self.assertEqual(recovered["instance_history"], [old])
+        self.assertIsNone(recovered["intent"])
+        self.assertNotIn("agent_id", recovered)
+        self.assertEqual(recovered.get("inputs", []), [])
+        self.assertEqual(set(calls), {"inspect"})
+        d.checkout_claim(recovered, path, check=True)
 
     def test_explicit_reuse_requires_normal_acceptance_and_a_stable_same_configuration_locator(self):
         previous = self.accepted_reuse_record()
@@ -1626,8 +1691,21 @@ class Delegation(unittest.TestCase):
                 d.run(args)
             args.reason = "reviewed recovery"
             self.assertIs(d._finish_retirement, finish)
+            reopened = True
+            with self.assertRaisesRegex(TaskWorkflowError, "writer reopened"):
+                d.run(args)
+            reopened = False
+            original = source.read_bytes()
+            source.write_bytes(original + b"# after release\n")
+            with self.assertRaisesRegex(TaskWorkflowError, "source changed"):
+                d.run(args)
+            source.write_bytes(original)
+            self.assertEqual(d.read(claim), other_claim)
             self.assertEqual(d.run(args), 0)
             self.assertEqual(d.read(claim), other_claim)
+            closure = d.read(path)["closure_evidence"]
+            self.assertEqual(closure["retirement_recheck"], {
+                "scope": "approved_snapshot", "claim": {"state": "foreign", "release_proven": True}})
             self.assertEqual(d.run(args), 0)
             args.disposition = "retained"
             with self.assertRaisesRegex(TaskWorkflowError, "different approved disposition"):
@@ -2441,7 +2519,7 @@ print('second safety finished before first RPC returned')
     def test_followup_refuses_unknown_held_or_foreign_input_but_keeps_clean_busy_queue(self):
         original = self.modern_record()
         prep = {"id": "prep", "stage": "prepare", "delivery": "consumed", "turn_id": "prep"}
-        original["inputs"] = [prep, {"id": "business", "stage": "execute", "delivery": "queued"}]
+        original["inputs"] = [prep, {"id": "business", "stage": "execute", "delivery": "queued", "receipt": {}}]
         self.modern_report(original, prep, "ready")
         path = d.runtime_path(self.root, self.child.name)
         sent = []
@@ -2475,6 +2553,11 @@ print('second safety finished before first RPC returned')
                     with self.assertRaisesRegex(TaskWorkflowError, "held|foreign|unresolved|contaminated"):
                         d.send_input(self.root, self.child, record, path, "followup", rpc=native)
                     self.assertEqual(len(record["inputs"]), 2)
+                    if case == "unknown":
+                        coverage = record["delivery_observation"]
+                        self.assertEqual(coverage["unresolved_input_ids"], ["business"])
+                        self.assertEqual(coverage["input_ids"], ["prep", "business"])
+                        self.assertIs(coverage["atomic_snapshot"], False)
         self.assertEqual(len(sent), 1)
 
     def test_idle_followup_requires_clean_source_at_the_preceding_outcome_head(self):
