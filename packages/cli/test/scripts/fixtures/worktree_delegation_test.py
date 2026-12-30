@@ -3132,7 +3132,8 @@ print('second safety finished before first RPC returned')
         (outside / "preserved").write_text("original")
         (self.target / ".git/info/exclude").write_text(".trellis-delegation/\n")
         (self.target / ".trellis-delegation").symlink_to(outside, target_is_directory=True)
-        with patch.object(d, "adapter") as native, self.assertRaisesRegex(TaskWorkflowError, "candidate ancestor"):
+        with patch.object(d.shutil, "which", return_value=sys.executable), \
+                patch.object(d, "adapter") as native, self.assertRaisesRegex(TaskWorkflowError, "candidate ancestor"):
             d.prepare_agent(self.root, self.child, record, path, rpc=native)
         native.assert_not_called()
         self.assertFalse(path.with_name("context.json").exists())

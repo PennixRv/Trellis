@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.79",
+  "description": "统一工作流审查整改及无外部安装依赖的委派回归夹具",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "包含beta.78完整整改；修正发行夹具对已安装CodeGraph的隐式依赖，保持候选祖先与输入发布保护。beta.78未发布npm，本版统一交付。",
+  "migrations": [],
+  "notes": "No migration required."
+}
