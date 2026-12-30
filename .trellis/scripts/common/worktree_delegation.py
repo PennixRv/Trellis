@@ -93,7 +93,8 @@ def controller_transaction(root: Path):
         protected = (*identity_keys, "status", "intent", "send_pending", "safety_intent", "pending_retirement",
                      "execution_permission", "cancel_requested", "quarantined", "daemon_identity",
                      "inputs", "withdrawals", "native_closure", "queue_evidence", "timeline_epoch",
-                     "independent_foreign_turns", "unresolved_foreign_inputs")
+                     "independent_foreign_turns", "unresolved_foreign_inputs",
+                     "agent_creation_key", "workspace_creation_key")
         expected = copy.deepcopy({key: record.get(key) for key in protected})
         original_owners = owners(child_dir, safety=safety)
         save(path, record)
@@ -130,7 +131,7 @@ def controller_transaction(root: Path):
                        "binding_revision": expected["binding"]["binding_revision"],
                        "intent": expected["intent"],
                        "request": {key: payload[key] for key in (
-                           "agent_id", "workspace_id", "client_message_id", "previous_attempt_id") if key in payload},
+                           "agent_id", "workspace_id", "client_message_id", "previous_attempt_id", "creation_key") if key in payload},
                        "observation": evidence}
             if authority_error:
                 receipt["authority_error"] = authority_error
@@ -157,23 +158,26 @@ def controller_transaction(root: Path):
             lock.__exit__(None, None, None)
 
 
-def _clear_unsubmitted_agent(root: Path, record: dict, path: Path) -> None:
+def _clear_absent_agent(root: Path, record: dict, path: Path) -> None:
     expected = {"agent_id": record.get("agent_id"), "attempt_id": record["attempt_id"],
                 "binding_revision": record["binding"]["binding_revision"]}
     agent_id = expected["agent_id"]
-    if (record.get("agent_not_submitted") != expected or record.get("inputs")
+    failed = contract.creation_failure(record, {"creation_failure": record["agent_creation_failure"]}, "agent") \
+        if record.get("agent_creation_failure") else None
+    if ((record.get("agent_not_submitted") != expected and failed is None) or record.get("inputs")
             or not isinstance(agent_id, str) or not SAFE_ID.fullmatch(agent_id)):
-        fail("no exact unsubmitted Agent proof; preserve the creation identity")
+        fail("no exact absent Agent proof; preserve the creation identity")
     locator = root / ".trellis/.runtime/delegation-agents" / agent_id / "context.json"
     if locator.resolve() != locator.absolute():
-        fail("redirected unsubmitted Agent locator; preserve its proof")
+        fail("redirected absent Agent locator; preserve its proof")
     if locator.exists():
         if read(locator) != {"version": 1, "kind": "delegation_agent_locator", "agent_id": agent_id,
                              "context_ref": str(path.with_name("context.json"))}:
-            fail("unsubmitted Agent locator belongs to another mapping")
+            fail("absent Agent locator belongs to another mapping")
         locator.unlink()
     record.update(agent_id=None, intent=None, status="workspace_created")
-    record.pop("agent_not_submitted")
+    for field in ("agent_not_submitted", "agent_creation_failure", "agent_creation_key"):
+        record.pop(field, None)
     save(path, record)
 
 
@@ -188,26 +192,35 @@ def prepare_agent(root: Path, child_dir: Path, record: dict, path: Path, *, rpc=
     tool_payload = {"codegraph_command": str(Path(tool).resolve(strict=True))} if tool else {}
     if modern and not record.get("agent_id"):
         record["agent_id"] = str(uuid.uuid4())
+    if modern:
+        record["agent_creation_key"] = f"trellis-delegation:{record['attempt_id']}:agent:{record['agent_id']}"
     context = projection(root, child_dir, record, path)
     role = Path(read(path.with_name("context.json"))["role_ref"]).read_text(encoding="utf8")
     if role.startswith("---\n"):
         role = role.split("\n---\n", 1)[1].lstrip("\n")
     record["intent"] = "prepare-agent"
     save(path, record)
-    creation = {"agent_id": record["agent_id"]} if modern else {"prompt": f"prepare：读取 {context}，只准备并提交 ready.json；当前 agent_id 映射由主控落盘，身份不完整时只报告阻断。"}
+    creation = {"agent_id": record["agent_id"], "creation_key": record["agent_creation_key"]} if modern else {"prompt": f"prepare：读取 {context}，只准备并提交 ready.json；当前 agent_id 映射由主控落盘，身份不完整时只报告阻断。"}
     try:
-        agent = rpc(record, "prepare-agent", {"workspace_id": record["workspace_id"], "cwd": record["worktree_path"], "model": record["settings"]["model"], "effort": record["settings"]["effort"], "role": role, "context": str(context), **creation, "codegraph": codegraph, **tool_payload, "labels": {"trellis.control": record["control_project_id"], "trellis.child": record["binding"]["child_task_id"], "trellis.attempt": record["attempt_id"]}})["agent"]
+        observed = rpc(record, "prepare-agent", {"workspace_id": record["workspace_id"], "cwd": record["worktree_path"], "model": record["settings"]["model"], "effort": record["settings"]["effort"], "role": role, "context": str(context), **creation, "codegraph": codegraph, **tool_payload, "labels": {"trellis.control": record["control_project_id"], "trellis.child": record["binding"]["child_task_id"], "trellis.attempt": record["attempt_id"]}})
     except TaskWorkflowError as error:
         if error.code == "TASK_DELEGATE_AGENT_NOT_SUBMITTED":
             if modern:
                 record["agent_not_submitted"] = {"agent_id": record["agent_id"], "attempt_id": record["attempt_id"],
                                                  "binding_revision": record["binding"]["binding_revision"]}
                 save(path, record)
-                _clear_unsubmitted_agent(root, record, path)
+                _clear_absent_agent(root, record, path)
             else:
                 record.update(agent_id=None, intent=None)
                 save(path, record)
         raise
+    failure = contract.creation_failure(record, observed, "agent") if modern else None
+    if failure is not None:
+        record["agent_creation_failure"] = failure
+        save(path, record)
+        _clear_absent_agent(root, record, path)
+        fail("native Agent creation failed without a registered Agent; workspace retained; inspect before explicitly starting again")
+    agent = observed.get("agent")
     if not agent or not agent.get("id") or agent.get("workspaceId") != record["workspace_id"]:
         fail("agent creation outcome unknown; preserve intent")
     if modern and agent["id"] != record["agent_id"]:
@@ -460,9 +473,9 @@ def run(args):
                     raise TaskWorkflowError("TASK_DELEGATE_ADMISSION_REQUIRED", "current route dependency admission is not ready")
             record, path = current(root, child_dir, require_authorization=not safety_control)
             record["control_task_name"] = child_dir.name
-            if record.get("agent_not_submitted") and (
+            if (record.get("agent_not_submitted") or record.get("agent_creation_failure")) and (
                     operation == "start" or operation == "reconcile" and not args.recover and args.disposition == "retained"):
-                _clear_unsubmitted_agent(root, record, path)
+                _clear_absent_agent(root, record, path)
             b = record["binding"]
             if record.get("pending_retirement") and operation not in {"inspect", "reconcile"}:
                 fail("retirement is pending; reconcile before starting or sending any other action")
@@ -616,15 +629,22 @@ def run(args):
                     checkout_claim(record, path)
                     record.pop("workspace_not_submitted")
                 record["workspace_creation_id"] = str(uuid.uuid4())
+                record["workspace_creation_key"] = f"trellis-delegation:{record['attempt_id']}:workspace:{record['workspace_creation_id']}"
                 save(path, record)
                 try:
-                    workspace = rpc(record, "prepare-workspace", {"target": b["target_locator"], "target_mode": b.get("target_mode", "worktree"), "branch": b["execution_branch"], "base_commit": b["base_commit"], "title": f"trellis-{record['attempt_id']}", "workspace_id": record["workspace_creation_id"]})["workspace"]
+                    created = rpc(record, "prepare-workspace", {"target": b["target_locator"], "target_mode": b.get("target_mode", "worktree"), "branch": b["execution_branch"], "base_commit": b["base_commit"], "title": f"trellis-{record['attempt_id']}", "workspace_id": record["workspace_creation_id"], "creation_key": record["workspace_creation_key"]})
                 except TaskWorkflowError as error:
                     if error.code != "TASK_DELEGATE_WORKSPACE_NOT_SUBMITTED":
                         raise
                     record["workspace_not_submitted"] = True
                     save(path, record)
                     raise
+                failure = contract.creation_failure(record, created, "workspace")
+                if failure is not None:
+                    record["workspace_creation_failure"] = failure
+                    save(path, record)
+                    fail("native workspace creation failed without a registered workspace; retain this exact attempt before rebinding")
+                workspace = created.get("workspace")
                 if not isinstance(workspace, dict) or not workspace.get("id") or not workspace.get("workspaceDirectory"):
                     fail("workspace creation outcome unknown; preserve intent")
                 tree = contract.workspace_checkout(record, workspace)
@@ -753,15 +773,22 @@ def run(args):
                 no_submission = (record.get("workspace_not_submitted") is True
                                  and record.get("intent") == "prepare-workspace"
                                  and not record.get("workspace_id") and not record.get("agent_id"))
-                if never_started or no_submission:
+                failure = contract.creation_failure(record, {
+                    "creation_failure": record["workspace_creation_failure"]}, "workspace") \
+                    if record.get("workspace_creation_failure") else None
+                absent = (failure is not None and record.get("intent") == "prepare-workspace"
+                          and not record.get("workspace_id") and not record.get("agent_id"))
+                if never_started or no_submission or absent:
                     if args.disposition != "retained":
                         fail("unstarted binding can only be retained, not accepted as integrated")
                     evidence = {"disposition": "retained", "resource_absent": True}
+                    if absent:
+                        evidence["creation_failure"] = failure
                     if not args.execute:
                         print(json.dumps({"status": "ready", "evidence": evidence}, ensure_ascii=False)); return 0
                     if not args.reason or not args.approval_ref:
                         fail("explicit reason and existing approval reference required")
-                    if (no_submission and record.get("checkout_git_dir")
+                    if ((no_submission or absent) and record.get("checkout_git_dir")
                             and checkout_claim(record, path, check=True, retirement_pending=True)):
                         _retire_with_claim(record, path, retirement_request, evidence)
                     else:

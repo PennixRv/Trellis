@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { validate, perform, verifyDaemonInfo, verifyLifecyclePolicy, backgroundInventory, encodeResponse, MAX_BYTES, verifyLocalTarget } from '../src/adapter.js';
+import { validate, perform, verifyDaemonInfo, verifyReadyDaemonInstance, verifyLifecyclePolicy, backgroundInventory, encodeResponse, MAX_BYTES, verifyLocalTarget } from '../src/adapter.js';
 
 const ATTEMPT = 'a'.repeat(32);
 const nativeLabels = { 'trellis.attempt': ATTEMPT };
@@ -30,6 +30,65 @@ test('refuses a stale daemon incarnation before creating a workspace', async () 
   await assert.rejects(perform(input, api, {}, { server_id: 'home', pid: 100, started_at: 'new' }),
     { category: 'identity_mismatch' });
   assert.equal(created, false);
+});
+
+test('only an exact public creation terminal can prove submitted-but-uncreated resources', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'adapter-creation-proof-'));
+  const workspaceId = '22222222-2222-4222-8222-222222222222';
+  const agentId = '11111111-1111-4111-8111-111111111111';
+  try {
+    for (const kind of ['workspace', 'agent']) {
+      for (const change of ['exact', 'unknown', 'key', 'identity', 'stage', 'resource', 'legacy', 'refresh']) {
+        const key = `bound-${kind}`;
+        const payload = kind === 'workspace'
+          ? { target: cwd, target_mode: 'directory', workspace_id: workspaceId, title: 'bound', creation_key: key }
+          : { cwd, workspace_id: workspaceId, agent_id: agentId, model: 'model', effort: 'high',
+            role: 'role', context: '/bound-context', creation_key: key };
+        if (change === 'legacy') delete payload.creation_key;
+        let created = 0;
+        const create = async input => {
+          created++;
+          const snapshot = { kind, idempotencyKey: input.idempotencyKey, revision: 2, phase: 'failed',
+            workspaceId, agentId: kind === 'agent' ? agentId : null, failedStage: kind, outcomeUnknown: false,
+            error: 'private startup details' };
+          if (change === 'unknown') snapshot.outcomeUnknown = true;
+          if (change === 'key') snapshot.idempotencyKey = 'another-key';
+          if (change === 'identity') snapshot[kind === 'agent' ? 'agentId' : 'workspaceId'] = 'neighbor';
+          if (change === 'stage') snapshot.failedStage = 'prompt';
+          if (change === 'resource') snapshot[kind] = { id: 'registered-resource' };
+          input.onEvent(snapshot);
+          if (change === 'refresh') return { refresh: async () => { throw new Error('refresh unknown'); } };
+          throw new Error('creation failed');
+        };
+        const api = { workspaces: { create, ref: () => ({ agents: { create } }) } };
+        const action = validate(request(`prepare-${kind}`, payload));
+        if (change === 'exact') {
+          const result = await perform(action, api, {}, {});
+          assert.equal(result.creation_failure.idempotencyKey, key);
+          assert.equal(result.creation_failure.outcomeUnknown, false);
+          assert.equal(result.creation_failure.phase, 'failed');
+          assert.equal(JSON.stringify(result).includes('private startup details'), false);
+          assert.equal(Object.hasOwn(result, kind), false);
+        } else {
+          await assert.rejects(perform(action, api, {}, {}), /creation failed|refresh unknown/);
+        }
+        assert.equal(created, 1, 'observing a terminal never resubmits creation');
+      }
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('ready instance verification rejects process, boot, owner and endpoint drift', async () => {
+  const { isSameDaemonInstance } = await import('@getpaseo/server/daemon-control');
+  const ready = { pid: 123, startedAt: 'fixture:start', hostname: 'fixture:host', uid: 1000,
+    serverId: 'fixture:server', listen: '/fixture/paseo.sock', bootId: 'fixture:boot' };
+  assert.doesNotThrow(() => verifyReadyDaemonInstance(ready, { ...ready, heartbeat: true }, isSameDaemonInstance));
+  assert.throws(() => verifyReadyDaemonInstance(ready, null, isSameDaemonInstance), { category: 'identity_mismatch' });
+  for (const [field, value] of Object.entries({ pid: 124, startedAt: 'new-start', hostname: 'another-host',
+    uid: 1001, serverId: 'another-server', listen: '/neighbor/paseo.sock', bootId: 'new-boot' })) {
+    assert.throws(() => verifyReadyDaemonInstance(ready, { ...ready, [field]: value }, isSameDaemonInstance),
+      { category: 'identity_mismatch' }, field);
+  }
 });
 test('archive is exact, refuses outstanding activity and does not replay an archived snapshot', async () => {
   const labels = { ...nativeLabels, 'trellis.control': 'root', 'trellis.child': 'child' };
@@ -61,15 +120,21 @@ test('admission uses the connected daemon identity and operation capabilities', 
   for (const version of ['0.15.3', '0.15.4', '0.16.0', '1.0.0']) {
     const info = { serverId: 'same-host', version };
     assert.doesNotThrow(() => verifyDaemonInfo(info, 'same-host'));
-    const api = { providers: { listModels: async () => ['model'], listModes: async () => ['mode'] } };
-    const result = await perform(request('capability', { cwd: '/fixture' }), api, { getLastServerInfoMessage: () => info }, { server_id: 'same-host' });
+    const api = { providers: { listModels: async () => ['model'], listModes: async () => ['mode'] },
+      workspaces: { create: async () => {}, ref: () => {} }, agents: { ref: () => {} } };
+    const client = { getLastServerInfoMessage: () => info, fetchAgentTimeline: async () => {} };
+    const result = await perform(request('capability', { cwd: '/fixture' }), api, client, { server_id: 'same-host' });
     assert.equal(result.daemon_version, version);
     assert.equal(result.sdk_version, '0.19.1');
     assert.equal(result.timeline_input_sources, true);
     assert.equal(result.creation_lifecycle, false);
     const capable = await perform(request('capability', { cwd: '/fixture' }), api,
-      { getLastServerInfoMessage: () => ({ ...info, features: { creationLifecycle: true } }) }, {});
+      { ...client, getLastServerInfoMessage: () => ({ ...info, features: { creationLifecycle: true } }) }, {});
     assert.equal(capable.creation_lifecycle, true);
+    delete api.workspaces.create;
+    const incomplete = await perform(request('capability', { cwd: '/fixture' }), api,
+      { ...client, getLastServerInfoMessage: () => ({ ...info, features: { creationLifecycle: true } }) }, {});
+    assert.equal(incomplete.creation_lifecycle, false);
   }
   for (const version of [undefined, null, ''])
     assert.throws(() => verifyDaemonInfo({ serverId: 'same-host', version }, 'same-host'), { category: 'unsupported' });
@@ -350,14 +415,14 @@ test('verified closed nonarchived snapshots distinguish empty state from hidden 
   assert.deepEqual(await backgroundInventory(ref, client),
     { items: [], evidence: 'closed_nonarchived_snapshot_v0.19.1' });
   assert.equal(calls, 0);
-  for (const verifiedVersion of ['0.20.3', '0.21.1', '0.21.3']) {
+  for (const verifiedVersion of ['0.20.3', '0.21.1', '0.21.3', '0.22.4']) {
     version = verifiedVersion;
     assert.deepEqual(await backgroundInventory(ref, client),
       { items: [], evidence: `closed_nonarchived_snapshot_v${version}` });
   }
   assert.equal(calls, 0);
   for (const change of [
-    { status: 'idle' }, { activeTurn: { turnId: 'active' } },
+    { status: 'idle' }, { internal: true }, { activeTurn: { turnId: 'active' } },
     { archivedAt: 'archived' }, { archivedAt: undefined },
     { backgroundWork: { count: 1, runningCount: 0 } },
   ]) {

@@ -56,6 +56,8 @@ consumption. Preserve unresolved operations; never probe by resending them.
 
 分配工作区前核原生`creationLifecycle`及adapter完整输入来源能力；首次prepare不再跳过实际配置、非归档及初始化完成校验。缺本地必需工具时不先发布UUID locator；已证实未提交的Agent只回收准确locator，回收失败保留绑定证明供原入口续办，未知创建不得清ID或重发。
 
+创建前另固定准确SDK`creation_key`；原生公开`onEvent`的本次failed终态只有在kind、key、资源ID、阶段及`outcomeUnknown=false`均匹配时，才能证明已提交但未创建。它与未提交分开记录：无Agent可保留原工作区后显式重试，无工作区只允许准确retained，不接受为集成成果。部分对象、未知或不匹配终态均保全原意图，不能调用create充当只读核对；不改旧无key请求的回执合同。
+
 Before the first execute, `delegate-followup --instructions-ref` may add a new
 preparation input without raising preparation permission. Current preparation
 blocked reports are visible through wait/inspect. Reuse the same frozen inputs,
@@ -82,6 +84,8 @@ not silently change the instance for new writes. Recheck auto-archive policy
 and native labels before business input and acceptance.
 
 锁外RPC返回时重核原Task主控所有权、当前有效许可、准确意图／消息及输入／撤回／实例事实。迟到回执只补原操作证据，不清新意图、恢复已撤输入或替换新owner；其他子任务的安全操作仍可并行。重复同一迟到事实不反复追加。
+
+adapter在所有响应前回读原ready实例的PID／开始时间、启动标识、serverId、地址及属主；不只覆盖writer-queue。连接不自动重连，换实例的在途操作保持未知，不用capability或inspect的旧身份拼接成功事实。
 
 原生Agent消息、通知、变更通知及schedule按公开来源标记与ID识别，不因其呈现为tool_call而漏掉，也不把普通工具误认外来输入。业务续发拒绝未知投递、外来轮、外部队列和held项，正常同包忙队列保持可用。首次消费固定原turn；换epoch但同关联可重识，换turn或已消费ID重新排队保存冲突，不把旧候选自动归给新轮。缺turn的行保留未决，不作消费／明确拒绝证明；独立完整队列仍可供准确撤回自有项。
 

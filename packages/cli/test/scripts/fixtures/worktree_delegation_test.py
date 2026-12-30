@@ -147,6 +147,12 @@ class Delegation(unittest.TestCase):
                 for key in record["requirements"].get(requirement, [])}
         return observations
 
+    def native_creation_failure(self, record, kind):
+        return {"kind": kind, "idempotencyKey": record[f"{kind}_creation_key"], "revision": 2,
+                "phase": "failed", "failedStage": kind, "outcomeUnknown": False,
+                "agentId": record.get("agent_id") if kind == "agent" else None,
+                "workspaceId": record.get("workspace_id") if kind == "agent" else record["workspace_creation_id"]}
+
     def test_capsule_pages_current_rows_and_prioritizes_active_over_retired(self):
         record = self.modern_record()
         children = []
@@ -1557,14 +1563,94 @@ class Delegation(unittest.TestCase):
             return unlink(file, *args, **kwargs)
 
         with patch.object(Path, "unlink", blocked), self.assertRaisesRegex(PermissionError, "locator retained"):
-            d._clear_unsubmitted_agent(self.root, record, path)
+            d._clear_absent_agent(self.root, record, path)
         saved = d.read(path)
         self.assertEqual(saved["agent_not_submitted"]["agent_id"], record["agent_id"])
         self.assertTrue(locator.is_file())
-        d._clear_unsubmitted_agent(self.root, saved, path)
+        d._clear_absent_agent(self.root, saved, path)
         self.assertFalse(locator.exists())
         self.assertIsNone(d.read(path)["agent_id"])
         self.assertIsNone(d.read(path)["intent"])
+
+    def test_native_agent_creation_failure_is_distinct_from_an_unsubmitted_or_unknown_request(self):
+        for outcome in ("exact", "key", "unknown"):
+            record = self.modern_record()
+            record.pop("agent_id")
+            record["status"] = "workspace_created"
+            path = d.runtime_path(self.root, self.child.name)
+            seen = []
+
+            def native(current, operation, payload):
+                self.assertEqual(operation, "prepare-agent")
+                self.assertEqual(payload["creation_key"], d.read(path)["agent_creation_key"])
+                seen.append(Path(payload["context"]))
+                proof = self.native_creation_failure(current, "agent")
+                if outcome == "key":
+                    proof["idempotencyKey"] = "another-request"
+                elif outcome == "unknown":
+                    proof["outcomeUnknown"] = True
+                return {"creation_failure": proof}
+
+            with self.subTest(outcome=outcome), patch.object(d.shutil, "which", return_value=sys.executable), \
+                    self.assertRaises(TaskWorkflowError):
+                d.prepare_agent(self.root, self.child, record, path, rpc=native)
+            saved = d.read(path)
+            self.assertEqual(seen[0].exists(), outcome != "exact")
+            self.assertNotIn("agent_not_submitted", saved)
+            if outcome == "exact":
+                self.assertIsNone(saved["agent_id"])
+                self.assertIsNone(saved["intent"])
+                self.assertEqual(saved["status"], "workspace_created")
+            else:
+                self.assertEqual(saved["intent"], "prepare-agent")
+                self.assertEqual(saved["agent_id"], record["agent_id"])
+
+    def test_exact_failed_workspace_terminal_can_retain_without_adopting_or_recreating_resources(self):
+        record = d.freeze(self.root, self.child, self.target, "main", "main",
+                          "settings.json", "requirements.json", target_mode="directory")
+        record.update(status="bound", control_project_id=d.digest(str(self.root).encode()))
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+        self.auth["route_dependency_admission"] = {
+            "admission_state": "ready", "task_route_revision": "1", "evidence_refs": ["native.md"],
+            "dependencies": ["pennix-lifecycle", "paseo", "git"]}
+        calls = []
+
+        def native(current, operation, payload):
+            calls.append(operation)
+            if operation == "capability":
+                return {"identity": {"pid": 1}, "creation_lifecycle": True, "timeline_input_sources": True,
+                        "features": dict.fromkeys(("queue", "queue_management", "background_work", "runtime_close"), True),
+                        "models": [{"id": "native-model", "thinkingOptions": [{"id": "high"}]}],
+                        "modes": [{"id": "full-access"}]}
+            if operation == "inspect":
+                return {"identity": {"pid": 1}, "agents": [], "lifecycle": {"autoArchiveAfterMerge": False},
+                        "page_info": {"next_cursor": None, "complete": True}}
+            self.assertEqual(operation, "prepare-workspace")
+            self.assertEqual(payload["creation_key"], d.read(path)["workspace_creation_key"])
+            self.assertEqual(payload["workspace_id"], current["workspace_creation_id"])
+            return {"creation_failure": self.native_creation_failure(current, "workspace")}
+
+        with patch.object(d, "get_repo_root", return_value=self.root), \
+                patch("common.task_workflow._task_dir", return_value=self.child), \
+                patch.object(d, "package_admission"), patch.object(d, "adapter", side_effect=native), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(TaskWorkflowError, "failed without a registered workspace"):
+                d.run(argparse.Namespace(command="delegate-start", child_task=str(self.child)))
+            failed = d.read(path)
+            self.assertEqual(failed["intent"], "prepare-workspace")
+            self.assertIsNot(failed.get("workspace_not_submitted"), True)
+            self.assertTrue((self.target / ".git/trellis-delegation-owner.json").exists())
+            args = argparse.Namespace(command="delegate-reconcile", child_task=str(self.child), recover=False,
+                                      disposition="retained", execute=True, reason="exact failed native terminal",
+                                      approval_ref="fixture:existing")
+            self.assertEqual(d.run(args), 0)
+        retained = d.read(path)
+        self.assertEqual(calls, ["capability", "inspect", "prepare-workspace"])
+        self.assertEqual(retained["status"], "retired")
+        self.assertTrue(retained["closure_evidence"]["resource_absent"])
+        self.assertFalse((self.target / ".git/trellis-delegation-owner.json").exists())
+        self.assertEqual((self.target / "source.py").read_text(), "value = 1\n")
 
     def test_interrupt_never_replays_an_unknown_withdrawal_or_stops_a_replacement_turn(self):
         record = self.modern_record()

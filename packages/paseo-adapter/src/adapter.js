@@ -44,6 +44,11 @@ export function verifyDaemonInfo(info, serverId) {
   if (info?.serverId !== serverId) refuse('identity_mismatch');
   if (typeof info.version !== 'string' || !info.version) refuse('unsupported');
 }
+export function verifyReadyDaemonInstance(expected, actual, sameInstance) {
+  if (!actual || !sameInstance(expected, actual)
+      || ['serverId', 'listen', 'hostname', 'uid', 'bootId'].some(field => actual[field] !== expected[field]))
+    refuse('identity_mismatch');
+}
 export function verifyLocalTarget(target) {
   if (target.kind !== 'socket') refuse('unsupported');
   if (target.socketPath && isAbsolute(target.socketPath)) return;
@@ -72,8 +77,8 @@ export function validate(request) {
   if (request.binding_revision != null && !validBinding(request.binding_revision)) refuse('invalid_input');
   const fields = {
     capability: ['cwd'], inspect: ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size', 'workspace_setup'], 'resource-preview': ['target', 'workspace_id', 'agent_id', 'cursor', 'page_size'],
-    'prepare-workspace': ['target', 'branch', 'base_commit', 'title', 'target_mode', 'workspace_id'],
-    'prepare-agent': ['workspace_id', 'cwd', 'agent_id', 'model', 'effort', 'role', 'context', 'prompt', 'codegraph', 'codegraph_command', 'labels'],
+    'prepare-workspace': ['target', 'branch', 'base_commit', 'title', 'target_mode', 'workspace_id', 'creation_key'],
+    'prepare-agent': ['workspace_id', 'cwd', 'agent_id', 'model', 'effort', 'role', 'context', 'prompt', 'codegraph', 'codegraph_command', 'labels', 'creation_key'],
     execute: ['agent_id', 'cwd', 'prompt', 'client_message_id', 'workspace_id', 'labels'],
     followup: ['agent_id', 'cwd', 'prompt', 'client_message_id', 'workspace_id', 'labels'],
     observe: ['agent_id', 'cwd'], wait: ['agent_id', 'cwd', 'timeout_ms'], interrupt: ['agent_id', 'cwd'],
@@ -122,8 +127,8 @@ export async function backgroundInventory(ref, client) {
   return { items, evidence: 'native_inventory' };
 }
 function hasClosedEmptyInventory(snapshot, info) {
-  return ['0.19.1', '0.20.3', '0.21.1', '0.21.3'].includes(info?.version) && info.features?.agentBackgroundWork === true
-    && snapshot?.status === 'closed' && !snapshot.activeTurn && snapshot.archivedAt === null
+  return ['0.19.1', '0.20.3', '0.21.1', '0.21.3', '0.22.4'].includes(info?.version) && info.features?.agentBackgroundWork === true
+    && snapshot?.status === 'closed' && snapshot.internal !== true && !snapshot.activeTurn && snapshot.archivedAt === null
     && snapshot.backgroundWork === undefined;
 }
 
@@ -138,6 +143,16 @@ function projectAgent(agent, info) {
 function workspace(w) {
   if (!w) return null;
   return Object.fromEntries(['id', 'projectId', 'projectRootPath', 'workspaceDirectory', 'workspaceKind', 'setupStatus', 'status', 'branch'].map(k => [k, w[k] ?? null]));
+}
+function uncreated(snapshot, kind, key, id, workspaceId) {
+  if (!id || snapshot?.kind !== kind || snapshot.idempotencyKey !== key
+      || !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0
+      || snapshot.phase !== 'failed' || snapshot.failedStage !== kind
+      || snapshot.outcomeUnknown !== false || snapshot.agent
+      || (kind === 'workspace' ? snapshot.workspace || snapshot.workspaceId !== id || snapshot.agentId !== null
+        : snapshot.agentId !== id || snapshot.workspaceId !== workspaceId)) return null;
+  return Object.fromEntries(['kind', 'idempotencyKey', 'revision', 'phase', 'workspaceId',
+    'agentId', 'failedStage', 'outcomeUnknown'].map(field => [field, snapshot[field]]));
 }
 export async function perform(request, api, client, identity, tools = {}) {
   if (request.daemon_selector?.pid !== undefined &&
@@ -198,8 +213,14 @@ export async function perform(request, api, client, identity, tools = {}) {
     const cwd = text(p.cwd);
     const info = client.getLastServerInfoMessage();
     return { identity, sdk_version: metadata.dependencies['@getpaseo/client'], daemon_version: info.version, protocol: 1, timeline_batch: true,
-      timeline_input_sources: true, creation_lifecycle: info.features?.creationLifecycle === true,
-      features: { queue: info.features?.nonAgentMessageQueue === true, queue_management: info.features?.agentMessageQueue === true, background_work: info.features?.agentBackgroundWork === true,
+      timeline_input_sources: typeof client.fetchAgentTimeline === 'function', creation_lifecycle: info.features?.creationLifecycle === true
+        && typeof api.workspaces?.create === 'function' && typeof api.workspaces?.ref === 'function'
+        && typeof api.agents?.ref === 'function',
+      features: { queue: info.features?.nonAgentMessageQueue === true && typeof client.sendAgentMessage === 'function',
+        queue_management: info.features?.agentMessageQueue === true && typeof client.listAgentQueue === 'function'
+          && typeof client.withdrawAgentQueueItem === 'function',
+        background_work: info.features?.agentBackgroundWork === true && typeof client.listAgentBackgroundWork === 'function'
+          && typeof client.stopAgentBackgroundWork === 'function',
         runtime_close: typeof tools.canClose === 'function' && await tools.canClose() },
       models: await api.providers.listModels('codex', { cwd }), modes: await api.providers.listModes('codex', { cwd }) };
   }
@@ -213,9 +234,17 @@ export async function perform(request, api, client, identity, tools = {}) {
     } catch {
       refuse('workspace_not_submitted');
     }
-    const ref = await api.workspaces.create({ source, title, background: true,
-      ...(p.workspace_id ? { workspaceId: p.workspace_id } : {}),
-      idempotencyKey: createHash('sha256').update(JSON.stringify([request.attempt_id, request.binding_revision, source])).digest('hex') });
+    const key = p.creation_key ?? createHash('sha256').update(JSON.stringify([request.attempt_id, request.binding_revision, source])).digest('hex');
+    let latest, ref;
+    try {
+      ref = await api.workspaces.create({ source, title, background: true,
+        ...(p.workspace_id ? { workspaceId: p.workspace_id } : {}),
+        idempotencyKey: key, onEvent: snapshot => { latest = snapshot; } });
+    } catch (error) {
+      const failure = p.creation_key && uncreated(latest, 'workspace', key, p.workspace_id);
+      if (failure) return { identity, creation_failure: failure };
+      throw error;
+    }
     await ref.refresh();
     return { identity, workspace: workspace(ref.current()) };
   }
@@ -236,11 +265,18 @@ export async function perform(request, api, client, identity, tools = {}) {
       if (typeof agents?.create !== 'function') refuse('unsupported');
       input = { config, env: { TRELLIS_DELEGATION_CONTEXT: text(p.context) },
         ...(p.agent_id ? { agentId: text(p.agent_id) } : {}), ...(p.prompt ? { prompt: text(p.prompt) } : {}),
-        labels: p.labels, idempotencyKey: createHash('sha256').update(request.attempt_id + request.binding_revision + fingerprint).digest('hex') };
+        labels: p.labels, idempotencyKey: p.creation_key ?? createHash('sha256').update(request.attempt_id + request.binding_revision + fingerprint).digest('hex') };
     } catch {
       refuse('agent_not_submitted');
     }
-    const ref = await agents.create(input);
+    let latest, ref;
+    try {
+      ref = await agents.create({ ...input, onEvent: snapshot => { latest = snapshot; } });
+    } catch (error) {
+      const failure = p.creation_key && uncreated(latest, 'agent', input.idempotencyKey, p.agent_id, p.workspace_id);
+      if (failure) return { identity, creation_failure: failure };
+      throw error;
+    }
     await ref.refresh();
     return { identity, agent: projectAgent(ref.current()) };
   }
@@ -462,15 +498,11 @@ export async function dispatch(input) {
   try {
     await client.connect();
     verifyDaemonInfo(client.getLastServerInfoMessage(), instance.serverId);
-    if (!isSameDaemonInstance(instance, await readDaemonInstance(home))) refuse('identity_mismatch');
+    verifyReadyDaemonInstance(instance, await readDaemonInstance(home), isSameDaemonInstance);
     api = createPaseoApi(client);
     const observations = await perform(request, api, client, { server_id: instance.serverId, home, pid: instance.pid, started_at: instance.startedAt },
       nativeTools(target, readLocalCredentialForTarget(home, instance.listen)));
-    if (request.operation === 'writer-queue') {
-      const after = await readDaemonInstance(home);
-      if (!after || !isSameDaemonInstance(instance, after) || after.serverId !== instance.serverId
-          || after.listen !== instance.listen) refuse('identity_mismatch');
-    }
+    verifyReadyDaemonInstance(instance, await readDaemonInstance(home), isSameDaemonInstance);
     return policy ? { ...observations, lifecycle_policy: policy } : observations;
   } finally { if (api) await api.dispose(); await client.close(); }
 }

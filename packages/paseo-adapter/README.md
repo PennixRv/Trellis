@@ -15,14 +15,15 @@ cost is confined to this optional package and Lifecycle's explicit script allowl
 The packaged SDK is pinned for reproducible installation; daemon admission uses
 the public server-info identity, operation methods and actual response contracts,
 without a general daemon version allowlist. The closed-snapshot background rule
-below is limited to the verified 0.19.1, 0.20.3, 0.21.1 and 0.21.3 semantics. Missing identity or required methods, other
+below is limited to the verified 0.19.1, 0.20.3, 0.21.1, 0.21.3 and 0.22.4 semantics. Missing identity or required methods, other
 providers and remote transports are refused. The SDK-parsed target must be an
 absolute local socket or a WebSocket on localhost, 127.0.0.1 or ::1. Capability output distinguishes
 `sdk_version` from the informational `daemon_version`.
 Bottom-level approval/context settings use native defaults.
 
 Capability output also declares `creation_lifecycle` from the connected daemon
-and `timeline_input_sources` from this adapter's projection. New delegation
+and available SDK creation methods, and `timeline_input_sources` from this
+adapter's projection and SDK timeline method. New delegation
 requires both before allocating a workspace. Creation and resource visibility
 do not establish readiness: the controller checks the first preparation
 input's actual provider, model, mode, effort, nonarchived state and completed
@@ -39,6 +40,14 @@ default worktree mode. `prepare-agent` accepts an explicit UUID `agent_id` and
 can omit the initial prompt so the controller can publish identity first.
 New controllers also supply a UUID `workspace_id` to `prepare-workspace`;
 the adapter forwards it as the SDK's caller-selected `workspaceId`.
+An optional `creation_key` fixes the exact SDK idempotency key before submission.
+For these requests only, an exact public `onEvent` terminal with phase `failed`,
+the requested IDs/key/stage and `outcomeUnknown: false` can return
+`creation_failure` instead of a resource. This is a submitted request that did
+not create the resource, not an unsubmitted request. The response omits error
+bodies. Missing, mismatched, partial or unknown terminals preserve the unknown
+outcome; neither the controller nor adapter calls create to probe it.
+Requests without `creation_key` retain the original response/error contract.
 `execute` and `followup` send `messageId` with native `queue` behavior, including
 when already busy; their receipt does not prove consumption or completion.
 
@@ -82,6 +91,9 @@ closure use native Paseo before reconciliation. The adapter's explicit
 Safety requests may include the frozen `native_cwd` spelling alongside the
 canonical `cwd`: existing paths must resolve to the same checkout, while a
 missing path must match that original spelling exactly.
+Every adapter response rechecks the original ready daemon process, boot identity
+and endpoint, including capability and inspection. Connection reconnect is
+disabled; an instance change during a call preserves the unresolved outcome.
 
 Before allocating an attempt, the controller can issue `writer-queue` with an
 explicit `attempt_id: null`, a valid binding revision and the verified daemon
@@ -98,7 +110,7 @@ boundary. There is no historical-agent count limit; incomplete pages, cursor
 cycles and excessive responses fail explicitly. Native controller consumers use
 paging for writer checks and exact IDs or scoped paging for recovery.
 
-For official 0.19.1, 0.20.3, 0.21.1 and 0.21.3, a fresh closed, nonarchived snapshot without a background
+For official 0.19.1, 0.20.3, 0.21.1, 0.21.3 and 0.22.4, a fresh closed, nonarchived, noninternal snapshot without a background
 summary means the provider inventory has been removed and no daemon-owned work
 remains. A registered daemon service still produces a nonzero summary after
 runtime close. The adapter reports this specific snapshot evidence separately

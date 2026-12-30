@@ -650,6 +650,24 @@ def workspace_checkout(record: dict, workspace: dict) -> Path:
     return tree
 
 
+def creation_failure(record: dict, observed: dict, kind: str) -> dict | None:
+    if "creation_failure" not in observed:
+        return None
+    key = record.get(f"{kind}_creation_key")
+    expected = {"kind": kind, "idempotencyKey": key, "phase": "failed",
+                "failedStage": kind, "outcomeUnknown": False,
+                "agentId": record.get("agent_id") if kind == "agent" else None,
+                "workspaceId": record.get("workspace_id") if kind == "agent" else record.get("workspace_creation_id")}
+    proof = observed["creation_failure"]
+    resource = expected["agentId"] if kind == "agent" else expected["workspaceId"]
+    if (not isinstance(key, str) or not key or not isinstance(resource, str) or not resource or not isinstance(proof, dict)
+            or any(proof.get(field) != value for field, value in expected.items())
+            or proof.get("outcomeUnknown") is not False
+            or type(proof.get("revision")) is not int or proof["revision"] < 0):
+        fail("native creation terminal proof does not match the original request; preserve intent")
+    return {**expected, "revision": proof["revision"]}
+
+
 def checkout_path_matches(record: dict, value, native_key: str) -> bool:
     if not isinstance(value, str) or not Path(value).is_absolute():
         return False
