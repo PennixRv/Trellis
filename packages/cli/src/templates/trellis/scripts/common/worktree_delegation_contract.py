@@ -167,6 +167,9 @@ def verify_integrated_delivery(record: dict, result: dict, *, consumer: dict | N
             consumer_paths = set(git_paths(consumer_tree, "diff", "--name-only", anchor, head))
             validate_source_scope(consumer, head, list(consumer_paths),
                                   git(consumer_tree, "rev-list", f"{base}..{head}").splitlines())
+            consumer_paths = {name for name in consumer_paths if
+                              git(tree, "--literal-pathspecs", "ls-tree", "-z", head, "--", name, raw=True)
+                              == git(tree, "--literal-pathspecs", "ls-tree", "-z", tip, "--", name, raw=True)}
     if any(name not in consumer_paths for name in changed):
         fail("current integration tree no longer preserves the accepted source paths")
 

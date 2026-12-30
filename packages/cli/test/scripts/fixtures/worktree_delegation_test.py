@@ -549,6 +549,18 @@ class Delegation(unittest.TestCase):
         record["requirements"]["allowed_paths"] = ["another.py"]
         with self.assertRaisesRegex(TaskWorkflowError, "authorized paths"):
             d.package_admission(self.root, self.child, record, path)
+        record["requirements"]["allowed_paths"] = ["source.py"]
+        consumer = copy.deepcopy(record)
+        self.git("worktree", "add", "-b", "downstream-frozen", str(self.root / "downstream"), "HEAD")
+        consumer["worktree_path"] = str(self.root / "downstream")
+        consumer["binding"]["target_mode"] = "worktree"
+        consumer["binding"]["execution_branch"] = "downstream-frozen"
+        consumer["binding"]["execution_ref"] = "refs/heads/downstream-frozen"
+        (self.target / "source.py").write_text("external revert must not borrow downstream approval\n")
+        self.git("add", "source.py")
+        self.git("commit", "-m", "external divergence")
+        with self.assertRaisesRegex(TaskWorkflowError, "no longer preserves"):
+            contract.verify_integrated_delivery(upstream, upstream["closure_evidence"]["owner_result"], consumer=consumer)
 
     def test_integration_tree_requires_explicit_review_for_changed_tree_or_resolved_paths(self):
         record = self.record()
