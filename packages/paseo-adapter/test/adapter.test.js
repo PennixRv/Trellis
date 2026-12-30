@@ -1,14 +1,39 @@
 import { test } from 'node:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { validate, perform, verifyDaemonInfo, verifyReadyDaemonInstance, verifyLifecyclePolicy, backgroundInventory, encodeResponse, MAX_BYTES, verifyLocalTarget } from '../src/adapter.js';
+import { dirname, join } from 'node:path';
+import { validate, perform, verifyDaemonInfo, verifyReadyDaemonInstance, verifyLifecyclePolicy, lifecyclePolicy, backgroundInventory, encodeResponse, MAX_BYTES, verifyLocalTarget } from '../src/adapter.js';
 
 const ATTEMPT = 'a'.repeat(32);
 const nativeLabels = { 'trellis.attempt': ATTEMPT };
 const request = (operation, payload) => ({ version: 1, operation, attempt_id: ATTEMPT, binding_revision: 'b'.repeat(64), daemon_selector: {}, payload });
+
+test('installed Lifecycle policy survives a missing PATH command without weakening standalone use', () => {
+  const home = mkdtempSync(join(tmpdir(), 'adapter-lifecycle-'));
+  try {
+    const policy = { schema_version: 1, instance_policy: 'single', enabled: true, home };
+    const absent = () => ({ error: { code: 'ENOENT' } });
+    assert.equal(lifecyclePolicy(home, absent, home), null);
+    const release = join(home, '.local/share/pennix-lifecycle/releases/0.3.115/pennix');
+    const bin = join(home, '.local/bin');
+    mkdirSync(dirname(release), { recursive: true });
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(release, '# fixture launcher\n', { mode: 0o700 });
+    symlinkSync(release, join(bin, 'pennix'));
+    const read = command => {
+      assert.equal(command, release);
+      return { status: 0, stdout: JSON.stringify(policy) };
+    };
+    assert.deepEqual(lifecyclePolicy(home, read, home), policy);
+    assert.throws(() => lifecyclePolicy(home, absent, home), { category: 'unsupported' });
+    policy.enabled = false;
+    assert.throws(() => lifecyclePolicy(home, read, home), { category: 'identity_mismatch' });
+    unlinkSync(join(bin, 'pennix'));
+    assert.throws(() => lifecyclePolicy(home, absent, home), { category: 'unsupported' });
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
 
 test('distinguishes invalid local preparation from an unknown workspace creation outcome', async () => {
   let sent = 0;
@@ -745,9 +770,9 @@ test('resource-preview remains a public alias of the same complete inspection', 
 
 test('only local endpoints from the pinned SDK parser can receive daemon traffic', async () => {
   const { parseHostTarget } = await import('@getpaseo/client/node');
-  for (const local of ['127.0.0.1:6767', '[::1]:6767', 'localhost:6767', 'unix:///tmp/daemon.sock'])
+  for (const local of ['127.0.0.1:6767', '127.20.30.40:6767', '[::1]:6767', 'localhost:6767', 'unix:///tmp/daemon.sock'])
     verifyLocalTarget(parseHostTarget(local));
-  for (const remote of ['example.org:6767', 'ws://localhost.example.org:6767', '0.0.0.0:6767'])
+  for (const remote of ['example.org:6767', 'ws://localhost.example.org:6767', '0.0.0.0:6767', '128.0.0.1:6767'])
     assert.throws(() => verifyLocalTarget(parseHostTarget(remote)), { category: 'unsupported' });
 });
 

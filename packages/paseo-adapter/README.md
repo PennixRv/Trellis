@@ -17,7 +17,7 @@ the public server-info identity, operation methods and actual response contracts
 without a general daemon version allowlist. The closed-snapshot background rule
 below is limited to the verified 0.19.1, 0.20.3, 0.21.1, 0.21.3 and 0.22.4 semantics. Missing identity or required methods, other
 providers and remote transports are refused. The SDK-parsed target must be an
-absolute local socket or a WebSocket on localhost, 127.0.0.1 or ::1. Capability output distinguishes
+absolute local socket or a WebSocket on localhost, IPv4 loopback (127.0.0.0/8) or ::1. Capability output distinguishes
 `sdk_version` from the informational `daemon_version`.
 Bottom-level approval/context settings use native defaults.
 
@@ -33,7 +33,10 @@ In a Pennix deployment, admission and new work read `pennix config paseo --json`
 and must use its single configured local instance. Missing/incompatible policy
 is an explicit failure, not a fallback to another home. Bound safety operations
 can still observe historical resources and withdraw owned queued messages in their
-original home. Standalone use without Lifecycle retains native home selection.
+original home. The installed owner's verified `~/.local/bin/pennix` release
+launcher takes precedence over PATH; a missing PATH entry cannot disable this
+policy. A broken known installation is refused. Standalone use with no installed
+Lifecycle or PATH entry retains native home selection.
 
 `prepare-workspace` supports explicit `target_mode: "directory"` as well as the
 default worktree mode. `prepare-agent` accepts an explicit UUID `agent_id` and
@@ -66,7 +69,11 @@ that an unknown send never happened. `background` and `stop-background` use
 exact item IDs and stop tokens without exposing command bodies. `interrupt` and
 `close-agent` return `unsupported`: the native commands identify the Agent, not
 the expected turn. Admission checks that native runtime closure is available via
-`kill_agent` on the verified endpoint. The operator confirms closure in Paseo
+`kill_agent` on the verified local Agent endpoint. For the verified 0.22.4 route,
+this is `/_internal/mcp/agents`, authenticated with the native local credential,
+not the separately enabled external `/mcp` service. Earlier releases retain
+their existing `/mcp/agents` route. A denial remains a denial: no route fallback,
+external-service enablement or agent-token lookup is attempted. The operator confirms closure in Paseo
 after the turn finishes, preserving a queryable, nonarchived Agent. The historical
 explicit `archive-agent` operation remains available, but
 archived Agents cannot provide the inventories needed for new acceptance or reuse. None of these calls alone

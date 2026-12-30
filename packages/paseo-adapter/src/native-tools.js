@@ -7,12 +7,12 @@ function failure(category) { return Object.assign(new Error(category), { categor
 
 // Paseo exposes runtime-only kill_agent through its public stateless MCP endpoint.
 // Use the native endpoint and credential; never inspect an agent's injected tokens.
-async function callNativeTool(target, credential, method, params) {
+async function callNativeTool(target, credential, route, method, params) {
   const id = randomUUID();
   const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
   const url = target.socketPath ? new URL('http://localhost/mcp/agents') : new URL(target.url);
   url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
-  url.pathname = '/mcp/agents';
+  url.pathname = route;
   url.search = '';
   const transport = url.protocol === 'https:' ? https : http;
   return new Promise((resolve, reject) => {
@@ -63,15 +63,17 @@ async function callNativeTool(target, credential, method, params) {
   });
 }
 
-export function nativeTools(target, credential) {
+export function nativeTools(target, credential, daemonVersion) {
+  // 0.22.4 separates local Agent tools from the independently enabled external MCP service.
+  const route = daemonVersion === '0.22.4' ? '/_internal/mcp/agents' : '/mcp/agents';
   return {
     async canClose() {
-      const result = await callNativeTool(target, credential, 'tools/list', {});
+      const result = await callNativeTool(target, credential, route, 'tools/list', {});
       return Array.isArray(result?.tools) && result.tools.some(tool => tool.name === 'kill_agent'
         && tool.inputSchema?.properties?.agentId?.type === 'string');
     },
     async close(agentId) {
-      const result = await callNativeTool(target, credential, 'tools/call',
+      const result = await callNativeTool(target, credential, route, 'tools/call',
         { name: 'kill_agent', arguments: { agentId } });
       if (result?.isError || result?.structuredContent?.success !== true) throw failure('native_error');
     },

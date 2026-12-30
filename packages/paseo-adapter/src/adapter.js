@@ -1,8 +1,9 @@
-import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { hostname } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { isIP } from 'node:net';
 import metadata from '../package.json' with { type: 'json' };
 
 export const MAX_BYTES = 256 * 1024;
@@ -31,9 +32,23 @@ export function verifyLifecyclePolicy(home, policy) {
   try { configured = realpathSync(policy.home); } catch { refuse('identity_mismatch'); }
   if (!policy.enabled || configured !== home) refuse('identity_mismatch');
 }
-function lifecyclePolicy(home) {
-  const result = spawnSync('pennix', ['config', 'paseo', '--json'], { encoding: 'utf8', timeout: 15000, maxBuffer: 16384 });
-  if (result.error?.code === 'ENOENT') return null;
+export function lifecyclePolicy(home, run = spawnSync, userHome = homedir()) {
+  let executable = 'pennix';
+  const launcher = join(userHome, '.local/bin/pennix');
+  const releases = join(userHome, '.local/share/pennix-lifecycle/releases');
+  try {
+    lstatSync(launcher);
+    executable = realpathSync(launcher);
+    const info = statSync(executable);
+    if (basename(executable) !== 'pennix' || dirname(dirname(executable)) !== releases
+        || !/^\d+\.\d+\.\d+$/.test(basename(dirname(executable)))
+        || !info.isFile() || info.uid !== process.getuid() || (info.mode & 0o022)) refuse('unsupported');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    if (existsSync(releases)) refuse('unsupported');
+  }
+  const result = run(executable, ['config', 'paseo', '--json'], { encoding: 'utf8', timeout: 15000, maxBuffer: 16384 });
+  if (result.error?.code === 'ENOENT' && executable === 'pennix') return null;
   if (result.error || result.status !== 0) refuse('unsupported');
   let policy;
   try { policy = JSON.parse(result.stdout); } catch { refuse('invalid_response'); }
@@ -53,8 +68,9 @@ export function verifyLocalTarget(target) {
   if (target.kind !== 'socket') refuse('unsupported');
   if (target.socketPath && isAbsolute(target.socketPath)) return;
   const url = new URL(target.url);
-  if (target.socketPath || !['ws:', 'wss:'].includes(url.protocol)
-      || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) refuse('unsupported');
+  const host = url.hostname;
+  const local = host === 'localhost' || host === '[::1]' || (isIP(host) === 4 && host.startsWith('127.'));
+  if (target.socketPath || !['ws:', 'wss:'].includes(url.protocol) || !local) refuse('unsupported');
 }
 function text(value) { if (typeof value !== 'string' || !value || value.length > 65536 || value.includes('\0')) refuse('invalid_input'); return value; }
 function keys(object, allowed) {
@@ -558,7 +574,7 @@ export async function dispatch(input) {
     verifyReadyDaemonInstance(instance, await readDaemonInstance(home), isSameDaemonInstance);
     api = createPaseoApi(client);
     const observations = await perform(request, api, client, { server_id: instance.serverId, home, pid: instance.pid, started_at: instance.startedAt },
-      nativeTools(target, readLocalCredentialForTarget(home, instance.listen)));
+      nativeTools(target, readLocalCredentialForTarget(home, instance.listen), client.getLastServerInfoMessage().version));
     verifyReadyDaemonInstance(instance, await readDaemonInstance(home), isSameDaemonInstance);
     return policy ? { ...observations, lifecycle_policy: policy } : observations;
   } finally { if (api) await api.dispose(); await client.close(); }
