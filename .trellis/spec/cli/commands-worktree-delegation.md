@@ -115,6 +115,14 @@ approved same-checkout package with matching runtime/role configuration and a
 stable locator. Never change launchEnv to retrofit old agents, revive old
 authorization, or reuse a quarantined agent.
 
+新复用要求requirements明确`reuse_history_visibility: "accepted_chain"`，许可覆盖原生会话仍可见的整条已接受历史链，不表示历史被技术隔离。工具声明、实际启动工具路径、setup及读写／Teamwork权限须兼容当前实现的相同配置要求；变化时新建Agent，不把新声明当成旧runtime已经重新配置。旧记录缺原生session、完整时间线端点或实际启动工具证明时仍可保全，但不能补造新复用许可。
+
+普通owner接受另固定原生session ID及本次完整时间线的末端；复用读取的准确TAIL必须仍等于该接受端点，不能把接受后新增输入扩大成可复用历史。绑定固定完整来源修订，标签转交前核旧control／child／attempt、原session及端点；转交后再次核标签、配置、session和端点，明确SDK拒绝时不继续refresh。SDK成功返回void，不读取不存在的accepted返回值。
+
+本地及原生只读预检与已提交标签转交分开记录；预检失败或准确`reuse_not_submitted`只能保全新attempt并释放它自己的claim，不停止前序Agent、不替换稳定locator、不把前序标为reused。已提交后失败保持未知，只能准确观察恢复；恢复同样核来源、原session及接受端点，不重发转交请求。
+
+format3恢复预览返回`status: "observed"`及mapping已核／delivery未核的明确范围，不以映射存在表示未知发送已经结清；执行恢复后才保存已解决的回执，同一事实不重复追加。旧在途复用缺新来源／session证明时，准确新标签映射仍可进入禁发、隔离的安全收尾，不能因此恢复普通实施或标记来源转交成功。
+
 Reopening and rebinding the same child must pin its accepted predecessor to the
 existing `retired-<attempt>.json` record before replacing `record.json`. Start
 reads that exact frozen source, validates the same control/task/binding identity,

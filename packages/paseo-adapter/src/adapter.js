@@ -87,7 +87,7 @@ export function validate(request) {
     timeline: ['agent_id', 'cwd', 'cursor', 'direction', 'limit', 'batch_before'],
     background: ['agent_id', 'cwd'], 'stop-background': ['agent_id', 'cwd', 'item_id', 'stop_token'],
     'archive-agent': ['agent_id', 'cwd', 'workspace_id', 'labels'], 'close-agent': ['agent_id', 'cwd', 'require_idle'],
-    'reuse-agent': ['agent_id', 'cwd', 'workspace_id', 'previous_attempt_id', 'model', 'effort', 'labels'],
+    'reuse-agent': ['agent_id', 'cwd', 'workspace_id', 'previous_attempt_id', 'previous_labels', 'previous_session_id', 'previous_timeline_endpoint', 'model', 'effort', 'labels'],
   };
   const allowedFields = fields[request.operation];
   if (request.operation !== 'prepare-agent' && allowedFields.includes('agent_id') && allowedFields.includes('cwd'))
@@ -98,6 +98,11 @@ export function validate(request) {
     else if (key === 'timeout_ms') { if (!Number.isInteger(value) || value < 1 || value > 3600000) refuse('invalid_input'); }
     else if (key === 'page_size') { if (!Number.isInteger(value) || value < 1 || value > 100) refuse('invalid_input'); }
     else if (key === 'limit') { if (!Number.isInteger(value) || value < 1 || value > 100) refuse('invalid_input'); }
+    else if (key === 'previous_timeline_endpoint') {
+      keys(value, ['epoch', 'seq']);
+      text(value.epoch);
+      if (value.seq !== null && (!Number.isSafeInteger(value.seq) || value.seq < 0)) refuse('invalid_input');
+    }
     else if (key === 'cursor' && request.operation === 'timeline') {
       keys(value, ['epoch', 'seq']);
       text(value.epoch);
@@ -109,7 +114,7 @@ export function validate(request) {
         || (key === 'workspace_id' && request.operation === 'prepare-workspace')) {
       if (typeof value !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value)) refuse('invalid_input');
     }
-    else if (key === 'labels') { keys(value, ['trellis.control', 'trellis.child', 'trellis.attempt']); Object.values(value).forEach(text); }
+    else if (key === 'labels' || key === 'previous_labels') { keys(value, ['trellis.control', 'trellis.child', 'trellis.attempt']); Object.values(value).forEach(text); }
     else text(value);
   }
   for (const [key, value] of Object.entries(selector)) if (key !== 'pid') text(value);
@@ -138,6 +143,11 @@ function projectAgent(agent, info) {
   if (hasClosedEmptyInventory(agent, info)) result.backgroundWork = [];
   result.activeTurn = agent.activeTurn ? { id: agent.activeTurn.turnId ?? null } : null;
   result.runtimeInfo = agent.runtimeInfo ? Object.fromEntries(['provider', 'model', 'modeId', 'thinkingOptionId'].map(k => [k, agent.runtimeInfo[k] ?? null])) : null;
+  const persisted = agent.persistence?.provider === agent.provider ? agent.persistence?.sessionId : null;
+  const running = agent.runtimeInfo?.provider === agent.provider ? agent.runtimeInfo?.sessionId : null;
+  const session = persisted ?? running;
+  result.native_session_id = typeof session === 'string' && session
+    && !(persisted && running && persisted !== running) ? session : null;
   return result;
 }
 function workspace(w) {
@@ -176,7 +186,17 @@ export async function perform(request, api, client, identity, tools = {}) {
     'close-agent': [[api.agents, 'ref']],
     'reuse-agent': [[api.agents, 'ref'], [client, 'listAgentQueue'], [client, 'listAgentBackgroundWork'], [client, 'updateAgent'], [client, 'refreshAgent']],
   };
-  if (methods[op]?.some(([object, key]) => typeof object?.[key] !== 'function')) refuse('unsupported');
+  if (op !== 'reuse-agent' && methods[op]?.some(([object, key]) => typeof object?.[key] !== 'function')) refuse('unsupported');
+  async function verifyWorkspace(expectedCwd) {
+    if (typeof api.workspaces?.ref !== 'function') refuse('unsupported');
+    const space = api.workspaces.ref(p.workspace_id);
+    await space.refresh();
+    const mapping = space.current();
+    try {
+      if (mapping?.id !== p.workspace_id
+          || realpathSync(mapping.workspaceDirectory) !== realpathSync(expectedCwd)) refuse('identity_mismatch');
+    } catch { refuse('identity_mismatch'); }
+  }
   async function agent() {
     const ref = api.agents.ref(text(p.agent_id));
     await ref.refresh();
@@ -192,14 +212,7 @@ export async function perform(request, api, client, identity, tools = {}) {
     if (['execute', 'followup'].includes(op) && (p.workspace_id !== undefined || p.labels !== undefined)) {
       if (current.workspaceId !== p.workspace_id || ['trellis.control', 'trellis.child', 'trellis.attempt']
         .some(key => !p.labels?.[key] || current.labels?.[key] !== p.labels[key])) refuse('identity_mismatch');
-      if (typeof api.workspaces?.ref !== 'function') refuse('unsupported');
-      const space = api.workspaces.ref(p.workspace_id);
-      await space.refresh();
-      const mapping = space.current();
-      try {
-        if (mapping?.id !== p.workspace_id
-            || realpathSync(mapping.workspaceDirectory) !== realpathSync(expectedCwd)) refuse('identity_mismatch');
-      } catch { refuse('identity_mismatch'); }
+      await verifyWorkspace(expectedCwd);
     }
     if (admissionOperations.has(op) || existsSync(current.cwd) || existsSync(expectedCwd)) {
       try {
@@ -289,37 +302,81 @@ export async function perform(request, api, client, identity, tools = {}) {
     return { identity, send_returned: true, delivery_proven: false, agent_id: ref.id, message_id: messageId, receipt };
   }
   if (['queue', 'writer-queue', 'withdraw', 'reuse-agent'].includes(op)) {
-    const ref = await agent();
-    if (client.getLastServerInfoMessage()?.features?.agentMessageQueue !== true) refuse('unsupported');
-    if (op === 'withdraw') {
-      const messageId = text(p.client_message_id);
-      const result = await client.withdrawAgentQueueItem(ref.id, messageId);
-      if (result?.withdrawn === true && result.item?.id === messageId) return { identity, message_id: messageId, withdrawn: true };
-      if (result?.withdrawn === false && ['not_found', 'already_dispatching'].includes(result.reason)) return { identity, message_id: messageId, withdrawn: false, reason: result.reason };
-      refuse('invalid_response');
+    let reuseSubmitted = false;
+    try {
+      if (op === 'reuse-agent' && methods[op].some(([object, key]) => typeof object?.[key] !== 'function')) refuse('unsupported');
+      const ref = await agent();
+      if (client.getLastServerInfoMessage()?.features?.agentMessageQueue !== true) refuse('unsupported');
+      if (op === 'withdraw') {
+        const messageId = text(p.client_message_id);
+        const result = await client.withdrawAgentQueueItem(ref.id, messageId);
+        if (result?.withdrawn === true && result.item?.id === messageId) return { identity, message_id: messageId, withdrawn: true };
+        if (result?.withdrawn === false && ['not_found', 'already_dispatching'].includes(result.reason)) return { identity, message_id: messageId, withdrawn: false, reason: result.reason };
+        refuse('invalid_response');
+      }
+      const queue = await client.listAgentQueue(ref.id);
+      if (typeof queue?.held !== 'boolean' || !Array.isArray(queue.items)) refuse('invalid_response');
+      const items = queue.items.map(item => {
+        if (!item || typeof item.id !== 'string' || !Number.isInteger(item.seq) || !['queued', 'dispatching'].includes(item.state) || typeof item.held !== 'boolean') refuse('invalid_response');
+        return { id: item.id, seq: item.seq, state: item.state, held: item.held };
+      });
+      if (new Set(items.map(item => item.id)).size !== items.length) refuse('invalid_response');
+      if (op === 'writer-queue') {
+        await agent();
+        return { identity, held: queue.held, items };
+      }
+      if (op === 'queue') return { identity, held: queue.held, items };
+      const current = ref.current();
+      if (current.status !== 'closed' || current.activeTurn || current.archivedAt || current.internal === true
+          || current.workspaceId !== p.workspace_id
+          || current.labels?.['trellis.attempt'] !== p.previous_attempt_id || items.length || queue.held
+          || current.provider !== 'codex' || current.model !== text(p.model) || current.currentModeId !== 'full-access'
+          || (current.effectiveThinkingOptionId ?? current.thinkingOptionId) !== text(p.effort)
+          || (await backgroundInventory(ref, client)).items.length) refuse('identity_mismatch');
+      if (p.previous_labels !== undefined || p.previous_session_id !== undefined) {
+        if (!p.previous_session_id || ['trellis.control', 'trellis.child', 'trellis.attempt']
+          .some(key => !p.previous_labels?.[key] || current.labels?.[key] !== p.previous_labels[key])
+          || projectAgent(current).native_session_id !== p.previous_session_id) refuse('identity_mismatch');
+        await verifyWorkspace(p.cwd);
+      }
+      async function verifyAcceptedEndpoint() {
+        if (p.previous_timeline_endpoint === undefined) return;
+        if (typeof client.fetchAgentTimeline !== 'function') refuse('unsupported');
+        const page = await client.fetchAgentTimeline(ref.id, { direction: 'tail', limit: 1 });
+        const endpoint = p.previous_timeline_endpoint;
+        if (page?.error || page?.epoch !== endpoint.epoch
+            || ['reset', 'staleCursor', 'gap', 'hasNewer'].some(key => page[key] !== false)
+            || !Array.isArray(page.entries)
+            || (endpoint.seq === null ? page.entries.length || page.hasOlder !== false || page.endCursor != null
+              : page.endCursor?.epoch !== endpoint.epoch || page.endCursor?.seq !== endpoint.seq))
+          refuse('identity_mismatch');
+      }
+      await verifyAcceptedEndpoint();
+      reuseSubmitted = true;
+      await client.updateAgent(ref.id, { labels: p.labels });
+      await ref.refresh();
+      if (['trellis.control', 'trellis.child', 'trellis.attempt'].some(key =>
+        p.labels?.[key] !== undefined && ref.current()?.labels?.[key] !== p.labels[key])
+          || p.previous_session_id !== undefined && projectAgent(ref.current()).native_session_id !== p.previous_session_id)
+        refuse('identity_mismatch');
+      await client.refreshAgent(ref.id);
+      await ref.refresh();
+      const refreshed = ref.current();
+      if (refreshed?.workspaceId !== p.workspace_id || refreshed.archivedAt || refreshed.internal === true || refreshed.activeTurn
+          || refreshed.provider !== 'codex'
+          || refreshed.model !== p.model || refreshed.currentModeId !== 'full-access'
+          || (refreshed.effectiveThinkingOptionId ?? refreshed.thinkingOptionId) !== p.effort
+          || ['trellis.control', 'trellis.child', 'trellis.attempt'].some(key =>
+            p.labels?.[key] !== undefined && refreshed.labels?.[key] !== p.labels[key])
+          || p.previous_session_id !== undefined && projectAgent(refreshed).native_session_id !== p.previous_session_id)
+        refuse('identity_mismatch');
+      await verifyAcceptedEndpoint();
+      if (p.previous_labels !== undefined) await verifyWorkspace(p.cwd);
+      return { identity, agent: projectAgent(ref.current()) };
+    } catch (error) {
+      if (op === 'reuse-agent' && !reuseSubmitted) refuse('reuse_not_submitted');
+      throw error;
     }
-    const queue = await client.listAgentQueue(ref.id);
-    if (typeof queue?.held !== 'boolean' || !Array.isArray(queue.items)) refuse('invalid_response');
-    const items = queue.items.map(item => {
-      if (!item || typeof item.id !== 'string' || !Number.isInteger(item.seq) || !['queued', 'dispatching'].includes(item.state) || typeof item.held !== 'boolean') refuse('invalid_response');
-      return { id: item.id, seq: item.seq, state: item.state, held: item.held };
-    });
-    if (new Set(items.map(item => item.id)).size !== items.length) refuse('invalid_response');
-    if (op === 'writer-queue') {
-      await agent();
-      return { identity, held: queue.held, items };
-    }
-    if (op === 'queue') return { identity, held: queue.held, items };
-    const current = ref.current();
-    if (current.status !== 'closed' || current.activeTurn || current.workspaceId !== p.workspace_id
-        || current.labels?.['trellis.attempt'] !== p.previous_attempt_id || items.length
-        || current.provider !== 'codex' || current.model !== text(p.model) || current.currentModeId !== 'full-access'
-        || (current.effectiveThinkingOptionId ?? current.thinkingOptionId) !== text(p.effort)
-        || (await backgroundInventory(ref, client)).items.length) refuse('identity_mismatch');
-    await client.updateAgent(ref.id, { labels: p.labels });
-    await client.refreshAgent(ref.id);
-    await ref.refresh();
-    return { identity, agent: projectAgent(ref.current()) };
   }
   if (op === 'timeline') {
     const ref = await agent();

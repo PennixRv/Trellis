@@ -74,6 +74,14 @@ proves that every writer has stopped. `reuse-agent` requires a closed matching
 agent with no queued input or background work; the controller separately owns
 new authorization, context switching and whether reuse is permitted.
 
+新控制器的`reuse-agent`另传`previous_labels`、`previous_session_id`和
+`previous_timeline_endpoint`，在提交前核旧三标签、原生session及已接受历史末端，
+在标签更新和refresh之后再次核对应身份及配置。只投影不透明的
+`native_session_id`，不返回持久化handle或provider元数据。原生只读预检失败返回
+`reuse_not_submitted`；进入SDK标签更新后发生的错误仍为未知，不自动重发。
+固定SDK的`updateAgent`成功返回void，原生拒绝会抛错并阻止后续refresh。
+旧请求不强加新控制器字段，但不因此取得Task的新复用许可。
+
 Timeline projection distinguishes peer messages, Agent notifications, change
 notifications and scheduled input from ordinary tools, retaining source kinds,
 message IDs, sequence positions and turns without their bodies. A row without a

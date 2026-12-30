@@ -662,7 +662,7 @@ test('reuse requires a closed matching agent with no queue or background work', 
       current.model = condition === 'wrong-model' ? 'another-model' : 'model';
       current.currentModeId = condition === 'wrong-mode' ? 'read-only' : 'full-access';
       current.effectiveThinkingOptionId = condition === 'wrong-effort' ? 'low' : 'high';
-      await assert.rejects(perform(input, api, client, {}), { category: 'identity_mismatch' });
+      await assert.rejects(perform(input, api, client, {}), { category: 'reuse_not_submitted' });
       assert.equal(reopened, false);
       assert.equal(updated, undefined);
     }
@@ -671,6 +671,67 @@ test('reuse requires a closed matching agent with no queue or background work', 
     await perform(validate(input), api, client, {});
     assert.deepEqual(updated, ['agent', { labels: { 'trellis.attempt': ATTEMPT } }]);
     assert.equal(reopened, true);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('reuse binds all old labels, the accepted history endpoint and the original native session', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'adapter-reuse-proof-'));
+  try {
+    const oldLabels = { 'trellis.attempt': 'previous', 'trellis.control': 'root', 'trellis.child': 'old' };
+    const newLabels = { 'trellis.attempt': ATTEMPT, 'trellis.control': 'root', 'trellis.child': 'new' };
+    for (const condition of ['valid', 'control', 'child', 'session', 'endpoint', 'workspace', 'unknown-update',
+      'rejected-update', 'unobserved-labels', 'reopened-session', 'reopened-history', 'reopened-model']) {
+      const current = { id: 'agent', cwd, status: 'closed', workspaceId: 'workspace', provider: 'codex',
+        model: 'model', currentModeId: 'full-access', thinkingOptionId: 'high', labels: { ...oldLabels },
+        persistence: { provider: 'codex', sessionId: 'session', nativeHandle: 'private' } };
+      let updates = 0, reopens = 0;
+      let seq = condition === 'endpoint' ? 11 : 10;
+      if (condition === 'control') current.labels['trellis.control'] = 'neighbor';
+      if (condition === 'child') current.labels['trellis.child'] = 'neighbor';
+      if (condition === 'session') current.persistence.sessionId = 'another-session';
+      const ref = { id: 'agent', current: () => current, refresh: async () => {} };
+      const api = { agents: { ref: () => ref }, workspaces: { ref: () => ({
+        refresh: async () => {}, current: () => ({ id: 'workspace',
+          workspaceDirectory: condition === 'workspace' ? join(cwd, 'missing') : cwd }),
+      }) } };
+      const client = {
+        getLastServerInfoMessage: () => ({ features: { agentMessageQueue: true } }),
+        listAgentQueue: async () => ({ held: false, items: [] }),
+        listAgentBackgroundWork: async () => [],
+        fetchAgentTimeline: async () => ({ epoch: 'epoch', reset: false, staleCursor: false, gap: false,
+          hasNewer: false, hasOlder: true, entries: [{}], endCursor: { epoch: 'epoch', seq } }),
+        updateAgent: async (_id, patch) => {
+          updates++;
+          if (condition === 'unknown-update') throw new Error('connection lost');
+          // The pinned SDK throws when the public payload has accepted=false; success is void.
+          if (condition === 'rejected-update') throw new Error('native update rejected');
+          if (condition !== 'unobserved-labels') current.labels = patch.labels;
+        },
+        refreshAgent: async () => {
+          reopens++;
+          if (condition === 'reopened-session') current.persistence.sessionId = 'different';
+          if (condition === 'reopened-history') seq = 11;
+          if (condition === 'reopened-model') current.model = 'different';
+        },
+      };
+      const input = validate(request('reuse-agent', { agent_id: 'agent', cwd, workspace_id: 'workspace',
+        previous_attempt_id: 'previous', previous_labels: oldLabels, previous_session_id: 'session',
+        previous_timeline_endpoint: { epoch: 'epoch', seq: 10 }, model: 'model', effort: 'high', labels: newLabels }));
+      if (condition === 'valid') {
+        const response = await perform(input, api, client, {});
+        assert.equal(response.agent.native_session_id, 'session');
+        assert.equal(JSON.stringify(response).includes('private'), false);
+        assert.equal(reopens, 1);
+      } else if (['control', 'child', 'session', 'endpoint', 'workspace'].includes(condition)) {
+        await assert.rejects(perform(input, api, client, {}), { category: 'reuse_not_submitted' });
+        assert.equal(updates, 0);
+        assert.equal(reopens, 0);
+      } else {
+        await assert.rejects(perform(input, api, client, {}));
+        assert.equal(updates, 1);
+        assert.equal(reopens, condition.startsWith('reopened-') ? 1 : 0);
+      }
+    }
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 

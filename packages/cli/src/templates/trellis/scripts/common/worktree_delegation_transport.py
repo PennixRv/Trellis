@@ -40,6 +40,10 @@ def adapter(record: dict, operation: str, payload: dict):
                 and category == "agent_not_submitted"):
             from .task_workflow import TaskWorkflowError
             raise TaskWorkflowError("TASK_DELEGATE_AGENT_NOT_SUBMITTED", "Paseo did not receive an Agent creation request")
+        if (operation == "reuse-agent" and result.returncode == 1 and value.get("ok") is False
+                and category == "reuse_not_submitted"):
+            from .task_workflow import TaskWorkflowError
+            raise TaskWorkflowError("TASK_DELEGATE_REUSE_NOT_SUBMITTED", "Paseo did not receive a reuse mutation")
         fail(f"adapter {category}; inspect native resources before retry")
     observed = value["observations"]
     if record.get("daemon_identity") and observed.get("identity") != record["daemon_identity"] and (

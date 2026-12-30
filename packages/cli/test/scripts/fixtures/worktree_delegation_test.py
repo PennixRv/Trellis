@@ -93,6 +93,20 @@ class Delegation(unittest.TestCase):
                        "execution_permission": "preparation", "inputs": [], "timeline_input_sources": True})
         return record
 
+    def accepted_reuse_record(self):
+        requirements = json.loads((self.child / "requirements.json").read_text())
+        requirements.update(required_tools=[], reuse_history_visibility="accepted_chain")
+        d.save(self.child / "requirements.json", requirements)
+        previous = self.modern_record()
+        previous.update(status="retired", launch_tools={},
+                        checkout_git_dir=self.git("rev-parse", "--absolute-git-dir"),
+                        owner_acceptance={"head_commit": previous["binding"]["base_commit"],
+                            "timeline_endpoint": {"epoch": "epoch", "seq": 10}, "native_session_id": "native-session"},
+                        closure_evidence={"disposition": "integrated", "native_closure": {
+                            "observation": {"agent": {"status": "closed", "activeTurn": None}},
+                            "queue": {"items": []}, "background": {"items": []}, "inputs_resolved": True}})
+        return previous
+
     def agent_binding(self, record, *, agent_id=None):
         return {"id": agent_id or record["agent_id"], "workspaceId": record["workspace_id"],
                 "cwd": record["worktree_path"], "labels": {
@@ -831,6 +845,14 @@ class Delegation(unittest.TestCase):
                         "agents": [self.agent_binding(record)]}
             return delivery(_record, operation, payload)
 
+        args.execute = False
+        preview = d.recover(self.root, self.child, record, path, args, rpc=native)
+        self.assertEqual(preview["status"], "observed")
+        self.assertEqual(preview["readiness"]["delivery"], "not_checked")
+        self.assertEqual(d.read(path), record)
+        self.assertEqual(calls, ["inspect"])
+        calls.clear()
+        args.execute = True
         recovered = d.recover(self.root, self.child, record, path, args, rpc=native)
         self.assertEqual(recovered["daemon_identity"]["pid"], 2)
         self.assertEqual(recovered["instance_history"], [old_identity])
@@ -839,16 +861,28 @@ class Delegation(unittest.TestCase):
         self.assertEqual(calls, ["inspect", "timeline", "queue"])
         record["inputs"][0] = {"id": "input", "stage": "execute", "delivery": "unknown"}
         delivery = self.native_delivery({**record, "inputs": []})
-        with self.assertRaisesRegex(TaskWorkflowError, "unknown send remains"):
-            d.recover(self.root, self.child, record, path, args, rpc=native)
+        d.save(path, record)
+        for _ in range(3):
+            with self.assertRaisesRegex(TaskWorkflowError, "unknown send remains"):
+                d.recover(self.root, self.child, d.read(path), path, args, rpc=native)
         self.assertEqual(d.read(path)["intent"], "send_pending")
+        self.assertNotIn("recovery_receipts", d.read(path))
+
+    def test_identical_native_recovery_receipts_do_not_grow_without_a_new_fact(self):
+        record = self.modern_record()
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+        observed = {"workspaces": [{"id": "workspace", "workspaceDirectory": str(self.target)}],
+                    "agents": [self.agent_binding(record)]}
+        args = argparse.Namespace(workspace_id=None, agent_id=None, execute=True, reason="same observation",
+                                  approval_ref="approved")
+        for _ in range(3):
+            with patch.object(d, "adapter", return_value=observed):
+                d.recover(self.root, self.child, d.read(path), path, args)
+        self.assertEqual(len(d.read(path)["recovery_receipts"]), 1)
 
     def test_explicit_reuse_requires_normal_acceptance_and_a_stable_same_configuration_locator(self):
-        previous = self.modern_record()
-        previous.update(status="retired", owner_acceptance={"head_commit": previous["binding"]["base_commit"]},
-                        closure_evidence={"disposition": "integrated", "native_closure": {
-                            "observation": {"agent": {"status": "closed", "activeTurn": None}},
-                            "queue": {"items": []}, "background": {"items": []}, "inputs_resolved": True}})
+        previous = self.accepted_reuse_record()
         path = d.runtime_path(self.root, self.child.name)
         d.save(path, previous)
         d.projection(self.root, self.child, previous, path)
@@ -860,17 +894,25 @@ class Delegation(unittest.TestCase):
             with self.assertRaisesRegex(TaskWorkflowError, "identical runtime"):
                 d.reuse_source(self.root, self.child.name, next_record)
             next_record["settings"]["model"] = previous["settings"]["model"]
+            for field in ("reuse_history_visibility", "allowed_paths", "required_tools", "forbidden_paths", "teamwork_permission"):
+                changed = copy.deepcopy(next_record)
+                changed["requirements"][field] = None if field == "reuse_history_visibility" else (
+                    "read_only" if field == "teamwork_permission" else ["different"])
+                with self.subTest(field=field), self.assertRaisesRegex(TaskWorkflowError, "original session/endpoint"):
+                    d.reuse_source(self.root, self.child.name, changed)
+            for field in ("timeline_endpoint", "native_session_id"):
+                changed = copy.deepcopy(previous)
+                changed["owner_acceptance"].pop(field)
+                d.save(path, changed)
+                with self.subTest(field=field), self.assertRaisesRegex(TaskWorkflowError, "original session/endpoint"):
+                    d.reuse_source(self.root, self.child.name, next_record)
             previous["quarantined"] = True
             d.save(path, previous)
             with self.assertRaisesRegex(TaskWorkflowError, "normally accepted"):
                 d.reuse_source(self.root, self.child.name, next_record)
 
     def test_same_task_rebind_reuses_the_accepted_archive_not_its_new_current_record(self):
-        previous = self.modern_record()
-        previous.update(status="retired", owner_acceptance={"head_commit": previous["binding"]["base_commit"]},
-                        closure_evidence={"disposition": "integrated", "native_closure": {
-                            "observation": {"agent": {"status": "closed", "activeTurn": None}},
-                            "queue": {"items": []}, "background": {"items": []}, "inputs_resolved": True}})
+        previous = self.accepted_reuse_record()
         path = d.runtime_path(self.root, self.child.name)
         d.save(path, previous)
         d.projection(self.root, self.child, previous, path)
@@ -901,8 +943,13 @@ class Delegation(unittest.TestCase):
                 return {"epoch": "epoch", "entries": [{"seq_end": 10}], "end_cursor": {"epoch": "epoch", "seq": 10},
                         "reset": False, "stale_cursor": False, "gap": False, "has_older": True, "has_newer": False}
             if operation == "reuse-agent":
+                self.assertEqual(payload["previous_session_id"], "native-session")
+                self.assertEqual(payload["previous_labels"], d.business_target(previous)["labels"])
+                self.assertEqual(payload["previous_timeline_endpoint"], previous["owner_acceptance"]["timeline_endpoint"])
                 return {"agent": {"id": previous["agent_id"], "workspaceId": previous["workspace_id"],
-                                  "cwd": str(self.target), "labels": payload["labels"]}}
+                                  "cwd": str(self.target), "labels": payload["labels"], "native_session_id": "native-session",
+                                  "provider": "codex", "model": "native-model", "currentModeId": "full-access",
+                                  "effectiveThinkingOptionId": "high"}}
             raise AssertionError(operation)
 
         with patch.object(d, "get_repo_root", return_value=self.root), \
@@ -948,15 +995,130 @@ class Delegation(unittest.TestCase):
             self.assertEqual(current["reuse_timeline_boundary"], {"epoch": "epoch", "seq": 10})
             send.assert_called_once()
 
-    def test_reuse_recovery_requires_exact_child_before_transferring_the_locator(self):
-        record = self.modern_record()
-        record["intent"] = "reuse-agent"
+    def test_reuse_requires_the_owner_accepted_endpoint_not_an_arbitrary_new_tail(self):
+        record = self.accepted_reuse_record()
+        def native(_record, operation, _payload):
+            self.assertEqual(operation, "timeline")
+            return {"epoch": "epoch", "entries": [{"seq_end": seq}],
+                    "end_cursor": {"epoch": "epoch", "seq": seq}, "reset": False,
+                    "stale_cursor": False, "gap": False, "has_older": True, "has_newer": False}
+        seq = 10
+        self.assertEqual(d.reuse_timeline_boundary(record, rpc=native), {"epoch": "epoch", "seq": 10})
+        seq = 11
+        with self.assertRaisesRegex(TaskWorkflowError, "changed after owner acceptance"):
+            d.reuse_timeline_boundary(record, rpc=native)
+        record["owner_acceptance"]["timeline_endpoint"] = {"epoch": "old-epoch", "seq": 11}
+        with self.assertRaisesRegex(TaskWorkflowError, "changed after owner acceptance"):
+            d.reuse_timeline_boundary(record, rpc=native)
+
+    def test_unsubmitted_reuse_retains_only_the_new_attempt_without_touching_its_predecessor(self):
+        previous = self.accepted_reuse_record()
         path = d.runtime_path(self.root, self.child.name)
+        archive = path.with_name(f"retired-{previous['attempt_id']}.json")
+        d.save(archive, previous)
+        d.projection(self.root, self.child, previous, path)
+        locator = self.root / ".trellis/.runtime/delegation-agents" / previous["agent_id"] / "context.json"
+        original_locator = d.read(locator)
+        for submitted_proof in (False, True):
+            record = copy.deepcopy(previous)
+            record.update(attempt_id="b" * 32, status="starting", owner_acceptance=None,
+                intent="reuse-agent" if submitted_proof else "preflight-reuse",
+                reuse_source={"task": self.child.name, "record_ref": str(archive),
+                    "attempt_id": previous["attempt_id"], "binding_revision": previous["binding"]["binding_revision"]})
+            if submitted_proof:
+                record["reuse_not_submitted"] = True
+            d.save(path, record)
+            d.checkout_claim(record, path)
+            args = argparse.Namespace(command="delegate-reconcile", child_task=str(self.child), recover=False,
+                disposition="retained", execute=True, reason="not submitted", approval_ref="approved")
+            with patch.object(d, "get_repo_root", return_value=self.root), \
+                 patch("common.task_workflow._task_dir", return_value=self.child), \
+                 patch.object(d, "adapter") as native, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(d.run(args), 0)
+                native.assert_not_called()
+            retained = d.read(path)
+            self.assertEqual(retained["status"], "retired")
+            self.assertIsNone(retained["agent_id"])
+            self.assertIsNone(retained["workspace_id"])
+            self.assertEqual(d.read(archive), previous)
+            self.assertEqual(d.read(locator), original_locator)
+            self.assertFalse((self.target / ".git/trellis-delegation-owner.json").exists())
+            _assert_delegated_record_closed(self.child.name, retained)
+
+    def test_reuse_start_persists_the_exact_preflight_or_submitted_boundary(self):
+        previous = self.accepted_reuse_record()
+        path = d.runtime_path(self.root, self.child.name)
+        archive = path.with_name(f"retired-{previous['attempt_id']}.json")
+        d.save(archive, previous)
+        locator = d.projection(self.root, self.child, previous, path)
+        original_locator = d.read(locator)
+        self.auth["route_dependency_admission"] = {
+            "admission_state": "ready", "task_route_revision": "1", "evidence_refs": ["native.md"],
+            "dependencies": ["pennix-lifecycle", "paseo", "git"]}
+        for outcome in ("preflight", "not_submitted", "unknown"):
+            bound = self.modern_record()
+            for key in ("attempt_id", "agent_id", "workspace_id", "worktree_path"):
+                bound.pop(key)
+            bound.update(status="bound", reuse_source={"task": self.child.name, "record_ref": str(archive),
+                "attempt_id": previous["attempt_id"], "binding_revision": previous["binding"]["binding_revision"],
+                "source_revision": d.digest(previous)})
+            d.save(path, bound)
+            calls = []
+            def native(_record, operation, _payload):
+                calls.append(operation)
+                if operation == "capability":
+                    return {"identity": {"pid": 1}, "creation_lifecycle": True, "timeline_input_sources": True,
+                        "features": dict.fromkeys(("queue", "queue_management", "background_work", "runtime_close"), True),
+                        "models": [{"id": "native-model", "thinkingOptions": [{"id": "high"}]}],
+                        "modes": [{"id": "full-access"}]}
+                if operation == "inspect":
+                    return {"identity": {"pid": 1}, "agents": [], "lifecycle": {"autoArchiveAfterMerge": False},
+                        "page_info": {"next_cursor": None, "complete": True}}
+                if operation == "timeline":
+                    if outcome == "preflight":
+                        raise TaskWorkflowError("TASK_DELEGATE_UNSAFE", "fixture: readonly preflight failed")
+                    return {"epoch": "epoch", "entries": [{}], "end_cursor": {"epoch": "epoch", "seq": 10},
+                        "reset": False, "stale_cursor": False, "gap": False, "has_older": True, "has_newer": False}
+                if operation == "reuse-agent":
+                    raise TaskWorkflowError("TASK_DELEGATE_REUSE_NOT_SUBMITTED" if outcome == "not_submitted"
+                        else "TASK_DELEGATE_UNSAFE", "fixture: transfer did not complete")
+                raise AssertionError(operation)
+            with patch.object(d, "get_repo_root", return_value=self.root), \
+                 patch("common.task_workflow._task_dir", return_value=self.child), \
+                 patch.object(d, "package_admission"), patch.object(d, "adapter", side_effect=native), \
+                 self.subTest(outcome=outcome), self.assertRaisesRegex(TaskWorkflowError, "fixture:"):
+                d.run(argparse.Namespace(command="delegate-start", child_task=str(self.child)))
+            saved = d.read(path)
+            self.assertEqual(saved["intent"], "preflight-reuse" if outcome == "preflight" else "reuse-agent")
+            self.assertEqual(saved.get("reuse_not_submitted") is True, outcome == "not_submitted")
+            self.assertEqual(calls[-1], "timeline" if outcome == "preflight" else "reuse-agent")
+            self.assertEqual(d.read(archive), previous)
+            self.assertEqual(d.read(locator), original_locator)
+            if outcome != "preflight":
+                d.checkout_claim(saved, path, release=True)
+
+    def test_reuse_recovery_requires_exact_child_before_transferring_the_locator(self):
+        previous = self.accepted_reuse_record()
+        record = self.modern_record()
+        record["attempt_id"] = "b" * 32
+        record["intent"] = "reuse-agent"
+        record["reuse_session_id"] = "native-session"
+        record["reuse_timeline_boundary"] = {"epoch": "epoch", "seq": 10}
+        path = d.runtime_path(self.root, self.child.name)
+        archive = path.with_name(f"retired-{previous['attempt_id']}.json")
+        d.save(archive, previous)
+        record["reuse_source"] = {"record_ref": str(archive), "attempt_id": previous["attempt_id"],
+            "binding_revision": previous["binding"]["binding_revision"], "source_revision": d.digest(previous)}
         d.save(path, record)
         args = argparse.Namespace(workspace_id=None, agent_id=None, execute=False)
         agent = self.agent_binding(record)
+        agent.update(native_session_id="native-session", provider="codex", model="native-model",
+                     currentModeId="full-access", effectiveThinkingOptionId="high")
 
         def inspect(_record, operation, _payload):
+            if operation == "timeline":
+                return {"epoch": "epoch", "entries": [{}], "end_cursor": {"epoch": "epoch", "seq": 10},
+                        "reset": False, "stale_cursor": False, "gap": False, "has_older": True, "has_newer": False}
             self.assertEqual(operation, "inspect")
             return {"workspaces": [{"id": "workspace", "workspaceDirectory": str(self.target)}],
                     "agents": [agent]}
@@ -966,8 +1128,28 @@ class Delegation(unittest.TestCase):
             d.recover(self.root, self.child, record, path, args, rpc=inspect)
         self.assertEqual(d.read(path), record)
         agent = self.agent_binding(record)
-        self.assertEqual(d.recover(self.root, self.child, record, path, args, rpc=inspect)["status"], "ready")
+        agent.update(native_session_id="native-session", provider="codex", model="native-model",
+                     currentModeId="full-access", effectiveThinkingOptionId="high")
+        preview = d.recover(self.root, self.child, record, path, args, rpc=inspect)
+        self.assertEqual(preview["status"], "observed")
+        self.assertEqual(preview["readiness"], {"mapping": "verified", "delivery": "not_checked"})
         self.assertEqual(d.read(path), record)
+
+    def test_legacy_pending_reuse_can_recover_exact_mapping_for_safety_only(self):
+        record = self.modern_record()
+        record.update(intent="reuse-agent", execution_permission="implementation")
+        path = d.runtime_path(self.root, self.child.name)
+        d.save(path, record)
+        observed = {"workspaces": [{"id": "workspace", "workspaceDirectory": str(self.target)}],
+                    "agents": [self.agent_binding(record)]}
+        args = argparse.Namespace(workspace_id=None, agent_id=None, execute=True, reason="legacy safety",
+                                  approval_ref="approved")
+        with patch.object(d, "adapter", return_value=observed) as native:
+            recovered = d.recover(self.root, self.child, record, path, args)
+        self.assertEqual(recovered["execution_permission"], "none")
+        self.assertTrue(recovered["quarantined"])
+        self.assertIsNone(recovered["intent"])
+        self.assertEqual([call.args[1] for call in native.call_args_list], ["inspect"])
 
     def test_historical_recovery_never_resurrects_permission_and_transferred_agents_cannot_be_interrupted(self):
         record = self.modern_record()
@@ -1223,6 +1405,7 @@ class Delegation(unittest.TestCase):
             if operation in {"queue", "timeline"}:
                 observed = delivery(_record, operation, payload)
                 if operation == "timeline":
+                    observed["end_cursor"] = {"epoch": "epoch", "seq": 10}
                     turns = {item["id"]: item["turn_id"] for item in record["inputs"]}
                     for entry in observed["entries"]:
                         entry["turn_id"] = turns[entry["message_ids"][0]]
@@ -1230,7 +1413,8 @@ class Delegation(unittest.TestCase):
             if operation == "inspect":
                 return self.native_inspection(record)
             if operation == "observe":
-                return {"agent": {**self.agent_binding(record), "activeTurn": None, "status": "closed"}}
+                return {"agent": {**self.agent_binding(record), "activeTurn": None, "status": "closed",
+                                  "native_session_id": "accepted-session"}}
             if operation == "background":
                 return {"items": []}
             raise AssertionError(operation)
@@ -1253,6 +1437,8 @@ class Delegation(unittest.TestCase):
         accepted = d.read(path)
         self.assertEqual(accepted["closure_evidence"]["disposition"], "integrated")
         self.assertEqual(accepted["owner_acceptance"]["result_revision"], d.digest(result))
+        self.assertEqual(accepted["owner_acceptance"]["timeline_endpoint"], {"epoch": "epoch", "seq": 10})
+        self.assertEqual(accepted["owner_acceptance"]["native_session_id"], "accepted-session")
 
         for change, error in (
             ("approval", "parent authorization was withdrawn"),
@@ -2785,7 +2971,7 @@ print('second safety finished before first RPC returned')
                 "page_info": {"next_cursor": None, "complete": True}}
         args = argparse.Namespace(workspace_id="selected-workspace", agent_id=None, execute=False)
         with patch.object(d, "adapter", return_value=page):
-            self.assertEqual(d.recover(self.root, self.child, record, path, args)["status"], "ready")
+            self.assertEqual(d.recover(self.root, self.child, record, path, args)["status"], "observed")
             page["workspaces"][0]["id"] = "neighbor-workspace"
             args.workspace_id = "neighbor-workspace"
             with self.assertRaisesRegex(TaskWorkflowError, "original creation identity"):

@@ -72,10 +72,14 @@ def reuse_timeline_boundary(record: dict, *, rpc):
             for flag in ("reset", "gap", "stale_cursor", "has_newer"))):
         fail("native reuse has no verified timeline boundary")
     if page.get("entries") == [] and page.get("has_older") is False and cursor is None:
-        return {"epoch": epoch, "seq": None}
-    if not isinstance(cursor, dict) or cursor.get("epoch") != epoch or type(cursor.get("seq")) is not int:
-        fail("native reuse has no verified timeline end cursor")
-    return {"epoch": epoch, "seq": cursor["seq"]}
+        boundary = {"epoch": epoch, "seq": None}
+    else:
+        if not isinstance(cursor, dict) or cursor.get("epoch") != epoch or type(cursor.get("seq")) is not int:
+            fail("native reuse has no verified timeline end cursor")
+        boundary = {"epoch": epoch, "seq": cursor["seq"]}
+    if boundary != record.get("owner_acceptance", {}).get("timeline_endpoint"):
+        fail("native history changed after owner acceptance; do not widen the accepted reuse prefix")
+    return boundary
 
 
 def native_lifecycle(record: dict, *, require_setup: bool = False, rpc=None):
@@ -115,7 +119,7 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
     positions = {}
     foreign_positions = {}
     unassigned_foreign = []
-    cursor, epoch = None, None
+    cursor, epoch, endpoint = None, None, None
     buffered = []
     while True:
         if not buffered:
@@ -135,6 +139,13 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
             fail("native timeline has a gap or unverified pagination; preserve pending inputs")
         if epoch is None and page["has_newer"]:
             fail("native timeline did not include its latest page; preserve pending inputs")
+        if epoch is None:
+            end = page.get("end_cursor")
+            if (isinstance(end, dict) and end.get("epoch") == page["epoch"]
+                    and type(end.get("seq")) is int):
+                endpoint = {"epoch": page["epoch"], "seq": end["seq"]}
+            elif page["entries"] == [] and page["has_older"] is False and end is None:
+                endpoint = {"epoch": page["epoch"], "seq": None}
         if epoch is not None and (page["epoch"] != epoch or page.get("reset")):
             fail("native timeline epoch changed while reading; preserve pending inputs")
         epoch = page["epoch"]
@@ -216,6 +227,10 @@ def refresh_delivery(record: dict, path: Path, *, rpc=None):
             elif item.get("delivery") != "withdrawn":
                 item["delivery"] = "unknown"
     record["timeline_epoch"] = epoch
+    if endpoint is not None:
+        record["timeline_endpoint"] = endpoint
+    else:
+        record.pop("timeline_endpoint", None)
     boundary = record.get("reuse_timeline_boundary") or {}
     prior_end = boundary.get("seq") if boundary.get("epoch") == epoch else None
     record["unresolved_foreign_inputs"] = [entry for entry in unassigned_foreign
@@ -557,7 +572,8 @@ def close_native(record: dict, path: Path, *, cancel: bool, retain: bool = False
     if not closure_inputs_resolved(record, allow_retained=cancel or retain):
         fail("unknown input delivery remains; empty queue is not withdrawal evidence")
     evidence = {"observation": observation, "queue": record["queue_evidence"],
-                "background": work, "inputs_resolved": True}
+                "background": work, "inputs_resolved": True,
+                "timeline_endpoint": record.get("timeline_endpoint")}
     if record["binding"].get("target_mode") == "worktree":
         evidence["workspace_setup"] = prove_workspace_setup_closed(record, rpc=rpc)
     final_queue = rpc(record, "queue", agent_payload(record))

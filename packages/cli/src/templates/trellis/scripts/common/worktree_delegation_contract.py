@@ -250,14 +250,16 @@ def freeze(root: Path, child_dir: Path, target: Path, branch: str | None, integr
         fail("unknown settings field")
     if any(settings.get(k, "native_default") != "native_default" for k in ["sandbox", "approval", "reviewer", "context"]):
         fail("bottom-level permissions and context must retain native defaults")
-    fields = {"version", "required_rules", "required_skills", "required_tools", "checks", "resources", "allowed_paths", "forbidden_paths", "setup_ref", "teamwork_permission"}
+    fields = {"version", "required_rules", "required_skills", "required_tools", "checks", "resources", "allowed_paths", "forbidden_paths", "setup_ref", "teamwork_permission", "reuse_history_visibility"}
     if requirements.get("version") != 1 or set(requirements) - fields or not isinstance(requirements.get("allowed_paths"), list) or not requirements["allowed_paths"]:
         fail("requirements v1 and nonempty allowed_paths required")
-    for key in fields - {"version", "setup_ref", "teamwork_permission"}:
+    for key in fields - {"version", "setup_ref", "teamwork_permission", "reuse_history_visibility"}:
         if key in requirements and (not isinstance(requirements[key], list) or any(not isinstance(item, str) or not item or "\0" in item for item in requirements[key])):
             fail(f"requirements {key} must contain nonempty strings")
     if requirements.get("teamwork_permission", "none") not in {"none", "read_only"}:
         fail("Teamwork may only be absent or read_only")
+    if requirements.get("reuse_history_visibility") not in {None, "accepted_chain"}:
+        fail("reuse history visibility must explicitly permit the entire accepted chain")
     if "setup_ref" in requirements:
         file_ref(child_dir, requirements["setup_ref"])
     if not isinstance(branch, str) or not branch:
@@ -573,6 +575,8 @@ def reuse_source(root: Path, task_ref: str, record: dict) -> tuple[dict, Path]:
         if reference["record_ref"] != str(previous_path):
             fail("reuse source must be the exact current or retired controller record")
     previous = _read_bound_record(root, previous_dir, previous_path)
+    if reference and digest({key: value for key, value in previous.items() if key != "reused_by"}) != reference.get("source_revision"):
+        fail("accepted reuse source changed after binding")
     _assert_delegated_record_closed(previous_dir.name, previous)
     binding = previous["binding"]
     if (binding.get("format_version") != 3 or previous.get("quarantined") or previous.get("reused_by")
@@ -588,6 +592,17 @@ def reuse_source(root: Path, task_ref: str, record: dict) -> tuple[dict, Path]:
             or previous.get("worktree_path") != record["binding"]["target_locator"]
             or binding.get("execution_branch") != record["binding"]["execution_branch"]):
         fail("reuse requires a normally accepted, closed, same-checkout agent with identical runtime/role configuration")
+    acceptance = previous["owner_acceptance"]
+    if (record["requirements"].get("reuse_history_visibility") != "accepted_chain"
+            or not acceptance.get("timeline_endpoint") or not acceptance.get("native_session_id")
+            or not isinstance(previous.get("launch_tools"), dict)
+            or not previous.get("checkout_git_dir")
+            or binding.get("setup_sha256") != record["binding"].get("setup_sha256")
+            or any(previous["requirements"].get(key, [] if key != "teamwork_permission" else "none")
+                   != record["requirements"].get(key, [] if key != "teamwork_permission" else "none")
+                   for key in ("required_tools", "allowed_paths", "forbidden_paths", "teamwork_permission"))):
+        fail("reuse requires accepted history visibility, original session/endpoint and identical launch authority")
+    assert_worktree(previous)
     locator = root / ".trellis/.runtime/delegation-agents" / previous["agent_id"] / "context.json"
     expected = {"version": 1, "kind": "delegation_agent_locator", "agent_id": previous["agent_id"],
                 "context_ref": str(previous_path.with_name("context.json"))}

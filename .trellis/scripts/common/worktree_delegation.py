@@ -94,7 +94,8 @@ def controller_transaction(root: Path):
                      "execution_permission", "cancel_requested", "quarantined", "daemon_identity",
                      "inputs", "withdrawals", "native_closure", "queue_evidence", "timeline_epoch",
                      "independent_foreign_turns", "unresolved_foreign_inputs",
-                     "agent_creation_key", "workspace_creation_key")
+                     "agent_creation_key", "workspace_creation_key", "reuse_not_submitted",
+                     "reuse_source", "reuse_session_id", "reuse_timeline_boundary", "launch_tools", "timeline_endpoint")
         expected = copy.deepcopy({key: record.get(key) for key in protected})
         original_owners = owners(child_dir, safety=safety)
         save(path, record)
@@ -190,6 +191,7 @@ def prepare_agent(root: Path, child_dir: Path, record: dict, path: Path, *, rpc=
     if codegraph and not tool:
         fail("required CodeGraph executable is unavailable to the controller")
     tool_payload = {"codegraph_command": str(Path(tool).resolve(strict=True))} if tool else {}
+    record["launch_tools"] = tool_payload
     if modern and not record.get("agent_id"):
         record["agent_id"] = str(uuid.uuid4())
     if modern:
@@ -235,7 +237,7 @@ def prepare_agent(root: Path, child_dir: Path, record: dict, path: Path, *, rpc=
             send_input(root, child_dir, record, path, "prepare", rpc=rpc)
 
 
-def _complete_reuse(root: Path, child_dir: Path, record: dict, path: Path) -> None:
+def _reuse_transfer_source(record: dict, path: Path) -> tuple[dict, Path, dict]:
     reference = record["reuse_source"]
     source_path = Path(reference["record_ref"])
     source = read(source_path)
@@ -244,9 +246,21 @@ def _complete_reuse(root: Path, child_dir: Path, record: dict, path: Path) -> No
     if (source.get("status") != "retired" or source.get("attempt_id") != reference["attempt_id"]
             or (source.get("binding") or {}).get("binding_revision") != reference["binding_revision"]
             or source.get("control_project_id") != record["control_project_id"]
+            or digest({key: value for key, value in source.items() if key != "reused_by"}) != reference.get("source_revision")
+            or source.get("owner_acceptance", {}).get("native_session_id") != record.get("reuse_session_id")
+            or source.get("owner_acceptance", {}).get("timeline_endpoint") != record.get("reuse_timeline_boundary")
             or source.get("agent_id") != record["agent_id"] or source.get("workspace_id") != record["workspace_id"]
             or source.get("reused_by") not in (None, transferred)):
         fail("prior reuse source no longer matches the directly observed native transfer")
+    return source, source_path, transferred
+
+
+def _complete_reuse(root: Path, child_dir: Path, record: dict, path: Path) -> None:
+    source, source_path, transferred = _reuse_transfer_source(record, path)
+    assert_worktree(record)
+    if git(Path(record["worktree_path"]), "rev-parse", "HEAD") != record["binding"]["base_commit"]:
+        fail("reused checkout changed during native transfer; preserve its submitted intent")
+    source_clean(record, path)
     projection(root, child_dir, record, path)
     if source.get("reused_by") != transferred:
         save(source_path, {**source, "reused_by": transferred})
@@ -257,6 +271,13 @@ def _require_reuse_binding(record: dict, agent: dict) -> None:
     if (agent.get("id") != record["agent_id"] or agent.get("workspaceId") != target["workspace_id"]
             or not isinstance(agent.get("cwd"), str)
             or Path(agent["cwd"]).resolve() != Path(record["worktree_path"])
+            or agent.get("native_session_id") != record.get("reuse_session_id")
+            or not record.get("reuse_session_id")
+            or agent.get("activeTurn") or agent.get("archivedAt") or agent.get("internal") is True
+            or agent.get("provider") != record["settings"]["provider"]
+            or agent.get("model") != record["settings"]["model"]
+            or agent.get("currentModeId") != record["settings"]["mode"]
+            or (agent.get("effectiveThinkingOptionId") or agent.get("thinkingOptionId")) != record["settings"]["effort"]
             or any((agent.get("labels") or {}).get(key) != value for key, value in target["labels"].items())):
         fail("native reuse outcome is unknown; preserve the new binding and intent")
 
@@ -289,8 +310,9 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
     if len(spaces) != 1 or spaces[0].get("id") != workspace_id or not spaces[0].get("workspaceDirectory"):
         fail("native workspace identity is unverified")
     tree = contract.workspace_checkout(record, spaces[0]) if modern else Path(spaces[0]["workspaceDirectory"]).resolve()
-    adopted = {**record, "workspace_id": workspace_id, "worktree_path": str(tree),
-               "native_workspace_directory": spaces[0]["workspaceDirectory"]}
+    adopted = copy.deepcopy(record)
+    adopted.update(workspace_id=workspace_id, worktree_path=str(tree),
+                   native_workspace_directory=spaces[0]["workspaceDirectory"])
     if not modern:
         assert_worktree(adopted)
     if record.get("workspace_id") and (record["workspace_id"] != workspace_id or record.get("worktree_path") != adopted["worktree_path"]):
@@ -317,7 +339,13 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
             fail("recovery cannot replace an existing agent")
         adopted.update({"agent_id": agent_id, "status": "running", "native_agent_cwd": agent["cwd"]})
         if record.get("intent") == "reuse-agent":
-            _require_reuse_binding(adopted, agent)
+            if record.get("reuse_session_id") and record.get("reuse_source", {}).get("source_revision"):
+                _require_reuse_binding(adopted, agent)
+                _reuse_transfer_source(adopted, path)
+                reuse_timeline_boundary({**adopted, "owner_acceptance": {
+                    "timeline_endpoint": adopted.get("reuse_timeline_boundary")}}, rpc=rpc)
+            else:
+                adopted.update(execution_permission="none", quarantined=True)
     elif not modern and record["intent"] == "prepare-agent" and args.delivery_evidence_ref:
         if any(a and a.get("labels", {}).get("trellis.attempt") == record["attempt_id"] for a in observed.get("agents", [])):
             fail("native attempt agent exists; map its exact ID instead of asserting absence")
@@ -336,7 +364,8 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
             if record.get("intent") != "prepare-workspace":
                 fail("recovery requires the exact preallocated native Agent identity")
         if not args.execute:
-            return {"status": "ready", "recovery": evidence, "adopted": adopted}
+            return {"status": "observed", "readiness": {"mapping": "verified", "delivery": "not_checked"},
+                    "recovery": evidence, "adopted": adopted}
         if not args.reason or not args.approval_ref:
             fail("explicit recovery reason and existing approval reference required")
         if record.get("daemon_identity") != observed.get("identity"):
@@ -344,8 +373,6 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
             adopted["daemon_identity"] = observed["identity"]
         if not agent_id:
             checkout_claim(adopted, path)
-        adopted.setdefault("recovery_receipts", []).append({**evidence, "reason": args.reason,
-                                                          "approval_ref": args.approval_ref})
         save(path, adopted)
         if record.get("intent") == "send_pending":
             refresh_delivery(adopted, path, rpc=rpc)
@@ -355,8 +382,12 @@ def recover(root: Path, child_dir: Path, record: dict, path: Path, args, *, rpc=
                 fail("unknown send remains unproven; do not replay or erase the intent")
         elif record.get("intent") not in {None, "prepare-agent", "prepare-workspace", "reuse-agent"}:
             fail("native stopping intent requires queue/background closure, not delivery assertions")
-        if record.get("intent") == "reuse-agent":
+        if record.get("intent") == "reuse-agent" and not adopted.get("quarantined"):
             _complete_reuse(root, child_dir, adopted, path)
+        receipt = {**evidence, "reason": args.reason, "approval_ref": args.approval_ref}
+        receipts = adopted.setdefault("recovery_receipts", [])
+        if receipt not in receipts:
+            receipts.append(receipt)
         adopted["intent"] = None
         adopted.pop("send_pending", None)
         save(path, adopted)
@@ -457,7 +488,8 @@ def run(args):
                     source_path = path.with_name(f"retired-{source['attempt_id']}.json")
                 record["reuse_source"] = {"task": args.reuse_task, "record_ref": str(source_path),
                                           "attempt_id": source["attempt_id"],
-                                          "binding_revision": source["binding"]["binding_revision"]}
+                                          "binding_revision": source["binding"]["binding_revision"],
+                                          "source_revision": digest({key: value for key, value in source.items() if key != "reused_by"})}
             record.update({"status": "bound", "control_project_id": digest(str(root).encode()), "execution_permission": "preparation"})
             if previous:
                 previous_id = previous.get("attempt_id") or previous["binding"]["binding_revision"]
@@ -477,6 +509,13 @@ def run(args):
                     operation == "start" or operation == "reconcile" and not args.recover and args.disposition == "retained"):
                 _clear_absent_agent(root, record, path)
             b = record["binding"]
+            reuse_preflight = (record.get("intent") == "preflight-reuse"
+                               or bool(record.get("reuse_not_submitted")))
+            if reuse_preflight and operation not in {"inspect", "reconcile"}:
+                fail("reuse was not submitted; retain the new attempt without interrupting its accepted predecessor")
+            if reuse_preflight and operation == "inspect":
+                print(json.dumps({"record": record, "observations": {}, "candidates": {}}, ensure_ascii=False))
+                return 0
             if record.get("pending_retirement") and operation not in {"inspect", "reconcile"}:
                 fail("retirement is pending; reconcile before starting or sending any other action")
             if operation == "start":
@@ -593,23 +632,45 @@ def run(args):
                             or source["binding"]["binding_revision"] != reference["binding_revision"]):
                         fail("previous accepted package changed after the explicit reuse binding")
                     record.update({"agent_id": source["agent_id"], "workspace_id": source["workspace_id"],
-                                   "worktree_path": source["worktree_path"], "intent": "reuse-agent"})
+                                   "worktree_path": source["worktree_path"], "intent": "preflight-reuse"})
+                    for key in ("native_agent_cwd", "native_workspace_directory"):
+                        if key in source:
+                            record[key] = source[key]
                     if git(Path(record["worktree_path"]), "rev-parse", "HEAD") != b["base_commit"]:
                         fail("reused checkout is not at the new approved starting HEAD")
                     source_clean(record, path)
                     record["checkout_git_dir"] = git(Path(record["worktree_path"]), "rev-parse", "--absolute-git-dir")
+                    codegraph = "codegraph" in record["requirements"].get("required_tools", [])
+                    tool = shutil.which("codegraph") if codegraph else None
+                    if codegraph and not tool:
+                        fail("required CodeGraph executable is unavailable to the controller")
+                    launch_tools = {"codegraph_command": str(Path(tool).resolve(strict=True))} if tool else {}
+                    if launch_tools != source.get("launch_tools"):
+                        fail("original launch tools changed; create a new Agent instead of reusing its session")
+                    record["launch_tools"] = launch_tools
+                    record["reuse_session_id"] = source["owner_acceptance"]["native_session_id"]
                     save(path, record)
                     record["reuse_timeline_boundary"] = reuse_timeline_boundary(
                         source, rpc=lambda old, operation, payload: rpc(record, operation, payload, native_record=old))
                     if read(source_path) != source or record.get("cancel_requested"):
                         fail("accepted reuse source or cancellation changed while reading its timeline")
                     checkout_claim(record, path)
+                    record["intent"] = "reuse-agent"
                     save(path, record)
-                    agent = rpc(record, "reuse-agent", {**agent_payload(record), "workspace_id": record["workspace_id"],
-                        "previous_attempt_id": reference["attempt_id"],
-                        "model": record["settings"]["model"], "effort": record["settings"]["effort"],
-                        "labels": {"trellis.control": record["control_project_id"], "trellis.child": b["child_task_id"],
-                                   "trellis.attempt": record["attempt_id"]}})["agent"]
+                    try:
+                        agent = rpc(record, "reuse-agent", {**agent_payload(record), "workspace_id": record["workspace_id"],
+                            "previous_attempt_id": reference["attempt_id"],
+                            "previous_labels": business_target(source)["labels"],
+                            "previous_session_id": record["reuse_session_id"],
+                            "previous_timeline_endpoint": record["reuse_timeline_boundary"],
+                            "model": record["settings"]["model"], "effort": record["settings"]["effort"],
+                            "labels": {"trellis.control": record["control_project_id"], "trellis.child": b["child_task_id"],
+                                       "trellis.attempt": record["attempt_id"]}})["agent"]
+                    except TaskWorkflowError as error:
+                        if error.code == "TASK_DELEGATE_REUSE_NOT_SUBMITTED":
+                            record["reuse_not_submitted"] = True
+                            save(path, record)
+                        raise
                     _require_reuse_binding(record, agent)
                     _complete_reuse(root, child_dir, record, path)
                     record.update({"status": "running", "intent": None})
@@ -728,6 +789,27 @@ def run(args):
                     return 0
                 fail("legacy inputs have no message-scoped contract; retain before rebinding")
             elif operation == "reconcile":
+                if reuse_preflight:
+                    if args.recover or args.disposition != "retained":
+                        fail("unsubmitted reuse can only retain the new attempt; the predecessor remains untouched")
+                    evidence = {"disposition": "retained", "resource_absent": True,
+                                "reuse_not_submitted": {"source": record["reuse_source"],
+                                    "agent_id": record["agent_id"], "workspace_id": record["workspace_id"],
+                                    "intent": record["intent"]}}
+                    if not args.execute:
+                        print(json.dumps({"status": "ready", "evidence": evidence}, ensure_ascii=False))
+                        return 0
+                    if not args.reason or not args.approval_ref:
+                        fail("explicit reason and existing approval reference required")
+                    checkout_claim(record, path, release=True, retirement_pending=True)
+                    record.update(status="retired", intent=None, agent_id=None, workspace_id=None,
+                                  execution_permission="none", retirement_request={key: getattr(args, key, None)
+                                      for key in ("disposition", "reason", "approval_ref", "writer_evidence_ref", "acceptance_ref")},
+                                  closure_evidence={**evidence, "reason": args.reason, "approval_ref": args.approval_ref})
+                    record.pop("reuse_not_submitted", None)
+                    save(path, record)
+                    print(json.dumps(record, ensure_ascii=False))
+                    return 0
                 if args.recover:
                     print(json.dumps(recover(root, child_dir, record, path, args, rpc=rpc), ensure_ascii=False))
                     return 0
@@ -893,6 +975,10 @@ def run(args):
                                             "acceptance_ref": acceptance_ref}
                     evidence["native_closure"] = close_native(
                         record, path, cancel=False, retain=args.disposition == "retained", rpc=rpc)
+                    if owner_acceptance is not None:
+                        owner_acceptance.update(
+                            timeline_endpoint=evidence["native_closure"].get("timeline_endpoint"),
+                            native_session_id=evidence["native_closure"]["observation"].get("agent", {}).get("native_session_id"))
                     contract.task_inputs(child_dir, require_authorization=bool(result))
                     if result:
                         current(root, child_dir)
