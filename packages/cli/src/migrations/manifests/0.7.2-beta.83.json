@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.83",
+  "description": "批准来源恢复保持明确字典类型分支，修复 Python 静态类型检查",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "字典访问保留在已核实类型的分支中，不改变批准来源、答案及候选的接受条件；继承 beta.82 的无改动快照恢复修复。",
+  "migrations": [],
+  "notes": "No task-record migration required. Preview and apply the native project update."
+}

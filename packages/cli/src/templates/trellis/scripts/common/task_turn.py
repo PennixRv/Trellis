@@ -338,11 +338,12 @@ def begin(root: Path, event: dict) -> dict:
         source = turn["approval_source"]
         if isinstance(source, dict):
             prior = context.get("approval_answer")
-            same = isinstance(prior, dict) and all(prior.get(field) == source[field] for field in (
-                "session_id", "task_id", "task_path", "purpose", "candidate_digest"))
-            sources = dict(prior.get("sources", {})) if same else {}
-            if same and isinstance(prior.get("answer_digest"), str):
-                sources[prior["answer_digest"]] = prior["answer_turn"]
+            sources = {}
+            if isinstance(prior, dict) and all(prior.get(field) == source[field] for field in (
+                    "session_id", "task_id", "task_path", "purpose", "candidate_digest")):
+                sources = dict(prior.get("sources", {}))
+                if isinstance(prior.get("answer_digest"), str):
+                    sources[prior["answer_digest"]] = prior["answer_turn"]
             sources[prompt_digest] = turn_id
             context["approval_answer"] = {**source, "sources": sources}
         context["turn"] = turn
