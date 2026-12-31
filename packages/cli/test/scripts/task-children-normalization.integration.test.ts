@@ -182,7 +182,7 @@ describe.skipIf(!hasPython())(
       ["a string", "08-19-not-a-list"],
       ["a number", 42],
       ["an object", { "08-19-kid": true }],
-    ])("`add-subtask` normalizes %s instead of crashing", (_label, value) => {
+    ])("`add-subtask` normalizes only legacy null and preserves %s", (_label, value) => {
       const child = "08-19-standalone";
       makeTask(tmp, child);
       setChildren(tmp, PARENT, value);
@@ -194,8 +194,9 @@ describe.skipIf(!hasPython())(
         fixtureDirectory(tmp, child),
       );
       expect(r.stderr).not.toContain("TypeError");
-      expect(r.status).toBe(0);
-      expect(readChildren(tmp, PARENT)).toEqual([child]);
+      expect(r.status).toBe(value === null ? 0 : 1);
+      expect(readChildren(tmp, PARENT)).toEqual(value === null ? [child] : value);
+      if (value !== null) expect(r.stderr).toContain("TASK_DATA_INVALID");
     });
 
     it("`remove-subtask` refuses a one-sided relationship when the field was null", () => {

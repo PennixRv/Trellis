@@ -84,6 +84,9 @@ describe("CLI Teamwork coordinator runtime", () => {
       "exit-unconfirmed",
       "drain-timeout",
       "protocol-conflict",
+      "recoverable-repeat",
+      "recoverable-progress",
+      "resumed-repeat",
     ] as const)(
     "settles native input and captured output from its original evidence: %s",
     async (condition) => {
@@ -131,6 +134,19 @@ describe("CLI Teamwork coordinator runtime", () => {
         launch: { instructions: "Read-only review", context: "" },
       } as unknown as TeammateDispatchContext;
       publishClaim(root, context);
+      if (condition === "resumed-repeat") {
+        context.automaticResumeFrom = "old-attempt";
+        context.automaticResumeThread = "thread-1";
+        vi.spyOn(lineage, "readAutomaticResumeAdmission").mockReturnValue({
+          threadId: "thread-1", turnId: "old-turn", interrupted: true, remainingMs: 2400000,
+        });
+        for (const state of ["ASSIGNED", "FAILED"] as const) await teamwork.recordCoordinationEvent({
+          sessionId: "native-settle", cwd: root, by: "main", batchId: "batch",
+          entity: "attempt", action: "state_transition", state, terminal: state === "FAILED",
+          assignmentId: "work", attemptId: "old-attempt", teammateId: "old-worker",
+          planHash: context.plan.planHash, payload: { failureCategory: "unavailable" },
+        });
+      }
       const child = Object.assign(new EventEmitter(), {
         pid: 1234,
         stdin: new PassThrough(),
@@ -161,6 +177,9 @@ describe("CLI Teamwork coordinator runtime", () => {
         "exit-unconfirmed",
         "drain-timeout",
         "protocol-conflict",
+        "recoverable-repeat",
+        "recoverable-progress",
+        "resumed-repeat",
       ].includes(condition);
       let releaseDrain: (() => void) | undefined;
       if (condition === "drain-timeout") {
@@ -200,6 +219,18 @@ describe("CLI Teamwork coordinator runtime", () => {
               }
             : undefined,
         parseLine(line) {
+          if (line === "recoverable") {
+            parsed = true;
+            return { events: [{ kind: "progress",
+              payload: { willRetry: true, detail: { kind: "recoverable_error", message: "fixture 503" } },
+              failure: { category: "unavailable" } }] };
+          }
+          if (line === "real progress") {
+            return { events: [{ kind: "progress", payload: { detail: { kind: "mcp_progress" } } }] };
+          }
+          if (line === "warning") {
+            return { events: [{ kind: "progress", payload: { detail: { kind: "warning", message: "ordinary warning" } } }] };
+          }
           if (line === "protocol conflict") {
             protocolConflict = true;
             return {
@@ -242,6 +273,28 @@ describe("CLI Teamwork coordinator runtime", () => {
             requestId: 1,
             wire: "original input",
           });
+          if (condition === "resumed-repeat") {
+            child.stdout.write("recoverable\n");
+            return;
+          }
+          if (condition === "recoverable-repeat" || condition === "recoverable-progress") {
+            child.stdout.write("recoverable\n");
+            await vi.waitFor(() => expect(appendEventMock).toHaveBeenCalledWith(
+              "native-settle", expect.objectContaining({ kind: "progress", willRetry: true }), undefined,
+            ));
+            await new Promise((resolve) => setImmediate(resolve));
+            expect(child.kill).not.toHaveBeenCalled();
+            if (condition === "recoverable-progress") {
+              child.stdout.write("real progress\nrecoverable\n");
+              await vi.waitFor(() => expect(appendEventMock).toHaveBeenCalledWith(
+                "native-settle", expect.objectContaining({ kind: "progress", detail: { kind: "mcp_progress" } }), undefined,
+              ));
+              await new Promise((resolve) => setImmediate(resolve));
+              expect(child.kill).not.toHaveBeenCalled();
+            }
+            child.stdout.write("warning\nrecoverable\n");
+            return;
+          }
           child.stdout.write(
             condition === "drain-timeout"
               ? "captured failure\nlate binding\n"
@@ -309,13 +362,21 @@ describe("CLI Teamwork coordinator runtime", () => {
         expect(starts).toHaveLength(1);
         expect(clock).toHaveLength(1);
         expect(onStarted).toHaveBeenCalledOnce();
-      } else if (condition === "confirmed") {
+      } else if (condition === "confirmed" || condition === "recoverable-repeat" || condition === "recoverable-progress"
+          || condition === "resumed-repeat") {
         expect(result).toMatchObject({ kind: "failed", terminal: true });
+        if (condition !== "confirmed") expect(result).toMatchObject({
+          failure: { category: "unavailable" }, reason: expect.stringContaining("native retry did not recover"),
+        });
         expect(starts).toHaveLength(1);
         expect(clock).toHaveLength(1);
         expect(onStarted).toHaveBeenCalledOnce();
         expect(starts[0].seq).toBeLessThan(clock[0].seq);
         expect(clock[0].seq).toBeLessThan(exit?.seq ?? 0);
+        if (exit?.kind === "coordination") {
+          expect(exit.payload?.consumedMs).toEqual(expect.any(Number));
+          expect(Number(exit.payload?.consumedMs)).toBeGreaterThanOrEqual(0);
+        }
       } else if (
         condition !== "exit-unconfirmed" &&
         condition !== "drain-timeout"
@@ -345,7 +406,7 @@ describe("CLI Teamwork coordinator runtime", () => {
     },
   );
 
-  it("rechecks same-pack recovery after native inspection and before the original input write", async () => {
+  it.each(["manual", "automatic"] as const)("rechecks %s same-pack recovery after inspection and before input", async (mode) => {
     const taskRoot = fs.mkdtempSync(
       path.join(os.tmpdir(), "trellis-last-send-"),
     );
@@ -364,20 +425,30 @@ describe("CLI Teamwork coordinator runtime", () => {
         batchId: "batch",
         taskId: "task",
         planHash: "a".repeat(64),
-        resumeOf: { codexSessionId: "thread-1" },
+        ...(mode === "manual" ? { resumeOf: { codexSessionId: "thread-1" } } : {}),
       },
       assignment: {
         briefPath: "brief.json",
         assignmentId: "work",
         sourceDigest: "b".repeat(64),
         briefDigest: "c".repeat(64),
+        executionBudgetSeconds: 2400,
       },
+      ...(mode === "automatic" ? { automaticResumeFrom: "old-attempt", automaticResumeThread: "thread-1" } : {}),
       attemptId: "attempt",
       teammateId: "worker",
       profile: { provider: "codex", options: {} },
       launch: { instructions: "Read-only review.", context: "" },
     } as unknown as TeammateDispatchContext;
     publishClaim(taskRoot, context);
+    if (mode === "automatic") {
+      for (const state of ["ASSIGNED", "FAILED"] as const) await teamwork.recordCoordinationEvent({
+        sessionId: "last-send", cwd: taskRoot, by: "main", batchId: "batch",
+        entity: "attempt", action: "state_transition", state, terminal: state === "FAILED",
+        assignmentId: "work", attemptId: "old-attempt", teammateId: "old-worker",
+        planHash: context.plan.planHash, payload: { failureCategory: "unavailable" },
+      });
+    }
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(),
       stdout: new PassThrough(),
@@ -388,10 +459,13 @@ describe("CLI Teamwork coordinator runtime", () => {
       return true;
     });
     spawnMock.mockReturnValue(child);
-    const recovery = vi
+    const recovery = mode === "manual" ? vi
       .spyOn(lineage, "readTeamworkResumeAdmission")
       .mockResolvedValueOnce({ turnId: "original-turn", interrupted: true })
-      .mockRejectedValueOnce(new Error("original recovery ancestry changed"));
+      .mockRejectedValueOnce(new Error("original recovery ancestry changed"))
+      : vi.spyOn(lineage, "readAutomaticResumeAdmission")
+        .mockReturnValueOnce({ threadId: "thread-1", turnId: "original-turn", interrupted: true, remainingMs: 2400000 })
+        .mockImplementationOnce(() => { throw new Error("original recovery ancestry changed"); });
     let delivered = false;
     vi.spyOn(adapters, "getAdapter").mockReturnValue({
       provider: "codex",

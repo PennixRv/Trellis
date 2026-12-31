@@ -21,7 +21,7 @@ from .io import JSON_READ_MISSING, read_json_checked, write_json
 from .task_move import layout_lock, require_settled_layout
 from .task_utils import resolve_task_dir
 from .task_workflow import (
-    DESIGN_REVIEW_REF, PHASE_IDS, TaskWorkflowError, _artifact_digest, _state,
+    DESIGN_REVIEW_REF, PHASE_IDS, TaskWorkflowError, _state,
     assess_step, design_preflight, require_design_review,
 )
 
@@ -31,6 +31,7 @@ SCOPES = ("independent_task_intake",)
 CANDIDATE_REVIEW_SCOPE = "candidate_review"
 MAX_PROMPT_CHARS = 1024 * 1024
 NATIVE_TASKLESS_REPLY = "native_taskless_reply"
+NATIVE_REPLY = "native_reply"
 TICKET_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_CORRECTIONS = 2
 TICKET_SECONDS = 30
@@ -180,8 +181,9 @@ def _save(path: Path, context: dict) -> None:
 def _turn(context: dict, session: str | None = None, turn_id: str | None = None) -> dict:
     value = context.get("turn")
     if (not isinstance(value, dict)
-            or set(value) != {"schema_version", "session_id", "turn_id", "prompt_digest", "corrections",
-                              "evidence", "answers", "interrupted", "observed_task"}
+            or set(value) - {"approval_source", "foreground_wait_at_start"} != {
+                "schema_version", "session_id", "turn_id", "prompt_digest", "corrections",
+                "evidence", "answers", "interrupted", "observed_task"}
             or type(value.get("schema_version")) is not int
             or value["schema_version"] != 1
             or type(value.get("corrections")) is not int
@@ -236,7 +238,7 @@ def _snapshot(root: Path, context: dict, turn: dict) -> dict | None:
     if state:
         for phase, record in state["phases"].items():
             if record["status"] != "not_started":
-                artifacts[phase] = _artifact_digest(directory, record["artifact_refs"])
+                artifacts[phase] = record["artifact_revision"]
     phase_id = state["current_phase_id"] if state else None
     phase = state["phases"][phase_id] if state and phase_id else {}
     accepted_contract = (phase_id == PHASE_IDS[2] and phase.get("status") == "accepted"
@@ -289,9 +291,16 @@ def begin(root: Path, event: dict) -> dict:
                 "prompt_digest": prompt_digest,
                 "corrections": 0,
                 "evidence": None, "answers": {}, "interrupted": False,
+                "approval_source": None,
+                "foreground_wait_at_start": bool(_foreground_wait_hint(root, session)),
                 }
         snapshot = _snapshot(root, context, {})
         turn["observed_task"] = snapshot["path"] if snapshot else None
+        for name in ("approval_wait", "approval_answer", "design_acceptance"):
+            source = context.get(name)
+            if (not snapshot or snapshot["approval_purpose"] is None
+                    or not isinstance(source, dict) or source.get("task_path") != snapshot["path"]):
+                context.pop(name, None)
         context.pop("taskless_turn", None)
         if (snapshot is None and context.get("current_task") is None
                 and context.get("current_run") is None
@@ -299,14 +308,43 @@ def begin(root: Path, event: dict) -> dict:
                             for name in ("approval_wait", "approval_answer", "design_acceptance"))):
             context["taskless_turn"] = {
                 "session_id": session, "turn_id": turn_id, "prompt_digest": prompt_digest}
-        waiting = context.pop("approval_wait", None)
-        context.pop("approval_answer", None)
-        context.pop("design_acceptance", None)
+        waiting = context.get("approval_wait")
+        native = context.get("design_acceptance")
+        if (not isinstance(native, dict) or native.get("answer_status") != "complete"
+                or native.get("declined") is True):
+            context.pop("design_acceptance", None)
         if (prompt.strip() and isinstance(waiting, dict) and snapshot
                 and waiting.get("session_id") == session and waiting.get("task_id") == snapshot["id"]
                 and waiting.get("task_path") == snapshot["path"]
                 and waiting.get("purpose") == snapshot["approval_purpose"]):
-            context["approval_answer"] = {**waiting, "answer_turn": turn_id, "answer_digest": prompt_digest}
+            turn["approval_source"] = {**waiting, "answer_turn": turn_id, "answer_digest": prompt_digest}
+        elif prompt.strip() and snapshot and snapshot["approval_purpose"]:
+            # Capture provenance, not assent; the phase caller interprets the real text.
+            try:
+                review = _read(root / snapshot["path"] / DESIGN_REVIEW_REF)
+                candidate = review.get("candidate")
+                if (isinstance(candidate, dict)
+                        and candidate.get("route_revision") == snapshot["route_revision"]
+                        and candidate.get("input_revision") == snapshot["input_revision"]
+                        and candidate.get("artifact_revision") == snapshot["artifacts"].get(PHASE_IDS[2])):
+                    turn["approval_source"] = {
+                        "session_id": session, "task_id": snapshot["id"], "task_path": snapshot["path"],
+                        "purpose": snapshot["approval_purpose"], "candidate_digest": _digest(candidate),
+                        "answer_turn": turn_id, "answer_digest": prompt_digest,
+                    }
+            except (TurnError, OSError):
+                # An unavailable formal candidate must not prevent ordinary input.
+                pass
+        source = turn["approval_source"]
+        if isinstance(source, dict):
+            prior = context.get("approval_answer")
+            same = isinstance(prior, dict) and all(prior.get(field) == source[field] for field in (
+                "session_id", "task_id", "task_path", "purpose", "candidate_digest"))
+            sources = dict(prior.get("sources", {})) if same else {}
+            if same and isinstance(prior.get("answer_digest"), str):
+                sources[prior["answer_digest"]] = prior["answer_turn"]
+            sources[prompt_digest] = turn_id
+            context["approval_answer"] = {**source, "sources": sources}
         context["turn"] = turn
         _save(path, context)
         return turn
@@ -656,6 +694,8 @@ def observe(root: Path, event: dict) -> dict:
                                    "status": "complete" if complete else "incomplete"}
         requested = context.get("design_acceptance")
         if isinstance(requested, dict) and requested.get("call_id") == call_id:
+            context.pop("approval_answer", None)
+            turn["approval_source"] = None
             question_id = requested.get("question_id", DESIGN_QUESTION_ID)
             choice = answers[question_id]["answers"] if complete and ids == [question_id] and isinstance(answers, dict) else []
             combined = (question_id == DESIGN_QUESTION_ID and requested.get("offers_implementation_authorization") is True
@@ -669,12 +709,18 @@ def observe(root: Path, event: dict) -> dict:
             })
             if (accepted or authorized or free_text) and snapshot and _native_task_matches(requested, snapshot):
                 requested["response_digest"] = response_digest
+                requested["answer_status"] = "complete"
                 if combined or authorized:
                     requested["implementation_authorized"] = True
                 if free_text:
                     requested["text_digest"] = _digest(choice[0])
             else:
-                context.pop("design_acceptance", None)
+                # Keep a newer formal refusal/cancellation ahead of older text.
+                requested["response_digest"] = response_digest
+                requested["answer_status"] = "complete" if complete else "incomplete"
+                requested["declined"] = True
+                context.pop("approval_answer", None)
+                turn["approval_source"] = None
         turn["evidence"] = None
         _save(path, context)
         if answered and not complete and not any(question_id in ids for question_id in APPROVAL_QUESTION_IDS):
@@ -827,14 +873,18 @@ def stop(root: Path, event: dict) -> dict:
         evidence = turn.get("evidence")
         snapshot = _snapshot(root, context, turn)
         wait_hint = _foreground_wait_hint(root, session)
-        if (not wait_hint
-                and (evidence is None or isinstance(evidence, dict) and evidence.get("kind") == NATIVE_TASKLESS_REPLY)
-                and _taskless_eligible(context, turn, snapshot)):
+        bounded_input = turn.get("foreground_wait_at_start") is True
+        if ((not wait_hint or bounded_input)
+                and (evidence is None or isinstance(evidence, dict) and evidence.get("kind") in {NATIVE_TASKLESS_REPLY, NATIVE_REPLY})
+                and not _pending_question(turn) and context.get("current_run") is None
+                and (_taskless_eligible(context, turn, snapshot)
+                     or snapshot is not None and turn.get("observed_task") == snapshot["path"])):
             message = event.get("last_assistant_message")
             if isinstance(message, str) and message.strip() and len(message) <= 65536:
                 turn["evidence"] = {
-                    "kind": NATIVE_TASKLESS_REPLY, "evidence_refs": ["native:Stop"],
-                    "snapshot_digest": _digest(None), "user_prompt_digest": turn["prompt_digest"],
+                    "kind": NATIVE_TASKLESS_REPLY if snapshot is None else NATIVE_REPLY,
+                    "evidence_refs": ["native:Stop"],
+                    "snapshot_digest": _digest(snapshot), "user_prompt_digest": turn["prompt_digest"],
                     "final_text_digest": _digest(message), "final_text_length": len(message),
                 }
                 _save(path, context)
@@ -886,7 +936,9 @@ def stop(root: Path, event: dict) -> dict:
                     problem += (" Your previous final reply has already been delivered. Do not repeat the full reply "
                                 "or completed operations. If no work remains and the evidence is still correct, "
                                 "supply only the missing recorded result verbatim; reuse this evidence instead of recording it again.")
-        if wait_hint and (not isinstance(evidence, dict) or evidence.get("kind") != "user_stop"):
+        if wait_hint and not (isinstance(evidence, dict) and (
+                evidence.get("kind") == "user_stop"
+                or bounded_input and evidence.get("kind") == "bounded_reply")):
             valid = False
             problem = wait_hint
         if valid:
@@ -900,7 +952,7 @@ def stop(root: Path, event: dict) -> dict:
                   "and native synchronous input is allowed, ask directly without recording a wait. "
                   "Use native task.py turn evidence only when ending the turn; for a required text fallback "
                   "with no independent work left, record the wait and ask once in the final response. "
-                  "Ordinary bounded replies require the complete current instruction and final result, not a scope label. "
+                  "Ordinary replies need actual nonempty reply text, not manual turn evidence. "
                   "Do not treat a local batch, status answer or matching digest as the agreed endpoint. "
                   "This feedback is not a user answer or approval. "
                   "Correction " + str(turn["corrections"] + 1) + " of " + str(MAX_CORRECTIONS) + ".")
@@ -915,7 +967,6 @@ def interrupt(root: Path, event: dict) -> None:
         path, context = _session(root, key, session)
         turn = _turn(context, session, turn_id)
         turn.update(interrupted=True, evidence=None)
-        context.pop("approval_wait", None)
         context.pop("approval_answer", None)
         context.pop("design_acceptance", None)
         _save(path, context)
@@ -924,8 +975,7 @@ def interrupt(root: Path, event: dict) -> None:
 def require_phase_answer(root: Path, task_dir: Path, candidate: dict, purpose: str, answer: str | None,
                          *, text_only: bool = False, accepted_candidate: dict | None = None,
                          require_combined: bool = False) -> None:
-    # Phase holds the same layout lock. A successful transition invalidates
-    # the candidate without a second transactional write.
+    # Input digests prove provenance only; the formal caller interprets the actual text.
     key = resolve_context_key(repo_root=root)
     if key:
         try:
@@ -935,24 +985,33 @@ def require_phase_answer(root: Path, task_dir: Path, candidate: dict, purpose: s
             snapshot = _snapshot(root, context, turn)
             if (not turn["interrupted"] and snapshot
                     and snapshot["path"] == context.get("current_task") == task_dir.relative_to(root).as_posix()):
-                if (isinstance(observed, dict) and isinstance(answer, str)
-                        and answer.strip() and len(answer) <= 1024 * 1024
-                        and observed.get("session_id") == turn["session_id"]
-                        and observed.get("task_id") == snapshot["id"]
-                        and observed.get("task_path") == snapshot["path"]
-                        and observed.get("purpose") == purpose
-                        and observed.get("answer_turn") == turn["turn_id"]
-                        and observed.get("answer_digest") == turn["prompt_digest"] == _digest(answer)
-                        and observed.get("candidate_digest") == _digest(candidate)):
-                    return
                 native = context.get("design_acceptance")
+                if (isinstance(native, dict) and _native_task_matches(native, snapshot)
+                        and native.get("candidate_digest") == _digest(candidate)
+                        and (native.get("declined") is True or not native.get("response_digest"))):
+                    raise TurnError("TASK_TURN_WITHHELD: the newer formal decision is not approval")
+                for source in (turn.get("approval_source"), observed):
+                    if (isinstance(source, dict) and isinstance(answer, str)
+                            and answer.strip() and len(answer) <= MAX_PROMPT_CHARS
+                            and source.get("session_id") == turn["session_id"]
+                            and source.get("task_id") == snapshot["id"]
+                            and source.get("task_path") == snapshot["path"]
+                            and source.get("purpose") == purpose
+                            and (source.get("answer_digest") == _digest(answer)
+                                 or isinstance(source.get("sources"), dict)
+                                 and isinstance(source["sources"].get(_digest(answer)), str))
+                            and source.get("candidate_digest") == _digest(candidate)):
+                        return
                 if (isinstance(native, dict)
-                        and native.get("session_id") == turn["session_id"] and native.get("turn_id") == turn["turn_id"]
+                        and native.get("session_id") == turn["session_id"]
                         and (_native_task_matches(native, snapshot) or
                              purpose == "authorize" and "task_id" not in native and native.get("task_path") == snapshot["path"])):
                     question_id = native.get("question_id", DESIGN_QUESTION_ID)
                     response = turn["answers"].get(native.get("call_id"), {})
-                    if response.get("status") != "complete" or response.get("response_digest") != native.get("response_digest"):
+                    if not (native.get("answer_status") == "complete" and native.get("response_digest")) and (
+                            native.get("turn_id") != turn["turn_id"]
+                            or response.get("status") != "complete"
+                            or response.get("response_digest") != native.get("response_digest")):
                         raise TurnError("TASK_TURN_WITHHELD: no matching completed native answer")
                     if "text_digest" in native:
                         question_purpose = "accept" if question_id == DESIGN_QUESTION_ID else "authorize"
@@ -975,8 +1034,8 @@ def require_phase_answer(root: Path, task_dir: Path, candidate: dict, purpose: s
         except TurnError:
             pass
     raise TaskWorkflowError("TASK_PHASE_APPROVAL_ANSWER_REQUIRED",
-                            "no matching approval for this candidate: use the exact current human answer to the verified "
-                            "presentation or text question, or ask only for the missing native decision")
+                            "no matching approval source for this candidate: verify the original human answer and candidate; "
+                            "a missing source is not a missing user decision and must not trigger a duplicate approval request")
 
 
 def add_turn_commands(subparsers: argparse._SubParsersAction) -> None:

@@ -96,7 +96,12 @@ and explicit `assignments`. Do not specify a batch `deadline`. A minimal member 
 
 Optional member overrides include `execution_budget_seconds`, `provider`, `model`, `reasoning_effort`, and
 adapter-supported `options`; context comes from `context_files` and
-`context_manifests`. Committee members additionally need distinct `lens`
+`context_manifests`. A schema-4 Codex member may explicitly set `auto_resume: true`
+to permit at most one same-thread recovery inside the original batch and remaining
+execution budget. Omission grants no automatic recovery; `max_retries: 0` is not
+such authorization. The CLI owns native retry detection, verified stop and recovery,
+not the main agent. Unknown exit, delivery, configuration or budget prevents replay.
+Committee members additionally need distinct `lens`
 values and otherwise share the same task/evidence/acceptance contract. The
 constructor creates their evaluation group. Read the configuration matrix
 before choosing candidates. Output must be inside the selected task under
@@ -167,20 +172,21 @@ Legacy frozen schema-2 plans still use their original batch deadline.
 On Codex, launch the known long batch (or managed resume) with `exec_command`
 and `yield_time_ms=30000`. If it yields a session, the first and every later
 continuation use `write_stdin`, the original `session_id`, `chars=""`, and
-`yield_time_ms=300000`. Do not start with short polling probes. For example,
+`yield_time_ms=30000`. Do not start with short polling probes. For example,
 after the tool returns session ID `12345`, the continuation arguments are:
 
 ```json
-{"session_id":12345,"chars":"","yield_time_ms":300000}
+{"session_id":12345,"chars":"","yield_time_ms":30000}
 ```
 
-Use the actual returned ID, not this example value. A long wait is an upper
-bound: completion can return early and user interruption remains available.
-An empty slice or elapsed wait does not finish the batch or justify a shorter
-next wait. Continue the same handle without repeated progress reasoning,
-instruction reads, unrelated status calls, or another batch. Other hosts use
-their own declared blocking/continuation interface and bounds. Host wait
-windows never change the member execution budget or accept the result.
+Use the actual returned ID, not this example value. A wait is an upper
+bound: completion can return early. An empty slice or elapsed wait does
+not finish the batch or justify a shorter next wait. Continue the same
+handle without repeated progress reasoning, instruction reads, unrelated
+status calls, or another batch. New user questions take precedence without
+cancelling healthy teammates; explicit stop or takeover follows its instruction.
+Other hosts use their own declared blocking/continuation interface and bounds.
+Host wait windows never change the member execution budget or accept the result.
 
 ### Disposition after collection
 

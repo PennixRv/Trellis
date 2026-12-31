@@ -286,7 +286,11 @@ function handleNotification(msg: JsonRpcInbound, ctx: CodexCtx): ParseResult {
           events: [
             {
               kind: "progress",
-              payload: { detail: { kind: "warning", message } },
+              payload: {
+                detail: { kind: "recoverable_error", message },
+                willRetry: true,
+              },
+              failure: classifyCodexFailure(params.error),
             },
           ],
         };

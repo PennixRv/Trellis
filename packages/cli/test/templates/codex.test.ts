@@ -83,18 +83,11 @@ describe("codex native sub-agent hooks", () => {
   });
 });
 
-describe("codex SessionStart phase guidance", () => {
-  it("does not infer the business phase from lifecycle status or artifact presence", () => {
-    const content =
-      getAllHooks().find((hook) => hook.name === "session-start.py")?.content ??
-      "";
-    expect(content).toContain("current per-turn workflow-state");
-    expect(content).toContain("do not identify the business phase");
-    expect(content).toContain(
-      "choose applicable ordered phases with evidence for omissions",
-    );
-    expect(content).not.toContain("trellis-brainstorm");
-    expect(content).not.toContain("complex task must add");
+describe("codex native context entry", () => {
+  it("ships only consumed hooks without a second SessionStart path", () => {
+    expect(getAllHooks().some((hook) => hook.name === "session-start.py")).toBe(false);
+    expect(JSON.stringify(JSON.parse(getHooksConfig()).hooks.SessionStart)).not.toContain("/session-start.py");
+    expect(JSON.stringify(JSON.parse(getHooksConfig()).hooks.SessionStart)).toContain("/inject-spec-context.py");
   });
 });
 

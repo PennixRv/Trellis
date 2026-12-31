@@ -114,6 +114,7 @@ export {
   readLastSeq,
   TeamworkEventLogError,
   parseTeamworkEvents,
+  readTeamworkEventSnapshot,
 } from "./internal/store/events.js";
 
 export type {

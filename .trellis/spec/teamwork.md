@@ -485,6 +485,14 @@ The runtime state machine is event-sourced through Core `coordination` events. T
 
 `teamwork resume` requires the original frozen plan and exact failed attempt, owner approval, a matching process exit and original Codex binding, and no usable old report. It creates a deterministic linked execution lane of one member, preserving the historical receipt, input, role and model. The ordinary reservation path serializes dispatch, and the Codex adapter rejects a different `thread/resume` identity before sending input. A new recovery attempt has its own funded budget and waits in the original foreground invocation. An unverified exit or directly supplied recovery plan cannot start a provider.
 
+新 schema-4 Codex assignment 可显式冻结 `auto_resume: true`，授权原批内最多一次
+同包恢复，不由 `max_retries` 推定许可。提供方第一次结构化可恢复错误允许内部重连；
+没有真实交付进展的第二次连续同类错误结束该链并核验 scope 退出。普通 warning
+不算故障或进展。恢复沿原 coordinator、线程、角色、有效配置及精确前次 attempt，
+在 command_issued 保存来源，不另建批次。process_exited 保存实际已消费时长，
+剩余预算不补满；发送前再次核尾轮、未决工具、配置、来源及退出。未知预算或退出
+不恢复，正常兄弟继续；自动恢复后的故障终态失败，不回流普通 max_retries。
+
 Activity v2 has separate active and history coverage indicators. The canonical event writer keeps a cursor over an optional lifecycle-only sidecar under the existing session lock. Only the sidecar is rebuilt by `teamwork activity-rebuild`; it does not modify events. Legacy logs are read in bounded pages, and a source/cursor mismatch yields partial coverage if the available scan cannot establish a complete result. Progress remains in the log and does not occupy the compact lifecycle stream.
 
 An owned reservation can precede `PREPARED`. Show it as an unresolved batch,
@@ -567,15 +575,18 @@ batch evidence was written.
 
 Codex controllers launch known long managed batches/resumes with
 `exec_command` and `yield_time_ms=30000`, then continue the returned session
-with empty `write_stdin` and `yield_time_ms=300000` from the first
+with empty `write_stdin` and `yield_time_ms=30000` from the first
 continuation. Empty transport slices and elapsed windows retain the same
-handle and long wait, without progress reasoning or short polling probes.
+handle and wait, without progress reasoning or short polling probes.
+New user questions take precedence without cancelling healthy teammates;
+explicit stop or takeover follows its actual instruction.
 Other hosts keep their declared native interfaces and bounds. These ceilings
 do not alter member budgets, delay early completion, or replace cancellation
 and verified provider drain. The Skill and its direct references must ship
 the same contract through init/update; static distribution checks do not
 prove model compliance. The guard does not enforce the wait parameter or
-provide a mailbox for external provider processes.
+provide a mailbox for external provider processes, and segmented host
+returns can still wake the model.
 
 ### Report disposition before subsequent work
 
@@ -588,7 +599,7 @@ automatic acceptance. Accepting a review report is not product or task
 acceptance, and must not wait for the suggested fixes. Narrative agreement
 and implementation do not update the receipt or activity projection.
 
-首次审阅同时复核本成员当前来源及 Task 接受依据。准备好的不可变处置由 Task 原生入口在同一布局锁内核对活动阶段、修订和所有者代次后发布，不在检查返回后由另一个未持锁的写者提交。已经发布的完全相同决定仍可在阶段变化后幂等补齐，不重签历史。
+首次接受同时复核本成员当前来源及 Task 接受依据。拒绝只核准确原报告、送达／退出、当前所有者及原处置，不要求旧输入仍为当前候选。准备好的不可变处置由 Task 原生入口在同一布局锁内核验后发布，接受另核活动阶段及修订；不在检查返回后由未持锁写者提交。已经发布的完全相同决定可幂等补齐，不重签历史。
 
 ### Lost foreground host handle recovery
 

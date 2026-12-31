@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   parseProjectConfig,
@@ -75,6 +76,24 @@ describe("project YAML field ownership", () => {
     if (process.platform !== "win32")
       expect(fs.statSync(file).mode & 0o777).toBe(0o640);
   });
+
+  it.each(['"python_command"', "'python_command'", '"pyth\\u006fn_command"'])(
+    "roundtrips the actual writer through the native Python reader for key %s", (key) => {
+      const file = path.join(root, ".trellis/config.yaml");
+      fs.writeFileSync(file, `${key}: old\nunknown: keep\n`);
+      writeProjectConfigScalar(root, "python_command", "python3 -X utf8");
+      const scripts = path.resolve(__dirname, "../../src/templates/trellis/scripts");
+      const result = spawnSync("python3", ["-c",
+        "import json,sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); " +
+        "from common.trellis_config import parse_simple_yaml; " +
+        "print(json.dumps(parse_simple_yaml(Path(sys.argv[2]).read_text())))",
+        scripts, file], { encoding: "utf8", cwd: root });
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        python_command: "python3 -X utf8", unknown: "keep",
+      });
+    },
+  );
 
   it("refuses a configuration symlink without changing its target", () => {
     const target = path.join(root, "user.yaml");

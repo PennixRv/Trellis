@@ -286,11 +286,10 @@ def cmd_start(args: argparse.Namespace) -> int:
             run_task_hooks("after_start", task_json_path, repo_root)
         return 0
 
-    if task_json_path.is_file():
-        task_json_path = _record_start_state(task_json_path, repo_root)
-        task_dir = task_json_path.parent.relative_to(repo_root).as_posix()
     active = set_active_task(task_dir, repo_root, rebind_session=rebind_session)
     if active:
+        if task_json_path.is_file():
+            task_json_path = _record_start_state(task_json_path, repo_root)
         print(colored(f"✓ Current task set to: {task_json_path.parent.relative_to(repo_root).as_posix()}", Colors.GREEN))
         print(f"Source: {active.source}")
         print()

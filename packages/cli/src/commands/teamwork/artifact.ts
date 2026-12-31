@@ -43,6 +43,7 @@ export interface TeammateAssignment {
   contextManifests?: string[];
   acceptance: string[];
   maxRetries: number;
+  autoResume?: boolean;
   executionBudgetSeconds?: number;
 }
 
@@ -638,6 +639,18 @@ export function validateTeamworkPlan(
       if (!Array.isArray(acceptance) || acceptance.length === 0)
         throw new Error(`assignments[${index}].acceptance must be non-empty`);
       const maxRetries = item.max_retries;
+      if (
+        item.auto_resume !== undefined &&
+        typeof item.auto_resume !== "boolean"
+      )
+        throw new Error(`assignments[${index}].auto_resume must be boolean`);
+      if (
+        item.auto_resume === true &&
+        (schemaVersion !== 4 || provider !== "codex")
+      )
+        throw new Error(
+          "Automatic resume requires a schema-4 Codex assignment",
+        );
       if (!Number.isInteger(maxRetries) || (maxRetries as number) < 0)
         throw new Error(
           `assignments[${index}].max_retries must be non-negative`,
@@ -763,6 +776,9 @@ export function validateTeamworkPlan(
         deadline,
         execution_budget_seconds: seconds,
         ...(schemaVersion >= 3 ? { max_retries: maxRetries } : {}),
+        ...(item.auto_resume !== undefined
+          ? { auto_resume: item.auto_resume }
+          : {}),
         ...(schemaVersion === 4 ? { reuse_group: reuseGroup } : {}),
         ...(schemaVersion === 4
           ? { history_visibility: historyVisibility }
@@ -866,6 +882,9 @@ export function validateTeamworkPlan(
           ),
         ),
         maxRetries: maxRetries as number,
+        ...(item.auto_resume !== undefined
+          ? { autoResume: item.auto_resume as boolean }
+          : {}),
         ...(typeof seconds === "number"
           ? { executionBudgetSeconds: seconds }
           : {}),

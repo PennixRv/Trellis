@@ -184,7 +184,9 @@ function parseTeamworkTrustSection(content: string): { trustedDirs: string[]; au
       const trimmed = line.trimEnd();
       if (trimmed.trim().startsWith("#")) continue;
 
-      if (/^teamwork:\s*$/.test(trimmed)) {
+      const mapping = yamlMapping(trimmed);
+      if (mapping?.[0] === "teamwork" && !stripInlineComment(mapping[1]).trim()
+          && line.length === line.trimStart().length) {
          inChannel = true;
          inList = false;
          continue;
@@ -208,14 +210,14 @@ function parseTeamworkTrustSection(content: string): { trustedDirs: string[]; au
          inList = false;
       }
 
-      if (/^ {2}trusted_context_dirs:\s*$/.test(trimmed)) {
+      if (line.length - line.trimStart().length === 2 &&
+          mapping?.[0] === "trusted_context_dirs" && !stripInlineComment(mapping[1]).trim()) {
          inList = true;
          continue;
       }
 
-      const boolMatch = trimmed.match(/^ {2}auto_trust_trellis_symlinks:\s*(.+)$/);
-      if (boolMatch) {
-         const val = stripTrustValue(boolMatch[1]!).toLowerCase();
+      if (line.length - line.trimStart().length === 2 && mapping?.[0] === "auto_trust_trellis_symlinks") {
+         const val = stripTrustValue(mapping[1]).toLowerCase();
          if (val === "false") autoTrustSymlinks = false;
          else if (val === "true") autoTrustSymlinks = true;
          else process.stderr.write(`[teamwork] teamwork.auto_trust_trellis_symlinks: invalid value '${val}', ignoring\n`);
@@ -497,6 +499,17 @@ function unquoteYaml(value: string): string {
       : value;
 }
 
+function yamlMapping(line: string): [string, string] | undefined {
+   const text = line.trim();
+   const match = text.match(/^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/);
+   if (!match) {
+      if (/^["']/.test(text) && text.includes(":")) throw new Error("Unsupported or unterminated YAML key");
+      return undefined;
+   }
+   const key = match[1]!;
+   return [key.startsWith('"') ? JSON.parse(key) as string : unquoteYaml(key).replaceAll("''", "'"), match[2]!];
+}
+
 function readContextInjectionLimits(projectRoot: string): ContextInjectionLimits {
    const limits = { ...DEFAULT_CONTEXT_INJECTION_LIMITS };
    let config = "";
@@ -507,7 +520,8 @@ function readContextInjectionLimits(projectRoot: string): ContextInjectionLimits
    for (const rawLine of config.split(/\r?\n/)) {
       const trimmed = rawLine.trim();
       if (!inSection) {
-         if (/^context_injection\s*:\s*(#.*)?$/.test(trimmed)) {
+         const section = yamlMapping(trimmed);
+         if (section?.[0] === "context_injection" && !stripInlineComment(section[1]).trim()) {
             inSection = true;
             sectionIndent = rawLine.length - rawLine.trimStart().length;
          }
@@ -516,11 +530,11 @@ function readContextInjectionLimits(projectRoot: string): ContextInjectionLimits
       if (!trimmed || trimmed.startsWith("#")) continue;
       const indent = rawLine.length - rawLine.trimStart().length;
       if (indent <= sectionIndent) break;
-      const match = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/);
-      if (!match || !(match[1] in limits)) continue;
-      const rawValue = unquoteYaml(stripInlineComment(match[2]!).trim()).trim();
+      const match = yamlMapping(trimmed);
+      if (!match || !(match[0] in limits)) continue;
+      const rawValue = unquoteYaml(stripInlineComment(match[1]).trim()).trim();
       if (!/^\d+$/.test(rawValue)) continue;
-      (limits as unknown as Record<string, number>)[match[1]!] = Number.parseInt(rawValue, 10);
+      (limits as unknown as Record<string, number>)[match[0]] = Number.parseInt(rawValue, 10);
    }
    return limits;
 }
@@ -865,7 +879,8 @@ function readPromptInjectionSkipKeyword(projectRoot: string): string {
    for (const rawLine of config.split(/\r?\n/)) {
       const trimmed = rawLine.trim();
       if (!inSection) {
-         if (/^prompt_injection\s*:\s*(#.*)?$/.test(trimmed)) {
+         const section = yamlMapping(trimmed);
+         if (section?.[0] === "prompt_injection" && !stripInlineComment(section[1]).trim()) {
             inSection = true;
             sectionIndent = rawLine.length - rawLine.trimStart().length;
          }
@@ -874,9 +889,9 @@ function readPromptInjectionSkipKeyword(projectRoot: string): string {
       if (!trimmed || trimmed.startsWith("#")) continue;
       const indent = rawLine.length - rawLine.trimStart().length;
       if (indent <= sectionIndent) break;
-      const match = trimmed.match(/^skip_keyword\s*:\s*(.*)$/);
-      if (!match) continue;
-      const rawValue = stripInlineComment(match[1]!).trim();
+      const match = yamlMapping(trimmed);
+      if (!match || match[0] !== "skip_keyword") continue;
+      const rawValue = stripInlineComment(match[1]).trim();
       const unquoted = unquoteYaml(rawValue);
       // Preserve YAML scalar typing, mirroring _resolve_skip_keyword's
       // isinstance(raw, str) check: a bare non-string scalar (bool/null/

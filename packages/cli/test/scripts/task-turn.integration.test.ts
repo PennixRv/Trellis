@@ -94,15 +94,15 @@ describe("native Codex turn evidence", () => {
     );
     expect(hook("Stop").decision).toBe("block");
     expect(hook("Stop").systemMessage).toContain("original-plan.json");
-    start();
-    expect(record().status).toBe(0);
-    fs.unlinkSync(file);
-    expect(hook("Stop")).toEqual({});
-    start();
+    start({ prompt: "Explain this wait briefly.", turn_id: "turn-2" });
+    expect(hook("Stop", { turn_id: "turn-2", last_assistant_message: "The original batch remains pending." })).toEqual({});
+    expect(fs.existsSync(file)).toBe(true);
+    expect(record(boundedArgs, { turn_id: "turn-2" }).status).toBe(0);
+    expect(hook("Stop", { turn_id: "turn-2" })).toEqual({});
     fs.writeFileSync(file, "{}");
-    hook("Interrupt");
-    expect(hook("Stop").continue).toBe(false);
-    expect(hook("Stop").systemMessage).toContain("interruption preserved");
+    hook("Interrupt", { turn_id: "turn-2" });
+    expect(hook("Stop", { turn_id: "turn-2" }).continue).toBe(false);
+    expect(hook("Stop", { turn_id: "turn-2" }).systemMessage).toContain("interruption preserved");
   });
 
 
@@ -273,9 +273,10 @@ describe("native Codex turn evidence", () => {
       { cwd: root, env, encoding: "utf8" },
     );
     expect(result.status, result.stderr).toBe(0);
-    expect(hook("Stop").decision).toBe("block");
+    expect(hook("Stop")).toEqual({});
     const state = JSON.parse(fs.readFileSync(session(), "utf8"));
     expect(state.turn.observed_task).toBe(taskRef);
+    expect(state.turn.evidence.kind).toBe("native_reply");
     expect(state.taskless_turn).toBeUndefined();
   });
 
@@ -305,7 +306,8 @@ describe("native Codex turn evidence", () => {
     expect(state.current_task).toBeUndefined();
     expect(state.turn.observed_task).toBe(taskRef);
     expect(state.taskless_turn).toBeUndefined();
-    expect(hook("Stop").decision).toBe("block");
+    expect(hook("Stop")).toEqual({});
+    expect(JSON.parse(fs.readFileSync(session(), "utf8")).turn.evidence.kind).toBe("native_reply");
   });
 
   it("keeps pending synchronous input distinct from cancellation without turning either into approval", () => {
@@ -319,6 +321,16 @@ describe("native Codex turn evidence", () => {
     const state = JSON.parse(fs.readFileSync(session(), "utf8"));
     expect(state.turn.answers["taskless-question"].status).toBe("incomplete");
     expect(state.design_acceptance).toBeUndefined();
+  });
+
+  it("observes ordinary task-bound replies without manual turn evidence", () => {
+    start();
+    bindTask();
+    expect(hook("Stop", { last_assistant_message: "任务内的独立说明已回答。" })).toEqual({});
+    const state = JSON.parse(fs.readFileSync(session(), "utf8"));
+    expect(state.turn.evidence.kind).toBe("native_reply");
+    expect(state.current_task).toBe(taskRef);
+    expect(fs.existsSync(path.join(root, ".trellis/.runtime/shell-tickets"))).toBe(false);
   });
 
   it.each([
@@ -396,7 +408,8 @@ describe("native Codex turn evidence", () => {
     bindTask();
     const mixed = rewrite(`python3 .trellis/scripts/task.py turn record --help; ${recordCommand}`);
     expect(mixed.hookSpecificOutput.permissionDecision).toBe("deny");
-    expect(hook("Stop").decision).toBe("block");
+    expect(fs.existsSync(path.join(root, ".trellis/.runtime/shell-tickets"))).toBe(false);
+    expect(hook("Stop")).toEqual({});
   });
 
   it.each(["; true", " | cat", " &", " $(true)", "\ntrue"])(
@@ -405,7 +418,8 @@ describe("native Codex turn evidence", () => {
       bindTask();
       const result = rewrite("python3 .trellis/scripts/task.py turn show" + suffix);
       expect(result.hookSpecificOutput.permissionDecision).toBe("deny");
-      expect(hook("Stop").decision).toBe("block");
+      expect(fs.existsSync(path.join(root, ".trellis/.runtime/shell-tickets"))).toBe(false);
+      expect(hook("Stop")).toEqual({});
     },
   );
 
@@ -433,7 +447,7 @@ describe("native Codex turn evidence", () => {
     expect(hook("Stop", { turn_id: "turn-2", last_assistant_message: "" }).decision).toBe("block");
   });
 
-  it("rechecks native task and artifact revisions before consuming a ticket", () => {
+  it("rechecks task revisions without making ordinary reply tickets depend on artifact contents", () => {
     start();
     bindTask();
     const output = rewrite(recordCommand);
@@ -451,8 +465,14 @@ describe("native Codex turn evidence", () => {
     const bound = rewrite(recordCommand).hookSpecificOutput.updatedInput.command;
     fs.appendFileSync(path.join(root, taskRef, "prd.md"), "Changed actual artifact\n");
     const staleArtifact = spawnSync("bash", ["-c", bound], { cwd: root, env, encoding: "utf-8" });
-    expect(staleArtifact.status).toBe(1);
-    expect(staleArtifact.stderr).toContain("revision changed");
+    expect(staleArtifact.status, staleArtifact.stderr).toBe(0);
+    const workflow = JSON.parse(fs.readFileSync(taskPath, "utf8")).meta.task_workflow;
+    const acceptance = task("phase", "accept", taskRef, "--expected-route-revision", "1",
+      "--expected-input-revision", String(workflow.input_revision),
+      "--artifact-revision", workflow.phases.goal_exploration_and_requirements.artifact_revision,
+      "--outcome-kind", "accepted", "--result-ref", "prd.md", "--evidence-ref", "fixture:user");
+    expect(acceptance.status).toBe(1);
+    expect(acceptance.stderr).toContain("artifact");
   });
 
   it("supports a text-only host fallback with native wait evidence and an explicit final question", () => {
@@ -502,8 +522,8 @@ describe("native Codex turn evidence", () => {
     expect(workflow.phases.goal_exploration_and_requirements.status).toBe("active");
     expect(workflow.implementation_authorization).toBeNull();
     expect(JSON.parse(fs.readFileSync(session(), "utf8")).turn.answers.supplement.status).toBe("complete");
-    expect(hook("Stop").decision).toBe("block");
-    // The native shell path remains usable; an answered question is not an exit.
+    expect(hook("Stop")).toEqual({});
+    // Observing a reply neither accepts the proposal nor stops independent work.
     expect(rewrite("printf 'continue independent verification'").hookSpecificOutput?.permissionDecision).toBeUndefined();
     const continued = spawnSync("python3", ["-c", "from pathlib import Path; Path('continued.txt').write_text('verified')"],
       { cwd: root, env, encoding: "utf8" });
@@ -587,7 +607,11 @@ describe("native Codex turn evidence", () => {
   });
 
   it.each([
-    "separate", "text", "native", "native-text", "presentation", "standalone", "omitted", "stale-presentation", "legacy-combined",
+    "separate", "text", "native", "native-text", "direct-text", "stale-direct-text", "legacy-direct-text",
+    "missing-source", "changed-missing-source", "direct-read-failed", "direct-write-followup", "direct-decline",
+    "direct-unconsumed-followup", "direct-formal-text-decline",
+    "presentation", "status-then-approval", "interrupt-then-approval", "bad-artifact",
+    "standalone", "omitted", "stale-presentation", "legacy-combined",
   ])("binds explicit implementation approval (%s)", (mode) => {
     const dir = path.join(root, taskRef);
     const file = (name: string) => path.join(dir, name);
@@ -633,6 +657,85 @@ describe("native Codex turn evidence", () => {
       expect(hook("Stop", { last_assistant_message: question })).toEqual({});
     };
     const approval = "I accept this candidate and authorize its implementation.";
+    if (mode === "bad-artifact") {
+      fs.unlinkSync(file("design.md"));
+      expect(start({ prompt: "Explain this ordinary detail.", turn_id: "turn-2" }).systemMessage).toBeUndefined();
+      const tool = { turn_id: "turn-2", tool_name: "request_user_input", tool_use_id: "ordinary",
+        tool_input: { questions: [{ id: "detail", question: "Which ordinary format?" }] } };
+      hook("PreToolUse", tool);
+      hook("PostToolUse", { ...tool, tool_response: { answers: { detail: { answers: ["Short"] } } } });
+      expect(JSON.parse(fs.readFileSync(session(), "utf8")).turn.answers.ordinary.status).toBe("complete");
+      expect(hook("Stop", { turn_id: "turn-2", last_assistant_message: "Short explanation." })).toEqual({});
+      expect(accept("design.md", "implementation_contract", candidate, "--approval-text", approval).status).not.toBe(0);
+      return;
+    }
+    if (["direct-text", "stale-direct-text", "legacy-direct-text", "missing-source",
+      "changed-missing-source", "direct-read-failed", "direct-write-followup", "direct-decline",
+      "direct-unconsumed-followup", "direct-formal-text-decline"].includes(mode)) {
+      if (mode === "direct-read-failed") fs.unlinkSync(file("design-review.json"));
+      start({ prompt: approval, turn_id: "turn-2" });
+      if (mode === "direct-read-failed") {
+        fs.writeFileSync(file("design-review.json"), JSON.stringify({ candidate, blockers: [], finding: "Ready." }));
+      }
+      if (["legacy-direct-text", "missing-source", "changed-missing-source"].includes(mode)) {
+        // A previous hook's accurate receipt remains usable; no receipt is not assent.
+        const script = "import json,sys; from pathlib import Path\n" +
+          "p=Path(sys.argv[1]); data=json.loads(p.read_text()); source=data['turn'].pop('approval_source'); " +
+          "data['turn'].pop('foreground_wait_at_start'); " +
+          "data.pop('approval_answer',None); " +
+          "data.update(approval_answer=source) if sys.argv[2]=='legacy-direct-text' else None; p.write_text(json.dumps(data))";
+        execFileSync("python3", ["-c", script, session(), mode], { cwd: root, env });
+      }
+      expect(accept("design.md", "implementation_contract", candidate,
+        "--approval-text", "Yes.", "--includes-implementation-approval", "--approval-ref", "fixture:user").stderr)
+        .toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+      if (mode === "stale-direct-text" || mode === "changed-missing-source") {
+        fs.appendFileSync(file("design.md"), "\nA different execution scope.\n");
+        bind("design.md");
+        fs.writeFileSync(file("design-review.json"), JSON.stringify({ candidate: preview(), blockers: [], finding: "Reviewed changed scope." }));
+      }
+      if (mode === "direct-write-followup") {
+        const result = spawnSync("python3", ["-c",
+          "import runpy,sys\nfrom unittest.mock import patch\nsys.path.insert(0,'.trellis/scripts')\n" +
+          "sys.argv=['.trellis/scripts/task.py']+sys.argv[1:]\n" +
+          "with patch('common.task_workflow.write_json',return_value=False): runpy.run_path(sys.argv[0],run_name='__main__')",
+          "phase", "accept", taskRef, "--expected-route-revision", "1",
+          "--expected-input-revision", candidate.input_revision, "--artifact-revision", candidate.artifact_revision,
+          "--result-ref", "design.md", "--outcome-kind", "implementation_contract",
+          "--evidence-ref", "fixture:user", "--approval-text", approval,
+          "--includes-implementation-approval", "--approval-ref", "fixture:user",
+        ], { cwd: root, env: sessionEnv(), encoding: "utf8" });
+        expect(result.stderr).toContain("TASK_PHASE_WRITE_FAILED");
+      }
+      if (mode === "direct-write-followup" || mode === "direct-unconsumed-followup") {
+        start({ prompt: "Why is registration still pending?", turn_id: "turn-3" });
+        start({ prompt: "What is the status now?", turn_id: "turn-4" });
+        const source = JSON.parse(fs.readFileSync(session(), "utf8")).approval_answer;
+        const digest = createHash("sha256").update(JSON.stringify(approval)).digest("hex");
+        expect(source.sources[digest]).toBe("turn-2");
+      }
+      if (mode === "direct-decline" || mode === "direct-formal-text-decline") {
+        const tool = { turn_id: "turn-2", tool_name: "request_user_input", tool_use_id: "new-decision",
+          tool_input: { questions: [{ id: "trellis_design_accept", question: "Continue accepting?",
+            options: [{ label: "Accept and authorize implementation (Recommended)" }, { label: "Keep reviewing" }] }] } };
+        expect(hook("PreToolUse", tool).hookSpecificOutput?.permissionDecision).toBeUndefined();
+        hook("PostToolUse", { ...tool, tool_response: { answers: {
+          trellis_design_accept: { answers: [mode === "direct-decline" ? "Keep reviewing" : "Do not implement; keep reviewing."] },
+        } } });
+      }
+      const accepted = accept("design.md", "implementation_contract", preview(),
+        "--approval-text", approval, "--includes-implementation-approval", "--approval-ref", "fixture:user");
+      if (["stale-direct-text", "missing-source", "changed-missing-source", "direct-read-failed", "direct-decline", "direct-formal-text-decline"].includes(mode)) {
+        expect(accepted.stderr).toContain("TASK_PHASE_APPROVAL_ANSWER_REQUIRED");
+      } else {
+        expect(accepted.status, accepted.stderr).toBe(0);
+        expect(JSON.parse(accepted.stdout)).toMatchObject({
+          current_phase_id: "task_implementation",
+          implementation_authorization: { approval_ref: "fixture:user" },
+        });
+      }
+      return;
+    }
     const authorizeInNativeTool = () => {
       const id = "trellis_implementation_authorize";
       const label = "Authorize implementation (Recommended)";
@@ -715,6 +818,7 @@ with patch("common.task_workflow.write_json", return_value=False):
         );
         expect(failWrite.stderr).toContain("TASK_PHASE_WRITE_FAILED");
         expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
+        start({ prompt: "Why did registration fail?", turn_id: "turn-status" });
       }
       const result = accept("design.md", "implementation_contract", candidate,
         "--includes-implementation-approval", "--approval-ref", "fixture:user",
@@ -784,7 +888,7 @@ with patch("common.task_workflow.write_json", return_value=False):
       const accepted = accept("design.md", "implementation_contract", preview(),
         "--approval-text", approval, "--includes-implementation-approval");
       expect(accepted.status, accepted.stderr).toBe(0);
-    } else if (mode === "presentation" || mode === "stale-presentation") {
+    } else if (["presentation", "stale-presentation", "status-then-approval", "interrupt-then-approval"].includes(mode)) {
       const marker = `Candidate design.md, input revision ${candidate.input_revision}.`;
       const show = `--kind bounded_reply --scope candidate_review --evidence-ref design.md --presentation '${marker}' --approval-result-ref design.md --approval-artifact-revision ${candidate.artifact_revision} --approval-outcome implementation_contract`;
       expect(record(`${show} --user-instruction 'Different request.'`).status).not.toBe(0);
@@ -800,6 +904,11 @@ with patch("common.task_workflow.write_json", return_value=False):
         bind("design.md");
         fs.writeFileSync(file("design-review.json"), JSON.stringify({ candidate: preview(), blockers: [], finding: "Ready." }));
       }
+      if (mode === "status-then-approval") {
+        start({ prompt: "What is the current status?", turn_id: "status" });
+        expect(hook("Stop", { turn_id: "status", last_assistant_message: "The candidate is unchanged." })).toEqual({});
+      }
+      if (mode === "interrupt-then-approval") hook("Interrupt");
       start({ prompt: approval, turn_id: "turn-2" });
       const accepted = accept("design.md", "implementation_contract", preview(),
         "--approval-text", approval, "--includes-implementation-approval");
@@ -949,7 +1058,7 @@ with patch("common.task_workflow.write_json", return_value=False):
   it("preserves the current correction count on a repeated prompt/compaction and resets only for actual new input", () => {
     start();
     bindTask();
-    hook("Stop");
+    hook("Stop", { last_assistant_message: "" });
     start();
     expect(JSON.parse(fs.readFileSync(session(), "utf-8")).turn.corrections).toBe(1);
     start({ turn_id: "turn-new", prompt: "New real user input." });
@@ -986,11 +1095,11 @@ with patch("common.task_workflow.write_json", return_value=False):
   it("caps correction in the native turn without trusting stop_hook_active as a success signal", () => {
     start();
     bindTask();
-    const first = hook("Stop");
+    const first = hook("Stop", { last_assistant_message: "" });
     expect(first.decision).toBe("block");
-    const second = hook("Stop", { stop_hook_active: true });
+    const second = hook("Stop", { stop_hook_active: true, last_assistant_message: "" });
     expect(second.decision).toBe("block");
-    const final = hook("Stop", { stop_hook_active: true });
+    const final = hook("Stop", { stop_hook_active: true, last_assistant_message: "" });
     expect(final.continue).toBe(false);
     expect(final.systemMessage).toContain("PROTECTION_FAILED");
     expect(final.decision).toBeUndefined();
@@ -1100,7 +1209,7 @@ with patch("common.task_workflow.write_json", return_value=False):
     start();
     bindTask();
     const guidance = start().hookSpecificOutput.additionalContext;
-    expect(guidance).toContain("verbatim");
+    expect(guidance).toContain("without turn record");
     expect(guidance).toContain("in-scope read-only");
     const result = "检查完成：保留 **原文** 与 `标记`。";
     const recorded = record(`--kind bounded_reply --user-instruction-file user-instruction.txt --result '${result}' --evidence-ref fixture:literal`);

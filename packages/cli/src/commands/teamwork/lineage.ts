@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import {
   readCoordinationState,
+  reduceCoordinationState,
   readTeamworkEvents,
   resolveTeamworkBatchSession,
   type CoordinationProjection,
@@ -220,6 +221,72 @@ export function assertTeamworkRecoverySharedHistory(
   taskRoot: string,
   events: readonly TeamworkEvent[],
 ): void {
+  const automatic = events.filter(
+    (event) =>
+      event.kind === "coordination" &&
+      event.batchId === plan.batchId &&
+      event.action === "command_issued" &&
+      typeof event.payload?.automaticResumeFrom === "string" &&
+      events.some(
+        (exit) =>
+          exit.kind === "coordination" &&
+          exit.batchId === plan.batchId &&
+          exit.attemptId === event.attemptId &&
+          exit.action === "process_exited",
+      ),
+  );
+  if (automatic.length) {
+    const state = reduceCoordinationState(
+      events.filter(
+        (event) =>
+          event.kind === "coordination" && event.batchId === plan.batchId,
+      ),
+    );
+    for (const command of automatic) {
+      if (
+        command.kind !== "coordination" ||
+        !command.assignmentId ||
+        !command.attemptId
+      )
+        throw new Error("Automatic resume command lost its assignment binding");
+      const proof = readAutomaticResumeAdmission(
+        plan,
+        taskRoot,
+        command.assignmentId,
+        command.payload?.automaticResumeFrom as string,
+        state,
+        events,
+        command.attemptId,
+      );
+      const intent = resumeLaunchIntent(
+        plan,
+        taskRoot,
+        command.assignmentId,
+        command.attemptId,
+        events,
+      );
+      if (intent.providerThreadId !== proof.threadId)
+        throw new Error("Automatic resume changed its original native thread");
+      for (const event of events) {
+        if (
+          event.kind === "coordination" &&
+          event.batchId === plan.batchId &&
+          event.attemptId === command.attemptId &&
+          [
+            "provider_turn_intent",
+            "provider_turn_started",
+            "provider_turn_completed",
+          ].includes(event.action) &&
+          (event.payload?.threadId !== proof.threadId ||
+            event.payload.configurationSha256 !== proof.configurationSha256 ||
+            event.payload.executableIdentity !== proof.executableIdentity)
+        )
+          throw new Error(
+            "Automatic resume changed its original execution configuration",
+          );
+      }
+    }
+  }
   const seen = new Set<string>();
   let child = plan;
   while (child.retryOf || child.resumeOf) {
@@ -267,16 +334,42 @@ export async function readTeamworkResumeAdmission(
     cwd,
   });
   assertTeamworkRecoverySharedHistory(plan, taskRoot, events);
-  const intent = resumeLaunchIntent(
+  const admission = readAttemptResumeAdmission(
     parent,
     taskRoot,
     origin.assignmentId,
     origin.attemptId,
+    origin.codexSessionId,
+    events,
+  );
+  return !admission.turnId && parent.resumeOf
+    ? readTeamworkResumeAdmission(parent, taskRoot, cwd)
+    : admission;
+}
+
+function readAttemptResumeAdmission(
+  parent: TeamworkPlan,
+  taskRoot: string,
+  assignmentId: string,
+  attemptId: string,
+  threadId: string,
+  events: readonly TeamworkEvent[],
+): {
+  turnId?: string;
+  interrupted?: true;
+  configurationSha256?: string;
+  executableIdentity?: string;
+} {
+  const intent = resumeLaunchIntent(
+    parent,
+    taskRoot,
+    assignmentId,
+    attemptId,
     events,
   );
   if (
     intent.providerThreadId !== undefined &&
-    intent.providerThreadId !== origin.codexSessionId
+    intent.providerThreadId !== threadId
   )
     throw new Error(
       "Managed resume changed its original expected native thread",
@@ -285,7 +378,7 @@ export async function readTeamworkResumeAdmission(
     (event) =>
       event.kind === "coordination" &&
       event.batchId === parent.batchId &&
-      event.attemptId === origin.attemptId,
+      event.attemptId === attemptId,
   );
   const sending = facts.find(
     (event) =>
@@ -301,7 +394,7 @@ export async function readTeamworkResumeAdmission(
     );
   if (running?.kind === "coordination") {
     if (
-      running.payload?.threadId !== origin.codexSessionId ||
+      running.payload?.threadId !== threadId ||
       typeof running.payload.turnId !== "string" ||
       typeof running.payload.configurationSha256 !== "string" ||
       typeof running.payload.executableIdentity !== "string"
@@ -318,7 +411,7 @@ export async function readTeamworkResumeAdmission(
   }
   if (intent.providerReuse) {
     const assignment = parent.assignments.find(
-      (item) => item.assignmentId === origin.assignmentId,
+      (item) => item.assignmentId === assignmentId,
     );
     if (!assignment) throw new Error("Original resume assignment disappeared");
     return {
@@ -328,13 +421,97 @@ export async function readTeamworkResumeAdmission(
         taskRoot,
         assignment,
         reuse: intent.providerReuse,
-        events,
+        events: [...events],
       }),
     };
   }
-  if (parent.resumeOf)
-    return readTeamworkResumeAdmission(parent, taskRoot, cwd);
   return {};
+}
+
+export function readAutomaticResumeAdmission(
+  plan: TeamworkPlan,
+  taskRoot: string,
+  assignmentId: string,
+  attemptId: string,
+  state: CoordinationProjection,
+  events: readonly TeamworkEvent[],
+  currentAttemptId?: string,
+): ReturnType<typeof readAttemptResumeAdmission> & {
+  threadId: string;
+  remainingMs: number;
+} {
+  const assignment = plan.assignments.find(
+    (item) => item.assignmentId === assignmentId,
+  );
+  if (plan.schemaVersion !== 4 || assignment?.autoResume !== true)
+    throw new Error("Automatic resume has no frozen assignment authorization");
+  const commands = events.filter(
+    (event) =>
+      event.kind === "coordination" &&
+      event.batchId === plan.batchId &&
+      event.assignmentId === assignmentId &&
+      event.action === "command_issued" &&
+      event.payload?.automaticResumeFrom !== undefined,
+  );
+  if (
+    commands.length > 1 ||
+    (currentAttemptId === undefined
+      ? commands.length !== 0
+      : commands.length !== 1 ||
+        commands[0].kind !== "coordination" ||
+        commands[0].attemptId !== currentAttemptId ||
+        commands[0].payload?.automaticResumeFrom !== attemptId)
+  )
+    throw new Error(
+      "Automatic resume allowance is exhausted or its predecessor changed",
+    );
+  const threadId = verifiedTeamworkResumeThread(
+    plan,
+    taskRoot,
+    assignmentId,
+    attemptId,
+    state,
+    events,
+    true,
+  );
+  const exit = events.find(
+    (event) =>
+      event.kind === "coordination" &&
+      event.batchId === plan.batchId &&
+      event.attemptId === attemptId &&
+      event.action === "process_exited",
+  );
+  const used =
+    exit?.kind === "coordination" ? exit.payload?.consumedMs : undefined;
+  if (
+    typeof used !== "number" ||
+    !Number.isFinite(used) ||
+    used < 0 ||
+    assignment.executionBudgetSeconds === undefined ||
+    used >= assignment.executionBudgetSeconds * 1000
+  )
+    throw new Error("Original execution has no proven remaining budget");
+  const admission = readAttemptResumeAdmission(
+    plan,
+    taskRoot,
+    assignmentId,
+    attemptId,
+    threadId,
+    events,
+  );
+  if (
+    !admission.turnId ||
+    !admission.configurationSha256 ||
+    !admission.executableIdentity
+  )
+    throw new Error(
+      "Automatic resume requires the original native turn and effective configuration",
+    );
+  return {
+    ...admission,
+    threadId,
+    remainingMs: assignment.executionBudgetSeconds * 1000 - used,
+  };
 }
 
 function assertInheritance(child: TeamworkPlan, parent: TeamworkPlan): void {
@@ -420,6 +597,7 @@ export function verifiedTeamworkResumeThread(
   attemptId: string,
   state: CoordinationProjection,
   events: readonly TeamworkEvent[],
+  automatic = false,
 ): string {
   const assignment = plan.assignments.find(
     (entry) => entry.assignmentId === assignmentId,
@@ -433,8 +611,9 @@ export function verifiedTeamworkResumeThread(
   );
   if (
     assignment?.provider !== "codex" ||
-    work?.attemptId !== attemptId ||
-    attempt?.state !== "FINAL_FAILED" ||
+    (!automatic && work?.attemptId !== attemptId) ||
+    (attempt?.state !== "FINAL_FAILED" &&
+      !(automatic && attempt?.state === "FAILED")) ||
     !attempt.terminal ||
     !attempt.teammateId
   )
@@ -585,7 +764,19 @@ export function verifiedTeamworkResumeThread(
           event.kind === "coordination" &&
           event.action === "provider_turn_intent" &&
           event.payload?.threadId === binding.sessionId &&
-          event.seq > exited.seq,
+          event.seq > exited.seq &&
+          !(
+            automatic &&
+            events.some(
+              (command) =>
+                command.kind === "coordination" &&
+                command.batchId === plan.batchId &&
+                command.assignmentId === assignmentId &&
+                command.attemptId === event.attemptId &&
+                command.action === "command_issued" &&
+                command.payload?.automaticResumeFrom === attemptId,
+            )
+          ),
       )
     )
       throw new Error(

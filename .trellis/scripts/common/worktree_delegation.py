@@ -569,8 +569,10 @@ def run(args):
                 record["timeline_input_sources"] = True
                 if observed.get("timeline_batch") is True:
                     record["timeline_batch"] = True
-                if observed.get("features") != {"queue": True, "queue_management": True, "background_work": True, "runtime_close": True}:
-                    fail("native queue, withdrawal, background-work and runtime-only close capabilities are required")
+                features = observed.get("features")
+                if not isinstance(features, dict) or any(features.get(key) is not True
+                        for key in ("queue", "queue_management", "background_work")):
+                    fail("native queue, withdrawal and background-work capabilities are required")
                 models = observed.get("models", [])
                 modes = observed.get("modes", [])
                 if isinstance(models, dict):

@@ -187,13 +187,12 @@ export function resolveTeammateRuntimeConfig(
     sourceDigest: crypto
       .createHash("sha256")
       .update(
-        content +
-          resolved.configDigest +
-          JSON.stringify({
-            maxConcurrency,
-            maxLiveTeammates,
-            nonBatchReserved,
-          }),
+        JSON.stringify({
+          mode: selected,
+          maxConcurrency,
+          maxLiveTeammates,
+          nonBatchReserved,
+        }),
       )
       .digest("hex"),
   };

@@ -2425,6 +2425,22 @@ print(f"v={rec['v']} version={STATE_VERSION} reset={rec['reset']}")
   });
 
   describe("get_context.py --mode spec: pull mode", () => {
+    it("keeps explicit path lookup usable while an unrelated task pointer is corrupt", () => {
+      writeSpec(tmp, "repair.md", "---\npaths:\n  - src/**\n---\nRepair guidance.\n");
+      const sessions = path.join(tmp, ".trellis/.runtime/sessions");
+      fs.mkdirSync(sessions, { recursive: true });
+      fs.writeFileSync(path.join(sessions, "broken-pointer.json"), "{ corrupt");
+      const query = (mode: string) => spawnSync("python3",
+        [path.join(tmp, ".trellis/scripts/get_context.py"), "--mode", mode,
+          ...(mode === "spec" ? ["--file", "src/repair.py"] : [])],
+        { cwd: tmp, encoding: "utf8", env: { ...process.env, TRELLIS_CONTEXT_ID: "broken-pointer" } });
+      const spec = query("spec");
+      expect(spec.status, spec.stderr).toBe(0);
+      expect(spec.stdout).toContain(".trellis/spec/repair.md");
+      expect(query("phase").status).toBe(1);
+      expect(fs.readFileSync(path.join(sessions, "broken-pointer.json"), "utf8")).toBe("{ corrupt");
+    });
+
     it("lists matching specs as `<rel path> — <description>` lines", () => {
       writeSpec(
         tmp,

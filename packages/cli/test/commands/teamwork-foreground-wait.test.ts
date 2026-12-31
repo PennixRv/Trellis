@@ -22,7 +22,7 @@ afterEach(() => {
   else delete process.env.CODEX_THREAD_ID;
 });
 
-it("guards the owner session until native settlement, preserving original continuation and reconciliation", () => {
+it("keeps tools reachable while the native CLI owns foreground settlement", () => {
   process.env.CODEX_THREAD_ID = "owner";
   const plan = {
     sessionId: "review",
@@ -62,9 +62,10 @@ it("guards the owner session until native settlement, preserving original contin
       : undefined;
   };
   expect(invoke("owner", "Bash", "trellis teamwork batch another.json")).toBe(
-    "deny",
+    undefined,
   );
-  expect(invoke("owner", "Edit")).toBe("deny");
+  expect(invoke("owner", "Edit")).toBeUndefined();
+  expect(invoke("owner", "Bash", "trellis teamwork --help")).toBeUndefined();
   expect(invoke("owner", "Edit", "", "0")).toBeUndefined();
   expect(invoke("other", "Bash")).toBeUndefined();
   expect(invoke("owner", "write_stdin")).toBeUndefined();
@@ -82,12 +83,12 @@ it("guards the owner session until native settlement, preserving original contin
       "Bash",
       "trellis teamwork reconcile plan.json; echo bypass",
     ),
-  ).toBe("deny");
+  ).toBeUndefined();
   clearForegroundWait(root, plan);
   expect(invoke("owner", "Bash")).toBeUndefined();
 });
 
-it("provides a native locator and only admits matching, bounded recovery commands", () => {
+it("provides a native locator without duplicating CLI parsing or changing evidence", () => {
   process.env.CODEX_THREAD_ID = "owner";
   const task = path.join(root, ".trellis", "tasks", "task with spaces");
   const file = path.join(task, "plan.json");
@@ -126,20 +127,18 @@ it("provides a native locator and only admits matching, bounded recovery command
     return result.stdout
       ? (JSON.parse(result.stdout).hookSpecificOutput as {
           permissionDecision: string;
-          permissionDecisionReason: string;
+          additionalContext: string;
         })
       : undefined;
   };
   const command = `trellis teamwork reconcile '${file}' --task '${task}'`;
-  expect(invoke("echo unrelated")?.permissionDecisionReason).toContain(
+  expect(invoke("echo unrelated")?.additionalContext).toContain(
     `${command} --wait 30`,
   );
-  expect(invoke(`${command} --wait 1`)).toBeUndefined();
-  expect(invoke(`${command} --execute`)?.permissionDecisionReason).toContain(
-    "--reason <text>",
-  );
+  expect(invoke(`${command} --wait 1`)?.permissionDecision).toBeUndefined();
+  expect(invoke(`${command} --execute`)?.additionalContext).toContain("native CLI checks");
   expect(
-    invoke(`${command} --execute --reason 'verified exit'`),
+    invoke(`${command} --execute --reason 'verified exit'`)?.permissionDecision,
   ).toBeUndefined();
   for (const suffix of [
     "--wait 0",
@@ -152,9 +151,7 @@ it("provides a native locator and only admits matching, bounded recovery command
     "--wait 1; echo bypass",
     "--wait 1 $(echo bypass)",
   ])
-    expect(invoke(`${command} ${suffix}`)?.permissionDecision, suffix).toBe(
-      "deny",
-    );
+    expect(invoke(`${command} ${suffix}`)?.permissionDecision, suffix).toBeUndefined();
   const before = fs.readFileSync(file);
   fs.writeFileSync(
     file,
@@ -164,36 +161,38 @@ it("provides a native locator and only admits matching, bounded recovery command
       plan_hash: plan.planHash,
     }),
   );
-  expect(invoke(`${command} --wait 1`)?.permissionDecision).toBe("deny");
+  expect(invoke(`${command} --wait 1`)?.permissionDecision).toBeUndefined();
   fs.writeFileSync(file, before);
   const changedPlan = JSON.parse(before.toString("utf8"));
   changedPlan.plan_hash = "b".repeat(64);
   fs.writeFileSync(file, JSON.stringify(changedPlan));
-  expect(invoke(`${command} --wait 1`)?.permissionDecision).toBe("deny");
+  expect(invoke(`${command} --wait 1`)?.permissionDecision).toBeUndefined();
   fs.writeFileSync(file, before);
   const copy = path.join(task, "copy.json");
   fs.copyFileSync(file, copy);
   expect(
     invoke(`trellis teamwork reconcile '${copy}' --task '${task}' --wait 1`)
       ?.permissionDecision,
-  ).toBe("deny");
+  ).toBeUndefined();
   const projection = foregroundWaitFile(root, plan);
   if (!projection) throw new Error("missing test projection");
   fs.writeFileSync(projection, "{}");
-  expect(invoke(`${command} --wait 1`)).toBeUndefined();
-  expect(invoke(`${command} --execute --reason recovery`)).toBeUndefined();
+  const damaged = fs.readFileSync(projection);
+  expect(invoke(`${command} --wait 1`)?.permissionDecision).toBeUndefined();
+  expect(invoke(`${command} --execute --reason recovery`)?.permissionDecision).toBeUndefined();
   expect(
     invoke(
       `${command} --execute --reason recovery --confirm-unknown-process-exit`,
     )?.permissionDecision,
-  ).toBe("deny");
+  ).toBeUndefined();
+  expect(fs.readFileSync(projection)).toEqual(damaged);
   clearForegroundWait(root, plan, true);
   expect(fs.existsSync(projection)).toBe(false);
   recordForegroundWait(root, plan, { planPath: file, taskRoot: task });
   const alternate = path.join(task, "original.json");
   fs.renameSync(file, alternate);
   fs.symlinkSync(alternate, file);
-  expect(invoke(`${command} --wait 1`)?.permissionDecision).toBe("deny");
+  expect(invoke(`${command} --wait 1`)?.permissionDecision).toBeUndefined();
 });
 
 it("uses the same UTF-8 byte bound for publication and cleanup, retaining conflicting evidence", () => {
@@ -245,7 +244,7 @@ it("uses the same UTF-8 byte bound for publication and cleanup, retaining confli
   expect(fs.existsSync(file)).toBe(false);
 });
 
-it("accepts its canonical literal recovery hint for special characters without admitting shell execution", () => {
+it("quotes special characters in recovery hints without granting shell permission", () => {
   process.env.CODEX_THREAD_ID = "owner";
   const task = path.join(root, ".trellis/tasks/in_progress/task;$literal");
   const file = path.join(task, "plan.json");
@@ -282,13 +281,13 @@ it("accepts its canonical literal recovery hint for special characters without a
     expect(result.status, result.stderr).toBe(0);
     return result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : {};
   };
-  const reason = String(invoke("echo unrelated").permissionDecisionReason);
+  const reason = String(invoke("echo unrelated").additionalContext);
   const command = reason.split(" Recovery: ")[1];
   expect(command).toContain("'");
-  expect(invoke(command)).toEqual({});
-  expect(invoke(command + "; echo bypass").permissionDecision).toBe("deny");
+  expect(invoke(command).permissionDecision).toBeUndefined();
+  expect(invoke(command + "; echo bypass").permissionDecision).toBeUndefined();
   expect(
     invoke(command.replace("'" + file + "'", `"${file}$(echo bypass)"`))
       .permissionDecision,
-  ).toBe("deny");
+  ).toBeUndefined();
 });

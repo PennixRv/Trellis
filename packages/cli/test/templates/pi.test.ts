@@ -1163,6 +1163,14 @@ describe("pi extension: context injection limits (issue #441)", () => {
   });
 
   describe("readContextInjectionLimits", () => {
+    it.each(["'", '"'])("reads quoted %s configuration keys", (quote) => {
+      const root = createRoot();
+      mkdirSync(join(root, ".trellis"), { recursive: true });
+      writeConfig(root, `${quote}context_injection${quote}:\n  ${quote}max_file_bytes${quote}: 123\n  ${quote}max_total_bytes${quote}: 456\n`);
+      const { readContextInjectionLimits } = loadExtensionInternals();
+      expect(readContextInjectionLimits(root)).toMatchObject({ max_file_bytes: 123, max_total_bytes: 456 });
+    });
+
     it("returns built-in defaults when config.yaml has no context_injection section", () => {
       const root = createRoot();
       mkdirSync(join(root, ".trellis"), { recursive: true });

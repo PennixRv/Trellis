@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 
 import { getAdapter, type WorkerChild } from "./adapters/index.js";
+import type { AdapterEvent } from "./adapters/types.js";
 import {
   CLI_PROVIDER_OPTIONS,
   type TeammateHostCapabilities,
@@ -22,6 +23,7 @@ import { appendEvent } from "./store/events.js";
 import {
   recordCoordinationEvent,
   readTeamworkEvents,
+  readCoordinationState,
   redactDiagnostic,
 } from "@pennixrv/trellis-core/teamwork";
 import { readProcessIdentity } from "./process-identity.js";
@@ -47,7 +49,10 @@ import {
   releaseProviderSessionGuard,
   type ProviderSessionGuard,
 } from "./provider-session-guard.js";
-import { readTeamworkResumeAdmission } from "./lineage.js";
+import {
+  readAutomaticResumeAdmission,
+  readTeamworkResumeAdmission,
+} from "./lineage.js";
 
 /** The CLI owns foreground waiting and artifact validation; write restrictions remain role obligations. */
 export const CLI_TEAMMATE_HOST: TeammateHostCapabilities = {
@@ -277,7 +282,9 @@ export function createCliCoordinatorRuntime(
       const view = {
         cwd,
         resume:
-          context.reuse?.threadId ?? context.plan.resumeOf?.codexSessionId,
+          context.automaticResumeThread ??
+          context.reuse?.threadId ??
+          context.plan.resumeOf?.codexSessionId,
         model: context.profile.model,
         reasoningEffort: context.profile.reasoningEffort,
         options: context.profile.options,
@@ -434,6 +441,63 @@ export function createCliCoordinatorRuntime(
       const budget = context.assignment.executionBudgetSeconds;
       const used = consumed.get(context.assignment.assignmentId) ?? 0;
       const remaining = budget === undefined ? undefined : budget * 1000 - used;
+      let resumedFailureCategory: string | undefined;
+      async function automaticAdmission(): Promise<
+        ReturnType<typeof readAutomaticResumeAdmission> | undefined
+      > {
+        if (!context.automaticResumeFrom) return undefined;
+        const events = await readTeamworkEvents({
+          sessionId: context.plan.sessionId,
+          projectKey,
+          cwd,
+        });
+        const proof = readAutomaticResumeAdmission(
+          context.plan,
+          taskRoot,
+          context.assignment.assignmentId,
+          context.automaticResumeFrom,
+          await readCoordinationState({
+            sessionId: context.plan.sessionId,
+            batchId: context.plan.batchId,
+            projectKey,
+            cwd,
+          }),
+          events,
+          context.attemptId,
+        );
+        if (
+          proof.threadId !== context.automaticResumeThread ||
+          remaining === undefined ||
+          remaining !== proof.remainingMs
+        )
+          throw new Error(
+            "Automatic resume changed its thread or remaining budget",
+          );
+        const failure = events.find(
+          (event) =>
+            event.kind === "coordination" &&
+            event.batchId === context.plan.batchId &&
+            event.assignmentId === context.assignment.assignmentId &&
+            event.attemptId === context.automaticResumeFrom &&
+            event.entity === "attempt" &&
+            event.action === "state_transition" &&
+            event.state === "FAILED",
+        );
+        const category =
+          failure?.kind === "coordination"
+            ? failure.payload?.failureCategory
+            : undefined;
+        if (
+          category !== "transport" &&
+          category !== "unavailable" &&
+          category !== "rate_limit"
+        )
+          throw new Error(
+            "Automatic resume has no original recoverable failure category",
+          );
+        resumedFailureCategory = category;
+        return proof;
+      }
       const result = new Promise<AttemptWaitResult>((resolve) => {
         settle = (outcome): void => {
           if (!settled) {
@@ -567,6 +631,12 @@ export function createCliCoordinatorRuntime(
                 pid: child.pid,
                 launchIntentSha256: launchIntent.sha256,
                 claimSha256,
+                ...(startedAt !== undefined && remaining !== undefined
+                  ? {
+                      executionElapsedMs: Math.max(0, stoppedClock - startedAt),
+                      consumedMs: consumed.get(context.assignment.assignmentId),
+                    }
+                  : {}),
                 ...(adapter.turnRejection?.(ctx)
                   ? { providerTurnRejection: adapter.turnRejection(ctx) }
                   : {}),
@@ -781,6 +851,8 @@ export function createCliCoordinatorRuntime(
         resolveClosed();
       });
       let stderrTail = Buffer.alloc(0);
+      let retryingCategory: AdapterEvent["failure"];
+      let consecutiveFailures = 0;
       child.stderr.on("data", (chunk: Buffer) => {
         stderrTail = Buffer.concat([stderrTail, Buffer.from(chunk)]).subarray(
           -64 * 1024,
@@ -798,6 +870,36 @@ export function createCliCoordinatorRuntime(
           for (const reply of parsed.side?.reply ?? [])
             child.stdin.write(reply);
           for (const event of parsed.events) {
+            if (event.payload?.willRetry === true && event.failure) {
+              consecutiveFailures =
+                retryingCategory?.category === event.failure.category
+                  ? consecutiveFailures + 1
+                  : 1;
+              retryingCategory = event.failure;
+              if (
+                consecutiveFailures >= 2 ||
+                resumedFailureCategory === event.failure.category ||
+                ["policy", "permission", "capacity", "unknown"].includes(
+                  event.failure.category,
+                )
+              ) {
+                void finish({
+                  kind: "failed",
+                  terminal: true,
+                  reason: `provider failure: ${event.failure.category}; native retry did not recover`,
+                  failure: { ...event.failure, nativeRetryExhausted: true },
+                });
+              }
+            } else if (
+              event.kind === "message" ||
+              (event.kind === "progress" &&
+                (event.payload?.detail as { kind?: string } | undefined)
+                  ?.kind !== "warning")
+            ) {
+              retryingCategory = undefined;
+              consecutiveFailures = 0;
+              resumedFailureCategory = undefined;
+            }
             if (
               inputSent &&
               adapter.provider !== "codex" &&
@@ -1028,13 +1130,15 @@ export function createCliCoordinatorRuntime(
                       | ReturnType<typeof assertTeamworkReuseChain>
                       | undefined;
                     if (context.plan.schemaVersion === 4) {
-                      const recovery = context.plan.resumeOf
-                        ? await readTeamworkResumeAdmission(
-                            context.plan,
-                            taskRoot,
-                            cwd,
-                          )
-                        : undefined;
+                      const recovery = context.automaticResumeFrom
+                        ? await automaticAdmission()
+                        : context.plan.resumeOf
+                          ? await readTeamworkResumeAdmission(
+                              context.plan,
+                              taskRoot,
+                              cwd,
+                            )
+                          : undefined;
                       const state = await adapter.inspectSession?.(
                         ctx,
                         context.reuse?.turnId ?? recovery?.turnId,
@@ -1117,6 +1221,7 @@ export function createCliCoordinatorRuntime(
                         taskRoot,
                         cwd,
                       );
+                    if (context.automaticResumeFrom) await automaticAdmission();
                     if (context.reuse)
                       assertTeamworkReuseChain({
                         plan: context.plan,

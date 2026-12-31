@@ -2157,6 +2157,9 @@ export function planAssetRestore(
       throw new Error("Invalid asset restore recovery.");
   }
   const targets = new Set<string>();
+  const restoredHashes = loadHashes(
+    path.join(backupDir(root, backup.id), "files"),
+  );
   const entries = backup.entries.map((entry) => {
     const physical = safePath(root, entry.path);
     if (targets.has(physical))
@@ -2181,7 +2184,11 @@ export function planAssetRestore(
       };
     const data = desiredContent(root, backup, entry.path);
     if (data !== undefined)
-      assertCurrentExecutionAsset(entry.path, data.toString("utf8"));
+      assertCurrentExecutionAsset(
+        entry.path,
+        data.toString("utf8"),
+        Object.hasOwn(restoredHashes, entry.path),
+      );
     const desired: Fingerprint =
       data === undefined
         ? { kind: "absent" }

@@ -432,6 +432,34 @@ def _current_projection_digest(root: Path, task_dir: Path, data: dict, task_id: 
     return _digest(_projection(root, task_dir, data, task_id))
 
 
+def _release_owner(root: Path, path: Path, record: dict) -> int:
+    source, task_path, task_id = record["source_session_id"], record["task_path"], record["task_id"]
+    if not (compare_and_set_active_task(root, source, task_path, task_path)
+            or compare_and_set_active_task(root, source, None, task_path)):
+        raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "source task pointer could not be restored; preserve its current task")
+    generation = record["generation"]
+    previous = record.get("previous_owner")
+    if previous is not None:
+        if (not isinstance(previous, dict) or previous.get("status") != "consumed"
+                or previous.get("task_id") != task_id or previous.get("task_path") != task_path
+                or previous.get("target_session_id") != source
+                or type(previous.get("generation")) is not int or previous["generation"] >= generation):
+            raise ContinuityError("TASK_TRANSFER_WITHHELD", "previous task ownership cannot be verified")
+        generation += 1
+        if not _write_owner(path, {**previous, "generation": generation}):
+            raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not restore the previously consumed owner")
+    elif generation == (1 if record["status"] == "quiescing" else 2) and record["status"] != "recovery_required":
+        try:
+            _ownership_fence_path(path).unlink(missing_ok=True)
+            path.unlink()
+        except OSError as error:
+            raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", f"could not release ownership record: {path}") from error
+    else:
+        raise ContinuityError("TASK_TRANSFER_WITHHELD", "previous task ownership is missing; preserve the current fence")
+    print(json.dumps({"status": "released", "generation": generation, "task_id": task_id}, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def transfer_task_ownership(args: argparse.Namespace) -> int:
     from .task_move import layout_lock
 
@@ -561,8 +589,8 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                     raise ContinuityError("TASK_TRANSFER_STALE_ROUTE", "task phase, route, input, or implementation authorization changed")
                 context_key, current_path = _direct_pointer(root)
                 if operation == "recover":
-                    if record["status"] not in {"claiming", "claimed", "recovery_required", "consumed"} or not isinstance(args.reason, str) or not args.reason.strip() or args.expected_continuity_digest != current_digest:
-                        raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", "explicit recovery requires pending or consumed ownership, a reason, and the current projection digest")
+                    if record["status"] not in {"quiescing", "retiring", "claiming", "claimed", "recovery_required", "consumed"} or not isinstance(args.reason, str) or not args.reason.strip() or args.expected_continuity_digest != current_digest:
+                        raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", "explicit recovery requires interrupted or consumed ownership, a reason, and the current projection digest")
                     if not consumed_recovery and current_path not in {None, record["task_path"]}:
                         raise ContinuityError("TASK_TRANSFER_WITHHELD", "recovery session already has another active task")
                     if not isinstance(history, list) or any(not isinstance(entry, dict)
@@ -582,6 +610,10 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                             raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED",
                                 f"{error}; ownership is fenced to this recovery target for bound safety controls only; "
                                 "close or preserve the original resources, then inspect the current digest and retry recover") from error
+                    if record["status"] == "quiescing":
+                        require_delegated_closure()
+                        # An unsealed package cannot grant a new owner; safely roll back to its source.
+                        return _release_owner(root, path, record)
                     if consumed_recovery:
                         if (not isinstance(record["target_session_id"], str) or not record["target_session_id"]
                                 or not isinstance(history, list)
@@ -641,7 +673,7 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                     require_delegated_closure()
                     prior_targets = {entry.get("target_session_id") for entry in record.get("recovery_history", [])
                                      if isinstance(entry, dict) and entry.get("kind") == "pending"}
-                    for session in ({record["source_session_id"]} | prior_targets) - {None, context_key}:
+                    for session in ({record["source_session_id"]} | (prior_targets - {context_key})) - {None}:
                         if not isinstance(session, str) or not session:
                             raise ContinuityError("TASK_TRANSFER_WITHHELD", "prior recovery session identity is invalid")
                         if not clear_active_task_if_matches(root, session, record["task_path"]):
@@ -662,32 +694,7 @@ def _transfer_task_ownership_locked(args: argparse.Namespace) -> int:
                         raise ContinuityError("TASK_TRANSFER_INVALID_TRANSITION", "ownership can be released only before target claim")
                     if context_key != record["source_session_id"] or current_path not in {None, record["task_path"]}:
                         raise ContinuityError("TASK_TRANSFER_WITHHELD", "only the source session can release this transfer")
-                    if current_path is None and not compare_and_set_active_task(root, context_key, None, record["task_path"]):
-                        raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "source task pointer could not be restored")
-                    active = resolve_active_task(root)
-                    if active.task_path != record["task_path"] or active.context_key != context_key:
-                        raise ContinuityError("TASK_TRANSFER_RECOVERY_REQUIRED", "source task pointer restoration could not be verified")
-                    generation = record["generation"]
-                    previous = record.get("previous_owner")
-                    if previous is not None:
-                        if (not isinstance(previous, dict) or previous.get("status") != "consumed"
-                                or previous.get("task_id") != task_id or previous.get("task_path") != task_path
-                                or previous.get("target_session_id") != context_key
-                                or type(previous.get("generation")) is not int or previous["generation"] >= generation):
-                            raise ContinuityError("TASK_TRANSFER_WITHHELD", "previous task ownership cannot be verified")
-                        generation += 1
-                        if not _write_owner(path, {**previous, "generation": generation}):
-                            raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", "could not restore the previously consumed owner")
-                    elif generation == (1 if record["status"] == "quiescing" else 2) and record["status"] != "recovery_required":
-                        try:
-                            _ownership_fence_path(path).unlink(missing_ok=True)
-                            path.unlink()
-                        except OSError as error:
-                            raise ContinuityError("TASK_TRANSFER_WRITE_FAILED", f"could not release ownership record: {path}") from error
-                    else:
-                        raise ContinuityError("TASK_TRANSFER_WITHHELD", "previous task ownership is missing; preserve the current fence")
-                    print(json.dumps({"status": "released", "generation": generation, "task_id": task_id}, ensure_ascii=False, sort_keys=True))
-                    return 0
+                    return _release_owner(root, path, record)
                 if operation == "seal" and record["status"] == "quiescing":
                     record.update({"status": "sealed", "generation": record["generation"] + 1})
                 elif operation == "retire" and record["status"] in {"sealed", "retiring", "recovery_required"}:

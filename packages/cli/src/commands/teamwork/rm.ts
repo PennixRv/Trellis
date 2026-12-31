@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
   parseTeamworkEvents,
+  readTeamworkEventSnapshot,
   reduceCoordinationState,
 } from "@pennixrv/trellis-core/teamwork";
 import { safePath } from "./artifact.js";
@@ -43,6 +44,7 @@ import {
   projectDir,
   resolveExistingTeamworkSession,
   assertSafeName,
+  isSafeName,
   projectKey,
 } from "./store/paths.js";
 import {
@@ -134,9 +136,6 @@ async function previewSession(
       "Live, pending or unverified teammate; use native kill/reconcile independently",
     );
   const entries = directory ? fs.readdirSync(dir).sort() : [];
-  if (entries.length > 2048)
-    throw new Error("Session member inspection limit exceeded");
-  let bytes = 0;
   const files: SessionPreview["files"] = [];
   for (const entry of entries) {
     if (entry === `${name}.lock`) continue;
@@ -151,9 +150,6 @@ async function previewSession(
       blockers.push(`Unknown or nonregular session member: ${entry}`);
       continue;
     }
-    bytes += info.size;
-    if (bytes > 128 * 1024 * 1024)
-      throw new Error("Session byte inspection limit exceeded");
     files.push({
       path: entry,
       fingerprint: evidenceFileFingerprint(file),
@@ -167,14 +163,11 @@ async function previewSession(
       throw new Error(
         "A removed session member reappeared or changed its owning directory",
       );
-    bytes += removed.fingerprint[2];
     files.push({
       path: path.basename(removed.path),
       fingerprint: removed.fingerprint,
     });
   }
-  if (bytes > 128 * 1024 * 1024)
-    throw new Error("Session byte inspection limit exceeded");
   files.sort((left, right) =>
     left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
   );
@@ -193,7 +186,10 @@ async function previewSession(
     cwd = continued.project;
     blockers.push(...previous.blockers);
   } else {
-    const events = parseTeamworkEvents(fs.readFileSync(log), log);
+    const events = await readTeamworkEventSnapshot(log, [
+      "create",
+      "coordination",
+    ]);
     const created = events[0];
     if (created?.kind !== "create" || typeof created.cwd !== "string")
       throw new Error(
@@ -448,9 +444,7 @@ export async function teamworkSessionRm(
   if (opts.confirm !== undefined && opts.exclusiveWindow) {
     if (!windowProject) {
       const log = eventsPath(name, project);
-      if (fs.lstatSync(log).size > 128 * 1024 * 1024)
-        throw new Error("Session byte inspection limit exceeded");
-      const created = parseTeamworkEvents(fs.readFileSync(log), log)[0];
+      const created = (await readTeamworkEventSnapshot(log, ["create"]))[0];
       if (created?.kind !== "create" || typeof created.cwd !== "string")
         throw new Error(
           "Session creation identity is missing or invalid; preserve evidence",
@@ -553,20 +547,22 @@ export async function teamworkSessionPrune(
       continue;
     }
     for (const name of entries) {
-      if (name.startsWith(".")) continue; // skip .bucket marker
+      if (!isSafeName(name)) continue;
       if (keep.has(name)) continue;
+      let chDir: string;
+      try {
+        if (!fs.lstatSync(path.join(dir, name)).isDirectory()) continue;
+        chDir = sessionDir(name, project);
+        if (!fs.statSync(chDir).isDirectory()) continue;
+      } catch {
+        continue;
+      }
       if (
         scope === "project" &&
         cwd !== undefined &&
         !isTeamworkSessionInProject(name, project, cwd)
       )
         continue;
-      const chDir = sessionDir(name, project);
-      try {
-        if (!fs.statSync(chDir).isDirectory()) continue;
-      } catch {
-        continue;
-      }
       // Preserve live, pending, or unreadable runtime evidence.
 
       const eventsFile = eventsPath(name, project);

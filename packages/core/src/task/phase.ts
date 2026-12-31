@@ -251,15 +251,18 @@ export function parseTaskWorkflowState(value: unknown): TaskWorkflowState {
     if (record.acceptance !== null)
       validateAcceptance(record.acceptance, phaseId);
     if (
-      phaseId === TASK_PHASE_IDS[0] &&
-      record.status === "accepted" &&
+      (record.acceptance !== null || record.status === "accepted") &&
       (!isRecord(record.acceptance) ||
         record.acceptance.artifact_revision !== record.artifact_revision ||
+        record.acceptance.result_revision !== record.result_revision ||
         !Array.isArray(record.acceptance.evidence_refs) ||
-        record.acceptance.evidence_refs.length === 0)
+        record.acceptance.evidence_refs.length === 0 ||
+        record.acceptance.evidence_refs.some(
+          (ref: unknown) => typeof ref !== "string" || !ref.trim(),
+        ))
     ) {
       throw new Error(
-        "accepted Goal Exploration and Requirements Confirmation Phase must retain confirmation for its current artifact revision",
+        `accepted ${phaseId} must retain confirmation for its current artifact revision`,
       );
     }
   }

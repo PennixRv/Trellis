@@ -43,12 +43,15 @@ def publish(task_path: str, task_id: str, generation: int, staged: Path, target:
         if not isinstance(value, dict):
             raise ValueError("Prepared review must be an object")
         review = value.get("review")
+        decision = value.get("status")
         phase_id = state["current_phase_id"]
         phase = state["phases"].get(phase_id, {})
         if (data.get("id") != task_id or value.get("task_id") != task_id
                 or data.get("status") in {"completed", "cancelled"}
-                or not isinstance(review, dict)
-                or review.get("phase_id") != phase_id
+                or decision not in {"accepted", "final_failed"}
+                or not isinstance(review, dict)):
+            raise ValueError("Review does not match its task or disposition")
+        if decision == "accepted" and (review.get("phase_id") != phase_id
                 or review.get("task_route_revision") != state["task_route_revision"]
                 or review.get("input_revision") != phase.get("input_revision")
                 or phase.get("status") != "active"):
@@ -61,7 +64,7 @@ def publish(task_path: str, task_id: str, generation: int, staged: Path, target:
             ))
         if status != 0 or json.loads(output.getvalue()).get("generation") != generation:
             raise ValueError("Review belongs to another native task owner generation")
-        if (any(item.get("status") == "accepted" and item.get("artifact_refs")
+        if decision == "accepted" and (any(item.get("status") == "accepted" and item.get("artifact_refs")
                 for item in state["phases"].values())
                 or state.get("implementation_authorization") is not None
                 or state.get("skip_records")):

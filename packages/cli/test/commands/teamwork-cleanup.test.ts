@@ -77,6 +77,41 @@ describe("Teamwork cleanup preserves unverified process evidence", () => {
     );
     return child.pid;
   }
+  it("previews and removes a session beyond the old byte and member ceilings through native continuation", async () => {
+    const dir = sessionDir("cleanup");
+    const file = eventsPath("cleanup");
+    const body = "x".repeat(1024 * 1024);
+    for (let index = 0; index < 129; index += 1) {
+      fs.appendFileSync(file, JSON.stringify({
+        seq: index + 2, ts: new Date().toISOString(), kind: "message", by: "main", text: body,
+      }) + "\n");
+    }
+    for (let index = 0; index < 2049; index += 1)
+      fs.writeFileSync(path.join(dir, `worker-${index}.log`), "");
+    expect(fs.statSync(file).size).toBeGreaterThan(128 * 1024 * 1024);
+    let preview = await teamworkSessionRm("cleanup");
+    while (!preview.scan?.complete && preview.scan?.next_cursor)
+      preview = await teamworkSessionRm("cleanup", { continue: preview.scan.next_cursor });
+    expect(preview.eligible, preview.blockers.join("; ")).toBe(true);
+    expect(preview.files.length).toBeGreaterThan(2048);
+    let result = await teamworkSessionRm("cleanup", {
+      confirm: preview.digest, exclusiveWindow: "fixture: all external writers paused",
+    });
+    while (result.continuation && result.scan?.next_cursor)
+      result = await teamworkSessionRm("cleanup", {
+        confirm: preview.digest, continue: result.scan.next_cursor,
+        exclusiveWindow: "fixture: all external writers paused",
+      });
+    expect(result.status).toBe("removed");
+    expect(fs.existsSync(dir)).toBe(false);
+  }, 60_000);
+
+  it("includes a valid dot-prefixed session in prune without touching it during preview", async () => {
+    await createTeamworkSession(".hidden-session", { by: "main" });
+    const preview = await teamworkSessionPrune({ all: true, dryRun: true, scope: "project" });
+    expect(preview?.candidates.some((item) => item.name === ".hidden-session")).toBe(true);
+    expect(fs.existsSync(sessionDir(".hidden-session"))).toBe(true);
+  });
   it("refuses kill and rm for a live unrelated supervisor PID", async () => {
     fs.writeFileSync(
       workerFile("cleanup", "teammate", "pid"),

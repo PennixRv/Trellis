@@ -88,7 +88,8 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        get_current_task(get_repo_root())
+        if args.mode != "spec":
+            get_current_task(get_repo_root())
     except ValueError as error:
         parser.exit(1, f"{error}\n")
 

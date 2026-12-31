@@ -149,14 +149,15 @@ def _ensure_children_list(data: dict) -> list:
     unlink path removes a name it may not find and would otherwise persist the
     malformed value untouched — no crash, but the next caller inherits it.
 
-    Anything that is not a list is discarded rather than coerced: a string
-    would iterate per character and a dict per key, each producing a plausible
-    child set that is not one.
+    Only the documented legacy null is normalized. Other types are corruption,
+    not an empty relationship, and must retain their recovery evidence.
     """
     children = data.get("children")
-    if not isinstance(children, list):
+    if children is None:
         children = []
         data["children"] = children
+    if not isinstance(children, list):
+        raise ValueError("TASK_DATA_INVALID: children must be a list or legacy null")
     return children
 
 
@@ -204,6 +205,11 @@ def _task_mutation_allowed(repo_root: Path, task_dir: Path, data: dict) -> bool:
     from .task_continuity import assert_task_mutation_allowed
     from .task_workflow import TaskWorkflowError
 
+    for key, expected in (("children", list), ("meta", dict)):
+        if data.get(key) is not None and not isinstance(data[key], expected):
+            print(colored(f"TASK_DATA_INVALID: {key} has an invalid type; original task preserved", Colors.RED),
+                  file=sys.stderr)
+            return False
     try:
         assert_task_mutation_allowed(repo_root, task_dir, data)
     except TaskWorkflowError as error:

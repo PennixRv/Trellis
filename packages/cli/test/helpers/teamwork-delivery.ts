@@ -18,6 +18,7 @@ export async function recordReportExit(
   nativeConfiguration = false,
   expectedThreadId?: string,
   reportDelivered = true,
+  consumedMs?: number,
 ): Promise<void> {
   if (!context.claim) throw new Error("missing native claim");
   if (
@@ -157,6 +158,7 @@ export async function recordReportExit(
     action: "process_exited",
     payload: {
       ...payload,
+      ...(consumedMs !== undefined ? { consumedMs, executionElapsedMs: consumedMs } : {}),
       ...(raw
         ? {
             observedAt: Date.now(),

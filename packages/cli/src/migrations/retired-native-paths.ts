@@ -1,5 +1,8 @@
 // Exact retired paths and pristine hashes; deletion evidence only.
 export default {
+  ".codex/hooks/session-start.py": [
+    "85ce1e9ba52cdea0f68cb252070e8645784f08c612d79892a6d6d5bab9ee419c",
+  ],
   ".claude/agents/trellis-check.md": [
     "9e48342243f311d55386f8fb42933945e87aba73d5ade547133aa98345a06128",
   ],

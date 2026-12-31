@@ -20,6 +20,7 @@ export interface AdapterEvent {
       | "permission"
       | "unknown";
     retryAfterMs?: number;
+    nativeRetryExhausted?: true;
   };
 }
 

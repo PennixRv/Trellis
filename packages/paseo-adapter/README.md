@@ -31,6 +31,10 @@ do not establish readiness: the controller checks the first preparation
 input's actual provider, model, mode, effort, nonarchived state and completed
 initialization.
 
+委派准入只要求实际使用的队列、撤回和后台工作观察能力。wire v1 保留
+`runtime_close: false`，不为未使用的关闭动作探测 MCP；仅凭 Agent ID 的关闭
+仍返回 `unsupported`，不能代替准确轮次及退出核验。
+
 In a Pennix deployment, admission and new work read `pennix config paseo --json`
 and must use its single configured local instance. Missing/incompatible policy
 is an explicit failure, not a fallback to another home. Bound safety operations

@@ -825,12 +825,12 @@ describe("omp templates", () => {
     }
   });
 
-  it("continues with later files after an earlier file is omitted by the total budget", async () => {
+  it.each(["", "'", '"'])("uses %s config keys and continues after an earlier file exceeds the total budget", async (quote) => {
     const project = makeOmpProject();
     try {
       fs.writeFileSync(
         path.join(project.root, ".trellis", "config.yaml"),
-        "context_injection:\n  max_file_bytes: 0\n  max_total_bytes: 500\n",
+        `${quote}context_injection${quote}:\n  ${quote}max_file_bytes${quote}: 0\n  ${quote}max_total_bytes${quote}: 500\n`,
       );
       fs.writeFileSync(path.join(project.root, "large.md"), "x".repeat(800));
       fs.writeFileSync(path.join(project.root, "small.md"), "small reference");

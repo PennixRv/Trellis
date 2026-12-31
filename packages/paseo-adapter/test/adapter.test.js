@@ -61,6 +61,31 @@ test('installed Lifecycle policy survives a missing PATH command without weakeni
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test('Lifecycle admission consumes the owner custom XDG data layout without accepting relative paths', () => {
+  const home = mkdtempSync(join(tmpdir(), 'adapter-xdg-'));
+  const previous = process.env.XDG_DATA_HOME;
+  try {
+    const data = join(home, 'custom-data');
+    process.env.XDG_DATA_HOME = data;
+    const release = join(data, 'pennix-lifecycle/releases/0.3.115/pennix');
+    mkdirSync(dirname(release), { recursive: true });
+    mkdirSync(join(home, '.local/bin'), { recursive: true });
+    writeFileSync(release, '#!/bin/sh\n', { mode: 0o700 });
+    symlinkSync(release, join(home, '.local/bin/pennix'));
+    const policy = { schema_version: 1, instance_policy: 'single', enabled: true, home };
+    assert.deepEqual(lifecyclePolicy(home, command => {
+      assert.equal(command, release);
+      return { status: 0, stdout: JSON.stringify(policy) };
+    }, home), policy);
+    process.env.XDG_DATA_HOME = 'relative-data';
+    assert.throws(() => lifecyclePolicy(home, () => { throw new Error('must not run'); }, home), { category: 'unsupported' });
+  } finally {
+    if (previous === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('distinguishes invalid local preparation from an unknown workspace creation outcome', async () => {
   let sent = 0;
   const api = { workspaces: { async create() { sent++; throw new Error('connection lost'); } } };
@@ -174,7 +199,9 @@ test('admission uses the connected daemon identity and operation capabilities', 
     const api = { providers: { listModels: async () => ['model'], listModes: async () => ['mode'] },
       workspaces: { create: async () => {}, ref: () => {} }, agents: { ref: () => {} } };
     const client = { getLastServerInfoMessage: () => info, fetchAgentTimeline: async () => {} };
-    const result = await perform(request('capability', { cwd: '/fixture' }), api, client, { server_id: 'same-host' });
+    const result = await perform(request('capability', { cwd: '/fixture' }), api, client, { server_id: 'same-host' },
+      { canClose: async () => { throw new Error('Unused close discovery must not run'); } });
+    assert.equal(result.features.runtime_close, false);
     assert.equal(result.daemon_version, version);
     assert.equal(result.sdk_version, '0.19.1');
     assert.equal(result.timeline_input_sources, true);

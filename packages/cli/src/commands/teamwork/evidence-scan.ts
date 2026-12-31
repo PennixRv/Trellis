@@ -178,15 +178,21 @@ export function evidenceFileFingerprint(
   );
   try {
     const before = fs.fstatSync(fd);
-    if (!before.isFile() || before.size > 128 * 1024 * 1024)
-      throw new Error(
-        "Evidence fingerprint requires a regular file under 128 MiB",
-      );
-    const raw = Buffer.alloc(before.size + 1);
+    if (!before.isFile())
+      throw new Error("Evidence fingerprint requires a regular file");
+    const raw = Buffer.alloc(1024 * 1024);
+    const hash = createHash("sha256");
     let count = 0;
-    while (count < raw.length) {
-      const read = fs.readSync(fd, raw, count, raw.length - count, count);
+    while (count <= before.size) {
+      const read = fs.readSync(
+        fd,
+        raw,
+        0,
+        Math.min(raw.length, before.size + 1 - count),
+        count,
+      );
       if (!read) break;
+      hash.update(raw.subarray(0, read));
       count += read;
     }
     const after = fs.fstatSync(fd);
@@ -207,7 +213,7 @@ export function evidenceFileFingerprint(
       before.size,
       before.mtimeMs,
       before.ctimeMs,
-      createHash("sha256").update(raw.subarray(0, count)).digest("hex"),
+      hash.digest("hex"),
     ];
   } finally {
     fs.closeSync(fd);

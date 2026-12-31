@@ -580,17 +580,18 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(JSON.parse(runOk(root, "complete", TASK)).status).toBe("completed");
   });
 
-  it("calls the installed scratch owner only after successful task archival", () => {
+  it.each([false, true])("calls the installed scratch owner after archival with custom XDG data=%s", (custom) => {
     const home = path.join(root, "home");
     const bin = path.join(home, ".local/bin");
-    const release = path.join(home, ".local/share/pennix-lifecycle/releases/0.3.93");
+    const data = path.join(home, custom ? "custom-data" : ".local/share");
+    const release = path.join(data, "pennix-lifecycle/releases/0.3.93");
     const receipt = path.join(home, "scratch-call");
     const launcher = path.join(release, "pennix");
     fs.mkdirSync(bin, { recursive: true });
     fs.mkdirSync(release, { recursive: true });
     fs.writeFileSync(launcher, '#!/bin/sh\n[ -f "$3/task.json" ] || exit 1\nprintf "%s\\n" "$@" > "$HOME/scratch-call"\n', { mode: 0o755 });
     fs.symlinkSync(launcher, path.join(bin, "pennix"));
-    const complete = () => runTaskWithEnv(root, { HOME: home }, "complete", TASK);
+    const complete = () => runTaskWithEnv(root, { HOME: home, XDG_DATA_HOME: data }, "complete", TASK);
 
     runOk(root, "phase", "init", TASK, "--task-kind", "analysis",
       "--complexity", "simple", "--project-context", "existing", "--phase-ids",
@@ -636,6 +637,24 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
       .toMatchObject({ status: "ready", artifact_revision: revision });
     expect(fs.readFileSync(file, "utf8")).toBe(before);
     expect(readState(root).implementation_authorization).toBeNull();
+  });
+
+  it("treats artifact references as a set while preserving content-change invalidation", () => {
+    runOk(root, "phase", "init", TASK, "--task-kind", "analysis",
+      "--complexity", "standard", "--project-context", "existing", "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
+      "--route-reason", "bounded analysis", "--route-evidence-ref", "prd.md");
+    fs.writeFileSync(path.join(taskDirectory(root), "evidence.md"), "Supporting evidence.\n");
+    const bind = (refs: string[]) => JSON.parse(runOk(root, "phase", "artifact", TASK,
+      "--expected-route-revision", "1", ...refs.flatMap((ref) => ["--artifact-ref", ref])));
+    const first = bind(["prd.md", "evidence.md"]);
+    const before = fs.readFileSync(path.join(taskDirectory(root), "task.json"), "utf8");
+    expect(bind(["evidence.md", "prd.md"])).toEqual(first);
+    expect(fs.readFileSync(path.join(taskDirectory(root), "task.json"), "utf8")).toBe(before);
+    fs.appendFileSync(path.join(taskDirectory(root), "evidence.md"), "Changed actual evidence.\n");
+    const changed = bind(["evidence.md", "prd.md"]);
+    expect(changed.artifact_revision).not.toBe(first.artifact_revision);
+    expect(readState(root).input_revision).not.toBe(JSON.parse(before).meta.task_workflow.input_revision);
   });
 
   it("checks requirements and decision candidates before the first confirmation without mutation", () => {
@@ -2193,6 +2212,27 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
       ],
       task_route_revision: "3",
     });
+  });
+
+  it("agrees across Core and Python on accepted later-phase provenance", () => {
+    prepareImplementationContract(root);
+    const file = path.join(taskDirectory(root), "task.json");
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    const state = data.meta.task_workflow;
+    expect(() => parseTaskWorkflowState(state)).not.toThrow();
+    expect(runTask(root, "phase", "show", TASK).status).toBe(0);
+    const record = state.phases[SOLUTION_DESIGN_AND_CONVERGENCE];
+    expect(record.status).toBe("accepted");
+    for (const acceptance of [null, { ...record.acceptance, artifact_revision: "f".repeat(64) },
+      { ...record.acceptance, result_revision: "99" }, { ...record.acceptance, evidence_refs: [" "] }]) {
+      const variant = { ...state, phases: { ...state.phases,
+        [SOLUTION_DESIGN_AND_CONVERGENCE]: { ...record, acceptance } } };
+      expect(() => parseTaskWorkflowState(variant)).toThrow();
+      const before = JSON.stringify({ ...data, meta: { ...data.meta, task_workflow: variant } });
+      fs.writeFileSync(file, before);
+      expect(runTask(root, "phase", "show", TASK).status).toBe(1);
+      expect(fs.readFileSync(file, "utf8")).toBe(before);
+    }
   });
 
   it("rejects the same malformed persisted scalar types in Core and the native Python reader", () => {
@@ -3896,6 +3936,81 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
     expect(secondStatus.status).toBe("absent");
   });
 
+  it.each([
+    ["quiescing", "new-session"], ["retiring", "new-session"], ["retiring", "source-session"],
+  ])("recovers interrupted %s as %s without inventing an unsealed handoff", (state, caller) => {
+    createGitBaseline(root);
+    runOkAs(root, "source-session", "start", TASK);
+    const taskPath = `.trellis/tasks/in_progress/${TASK}`;
+    const packageArgs = ["--task-id", TASK, "--task-path", taskPath,
+      "--package-id", "interrupted-package", "--package-digest", "a".repeat(64)];
+    const transfer = (session: string, action: string, generation: number, ...extra: string[]) =>
+      runTaskAs(root, session, "transfer", action, ...packageArgs, "--expected-generation",
+        String(generation), "--explicit-user-request", ...extra);
+    expect(transfer("source-session", "quiesce", 0).status).toBe(0);
+    if (state === "retiring") {
+      expect(transfer("source-session", "seal", 1).status).toBe(0);
+      const code = `
+import runpy, sys
+sys.path.insert(0, ".trellis/scripts")
+from common import task_continuity
+original = task_continuity._write_owner
+def fail_after_retiring(path, record):
+    saved = original(path, record)
+    return False if record["status"] == "retiring" else saved
+task_continuity._write_owner = fail_after_retiring
+sys.argv = [".trellis/scripts/task.py"] + sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+`;
+      const failed = spawnSync("python3", ["-c", code, "transfer", "retire", ...packageArgs,
+        "--expected-generation", "2", "--explicit-user-request"], {
+        cwd: root, encoding: "utf8", env: { ...process.env, TRELLIS_CONTEXT_ID: "source-session" },
+      });
+      expect(failed.status).toBe(1);
+      expect(failed.stdout).toContain("TASK_TRANSFER_WRITE_FAILED");
+    }
+    const before = JSON.parse(runOkAs(root, caller, "transfer", "status", ...packageArgs, "--include-current"));
+    expect(before.status).toBe(state);
+    const recovery = ["--expected-continuity-digest", before.current_continuity_digest,
+      "--reason", "Recover the interrupted source transition"];
+    expect(transfer(caller, "recover", before.generation + 1, ...recovery).stdout)
+      .toContain("TASK_TRANSFER_STALE_GENERATION");
+    const recovered = transfer(caller, "recover", before.generation, ...recovery);
+    expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0);
+    expect(JSON.parse(recovered.stdout).status).toBe(state === "quiescing" ? "released" : "ready");
+    expect(JSON.parse(runTaskAs(root, "new-session", "current", "--json").stdout).current_task).toBeNull();
+    const source = JSON.parse(runTaskAs(root, "source-session", "current", "--json").stdout).current_task;
+    if (state === "quiescing") {
+      expect(source.dir).toBe(taskPath);
+      expect(runTaskAs(root, "source-session", "set-meta", TASK, "restored", "true").status).toBe(0);
+      expect(transfer("new-session", "claim", before.generation).stdout).toContain("TASK_TRANSFER_ABSENT");
+    } else {
+      expect(source).toBeNull();
+      const after = JSON.parse(runOkAs(root, "new-session", "transfer", "status", ...packageArgs));
+      expect(after.recovery_history.at(-1)).toMatchObject({ status: "retiring", requested_by: caller });
+      expect(transfer("source-session", "retire", before.generation).stdout).toContain("TASK_TRANSFER_STALE_GENERATION");
+    }
+  });
+
+  it("preserves an unknown source pointer when recovering an unsealed transfer", () => {
+    createGitBaseline(root);
+    runOkAs(root, "source-session", "start", TASK);
+    const args = ["--task-id", TASK, "--task-path", `.trellis/tasks/in_progress/${TASK}`,
+      "--package-id", "unsealed-package", "--package-digest", "a".repeat(64)];
+    runOkAs(root, "source-session", "transfer", "quiesce", ...args,
+      "--expected-generation", "0", "--explicit-user-request");
+    const before = JSON.parse(runOkAs(root, "new-session", "transfer", "status", ...args, "--include-current"));
+    const source = path.join(root, ".trellis/.runtime/sessions/source-session.json");
+    fs.writeFileSync(source, "{ unknown source");
+    const recovered = runTaskAs(root, "new-session", "transfer", "recover", ...args,
+      "--expected-generation", "1", "--explicit-user-request", "--reason", "Recover source",
+      "--expected-continuity-digest", before.current_continuity_digest);
+    expect(recovered.status).toBe(1);
+    expect(recovered.stdout).toContain("TASK_TRANSFER_RECOVERY_REQUIRED");
+    expect(fs.readFileSync(source, "utf8")).toBe("{ unknown source");
+    expect(JSON.parse(runOkAs(root, "new-session", "transfer", "status", ...args)).status).toBe("quiescing");
+  });
+
   it.each(["sealed", "ready"])("recovers a %s transfer", (state) => {
     const current = runTaskAs(root, "target-session", "current", "--json");
     expect(JSON.parse(current.stdout)).toMatchObject({
@@ -4121,9 +4236,15 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
     ).toBe(taskBefore);
   });
 
-  function prepareConsumedRecovery(options: { delegation?: boolean; pending?: boolean } = {}) {
+  function prepareConsumedRecovery(options: { delegation?: boolean; pending?: boolean; approved?: boolean; planning?: boolean } = {}) {
+    if (options.planning) {
+      const file = path.join(taskDirectory(root), "task.json");
+      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      fs.writeFileSync(file, JSON.stringify({ ...data, status: "planning", branch: null }));
+      runOkAs(root, "source-session", "start", TASK);
+    }
     prepareImplementationContract(root);
-    authorizeImplementation(root, "design.md");
+    if (options.approved !== false) authorizeImplementation(root, "design.md");
     let delegatedChild: string | undefined;
     if (options.delegation) {
       delegatedChild = linkChildTask(root);
@@ -4146,7 +4267,7 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
         "--integration-branch", "main", "--settings-ref", "settings.json",
         "--requirements-ref", "requirements.json");
     }
-    runOk(
+    if (!options.planning) runOk(
       root,
       "phase",
       "block",
@@ -4193,7 +4314,7 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
       source: string,
       target: string,
     ) => {
-      runOkAs(root, source, "start", directory);
+      if (!options.planning || id !== TASK) runOkAs(root, source, "start", directory);
       for (const [action, generation, session] of [
         ["quiesce", 0, source],
         ["seal", 1, source],
@@ -4278,6 +4399,17 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
     expect(finished.generation).toBe(fenced.generation + 1);
     expect(fs.readFileSync(path.join(root, fixture.taskPath, "task.json"), "utf8")).toBe(taskBefore);
     expect(readState(root).phases[TASK_IMPLEMENTATION].status).toBe("blocked");
+  });
+
+  it.each([false, true])("enters the lifecycle on the first start after consumed recovery only when approved (%s)", (approved) => {
+    const fixture = prepareConsumedRecovery({ approved, planning: true });
+    runOkAs(root, "new-target", ...fixture.recoverArgs());
+    const started = runTaskAs(root, "new-target", "start", fixture.taskPath);
+    expect(started.status, started.stdout + started.stderr).toBe(0);
+    const current = JSON.parse(runOkAs(root, "new-target", "current", "--json")).current_task;
+    const updated = JSON.parse(fs.readFileSync(path.join(root, current.dir, "task.json"), "utf8"));
+    expect(updated.status).toBe(approved ? "in_progress" : "planning");
+    expect(updated.meta.task_workflow.implementation_authorization === null).toBe(!approved);
   });
 
   it("directly recovers consumed ownership without another handoff or changing the current task", () => {

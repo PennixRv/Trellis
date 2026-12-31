@@ -72,7 +72,6 @@ import {
   settingsTemplate as claudeSettingsTemplate,
   getStatuslineHook,
 } from "../src/templates/claude/index.js";
-import { getAllHooks as getCodexHooks } from "../src/templates/codex/index.js";
 import { getAllHooks as getCopilotHooks } from "../src/templates/copilot/index.js";
 import {
   getSharedHookScripts,
@@ -131,16 +130,12 @@ describe("regression: Windows encoding (beta.10, beta.11, beta.16)", () => {
     expect(commonInit).toContain("TextIOWrapper");
   });
 
-  it("[issue #190] Codex and Copilot session-start hooks force UTF-8 stdout on Windows", () => {
-    const codexSessionStart = getCodexHooks().find(
-      (hook) => hook.name === "session-start.py",
-    )?.content;
+  it("[issue #190] Copilot session-start hooks force UTF-8 stdout on Windows", () => {
     const copilotSessionStart = getCopilotHooks().find(
       (hook) => hook.name === "session-start.py",
     )?.content;
 
     for (const [label, content] of [
-      ["codex", codexSessionStart],
       ["copilot", copilotSessionStart],
     ] as const) {
       expect(
@@ -2656,9 +2651,6 @@ describe("regression: current-task path normalization", () => {
   const claudeSessionStart = getSharedHookScripts().find(
     (hook) => hook.name === "session-start.py",
   )?.content;
-  const codexSessionStart = getCodexHooks().find(
-    (hook) => hook.name === "session-start.py",
-  )?.content;
   const copilotSessionStart = getCopilotHooks().find(
     (hook) => hook.name === "session-start.py",
   )?.content;
@@ -4393,14 +4385,10 @@ print(json.dumps({
     }
   });
 
-  it("[session-current-task] Python session-start hooks resolve session backslash refs without stale pointer", () => {
+  it("[session-current-task] shared Python session-start resolves backslash refs without stale pointer", () => {
     setupTaskRepo();
     writeSessionContext(
       "claude_session-a",
-      ".trellis\\tasks\\in_progress\\issue-106",
-    );
-    writeSessionContext(
-      "codex_session-a",
       ".trellis\\tasks\\in_progress\\issue-106",
     );
 
@@ -4408,32 +4396,15 @@ print(json.dumps({
       path.join(".claude", "hooks", "session-start.py"),
       expectTemplateContent(claudeSessionStart, "claude session-start"),
     );
-    writeProjectFile(
-      path.join(".codex", "hooks", "session-start.py"),
-      expectTemplateContent(codexSessionStart, "codex session-start"),
-    );
 
     const claudeOutput = runPython(
       path.join(".claude", "hooks", "session-start.py"),
-      JSON.stringify({ cwd: tmpDir, session_id: "session-a" }),
-    );
-    const codexOutput = runPython(
-      path.join(".codex", "hooks", "session-start.py"),
       JSON.stringify({ cwd: tmpDir, session_id: "session-a" }),
     );
 
     expect(claudeOutput).toContain("Status: IN_PROGRESS");
     expect(claudeOutput).not.toContain("STALE POINTER");
 
-    const codexPayload = JSON.parse(codexOutput) as {
-      hookSpecificOutput: { additionalContext: string };
-    };
-    expect(codexPayload.hookSpecificOutput.additionalContext).toContain(
-      "Status: IN_PROGRESS",
-    );
-    expect(codexPayload.hookSpecificOutput.additionalContext).not.toContain(
-      "STALE POINTER",
-    );
   });
 
   it("[session-current-task] Claude SessionStart persists TRELLIS_CONTEXT_ID for Bash commands", () => {
@@ -5359,16 +5330,12 @@ print(json.dumps({
     }
   });
 
-  it("[#412] shared and Codex contexts include an adaptive one-shot notice without changing payload shape", () => {
+  it("[#412] shared context includes an adaptive one-shot notice without changing payload shape", () => {
     setupTaskRepo();
 
     writeProjectFile(
       path.join(".claude", "hooks", "session-start.py"),
       expectTemplateContent(claudeSessionStart, "claude session-start"),
-    );
-    writeProjectFile(
-      path.join(".codex", "hooks", "session-start.py"),
-      expectTemplateContent(codexSessionStart, "codex session-start"),
     );
 
     const sharedPayload = JSON.parse(
@@ -5376,16 +5343,6 @@ print(json.dumps({
     ) as {
       hookSpecificOutput: { hookEventName: string; additionalContext: string };
       additional_context: string;
-    };
-    const codexPayload = JSON.parse(
-      runPython(
-        path.join(".codex", "hooks", "session-start.py"),
-        JSON.stringify({ cwd: tmpDir }),
-      ),
-    ) as {
-      suppressOutput: boolean;
-      systemMessage: string;
-      hookSpecificOutput: { hookEventName: string; additionalContext: string };
     };
 
     expect(Object.keys(sharedPayload)).toEqual([
@@ -5395,17 +5352,7 @@ print(json.dumps({
     expect(sharedPayload.additional_context).toBe(
       sharedPayload.hookSpecificOutput.additionalContext,
     );
-    expect(Object.keys(codexPayload)).toEqual([
-      "suppressOutput",
-      "systemMessage",
-      "hookSpecificOutput",
-    ]);
-    expect(codexPayload.suppressOutput).toBe(true);
-    expect(codexPayload.systemMessage).toMatch(
-      /^Trellis context injected \(\d+ chars\)$/,
-    );
-
-    for (const payload of [sharedPayload, codexPayload]) {
+    for (const payload of [sharedPayload]) {
       expect(Object.keys(payload.hookSpecificOutput)).toEqual([
         "hookEventName",
         "additionalContext",
@@ -8697,9 +8644,8 @@ describe("regression: Gemini CLI 0.40.x template compatibility (#224)", () => {
       );
     }
 
-    // Platform-specific Python session-start variants (codex, copilot)
+    // Copilot retains its consumed platform-specific SessionStart hook.
     for (const [label, hooks] of [
-      ["codex", getCodexHooks()],
       ["copilot", getCopilotHooks()],
     ] as const) {
       const sessionStart = hooks.find(
@@ -8777,7 +8723,6 @@ describe("regression: session-start.py f-string Python <=3.11 compat (0.5.2)", (
   const __dirname2 = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = path.resolve(__dirname2, "../../..");
   const HOOK_FILES = [
-    "packages/cli/src/templates/codex/hooks/session-start.py",
     "packages/cli/src/templates/copilot/hooks/session-start.py",
     "packages/cli/src/templates/shared-hooks/session-start.py",
   ];

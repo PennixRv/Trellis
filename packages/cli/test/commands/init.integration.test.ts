@@ -63,6 +63,7 @@ import {
 import { execFileSync, execSync } from "node:child_process";
 import { emptyTaskJson } from "../../src/utils/task-json.js";
 import { resetResolvedPythonCommand } from "../../src/configurators/shared.js";
+import * as projectInit from "../../src/utils/project-init.js";
 
 // eslint-disable-next-line @typescript-eslint/no-empty-function
 const noop = () => {};
@@ -88,6 +89,48 @@ describe("init() integration", () => {
       }
       return "";
     }) as typeof execSync);
+  });
+
+  it.each([{}, { claude: true }, { cursor: true }])(
+    "does not query unrelated Codex policy before selecting non-Codex platforms: %j", async (selection) => {
+      const policy = vi.spyOn(projectInit, "resolveProjectPolicy").mockImplementation(() => {
+        throw new Error("Declared Lifecycle policy is unavailable");
+      });
+      await init({ yes: true, user: "fixture", ...selection });
+      expect(policy).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(tmpDir, ".trellis/.version"))).toBe(true);
+      expect(fs.existsSync(path.join(tmpDir, ".codex/config.toml"))).toBe(false);
+    },
+  );
+
+  it.each([{ codex: true }, { codex: true, claude: true }])(
+    "still checks actual Codex selection before writing its assets: %j", async (selection) => {
+      vi.spyOn(projectInit, "resolveProjectPolicy").mockImplementation(() => {
+        throw new Error("Declared Lifecycle policy is unavailable");
+      });
+      await expect(init({ yes: true, user: "fixture", ...selection }))
+        .rejects.toThrow("Declared Lifecycle policy is unavailable");
+      expect(fs.readdirSync(tmpDir)).toEqual([]);
+    },
+  );
+
+  it("preflights an interactively added Codex platform before reinit writes shared assets", async () => {
+    await init({ yes: true, cursor: true, user: "fixture" });
+    const index = path.join(tmpDir, ".trellis/spec/index.md");
+    fs.rmSync(index);
+    const agents = path.join(tmpDir, "AGENTS.md");
+    fs.writeFileSync(agents, "Existing project instructions\n");
+    const hashes = path.join(tmpDir, ".trellis/.template-hashes.json");
+    const before = fs.readFileSync(hashes, "utf8");
+    vi.mocked(inquirer.prompt).mockResolvedValue({ action: "add-platform", tools: ["codex"] });
+    vi.spyOn(projectInit, "resolveProjectPolicy").mockImplementation(() => {
+      throw new Error("Declared Lifecycle policy is unavailable");
+    });
+    await expect(init({})).rejects.toThrow("Declared Lifecycle policy is unavailable");
+    expect(fs.existsSync(index)).toBe(false);
+    expect(fs.readFileSync(agents, "utf8")).toBe("Existing project instructions\n");
+    expect(fs.readFileSync(hashes, "utf8")).toBe(before);
+    expect(fs.existsSync(path.join(tmpDir, ".codex/config.toml"))).toBe(false);
   });
 
   afterEach(() => {
@@ -470,7 +513,7 @@ describe("init() integration", () => {
     expect(fs.existsSync(path.join(tmpDir, ".codex", "hooks.json"))).toBe(true);
     expect(
       fs.existsSync(path.join(tmpDir, ".codex", "hooks", "session-start.py")),
-    ).toBe(true);
+    ).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, ".claude"))).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, ".cursor"))).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, ".gemini"))).toBe(false);

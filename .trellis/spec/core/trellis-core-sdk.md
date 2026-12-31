@@ -143,6 +143,9 @@ Core owns:
 - `readTeamworkEvents` and `watchTeamworkEvents` — session event reads and watches
 - `parseTeamworkEvents` + `TeamworkEventLogError` — shared unfiltered snapshot
   decoder for captured bytes, without a separate CLI schema
+- `readTeamworkEventSnapshot` — bounded streaming validation of an already
+  captured or caller-locked file; optional kind selection limits retained
+  content, never skips validation of other rows
 - `watchTeamworkSessions` + `teamworkSessionCursorKey` — cross-session event
   fan-in with per-session cursors and dynamic project/global discovery
 - `matchesInboxPolicy` + delivery modes (`classifyDelivery`,

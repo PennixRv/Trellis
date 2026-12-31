@@ -162,7 +162,7 @@ describe("unified mode capacity policy", () => {
     fs.writeFileSync(file, JSON.stringify(json));
     expect(() =>
       assertFrozenCoordination(cwd, frozen.configDigest, frozen.snapshot),
-    ).toThrow(/construct a new plan/);
+    ).not.toThrow();
     json.modes.general.default_members = 1;
     json.resources.max_live_teammates = 0;
     fs.writeFileSync(file, JSON.stringify(json));
@@ -172,6 +172,27 @@ describe("unified mode capacity policy", () => {
     expect(() => assertFrozenCoordination(cwd, frozen.configDigest)).toThrow(
       /changed/,
     );
+  });
+  it("freezes only consumed configuration semantics, not comments or another mode", () => {
+    const frozen = resolveCoordination(cwd, "general");
+    const runtime = resolveTeammateRuntimeConfig(cwd, {}, "general");
+    const file = path.join(cwd, ".trellis/teamwork.json");
+    const json = JSON.parse(fs.readFileSync(file, "utf8"));
+    json.default_mode = "advisor";
+    json.modes.advisor.default_members = 2;
+    json.modes.advisor.max_concurrency = 4;
+    fs.writeFileSync(file, JSON.stringify(json));
+    fs.appendFileSync(path.join(cwd, ".trellis/config.yaml"), "\n# An unrelated annotation.\n");
+    expect(resolveTeammateRuntimeConfig(cwd, {}, "general").sourceDigest).toBe(runtime.sourceDigest);
+    expect(() => assertFrozenCoordination(cwd, frozen.configDigest, frozen.snapshot, {
+      mode: "general", maxConcurrency: runtime.teammate.maxConcurrency, guard: runtime.guard,
+    })).not.toThrow();
+    json.modes.general.max_concurrency += 1;
+    fs.writeFileSync(file, JSON.stringify(json));
+    expect(resolveTeammateRuntimeConfig(cwd, {}, "general").sourceDigest).not.toBe(runtime.sourceDigest);
+    expect(() => assertFrozenCoordination(cwd, frozen.configDigest, frozen.snapshot, {
+      mode: "general", maxConcurrency: runtime.teammate.maxConcurrency, guard: runtime.guard,
+    })).toThrow(/expanded/);
   });
 
   it.each(["mode", "live", "reserved"] as const)(

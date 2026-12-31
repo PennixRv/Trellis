@@ -17,6 +17,7 @@ import {
   stripCodexConfigPrefix,
 } from "./codex-config-ownership.js";
 import { assertCurrentExecutionAsset } from "./retired-native-assets.js";
+import { loadHashes } from "./template-hash.js";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
@@ -978,6 +979,9 @@ export function restoreTransactionFiles(
 export function assertRestorableExecutionAssets(
   transaction: LoadedAblationTransaction,
 ): void {
+  const hashes = loadHashes(
+    path.join(transaction.paths.transactionDir, "backup"),
+  );
   function visit(absolute: string, relative: string): void {
     // These directories contain records, not active execution assets.
     if (
@@ -987,12 +991,21 @@ export function assertRestorableExecutionAssets(
     )
       return;
     const stat = fs.lstatSync(absolute);
-    if (stat.isSymbolicLink()) assertCurrentExecutionAsset(relative, "");
+    if (stat.isSymbolicLink())
+      assertCurrentExecutionAsset(
+        relative,
+        "",
+        Object.hasOwn(hashes, relative),
+      );
     if (stat.isDirectory()) {
       for (const child of fs.readdirSync(absolute))
         visit(path.join(absolute, child), `${relative}/${child}`);
     } else if (stat.isFile()) {
-      assertCurrentExecutionAsset(relative, fs.readFileSync(absolute, "utf8"));
+      assertCurrentExecutionAsset(
+        relative,
+        fs.readFileSync(absolute, "utf8"),
+        Object.hasOwn(hashes, relative),
+      );
     }
   }
   for (const entry of transaction.state.entries) {

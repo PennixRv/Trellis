@@ -50,14 +50,16 @@ that foreground CLI call owns the batch lifecycle and returns one receipt.
 
 For that managed foreground call on Codex, use `exec_command` with
 `yield_time_ms=30000`, then `write_stdin` with the original session,
-`chars=""`, and `yield_time_ms=300000` from the first continuation.
+`chars=""`, and `yield_time_ms=30000` from the first continuation.
 Do not repeatedly probe with short waits, reason about empty output, or
 shorten the next wait when a slice expires. Completion can return before
-the ceiling, and user interruption remains available. Other hosts retain
-their declared native blocking/continuation interface and bounds.
-Transport cancellation alone does not prove provider exit; preserve the
-existing batch cancellation and verified drain. Lost-handle recovery below
-is a separate bounded observation, not a new dispatch or a teammate budget.
+the ceiling. New user questions take precedence without implying that
+healthy teammates should stop; actual stop or takeover follows its instruction.
+Other hosts retain their declared native blocking/continuation interface
+and bounds. Transport cancellation alone does not prove provider exit;
+preserve the existing batch cancellation and verified drain. Lost-handle
+recovery below is a separate bounded observation, not a new dispatch or
+a teammate budget.
 
 Once a managed batch or resume is fully collected, inspect each report and
 the evidence needed for its frozen criteria. Record the exact artifact with

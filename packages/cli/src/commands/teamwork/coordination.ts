@@ -189,11 +189,8 @@ export function assertFrozenCoordination(
   const frozen = configSchema.parse(snapshot);
   const next = current.config;
   if (
-    next.default_mode !== frozen.default_mode ||
-    COORDINATION_MODES.some(
+    (runtime ? [runtime.mode] : COORDINATION_MODES).some(
       (mode) =>
-        next.modes[mode].default_members !==
-          frozen.modes[mode].default_members ||
         next.modes[mode].max_concurrency > frozen.modes[mode].max_concurrency,
     ) ||
     live(next.resources.max_live_teammates) >

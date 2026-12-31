@@ -306,7 +306,9 @@ describe("Codex sessionId adapter", () => {
     expect(terminal("tooManyDenials")).toEqual({ category: "policy" });
     expect(terminal("policyCapacityUnavailable")).toEqual({ category: "capacity" });
     const context = createCodexCtx();
-    parse({ method: "error", params: { willRetry: true, error: { codexErrorInfo: unavailable } } }, context);
+    expect(parse({ method: "error", params: { willRetry: true, error: { codexErrorInfo: unavailable } } }, context).events[0])
+      .toMatchObject({ kind: "progress", payload: { willRetry: true, detail: { kind: "recoverable_error" } },
+        failure: { category: "unavailable" } });
     expect(terminal(unavailable, context)).toEqual({ category: "unavailable" });
   });
 

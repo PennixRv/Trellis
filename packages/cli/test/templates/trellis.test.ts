@@ -436,7 +436,7 @@ describe("getAllAgents", () => {
     expect(teammate).not.toContain("attempts/<attempt-id>/report.json");
   });
 
-  it("ships long foreground continuation guidance in the skill and both references", () => {
+  it("ships the foreground continuation guidance in the skill and both references", () => {
     const files = resolveBundledSkills(AI_TOOLS.codex.templateContext);
     for (const relativePath of [
       "trellis-teamwork/SKILL.md",
@@ -445,7 +445,8 @@ describe("getAllAgents", () => {
     ]) {
       const content = files.find((file) => file.relativePath === relativePath)?.content;
       expect(content, relativePath).toContain("write_stdin");
-      expect(content, relativePath).toContain("yield_time_ms=300000");
+      expect(content, relativePath).toContain("yield_time_ms=30000");
+      expect(content, relativePath).not.toContain("yield_time_ms=300000");
       expect(content, relativePath).toContain("before subsequent implementation");
       expect(content, relativePath).toContain("teamwork review");
       expect(content, relativePath).toContain("not product acceptance");

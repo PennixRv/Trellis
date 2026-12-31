@@ -435,6 +435,7 @@ describe("TeamworkSession teammate coordinator", () => {
     groups: string[],
     capacity: number,
     firstContext?: string,
+    autoResume?: boolean,
   ): ReturnType<typeof constructTeamworkPlan> {
     installTeammateAssets(env.projectDir);
     return constructTeamworkPlan({
@@ -464,6 +465,7 @@ describe("TeamworkSession teammate coordinator", () => {
           source_digest: sourceDigest,
           acceptance: ["Cite the current input"],
           max_retries: 0,
+          ...(autoResume !== undefined ? { auto_resume: autoResume } : {}),
           ...(index === 0 && firstContext
             ? { context_files: [firstContext] }
             : {}),
@@ -1341,7 +1343,10 @@ describe("TeamworkSession teammate coordinator", () => {
         },
       );
       expect(hook.status, hook.stderr).toBe(0);
-      expect(hook.stdout).toBe("");
+      expect(JSON.parse(hook.stdout).hookSpecificOutput).toMatchObject({
+        additionalContext: expect.stringContaining("native CLI checks"),
+      });
+      expect(JSON.parse(hook.stdout).hookSpecificOutput.permissionDecision).toBeUndefined();
       expect(nativeObserve()).toMatchObject({
         outcome: "pending",
         planHash: plan.planHash,
@@ -3285,6 +3290,37 @@ describe("TeamworkSession teammate coordinator", () => {
       "work-b": 0,
       "work-c": 0,
     });
+  });
+
+  it("reads and rejects an exactly delivered old-input report without accepting it", async () => {
+    const raw = createPlan(env.taskRoot, ["work-a"]);
+    const plan = validateTeamworkPlan(raw, env.taskRoot);
+    const receipt = await runTeamworkCoordinator({
+      plan: raw, taskRoot: env.taskRoot, cwd: env.projectDir, host, guard, config,
+      runtime: {
+        async dispatch(context) { writeReport(env.taskRoot, context); },
+        async wait() { return { kind: "report", terminal: true }; },
+        continue: vi.fn(),
+      },
+    });
+    const file = path.join(env.taskRoot, "task.json");
+    const task = JSON.parse(fs.readFileSync(file, "utf8"));
+    const phase = task.meta.task_workflow.current_phase_id;
+    task.meta.task_workflow.input_revision = "2";
+    task.meta.task_workflow.phases[phase].input_revision = "2";
+    fs.writeFileSync(file, JSON.stringify(task));
+    const result = await buildBatchResult(plan, receipt, env.taskRoot, env.projectDir);
+    expect(result.reports[0].report?.answer).toContain("Verified the assigned behavior");
+    const artifact = result.reports[0].artifact;
+    if (!artifact) throw new Error("Missing original delivered report");
+    const request = { plan, taskRoot: env.taskRoot, cwd: env.projectDir,
+      assignmentId: "work-a", reason: "Old input is no longer applicable", reportSha256: artifact.sha256 };
+    await expect(reviewTeamworkReport({ ...request, decision: "accepted" })).rejects.toThrow();
+    expect((await reviewTeamworkReport({ ...request, decision: "final_failed" })).status)
+      .toBe("SETTLED_WITH_FAILURE");
+    const disposition = JSON.parse(fs.readFileSync(path.join(path.dirname(artifact.path), "disposition.json"), "utf8"));
+    expect(disposition.status).toBe("final_failed");
+    expect(disposition.review.input_revision).toBe(plan.inputRevision);
   });
 
   it("rejects stale work and closes FIFO admission when the task route changes", async () => {
@@ -5248,6 +5284,55 @@ describe("TeamworkSession teammate coordinator", () => {
     expect(state.leases).toEqual([]);
   });
 
+  it.each(["recovers", "fails-again", "not-authorized", "unknown-budget"] as const)(
+    "handles automatic same-pack recovery inside its original batch: %s", async (condition) => {
+      const raw = sharedPlan(["recovery-line", "independent-line"], 2, undefined,
+        condition === "not-authorized" ? undefined : true);
+      const seen: TeammateDispatchContext[] = [];
+      const receipt = await runTeamworkCoordinator({
+        plan: raw, taskRoot: env.taskRoot, cwd: env.projectDir, host, guard, config,
+        runtime: {
+          async dispatch(context) {
+            seen.push(context);
+            const failed = context.assignment.assignmentId === "work-0" &&
+              (!context.automaticResumeFrom || condition === "fails-again");
+            if (!failed) writeReport(env.taskRoot, context);
+            await recordReportExit(env.taskRoot, context, true, undefined, true,
+              context.automaticResumeThread, !failed,
+              condition === "unknown-budget" ? undefined : context.automaticResumeFrom ? 2000 : 1000);
+            return { providerSessionId: context.automaticResumeThread ??
+              `fixture-thread-${context.attemptId.replaceAll(".", "-")}` };
+          },
+          async wait(context) {
+            return context.assignment.assignmentId === "work-0" &&
+              (!context.automaticResumeFrom || condition === "fails-again")
+              ? { kind: "failed", terminal: true, reason: "provider failure: unavailable",
+                  failure: { category: "unavailable", nativeRetryExhausted: true } }
+              : { kind: "report", terminal: true };
+          },
+          continue: vi.fn(),
+        },
+      });
+      const attempts = seen.filter((context) => context.assignment.assignmentId === "work-0");
+      const enabled = condition === "recovers" || condition === "fails-again";
+      expect(attempts).toHaveLength(enabled ? 2 : 1);
+      expect(seen.filter((context) => context.assignment.assignmentId === "work-1")).toHaveLength(1);
+      if (enabled) {
+        expect(attempts[1].automaticResumeFrom).toBe(attempts[0].attemptId);
+        expect(attempts[1].automaticResumeThread)
+          .toBe(`fixture-thread-${attempts[0].attemptId.replaceAll(".", "-")}`);
+      }
+      expect(receipt.status, JSON.stringify((await readTeamworkEvents({
+        sessionId: "parallel", cwd: env.projectDir,
+      })).filter((event) => event.kind === "coordination" && event.action === "reconciliation_required")))
+        .toBe("AWAITING_REVIEW");
+      expect(receipt.assignments.find((item) => item.assignmentId === "work-0")?.status)
+        .toBe(condition === "recovers" ? "AWAITING_REVIEW" : "FINAL_FAILED");
+      expect(receipt.assignments.find((item) => item.assignmentId === "work-1")?.status).toBe("AWAITING_REVIEW");
+      const state = await readCoordinationState({ sessionId: "parallel", cwd: env.projectDir });
+      expect(state.leases).toEqual([]);
+    });
+
   it("settles failed work only after each unit exhausts its own retry budget", async () => {
     const plan = createPlan(env.taskRoot, ["work-zero", "work-bounded"], 1);
     const work = plan.assignments as Record<string, unknown>[];
@@ -6866,7 +6951,7 @@ describe("TeamworkSession teammate coordinator", () => {
   });
 
   it.each(["accepted", "final_failed"] as const)(
-    "refuses a new %s review when its phase changes at the prepared publication boundary",
+    "rechecks phase changes at prepared publication only for %s acceptance",
     async (decision) => {
       const raw = createPlan(env.taskRoot, ["work-a"]);
       const receipt = await runTeamworkCoordinator({
@@ -6916,8 +7001,7 @@ describe("TeamworkSession teammate coordinator", () => {
           fs.writeFileSync(file, JSON.stringify(task));
         }
       });
-      await expect(
-        reviewTeamworkReport({
+      const reviewing = reviewTeamworkReport({
           plan,
           taskRoot: env.taskRoot,
           cwd: env.projectDir,
@@ -6925,17 +7009,18 @@ describe("TeamworkSession teammate coordinator", () => {
           reportSha256: digest,
           decision,
           reason: "Review original source",
-        }),
-      ).rejects.toThrow(/current active task phase/);
+        });
+      if (decision === "accepted") await expect(reviewing).rejects.toThrow(/current active task phase/);
+      else expect((await reviewing).status).toBe("SETTLED_WITH_FAILURE");
       expect(changed).toBe(true);
       expect(
         fs.existsSync(path.join(attemptDirectory, "disposition.json")),
-      ).toBe(false);
+      ).toBe(decision === "final_failed");
       const state = await readCoordinationState({
         sessionId: "parallel",
         cwd: env.projectDir,
       });
-      expect(state.assignments[0].state).toBe("AWAITING_REVIEW");
+      expect(state.assignments[0].state).toBe(decision === "accepted" ? "AWAITING_REVIEW" : "FINAL_FAILED");
     },
   );
 

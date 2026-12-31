@@ -7,6 +7,7 @@ import {
   createTeamworkSession,
   findUnacknowledgedWorkerTurn,
   readTeamworkEvents,
+  readTeamworkEventSnapshot,
   readTeamworkLifecycle,
 } from "../../src/teamwork/index.js";
 import {
@@ -57,6 +58,19 @@ describe("Teamwork bounded snapshot reads", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     env.cleanup();
+  });
+
+  it("retains selected kinds while validating malformed rows outside that selection", async () => {
+    await createTeamworkSession({ sessionId: "selected", by: "main" });
+    const file = eventsPath("selected");
+    fs.appendFileSync(file, JSON.stringify({
+      seq: 2, ts: new Date().toISOString(), kind: "message", by: "main", text: "Unselected body",
+    }) + "\n");
+    const measured = measureReads(file);
+    expect(await readTeamworkEventSnapshot(file, ["create"])).toHaveLength(1);
+    expect(await measured()).toBeGreaterThan(0);
+    fs.appendFileSync(file, JSON.stringify({ seq: 3, ts: new Date().toISOString(), kind: "invalid" }) + "\n");
+    await expect(readTeamworkEventSnapshot(file, ["create"])).rejects.toThrow();
   });
 
   it("waits for the writer's commit before validating a segmented event", async () => {

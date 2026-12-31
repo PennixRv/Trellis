@@ -605,6 +605,7 @@ async function handleReinit(
   options: InitOptions,
   developerName: string | undefined,
   pythonCmd: string,
+  preflightCodex: () => Promise<void>,
 ): Promise<boolean> {
   const TOOLS = getInitToolChoices();
   const configuredPlatforms = getConfiguredPlatforms(cwd);
@@ -659,20 +660,6 @@ async function handleReinit(
     }
   }
 
-  const specResult = ensureSpecIndex(cwd);
-  console.log(
-    chalk.gray(
-      `Spec root index: ${specResult}. Source-backed conventions require trellis-spec-bootstrap review.`,
-    ),
-  );
-  const rootWritten = startRecordingWrites(cwd);
-  try {
-    await createRootFiles(cwd, options);
-  } finally {
-    stopRecordingWrites();
-  }
-  initializeHashes(cwd, { trackedPaths: rootWritten });
-
   // --- Add platforms ---
   if (doAddPlatforms) {
     if (platformsToAdd.length === 0) {
@@ -701,7 +688,30 @@ async function handleReinit(
         platformsToAdd = answers.tools;
       }
     }
+  }
 
+  if (
+    !options.codex &&
+    (platformsToAdd.includes(AI_TOOLS.codex.cliFlag) ||
+      (explicitTools.length === 0 && configuredPlatforms.has("codex")))
+  ) {
+    await preflightCodex();
+  }
+  const specResult = ensureSpecIndex(cwd);
+  console.log(
+    chalk.gray(
+      `Spec root index: ${specResult}. Source-backed conventions require trellis-spec-bootstrap review.`,
+    ),
+  );
+  const rootWritten = startRecordingWrites(cwd);
+  try {
+    await createRootFiles(cwd, options);
+  } finally {
+    stopRecordingWrites();
+  }
+  initializeHashes(cwd, { trackedPaths: rootWritten });
+
+  if (doAddPlatforms) {
     // Opt-in Claude Code statusLine: only for platforms actually being added
     // (already-configured ones are skipped in the loop below)
     await maybePromptStatuslineOptIn(
@@ -957,14 +967,10 @@ export async function init(options: InitOptions): Promise<void> {
     throw new Error(
       "Codex project automation requires selecting the Codex platform",
     );
-  const projectPlan = otherPlatformSelected
-    ? { trustCodex: false, codegraph: false }
-    : resolveProjectPolicy(projectRoot, options);
-  if (
-    options.codex ||
-    fs.existsSync(path.join(projectRoot, ".codex/config.toml"))
-  )
-    await preflightProjectInit(projectRoot, projectPlan);
+  let projectPlan = options.codex
+    ? resolveProjectPolicy(projectRoot, options)
+    : { trustCodex: false, codegraph: false };
+  if (options.codex) await preflightProjectInit(projectRoot, projectPlan);
   const initialize = async (): Promise<void> => {
     // Refuse to run in $HOME — running here would scoop platform runtime data
     // (Claude/Codex/OpenCode session histories etc.) into the trellis hash
@@ -1090,6 +1096,10 @@ export async function init(options: InitOptions): Promise<void> {
         options,
         developerName,
         pythonCmd,
+        async () => {
+          projectPlan = resolveProjectPolicy(projectRoot, options);
+          await preflightProjectInit(projectRoot, projectPlan);
+        },
       );
       if (reinitDone) {
         persistPythonCommand(cwd, pythonCmd);
@@ -1375,12 +1385,16 @@ export async function init(options: InitOptions): Promise<void> {
       return;
     }
     if (
-      (projectPlan.trustCodex || projectPlan.codegraph) &&
+      (options.trustCodex || options.codegraph) &&
       !tools.includes(AI_TOOLS.codex.cliFlag)
     ) {
       throw new Error(
         "Codex project automation requires selecting the Codex platform; use --codex or disable the selected project policy",
       );
+    }
+    if (tools.includes(AI_TOOLS.codex.cliFlag) && !options.codex) {
+      projectPlan = resolveProjectPolicy(projectRoot, options);
+      await preflightProjectInit(projectRoot, projectPlan);
     }
 
     // Opt-in Claude Code statusLine: confirm interactively when the flag wasn't passed

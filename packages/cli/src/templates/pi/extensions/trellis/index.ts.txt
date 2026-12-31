@@ -155,6 +155,17 @@ function unquoteYaml(s: string): string {
   return s;
 }
 
+function yamlMapping(line: string): [string, string] | undefined {
+  const text = line.trim();
+  const match = text.match(/^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/);
+  if (!match) {
+    if (/^["']/.test(text) && text.includes(":")) throw new Error("Unsupported or unterminated YAML key");
+    return undefined;
+  }
+  const key = match[1]!;
+  return [key.startsWith('"') ? JSON.parse(key) as string : unquoteYaml(key).replaceAll("''", "'"), match[2]!];
+}
+
 /** Line-based parser for ONLY the `context_injection:` block of
  * `.trellis/config.yaml`. Not a general YAML parser — mirrors
  * `common.config.get_context_injection_limits()` semantics for this
@@ -170,7 +181,8 @@ function readContextInjectionLimits(repoRoot: string): ContextInjectionLimits {
   for (const rawLine of text.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!inSection) {
-      if (/^context_injection\s*:\s*(#.*)?$/.test(trimmed)) {
+      const section = yamlMapping(trimmed);
+      if (section?.[0] === "context_injection" && !stripInlineComment(section[1]).trim()) {
         inSection = true;
         sectionIndent = rawLine.length - rawLine.trimStart().length;
       }
@@ -179,11 +191,11 @@ function readContextInjectionLimits(repoRoot: string): ContextInjectionLimits {
     if (!trimmed || trimmed.startsWith("#")) continue;
     const indent = rawLine.length - rawLine.trimStart().length;
     if (indent <= sectionIndent) break;
-    const m = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/);
+    const m = yamlMapping(trimmed);
     if (!m) continue;
-    const key = m[1]!;
+    const key = m[0];
     if (!(key in limits)) continue;
-    const raw = unquoteYaml(stripInlineComment(m[2]!).trim()).trim();
+    const raw = unquoteYaml(stripInlineComment(m[1]).trim()).trim();
     if (!/^-?\d+$/.test(raw)) continue; // invalid -> keep default
     const value = parseInt(raw, 10);
     if (value < 0) continue; // negative -> keep default

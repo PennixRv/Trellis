@@ -30,7 +30,7 @@ observed = {"identity": identity}
 if op == "capability":
     observed.update(creation_lifecycle=True, timeline_input_sources=True,
                     models=[{"id": "fixture-model", "thinkingOptions": [{"id": "high"}]}], modes=[{"id": "full-access"}],
-                    features={"queue": True, "queue_management": True, "background_work": True, "runtime_close": True})
+                    features={"queue": True, "queue_management": True, "background_work": True, "runtime_close": False})
 elif op in {"inspect", "resource-preview"}:
     observed.update(agents=[agent] if tree.exists() else [], workspaces=[workspace] if p.get("workspace_id") else [], lifecycle={"autoArchiveAfterMerge": False})
     if p.get("workspace_setup"):

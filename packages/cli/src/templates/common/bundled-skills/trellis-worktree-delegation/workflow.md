@@ -74,7 +74,7 @@ binding format 3 固定包、父合同、子 PRD、设置、能力、角色、�
 原绑定对象的安全控制；普通Task写入、派发及接受仍禁用。保全或关闭后回读新摘要与
 代次，继续同一recover，不改record、不强释claim、不用claim／consume跳过关闭门禁。
 
-`delegate-reconcile` 会显示 `delegate-interrupt <child> --expected-agent <id> --expected-attempt <id> --expected-binding <revision>`。确需停止派发时，获授权后按原样执行。绑定变化时先重新核对。命令只撤回本包仍在排队的消息，按准确的 item 和 token 停止可停止的后台项。`already_dispatching` 按已派发核对，`not_found` 不证明撤回；结果未知时保留意图和占用，不重发。存在未消费或结果未知的输入时，隔离旧 Agent，不再复用。
+`delegate-reconcile` 会显示 `delegate-interrupt <child> --expected-agent <id> --expected-attempt <id> --expected-binding <revision>`。确需停止派发时，获授权后按原样执行，绑定变化时先重新核对。命令只撤回本包仍在排队的消息，不自动停止 Agent 上的后台项：现有原生清单不能证明每项属于本包。后台项须沿 Paseo 原生入口逐项核对实际归属、item 和 token 后另行处理；未核清时保留占用。`already_dispatching` 按已派发核对，`not_found` 不证明撤回；结果未知时保留意图，不重发。存在未消费或结果未知的输入时，隔离旧 Agent，不再复用。
 
 Paseo 的取消和关闭只按 Agent ID 定位，可能误停随后开始的新轮。Trellis 不自动执行这两项操作。若尚未关闭，命令会提示保留检出目录占用。等当前轮结束，由用户在 Paseo 确认关闭运行态，保留未归档历史，再核对队列和后台工作并执行核销。
 

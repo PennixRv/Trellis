@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.80",
+  "description": "平衡工作流灵活性与严谨性，修复批准接续及 Teamwork 故障恢复",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "普通答复由原生观察接续，准确候选批准在状态追问及登记失败后保留，新正式否决撤销旧来源。Teamwork 连续结构化错误自动收敛，可明确冻结一次同线程剩余预算恢复；未知退出仍保留容量。收窄等待 Hook，修复配置、受管资产和恢复消费者。保留原 CLI 的30秒原句柄续等；消除宿主空回执模型唤醒留作已知残留，不新增MCP连接或启用Code Mode。",
+  "migrations": [],
+  "notes": "No task-record migration required. Preview and apply the native project update."
+}

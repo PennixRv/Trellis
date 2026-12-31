@@ -71,7 +71,7 @@ describe("shared-hooks capability table", () => {
     expect(providers).toEqual(["claude", "codex", "opencode"]);
   });
 
-  it("codex + copilot do not take the shared session-start.py (they bundle their own)", () => {
+  it("codex omits unused SessionStart bootstrap while copilot retains its consumed variant", () => {
     expect(SHARED_HOOKS_BY_PLATFORM.codex).not.toContain("session-start.py");
     expect(SHARED_HOOKS_BY_PLATFORM.copilot).not.toContain("session-start.py");
   });

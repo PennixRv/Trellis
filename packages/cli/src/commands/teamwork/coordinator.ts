@@ -68,6 +68,7 @@ import { isCleanupEligibleState } from "./cleanup-policy.js";
 import {
   assertTeamworkPlanLineage,
   assertTeamworkRecoverySharedHistory,
+  readAutomaticResumeAdmission,
 } from "./lineage.js";
 import {
   readProviderSessionGuard,
@@ -106,6 +107,8 @@ export interface TeammateDispatchContext {
   retryCount: number;
   providerSessionId?: string;
   claim?: TeammateArtifactBinding;
+  automaticResumeFrom?: string;
+  automaticResumeThread?: string;
   /** Cross-pack reuse is not an approved retry/resume of this assignment. */
   reuse?: TeammateReuseReference;
   profile: ReturnType<typeof resolveTeammateProfile>;
@@ -1623,6 +1626,10 @@ export async function runTeamworkCoordinator(
   const final = new Map<string, "AWAITING_REVIEW" | "FINAL_FAILED">();
   const retryCounts: Record<string, number> = {};
   const retryAt = new Map<string, number>();
+  const automaticResumes = new Map<
+    string,
+    { attemptId: string; threadId: string }
+  >();
   const idleThreads: TeammateReuseReference[] = [];
   let admissionClosed = false;
   let reservedCapacity = capacity;
@@ -1740,6 +1747,11 @@ export async function runTeamworkCoordinator(
       profile,
       launch,
     };
+    const automatic = automaticResumes.get(assignment.assignmentId);
+    if (automatic) {
+      context.automaticResumeFrom = automatic.attemptId;
+      context.automaticResumeThread = automatic.threadId;
+    }
     if (
       plan.schemaVersion === 4 &&
       assignment.historyVisibility === "reuse_group" &&
@@ -1857,11 +1869,15 @@ export async function runTeamworkCoordinator(
       entity: "attempt",
       action: "command_issued",
       id: `${plan.batchId}:dispatch:${attemptId}`,
+      assignmentId: assignment.assignmentId,
       attemptId,
       teammateId,
       payload: {
         claimSha256: context.claim.sha256,
         claimBytes: context.claim.bytes,
+        ...(context.automaticResumeFrom
+          ? { automaticResumeFrom: context.automaticResumeFrom }
+          : {}),
       },
     });
     const launchAbort = new AbortController();
@@ -2194,9 +2210,12 @@ export async function runTeamworkCoordinator(
           reportState = "missing";
       }
     }
-    const failureFacts = {
+    const failureFacts: Record<string, unknown> = {
       reason,
       reportState,
+      ...(context.automaticResumeFrom
+        ? { automaticResumeFrom: context.automaticResumeFrom }
+        : {}),
       ...(failure ? { failureCategory: failure.category } : {}),
       ...(termination ? { termination } : {}),
     };
@@ -2241,6 +2260,54 @@ export async function runTeamworkCoordinator(
         : undefined;
     const retryTime = Date.now() + Math.max(delay ?? 0, 1_000);
     if (
+      assignment.autoResume === true &&
+      !context.automaticResumeFrom &&
+      !admissionClosed &&
+      !input.signal?.aborted &&
+      reportState === "missing" &&
+      failure &&
+      ["transport", "unavailable", "rate_limit"].includes(failure.category)
+    ) {
+      const events = await readTeamworkEvents({
+        sessionId: plan.sessionId,
+        projectKey,
+        cwd,
+      });
+      const projection = await readCoordinationState({
+        sessionId: plan.sessionId,
+        batchId: plan.batchId,
+        projectKey,
+        cwd,
+      });
+      let recovery: ReturnType<typeof readAutomaticResumeAdmission> | undefined;
+      try {
+        recovery = readAutomaticResumeAdmission(
+          plan,
+          input.taskRoot,
+          assignment.assignmentId,
+          context.attemptId,
+          projection,
+          events,
+        );
+      } catch (error) {
+        failureFacts.automaticResumeBlocked =
+          error instanceof Error ? error.message : String(error);
+      }
+      if (recovery) {
+        await release(activeWork);
+        automaticResumes.set(assignment.assignmentId, {
+          attemptId: context.attemptId,
+          threadId: recovery.threadId,
+        });
+        retryAt.set(assignment.assignmentId, Date.now());
+        pending.push(assignment);
+        return;
+      }
+    }
+    if (
+      !context.automaticResumeFrom &&
+      !failure?.nativeRetryExhausted &&
+      !failureFacts.automaticResumeBlocked &&
       delay !== undefined &&
       Number.isFinite(delay) &&
       delay >= 0 &&
@@ -2266,7 +2333,9 @@ export async function runTeamworkCoordinator(
       },
       sourceDigest: assignment.sourceDigest,
       status: "final_failed",
-      reason,
+      reason: failureFacts.automaticResumeBlocked
+        ? `${reason}; automatic resume withheld: ${String(failureFacts.automaticResumeBlocked)}`
+        : reason,
     });
     await appendTransition({
       sessionId: plan.sessionId,
@@ -4174,7 +4243,10 @@ export async function reviewTeamworkReport(input: {
         (plan.ownerGeneration ?? 0)
       )
         throw new Error("Native task ownership changed during Teamwork review");
-      if (!fs.lstatSync(dispositionPath, { throwIfNoEntry: false })) {
+      if (
+        input.decision === "accepted" &&
+        !fs.lstatSync(dispositionPath, { throwIfNoEntry: false })
+      ) {
         assertTeamworkPlanCurrent(plan, taskRoot);
         assertTeammateContextCurrent(assignment.execution.launch, cwd);
       }

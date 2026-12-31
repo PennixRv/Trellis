@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 const templates = path.resolve(__dirname, "../../src/templates");
-describe.each(["shared-hooks", "codex/hooks", "copilot/hooks"])(
+describe.each(["shared-hooks", "copilot/hooks"])(
   "%s SessionStart safety",
   (owner) => {
     let repo: string;

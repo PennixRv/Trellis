@@ -21,6 +21,8 @@ wrong value.
 from __future__ import annotations
 
 import sys
+import json
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -173,8 +175,12 @@ def _parse_yaml_block(
                 i += 1
                 continue
 
-            key, _, value = stripped.partition(":")
-            key = key.strip()
+            mapping = re.fullmatch(r"""("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^:'"][^:]*)\s*:\s*(.*)""", stripped)
+            if mapping is None:
+                raise ValueError(f"{source}:{i + 1}: unsupported or unterminated YAML key")
+            raw_key, value = mapping.groups()
+            raw_key = raw_key.strip()
+            key = json.loads(raw_key) if raw_key.startswith('"') else _unquote(raw_key).replace("''", "'")
             if key in strict_keys and key in target:
                 raise ValueError(f"{source}:{i + 1}: duplicate {key}")
             value = _strip_inline_comment(value).strip()

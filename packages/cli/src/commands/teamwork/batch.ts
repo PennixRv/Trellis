@@ -47,7 +47,7 @@ import { assertTeammateHostCapability } from "./teammate-adapters.js";
 import { assertTeammateContextCurrent } from "./teammate-launch.js";
 import { CLI_TEAMMATE_HOST, createCliCoordinatorRuntime } from "./runtime.js";
 import { acquireLock, releaseLock } from "./store/lock.js";
-import { projectDir } from "./store/paths.js";
+import { isSafeName, projectDir } from "./store/paths.js";
 import {
   hasWaitingFirstAdmission,
   scanLiveWorkers,
@@ -1074,7 +1074,7 @@ export async function cleanupTeamworkAttemptEvidence(
               const sessions = fs
                 .readdirSync(bucket, { withFileTypes: true })
                 .filter(
-                  (entry) => entry.isDirectory() && !entry.name.startsWith("."),
+                  (entry) => entry.isDirectory() && isSafeName(entry.name),
                 );
               if (sessions.length > 256)
                 throw new Error("session scan limit exceeded");

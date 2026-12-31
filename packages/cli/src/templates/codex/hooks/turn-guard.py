@@ -46,15 +46,12 @@ def main() -> int:
             exit_guidance = (
                 "This native turn is taskless. Answer directly without turn record; native Stop observes "
                 "the actual reply. This observation is not proof of semantic completion or permission. "
-                "If this turn binds a task, use the task-bound exit contract even after clearing its pointer. "
+                "Binding then clearing a task preserves task association; ordinary replies still need no manual evidence. "
                 if taskless else
-                "This turn requires explicit exit evidence. Only when actually ending the turn, use one direct Python "
-                ".trellis/scripts/task.py turn record command from the project root "
-                "(see turn record --help), and check that it succeeded before sending the final reply. "
-                "If it is rejected, correct that specific cause, never reuse a ticket or repeat an unchanged failing call. "
-                "Ordinary bounded_reply has no scope: bind the complete current instruction "
-                "(--user-instruction-file for multiline text) and --result. "
-                "Include the successful receipt's required_final_text verbatim in the final reply, not a paraphrase. "
+                "Native Stop observes ordinary task-bound replies without turn record, instruction copying, tickets "
+                "or exact result echoes. This observation does not complete the task or authorize an action. "
+                "Formal candidate acceptance, actual user approval, pending questions, user interruption and active "
+                "executions retain their native checks. Keep progressing authorized work to its agreed endpoint. "
             )
             result = {"hookSpecificOutput": {"hookEventName": name, "additionalContext":
                       "Use an explicit current human approval bound to the verified candidate without asking again. "

@@ -176,6 +176,13 @@ describe.skipIf(!hasPython())("context injection limits (issue #441)", () => {
   });
 
   describe("common/config.py: get_context_injection_limits", () => {
+    it.each(["'", '"'])("reads quoted %s configuration keys without silently using defaults", (quote) => {
+      writeConfig(tmp, `${quote}context_injection${quote}:\n  ${quote}max_file_bytes${quote}: 123\n  ${quote}max_total_bytes${quote}: 456\n`);
+      const out = runConfigProbe(tmp, "print(get_context_injection_limits(REPO_ROOT))");
+      expect(out).toContain("'max_file_bytes': 123");
+      expect(out).toContain("'max_total_bytes': 456");
+    });
+
     it("returns built-in defaults when config.yaml has no context_injection section", () => {
       writeConfig(tmp, "session_auto_commit: true\n");
       const out = runConfigProbe(

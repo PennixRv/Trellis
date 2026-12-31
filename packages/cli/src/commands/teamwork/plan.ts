@@ -85,6 +85,7 @@ const assignmentSchema = z
     context_manifests: z.array(text).optional(),
     acceptance: z.array(text).min(1),
     max_retries: z.number().int().min(0).max(10),
+    auto_resume: z.boolean().optional(),
     execution_budget_seconds: executionBudget.optional(),
   })
   .strict();

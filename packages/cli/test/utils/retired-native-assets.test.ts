@@ -8,7 +8,7 @@ import {
   executeNativeRetirement,
   planNativeRetirement,
 } from "../../src/utils/retired-native-assets.js";
-import { computeHash } from "../../src/utils/template-hash.js";
+import { computeHash, saveHashes } from "../../src/utils/template-hash.js";
 import { retiredConfigComments } from "../../src/migrations/retired-native-paths.js";
 import {
   collectPlatformTemplates,
@@ -69,6 +69,20 @@ describe("native execution retirement", () => {
     expect(planNativeRetirement(root, {}, []).deletions).toEqual([]);
     assertCurrentExecutionTree(root);
   });
+
+  it.each([".codex/agents/implement.toml", ".claude/agents/research.md", ".cursor/agents/check.md"])(
+    "preserves an unowned generic agent at %s and blocks only proven managed ownership", (relative) => {
+      write(relative, "User-maintained agent, unrelated to Trellis.");
+      expect(planNativeRetirement(root, {}, []).deletions).toEqual([]);
+      expect(() => assertCurrentExecutionAsset(relative, "User-maintained agent.")).not.toThrow();
+      expect(() => assertCurrentExecutionTree(root)).not.toThrow();
+      const hashes = { [relative]: computeHash("User-maintained agent, unrelated to Trellis.") };
+      fs.mkdirSync(path.join(root, ".trellis"), { recursive: true });
+      saveHashes(root, hashes);
+      expect(() => assertCurrentExecutionTree(root)).toThrow("Retired native execution asset");
+      expect(planNativeRetirement(root, hashes, []).deletions.map((item) => item.path)).toEqual([relative]);
+    },
+  );
 
   it.each(["modified", "unowned", "skip", "symlink"])(
     "blocks %s assets without deleting user data",
@@ -304,6 +318,17 @@ describe("native execution retirement", () => {
     write(".codex/config.toml", "[agents]\nmax_depth = 1\n");
     expect(planNativeRetirement(root, {}, []).edits.size).toBe(0);
     assertCurrentExecutionTree(root);
+  });
+
+  it("distinguishes historical migration examples from active retired workflow blocks", () => {
+    const history = "Migration history: planning-inline and in_progress-inline were retired.\n" +
+      "````markdown\n[workflow-state:planning-inline]\n<codex-mode>\n```\n````\n";
+    expect(() => assertCurrentExecutionAsset(".trellis/workflow.md", history)).not.toThrow();
+    expect(() => assertCurrentExecutionAsset(".trellis/workflow.md",
+      history + "\n[workflow-state:planning-inline]\nActive old instructions.\n")).toThrow();
+    expect(() => assertCurrentExecutionAsset(".trellis/workflow.md", "<codex-mode>\nActive old mode.\n")).toThrow();
+    expect(() => assertCurrentExecutionAsset(".trellis/workflow.md",
+      "```markdown\n[workflow-state:planning-inline]\n")).not.toThrow();
   });
 
   it.each([false, true])(

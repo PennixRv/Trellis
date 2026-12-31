@@ -4,7 +4,7 @@ import { parseProjectConfig } from "./project-config.js";
 import retired, {
   retiredConfigComments,
 } from "../migrations/retired-native-paths.js";
-import { computeHash } from "./template-hash.js";
+import { computeHash, loadHashes } from "./template-hash.js";
 import type { TemplateHashes } from "../types/migration.js";
 import {
   assertSafeManagedPath,
@@ -162,6 +162,7 @@ export function planNativeRetirement(
     return fs.readFileSync(absolute, "utf8");
   };
   for (const [relative, trusted] of Object.entries(paths)) {
+    if (trusted.length === 0 && !Object.hasOwn(hashes, relative)) continue;
     const content = read(relative);
     if (content === undefined) continue;
     if (relative === replacement && !/runAs:\s*subagent/.test(content))
@@ -215,13 +216,37 @@ export function executeNativeRetirement(
     fs.unlinkSync(assertSafeManagedPath(root, entry.path));
 }
 
+function workflowInstructions(content: string): string {
+  let fence: string | undefined;
+  return content
+    .split(/\r?\n/)
+    .filter((line) => {
+      const marker = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+      if (marker) {
+        if (!fence) fence = marker[1];
+        else if (
+          !marker[2].trim() &&
+          marker[1][0] === fence[0] &&
+          marker[1].length >= fence.length
+        )
+          fence = undefined;
+        return false;
+      }
+      return fence === undefined;
+    })
+    .join("\n");
+}
+
 /** Reject live retired assets, including snapshots; history and private backups are not scanned. */
 export function assertCurrentExecutionAsset(
   relative: string,
   content: string,
+  managed = false,
 ): void {
   const retiredPath =
-    Object.hasOwn(paths, relative) && relative !== replacement;
+    Object.hasOwn(paths, relative) &&
+    relative !== replacement &&
+    (paths[relative].length > 0 || managed);
   const oldRole = relative === replacement && /runAs:\s*subagent/.test(content);
   const active =
     relative.startsWith(".trellis/scripts/") ||
@@ -234,8 +259,8 @@ export function assertCurrentExecutionAsset(
     );
   const oldWorkflow =
     relative === ".trellis/workflow.md" &&
-    /planning-inline|in_progress-inline|<codex-mode>|已配置时可使用宿主原生 agent 路径/.test(
-      content,
+    /^\s*(?:\[workflow-state:(?:planning|in_progress)-inline\]|<codex-mode>)\s*$/m.test(
+      workflowInstructions(content),
     );
   if (
     retiredPath ||
@@ -251,13 +276,20 @@ export function assertCurrentExecutionAsset(
 }
 
 export function assertCurrentExecutionTree(root: string): void {
+  const hashes = loadHashes(root);
   for (const relative of Object.keys(paths)) {
+    const managed = Object.hasOwn(hashes, relative);
+    if (paths[relative].length === 0 && !managed) continue;
     const absolute = assertSafeManagedPath(root, relative);
     const stat = lstatIfPresent(absolute);
     if (!stat) continue;
     if (!stat.isFile() || stat.isSymbolicLink())
       throw new Error(`Unsafe retired asset: ${relative}`);
-    assertCurrentExecutionAsset(relative, fs.readFileSync(absolute, "utf8"));
+    assertCurrentExecutionAsset(
+      relative,
+      fs.readFileSync(absolute, "utf8"),
+      managed,
+    );
   }
   for (const relative of executionFiles) {
     const absolute = assertSafeManagedPath(root, relative);

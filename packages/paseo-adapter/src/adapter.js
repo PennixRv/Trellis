@@ -35,7 +35,9 @@ export function verifyLifecyclePolicy(home, policy) {
 export function lifecyclePolicy(home, run = spawnSync, userHome = homedir()) {
   let executable = 'pennix';
   const launcher = join(userHome, '.local/bin/pennix');
-  const releases = join(userHome, '.local/share/pennix-lifecycle/releases');
+  const data = process.env.XDG_DATA_HOME || join(userHome, '.local/share');
+  if (!isAbsolute(data) || data.split(/[\\/]/).includes('..')) refuse('unsupported');
+  const releases = join(data, 'pennix-lifecycle/releases');
   try {
     lstatSync(launcher);
     executable = realpathSync(launcher);
@@ -269,7 +271,7 @@ export async function perform(request, api, client, identity, tools = {}) {
           && typeof client.withdrawAgentQueueItem === 'function',
         background_work: info.features?.agentBackgroundWork === true && typeof client.listAgentBackgroundWork === 'function'
           && typeof client.stopAgentBackgroundWork === 'function',
-        runtime_close: typeof tools.canClose === 'function' && await tools.canClose() },
+        runtime_close: false },
       models: await api.providers.listModels('codex', { cwd }), modes: await api.providers.listModes('codex', { cwd }) };
   }
   if (op === 'prepare-workspace') {

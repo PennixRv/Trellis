@@ -1130,9 +1130,14 @@ export interface ReadTeamworkEventsPagination {
 /** Default page size applied when a cursor is present but `limit` is not. */
 export const DEFAULT_CURSOR_PAGE_SIZE = 200;
 
-async function readAllEvents(file: string): Promise<TeamworkEvent[]> {
+/** Read an already captured/locked file, validating all rows before retaining selected kinds. */
+export async function readTeamworkEventSnapshot(
+  file: string,
+  kinds?: readonly TeamworkEventKind[],
+): Promise<TeamworkEvent[]> {
   const events: TeamworkEvent[] = [];
-  for await (const event of readValidatedEvents(file)) events.push(event);
+  for await (const event of readValidatedEvents(file))
+    if (!kinds || kinds.includes(event.kind)) events.push(event);
   return events;
 }
 
@@ -1162,7 +1167,7 @@ async function readTeamworkEventsUnlocked(
       pagination.beforeSeq === undefined &&
       pagination.limit === undefined)
   ) {
-    return readAllEvents(file);
+    return readTeamworkEventSnapshot(file);
   }
 
   const { afterSeq, beforeSeq, limit } = pagination;

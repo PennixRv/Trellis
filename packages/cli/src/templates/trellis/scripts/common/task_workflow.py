@@ -8,6 +8,7 @@ import copy
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -911,7 +912,7 @@ def _update(args: argparse.Namespace, task_dir: Path, data: dict, state: dict) -
     if action == "artifact":
         refs = _refs(args.artifact_ref, "--artifact-ref")
         revision = _artifact_digest(task_dir, refs)
-        if revision != record["artifact_revision"] or refs != record["artifact_refs"]:
+        if revision != record["artifact_revision"] or set(refs) != set(record["artifact_refs"]):
             record["artifact_revision"] = revision
             record["artifact_refs"] = refs
             state["input_revision"] = _increment(state["input_revision"])
@@ -1719,7 +1720,10 @@ def _retire_pennix_scratch(task_dir: Path, repo_root: Path) -> None:
     try:
         # Only the installed owner, never a project executable or an inherited PATH.
         release = launcher.resolve(strict=True)
-        releases = home / ".local/share/pennix-lifecycle/releases"
+        data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+        if not data.is_absolute() or ".." in data.parts:
+            raise RuntimeError("invalid Lifecycle XDG data directory")
+        releases = data / "pennix-lifecycle/releases"
         if release.name != "pennix" or release.parent.parent != releases:
             raise RuntimeError("unrecognized Lifecycle installation")
         if tuple(int(part) for part in release.parent.name.split(".")) < (0, 3, 93):
