@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.81",
+  "description": "统一交付灵活性与恢复整改，明确原生生命周期集成测试预算",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "包含beta.80全部源码整改。beta.80未发布npm；端到端原生CLI与Git生命周期测试在CI超过默认单元测试10秒预算，现仅为该完整场景明确30秒测试预算，不改变生产等待、队员执行预算或保护断言。保留宿主空回执模型唤醒为已知残留。",
+  "migrations": [],
+  "notes": "No task-record migration required. Preview and apply the native project update."
+}

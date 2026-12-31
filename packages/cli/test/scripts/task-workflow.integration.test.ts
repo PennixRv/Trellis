@@ -296,25 +296,76 @@ function authorizeImplementation(
 
 function approveDelegationPackage(root: string, child: string): void {
   const childDir = taskDirectory(root, child);
-  const childTask = JSON.parse(fs.readFileSync(path.join(childDir, "task.json"), "utf8"));
-  const revision = (name: string) => createHash("sha256").update(fs.readFileSync(path.join(childDir, name))).digest("hex");
-  fs.writeFileSync(path.join(taskDirectory(root), "delegation-packages.json"), JSON.stringify({
-    version: 1,
-    packages: [{
-      id: "fixture-package", child_task_id: childTask.id, target_mode: "worktree", target_repo: root,
-      execution_branch: childTask.branch, integration_branch: "main",
-      contract_sha256: revision("prd.md"), requirements_sha256: revision("requirements.json"), dependencies: [],
-    }],
-  }));
-  runOk(root, "phase", "return", TASK, "--expected-route-revision", readState(root).task_route_revision,
-    "--target-phase", SOLUTION_DESIGN_AND_CONVERGENCE, "--reason", "bind the approved child attachment",
-    "--evidence-ref", "design.md");
-  const artifact = JSON.parse(runOk(root, "phase", "artifact", TASK,
-    "--expected-route-revision", readState(root).task_route_revision,
-    "--artifact-ref", "design.md", "--artifact-ref", "delegation-packages.json"));
-  runOk(root, "phase", "accept", TASK, "--expected-route-revision", readState(root).task_route_revision,
-    "--artifact-revision", artifact.artifact_revision, "--result-ref", "design.md",
-    "--outcome-kind", "implementation_contract", "--evidence-ref", "design.md");
+  const childTask = JSON.parse(
+    fs.readFileSync(path.join(childDir, "task.json"), "utf8"),
+  );
+  const revision = (name: string) =>
+    createHash("sha256")
+      .update(fs.readFileSync(path.join(childDir, name)))
+      .digest("hex");
+  fs.writeFileSync(
+    path.join(taskDirectory(root), "delegation-packages.json"),
+    JSON.stringify({
+      version: 1,
+      packages: [
+        {
+          id: "fixture-package",
+          child_task_id: childTask.id,
+          target_mode: "worktree",
+          target_repo: root,
+          execution_branch: childTask.branch,
+          integration_branch: "main",
+          contract_sha256: revision("prd.md"),
+          requirements_sha256: revision("requirements.json"),
+          dependencies: [],
+        },
+      ],
+    }),
+  );
+  runOk(
+    root,
+    "phase",
+    "return",
+    TASK,
+    "--expected-route-revision",
+    readState(root).task_route_revision,
+    "--target-phase",
+    SOLUTION_DESIGN_AND_CONVERGENCE,
+    "--reason",
+    "bind the approved child attachment",
+    "--evidence-ref",
+    "design.md",
+  );
+  const artifact = JSON.parse(
+    runOk(
+      root,
+      "phase",
+      "artifact",
+      TASK,
+      "--expected-route-revision",
+      readState(root).task_route_revision,
+      "--artifact-ref",
+      "design.md",
+      "--artifact-ref",
+      "delegation-packages.json",
+    ),
+  );
+  runOk(
+    root,
+    "phase",
+    "accept",
+    TASK,
+    "--expected-route-revision",
+    readState(root).task_route_revision,
+    "--artifact-revision",
+    artifact.artifact_revision,
+    "--result-ref",
+    "design.md",
+    "--outcome-kind",
+    "implementation_contract",
+    "--evidence-ref",
+    "design.md",
+  );
   authorizeImplementation(root, "design.md");
   linkChildTask(root);
 }
@@ -479,23 +530,51 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     fs.writeFileSync(config, "markdown_format_gate: true\n");
     fs.writeFileSync(artifact, broken);
     const revision = setArtifact(root, TASK_IMPLEMENTATION, "execution.md");
-    const preflight = (value: string) => runTask(
-      root, "phase", "preflight", TASK, "--result-ref", "execution.md",
-      "--outcome-kind", "accepted", "--artifact-revision", value,
-    );
-    const acceptExecution = (value: string) => runTask(
-      root, "phase", "accept", TASK, "--expected-route-revision", "1",
-      "--artifact-revision", value, "--result-ref", "execution.md",
-      "--outcome-kind", "accepted", "--evidence-ref", "execution.md",
-    );
-    const check = () => spawnSync("python3", [
-      ".trellis/scripts/markdown_format.py", "--preview", artifact,
-    ], { cwd: root, encoding: "utf-8" });
+    const preflight = (value: string) =>
+      runTask(
+        root,
+        "phase",
+        "preflight",
+        TASK,
+        "--result-ref",
+        "execution.md",
+        "--outcome-kind",
+        "accepted",
+        "--artifact-revision",
+        value,
+      );
+    const acceptExecution = (value: string) =>
+      runTask(
+        root,
+        "phase",
+        "accept",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--artifact-revision",
+        value,
+        "--result-ref",
+        "execution.md",
+        "--outcome-kind",
+        "accepted",
+        "--evidence-ref",
+        "execution.md",
+      );
+    const check = () =>
+      spawnSync(
+        "python3",
+        [".trellis/scripts/markdown_format.py", "--preview", artifact],
+        { cwd: root, encoding: "utf-8" },
+      );
 
-    expect(preflight(revision).stderr).toContain("TASK_PHASE_MARKDOWN_FORMAT: execution.md:1:");
+    expect(preflight(revision).stderr).toContain(
+      "TASK_PHASE_MARKDOWN_FORMAT: execution.md:1:",
+    );
     const rejection = acceptExecution(revision);
     expect(rejection.status).toBe(1);
-    expect(rejection.stderr).toContain("execution.md:2:1: unresolved web citation marker");
+    expect(rejection.stderr).toContain(
+      "execution.md:2:1: unresolved web citation marker",
+    );
     expect(readState(root).current_phase_id).toBe(TASK_IMPLEMENTATION);
     const preview = check();
     expect(preview.status).toBe(1);
@@ -504,8 +583,14 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     expect(fs.readFileSync(artifact, "utf8")).toBe(broken);
 
     fs.writeFileSync(artifact, fixed);
-    expect(acceptExecution(revision).stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
-    const fixedRevision = setArtifact(root, TASK_IMPLEMENTATION, "execution.md");
+    expect(acceptExecution(revision).stderr).toContain(
+      "TASK_PHASE_STALE_ARTIFACT",
+    );
+    const fixedRevision = setArtifact(
+      root,
+      TASK_IMPLEMENTATION,
+      "execution.md",
+    );
     expect(preflight(fixedRevision).status).toBe(0);
     expect(check().status).toBe(0);
     expect(acceptExecution(fixedRevision).stderr).toBe("");
@@ -519,16 +604,24 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     fs.appendFileSync(prd, `\n${BAD_STRONG}\n`);
     prepareImplementationContract(root);
     authorizeImplementation(root, "design.md");
-    fs.writeFileSync(path.join(root, ".trellis", "config.yaml"), "markdown_format_gate: true\n");
+    fs.writeFileSync(
+      path.join(root, ".trellis", "config.yaml"),
+      "markdown_format_gate: true\n",
+    );
     const artifact = path.join(directory, "execution.md");
     fs.writeFileSync(artifact, Buffer.from([0xff]));
     const revision = setArtifact(root, TASK_IMPLEMENTATION, "execution.md");
-    const preflight = () => runTask(root, "phase", "preflight", TASK, "--result-ref", "execution.md");
+    const preflight = () =>
+      runTask(root, "phase", "preflight", TASK, "--result-ref", "execution.md");
     expect(preflight().stderr).toContain("cannot decode Markdown as UTF-8");
     fs.unlinkSync(artifact);
     expect(preflight().stderr).toContain("TASK_PHASE_ARTIFACT_INVALID");
     fs.writeFileSync(artifact, FIXED_STRONG);
-    const readyRevision = setArtifact(root, TASK_IMPLEMENTATION, "execution.md");
+    const readyRevision = setArtifact(
+      root,
+      TASK_IMPLEMENTATION,
+      "execution.md",
+    );
     expect(readyRevision).not.toBe(revision);
     expect(preflight().status).toBe(0);
     expect(fs.readFileSync(prd, "utf8")).toContain(BAD_STRONG);
@@ -546,8 +639,19 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
   it("does not bypass required implementation or delivery with skip", () => {
     prepareImplementationContract(root);
     authorizeImplementation(root, "design.md");
-    const skip = () => runTask(root, "phase", "skip", TASK,
-      "--expected-route-revision", "1", "--reason", "fixture", "--evidence-ref", "prd.md");
+    const skip = () =>
+      runTask(
+        root,
+        "phase",
+        "skip",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--reason",
+        "fixture",
+        "--evidence-ref",
+        "prd.md",
+      );
     expect(skip().stderr).toContain("TASK_PHASE_INVALID_TRANSITION");
     expect(readState(root).current_phase_id).toBe(TASK_IMPLEMENTATION);
     accept(root, TASK_IMPLEMENTATION, "verified");
@@ -556,10 +660,26 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
   });
 
   it("reopens only the legacy nonterminal closeout that was skipped", () => {
-    runOk(root, "phase", "init", TASK, "--task-kind", "analysis",
-      "--complexity", "simple", "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--route-reason", "analysis needs only closeout", "--route-evidence-ref", "prd.md");
+    runOk(
+      root,
+      "phase",
+      "init",
+      TASK,
+      "--task-kind",
+      "analysis",
+      "--complexity",
+      "simple",
+      "--project-context",
+      "existing",
+      "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(
+        ",",
+      ),
+      "--route-reason",
+      "analysis needs only closeout",
+      "--route-evidence-ref",
+      "prd.md",
+    );
     accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
     const file = path.join(taskDirectory(root), "task.json");
     const data = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -568,125 +688,308 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
     const phase = state.phases[DELIVERY_REVIEW_AND_CLOSEOUT];
     phase.status = "skipped";
     state.skip_records[DELIVERY_REVIEW_AND_CLOSEOUT] = {
-      reason: "legacy skip", evidence_refs: ["prd.md"], task_route_revision: "1",
-      input_revision: phase.input_revision, artifact_revision: phase.artifact_revision,
+      reason: "legacy skip",
+      evidence_refs: ["prd.md"],
+      task_route_revision: "1",
+      input_revision: phase.input_revision,
+      artifact_revision: phase.artifact_revision,
     };
     fs.writeFileSync(file, JSON.stringify(data));
-    expect(runTask(root, "complete", TASK).stderr).toContain("TASK_PHASE_CLOSEOUT_REQUIRED");
-    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1",
-      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--reason", "repair legacy skip", "--evidence-ref", "prd.md");
+    expect(runTask(root, "complete", TASK).stderr).toContain(
+      "TASK_PHASE_CLOSEOUT_REQUIRED",
+    );
+    runOk(
+      root,
+      "phase",
+      "return",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--target-phase",
+      DELIVERY_REVIEW_AND_CLOSEOUT,
+      "--reason",
+      "repair legacy skip",
+      "--evidence-ref",
+      "prd.md",
+    );
     expect(readState(root).current_phase_id).toBe(DELIVERY_REVIEW_AND_CLOSEOUT);
-    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"]);
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", [
+      "--closeout-disposition",
+      "delivery_ready",
+    ]);
     expect(JSON.parse(runOk(root, "complete", TASK)).status).toBe("completed");
   });
 
-  it.each([false, true])("calls the installed scratch owner after archival with custom XDG data=%s", (custom) => {
-    const home = path.join(root, "home");
-    const bin = path.join(home, ".local/bin");
-    const data = path.join(home, custom ? "custom-data" : ".local/share");
-    const release = path.join(data, "pennix-lifecycle/releases/0.3.93");
-    const receipt = path.join(home, "scratch-call");
-    const launcher = path.join(release, "pennix");
-    fs.mkdirSync(bin, { recursive: true });
-    fs.mkdirSync(release, { recursive: true });
-    fs.writeFileSync(launcher, '#!/bin/sh\n[ -f "$3/task.json" ] || exit 1\nprintf "%s\\n" "$@" > "$HOME/scratch-call"\n', { mode: 0o755 });
-    fs.symlinkSync(launcher, path.join(bin, "pennix"));
-    const complete = () => runTaskWithEnv(root, { HOME: home, XDG_DATA_HOME: data }, "complete", TASK);
+  it.each([false, true])(
+    "calls the installed scratch owner after archival with custom XDG data=%s",
+    (custom) => {
+      const home = path.join(root, "home");
+      const bin = path.join(home, ".local/bin");
+      const data = path.join(home, custom ? "custom-data" : ".local/share");
+      const release = path.join(data, "pennix-lifecycle/releases/0.3.93");
+      const receipt = path.join(home, "scratch-call");
+      const launcher = path.join(release, "pennix");
+      fs.mkdirSync(bin, { recursive: true });
+      fs.mkdirSync(release, { recursive: true });
+      fs.writeFileSync(
+        launcher,
+        '#!/bin/sh\n[ -f "$3/task.json" ] || exit 1\nprintf "%s\\n" "$@" > "$HOME/scratch-call"\n',
+        { mode: 0o755 },
+      );
+      fs.symlinkSync(launcher, path.join(bin, "pennix"));
+      const complete = () =>
+        runTaskWithEnv(
+          root,
+          { HOME: home, XDG_DATA_HOME: data },
+          "complete",
+          TASK,
+        );
 
-    runOk(root, "phase", "init", TASK, "--task-kind", "analysis",
-      "--complexity", "simple", "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--route-reason", "analysis needs only closeout", "--route-evidence-ref", "prd.md");
-    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
-    expect(complete().stderr).toContain("TASK_PHASE_CLOSEOUT_REQUIRED");
-    expect(fs.existsSync(receipt)).toBe(false);
-    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"]);
-    const result = complete();
-    expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout)).toMatchObject({ status: "completed", runtime_records_cleared: true });
-    expect(fs.readFileSync(receipt, "utf8").trim().split("\n"))
-      .toEqual(["scratch", "trellis-complete", taskDirectory(root)]);
-    expect(taskDirectory(root)).toContain(path.join("tasks", "completed"));
-  });
+      runOk(
+        root,
+        "phase",
+        "init",
+        TASK,
+        "--task-kind",
+        "analysis",
+        "--complexity",
+        "simple",
+        "--project-context",
+        "existing",
+        "--phase-ids",
+        [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(
+          ",",
+        ),
+        "--route-reason",
+        "analysis needs only closeout",
+        "--route-evidence-ref",
+        "prd.md",
+      );
+      accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+      expect(complete().stderr).toContain("TASK_PHASE_CLOSEOUT_REQUIRED");
+      expect(fs.existsSync(receipt)).toBe(false);
+      accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", [
+        "--closeout-disposition",
+        "delivery_ready",
+      ]);
+      const result = complete();
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        status: "completed",
+        runtime_records_cleared: true,
+      });
+      expect(fs.readFileSync(receipt, "utf8").trim().split("\n")).toEqual([
+        "scratch",
+        "trellis-complete",
+        taskDirectory(root),
+      ]);
+      expect(taskDirectory(root)).toContain(path.join("tasks", "completed"));
+    },
+  );
 
   it("does not accept implementation before the lifecycle starts", () => {
     const file = planFixture(root);
-    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), status: "planning" }));
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        ...JSON.parse(fs.readFileSync(file, "utf8")),
+        status: "planning",
+      }),
+    );
     prepareImplementationContract(root);
     authorizeImplementation(root, "design.md");
     const revision = setArtifact(root, TASK_IMPLEMENTATION);
-    const args = ["phase", "accept", TASK, "--expected-route-revision", "1",
-      "--artifact-revision", revision, "--result-ref", "prd.md", "--outcome-kind",
-      "verified", "--evidence-ref", "prd.md"];
-    expect(runTask(root, ...args).stderr).toContain("TASK_PHASE_IMPLEMENTATION_NOT_STARTED");
+    const args = [
+      "phase",
+      "accept",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--artifact-revision",
+      revision,
+      "--result-ref",
+      "prd.md",
+      "--outcome-kind",
+      "verified",
+      "--evidence-ref",
+      "prd.md",
+    ];
+    expect(runTask(root, ...args).stderr).toContain(
+      "TASK_PHASE_IMPLEMENTATION_NOT_STARTED",
+    );
     expect(readState(root).current_phase_id).toBe(TASK_IMPLEMENTATION);
     runOk(root, "start", TASK);
     runOk(root, ...args);
     expect(readState(root).current_phase_id).toBe(DELIVERY_REVIEW_AND_CLOSEOUT);
   });
 
-  it.each(["simple", "standard"])("keeps %s requirements preflight compatible with unnumbered legacy criteria", (complexity) => {
-    runOk(root, "phase", "init", TASK, "--task-kind", "analysis",
-      "--complexity", complexity, "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--route-reason", "bounded existing analysis", "--route-evidence-ref", "prd.md");
-    const revision = setArtifact(root, GOAL_EXPLORATION_AND_REQUIREMENTS);
-    const file = path.join(taskDirectory(root), "task.json");
-    const before = fs.readFileSync(file, "utf8");
-    expect(JSON.parse(runOk(root, "phase", "preflight", TASK, "--result-ref", "prd.md")))
-      .toMatchObject({ status: "ready", artifact_revision: revision });
-    expect(fs.readFileSync(file, "utf8")).toBe(before);
-    expect(readState(root).implementation_authorization).toBeNull();
-  });
+  it.each(["simple", "standard"])(
+    "keeps %s requirements preflight compatible with unnumbered legacy criteria",
+    (complexity) => {
+      runOk(
+        root,
+        "phase",
+        "init",
+        TASK,
+        "--task-kind",
+        "analysis",
+        "--complexity",
+        complexity,
+        "--project-context",
+        "existing",
+        "--phase-ids",
+        [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(
+          ",",
+        ),
+        "--route-reason",
+        "bounded existing analysis",
+        "--route-evidence-ref",
+        "prd.md",
+      );
+      const revision = setArtifact(root, GOAL_EXPLORATION_AND_REQUIREMENTS);
+      const file = path.join(taskDirectory(root), "task.json");
+      const before = fs.readFileSync(file, "utf8");
+      expect(
+        JSON.parse(
+          runOk(root, "phase", "preflight", TASK, "--result-ref", "prd.md"),
+        ),
+      ).toMatchObject({ status: "ready", artifact_revision: revision });
+      expect(fs.readFileSync(file, "utf8")).toBe(before);
+      expect(readState(root).implementation_authorization).toBeNull();
+    },
+  );
 
   it("treats artifact references as a set while preserving content-change invalidation", () => {
-    runOk(root, "phase", "init", TASK, "--task-kind", "analysis",
-      "--complexity", "standard", "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--route-reason", "bounded analysis", "--route-evidence-ref", "prd.md");
-    fs.writeFileSync(path.join(taskDirectory(root), "evidence.md"), "Supporting evidence.\n");
-    const bind = (refs: string[]) => JSON.parse(runOk(root, "phase", "artifact", TASK,
-      "--expected-route-revision", "1", ...refs.flatMap((ref) => ["--artifact-ref", ref])));
+    runOk(
+      root,
+      "phase",
+      "init",
+      TASK,
+      "--task-kind",
+      "analysis",
+      "--complexity",
+      "standard",
+      "--project-context",
+      "existing",
+      "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(
+        ",",
+      ),
+      "--route-reason",
+      "bounded analysis",
+      "--route-evidence-ref",
+      "prd.md",
+    );
+    fs.writeFileSync(
+      path.join(taskDirectory(root), "evidence.md"),
+      "Supporting evidence.\n",
+    );
+    const bind = (refs: string[]) =>
+      JSON.parse(
+        runOk(
+          root,
+          "phase",
+          "artifact",
+          TASK,
+          "--expected-route-revision",
+          "1",
+          ...refs.flatMap((ref) => ["--artifact-ref", ref]),
+        ),
+      );
     const first = bind(["prd.md", "evidence.md"]);
-    const before = fs.readFileSync(path.join(taskDirectory(root), "task.json"), "utf8");
+    const before = fs.readFileSync(
+      path.join(taskDirectory(root), "task.json"),
+      "utf8",
+    );
     expect(bind(["evidence.md", "prd.md"])).toEqual(first);
-    expect(fs.readFileSync(path.join(taskDirectory(root), "task.json"), "utf8")).toBe(before);
-    fs.appendFileSync(path.join(taskDirectory(root), "evidence.md"), "Changed actual evidence.\n");
+    expect(
+      fs.readFileSync(path.join(taskDirectory(root), "task.json"), "utf8"),
+    ).toBe(before);
+    fs.appendFileSync(
+      path.join(taskDirectory(root), "evidence.md"),
+      "Changed actual evidence.\n",
+    );
     const changed = bind(["evidence.md", "prd.md"]);
     expect(changed.artifact_revision).not.toBe(first.artifact_revision);
-    expect(readState(root).input_revision).not.toBe(JSON.parse(before).meta.task_workflow.input_revision);
+    expect(readState(root).input_revision).not.toBe(
+      JSON.parse(before).meta.task_workflow.input_revision,
+    );
   });
 
   it("checks requirements and decision candidates before the first confirmation without mutation", () => {
     const file = (name: string) => path.join(taskDirectory(root), name);
-    runOk(root, "phase", "init", TASK, "--task-kind", "implementation",
-      "--complexity", "complex", "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
-        SOLUTION_DESIGN_AND_CONVERGENCE, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
-    const inspect = (ref: string) => runTask(root, "phase", "preflight", TASK, "--result-ref", ref);
-    for (const criteria of ["- [ ] first\n", "- [ ] A1: first\n- [ ] A1: repeated\n"]) {
+    runOk(
+      root,
+      "phase",
+      "init",
+      TASK,
+      "--task-kind",
+      "implementation",
+      "--complexity",
+      "complex",
+      "--project-context",
+      "existing",
+      "--phase-ids",
+      [
+        GOAL_EXPLORATION_AND_REQUIREMENTS,
+        DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        SOLUTION_DESIGN_AND_CONVERGENCE,
+        TASK_IMPLEMENTATION,
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+      ].join(","),
+    );
+    const inspect = (ref: string) =>
+      runTask(root, "phase", "preflight", TASK, "--result-ref", ref);
+    for (const criteria of [
+      "- [ ] first\n",
+      "- [ ] A1: first\n- [ ] A1: repeated\n",
+    ]) {
       fs.writeFileSync(file("prd.md"), "## Acceptance Criteria\n\n" + criteria);
       setArtifact(root, GOAL_EXPLORATION_AND_REQUIREMENTS);
       const before = fs.readFileSync(file("task.json"), "utf8");
-      expect(inspect("prd.md").stderr).toContain("TASK_PHASE_COVERAGE_IDS_REQUIRED");
+      expect(inspect("prd.md").stderr).toContain(
+        "TASK_PHASE_COVERAGE_IDS_REQUIRED",
+      );
       expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
     }
-    fs.writeFileSync(file("prd.md"), "## Acceptance Criteria\n\n- [ ] A1: first\n");
+    fs.writeFileSync(
+      file("prd.md"),
+      "## Acceptance Criteria\n\n- [ ] A1: first\n",
+    );
     setArtifact(root, GOAL_EXPLORATION_AND_REQUIREMENTS);
     const before = fs.readFileSync(file("task.json"), "utf8");
-    expect(JSON.parse(inspect("prd.md").stdout)).toMatchObject({ status: "ready" });
+    expect(JSON.parse(inspect("prd.md").stdout)).toMatchObject({
+      status: "ready",
+    });
     expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
     fs.appendFileSync(file("prd.md"), "\nSupplement before confirmation.\n");
     expect(inspect("prd.md").stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
     accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
-    fs.writeFileSync(file("decision.md"), "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | reuse | evidence.md |\n");
+    fs.writeFileSync(
+      file("decision.md"),
+      "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | reuse | evidence.md |\n",
+    );
     fs.writeFileSync(file("evidence.md"), "Supporting source.\n");
     setArtifact(root, DECISION_SPACE_CONSTRUCTION_AND_MERGING, "decision.md");
-    expect(inspect("decision.md").stderr).toContain("TASK_PHASE_COVERAGE_EVIDENCE_REQUIRED");
-    runOk(root, "phase", "artifact", TASK, "--expected-route-revision", "1",
-      "--artifact-ref", "decision.md", "--artifact-ref", "evidence.md");
+    expect(inspect("decision.md").stderr).toContain(
+      "TASK_PHASE_COVERAGE_EVIDENCE_REQUIRED",
+    );
+    runOk(
+      root,
+      "phase",
+      "artifact",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--artifact-ref",
+      "decision.md",
+      "--artifact-ref",
+      "evidence.md",
+    );
     const decisionBefore = fs.readFileSync(file("task.json"), "utf8");
-    expect(JSON.parse(inspect("decision.md").stdout)).toMatchObject({ status: "ready" });
+    expect(JSON.parse(inspect("decision.md").stdout)).toMatchObject({
+      status: "ready",
+    });
     expect(fs.readFileSync(file("task.json"), "utf8")).toBe(decisionBefore);
     fs.rmSync(file("evidence.md"));
     expect(inspect("decision.md").status).not.toBe(0);
@@ -695,13 +998,25 @@ describe.skipIf(!hasPython())("task.py phase workflow", () => {
 
   it("excludes fenced examples from requirement IDs, headings, coverage and progression tables", () => {
     const requirements = [
-      "```markdown", "## Acceptance Criteria", "- [ ] X9: example", "```",
-      "## Acceptance Criteria", "- [ ] A1: actual criterion",
-      "~~~markdown", "- [ ] A2: example inside the real section", "~~~",
-      "```", "## Another heading", "```",
+      "```markdown",
+      "## Acceptance Criteria",
+      "- [ ] X9: example",
+      "```",
+      "## Acceptance Criteria",
+      "- [ ] A1: actual criterion",
+      "~~~markdown",
+      "- [ ] A2: example inside the real section",
+      "~~~",
+      "```",
+      "## Another heading",
+      "```",
     ].join("\n");
     fs.writeFileSync(path.join(taskDirectory(root), "prd.md"), requirements);
-    const result = spawnSync("python3", ["-c", `
+    const result = spawnSync(
+      "python3",
+      [
+        "-c",
+        `
 import sys
 from pathlib import Path
 sys.path.insert(0, ".trellis/scripts")
@@ -719,129 +1034,411 @@ else:
     raise AssertionError("example-only coverage was accepted")
 (task / "contract.md").write_text("~~~\\n## 推进边界\\n~~~\\n", encoding="utf8")
 assert _progression_steps(task, "contract.md") == {}
-` , taskDirectory(root)], { cwd: root, encoding: "utf8" });
+`,
+        taskDirectory(root),
+      ],
+      { cwd: root, encoding: "utf8" },
+    );
     expect(result.status, result.stderr).toBe(0);
   });
 
   it("withholds the first requirements confirmation until omitted phases have valid evidence", () => {
     const prd = path.join(taskDirectory(root), "prd.md");
     const file = path.join(taskDirectory(root), "task.json");
-    fs.writeFileSync(prd, "## Acceptance Criteria\n\n- [ ] A1: scoped analysis\n");
-    runOk(root, "phase", "init", TASK, "--task-kind", "analysis",
-      "--complexity", "complex", "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, SOLUTION_DESIGN_AND_CONVERGENCE, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--route-reason", "reuse an evidenced decision", "--route-evidence-ref", "prd.md");
-    const preflight = () => runTask(root, "phase", "preflight", TASK, "--result-ref", "prd.md");
-    const acceptCandidate = (revision: string) => runTask(
-      root, "phase", "accept", TASK, "--expected-route-revision", "1", "--artifact-revision", revision,
-      "--result-ref", "prd.md", "--outcome-kind", "accepted", "--evidence-ref", "fixture:confirmation",
+    fs.writeFileSync(
+      prd,
+      "## Acceptance Criteria\n\n- [ ] A1: scoped analysis\n",
     );
-    const missingBasisRevision = setArtifact(root, GOAL_EXPLORATION_AND_REQUIREMENTS);
+    runOk(
+      root,
+      "phase",
+      "init",
+      TASK,
+      "--task-kind",
+      "analysis",
+      "--complexity",
+      "complex",
+      "--project-context",
+      "existing",
+      "--phase-ids",
+      [
+        GOAL_EXPLORATION_AND_REQUIREMENTS,
+        SOLUTION_DESIGN_AND_CONVERGENCE,
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+      ].join(","),
+      "--route-reason",
+      "reuse an evidenced decision",
+      "--route-evidence-ref",
+      "prd.md",
+    );
+    const preflight = () =>
+      runTask(root, "phase", "preflight", TASK, "--result-ref", "prd.md");
+    const acceptCandidate = (revision: string) =>
+      runTask(
+        root,
+        "phase",
+        "accept",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--artifact-revision",
+        revision,
+        "--result-ref",
+        "prd.md",
+        "--outcome-kind",
+        "accepted",
+        "--evidence-ref",
+        "fixture:confirmation",
+      );
+    const missingBasisRevision = setArtifact(
+      root,
+      GOAL_EXPLORATION_AND_REQUIREMENTS,
+    );
     const before = fs.readFileSync(file, "utf8");
-    expect(preflight().stderr).toContain("TASK_PHASE_OMISSION_EVIDENCE_REQUIRED");
-    expect(acceptCandidate(missingBasisRevision).stderr).toContain("TASK_PHASE_OMISSION_EVIDENCE_REQUIRED");
+    expect(preflight().stderr).toContain(
+      "TASK_PHASE_OMISSION_EVIDENCE_REQUIRED",
+    );
+    expect(acceptCandidate(missingBasisRevision).stderr).toContain(
+      "TASK_PHASE_OMISSION_EVIDENCE_REQUIRED",
+    );
     expect(fs.readFileSync(file, "utf8")).toBe(before);
-    fs.appendFileSync(prd, "\n## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n" +
-      `| ${DECISION_SPACE_CONSTRUCTION_AND_MERGING} | 已有决定 | prd.md | 决定变化 |\n`);
-    const currentRevision = setArtifact(root, GOAL_EXPLORATION_AND_REQUIREMENTS);
+    fs.appendFileSync(
+      prd,
+      "\n## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n" +
+        `| ${DECISION_SPACE_CONSTRUCTION_AND_MERGING} | 已有决定 | prd.md | 决定变化 |\n`,
+    );
+    const currentRevision = setArtifact(
+      root,
+      GOAL_EXPLORATION_AND_REQUIREMENTS,
+    );
     const bound = fs.readFileSync(file, "utf8");
-    expect(JSON.parse(preflight().stdout)).toMatchObject({ status: "ready", artifact_revision: currentRevision });
+    expect(JSON.parse(preflight().stdout)).toMatchObject({
+      status: "ready",
+      artifact_revision: currentRevision,
+    });
     expect(fs.readFileSync(file, "utf8")).toBe(bound);
     expect(acceptCandidate(currentRevision).status).toBe(0);
   });
 
   it("validates coverage against the accepted requirement IDs before approval or mutation", () => {
     const file = (name: string) => path.join(taskDirectory(root), name);
-    fs.writeFileSync(file("prd.md"), "# Requirements\n\n## Acceptance Criteria\n\n- [ ] **A1: first**\n- [ ] **A2: second**\n");
-    runOk(root, "phase", "init", TASK, "--task-kind", "implementation",
-      "--complexity", "complex", "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
-        SOLUTION_DESIGN_AND_CONVERGENCE, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
+    fs.writeFileSync(
+      file("prd.md"),
+      "# Requirements\n\n## Acceptance Criteria\n\n- [ ] **A1: first**\n- [ ] **A2: second**\n",
+    );
+    runOk(
+      root,
+      "phase",
+      "init",
+      TASK,
+      "--task-kind",
+      "implementation",
+      "--complexity",
+      "complex",
+      "--project-context",
+      "existing",
+      "--phase-ids",
+      [
+        GOAL_EXPLORATION_AND_REQUIREMENTS,
+        DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        SOLUTION_DESIGN_AND_CONVERGENCE,
+        TASK_IMPLEMENTATION,
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+      ].join(","),
+    );
     accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
-    fs.writeFileSync(file("decision.md"), "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | reuse | prd.md |\n| A2 | compare | prd.md |\n");
-    accept(root, DECISION_SPACE_CONSTRUCTION_AND_MERGING, "decision_space", [], "decision.md");
-    const inspect = () => runTask(root, "phase", "preflight", TASK,
-      "--expected-route-revision", "1", "--result-ref", "design.md");
+    fs.writeFileSync(
+      file("decision.md"),
+      "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | reuse | prd.md |\n| A2 | compare | prd.md |\n",
+    );
+    accept(
+      root,
+      DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+      "decision_space",
+      [],
+      "decision.md",
+    );
+    const inspect = () =>
+      runTask(
+        root,
+        "phase",
+        "preflight",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--result-ref",
+        "design.md",
+      );
     const design = COVERAGE.replace("scoped behavior", "A1: first");
-    for (const row of ["", "| A1 | work | owner | test | receipt | stop |\n", "| A3 | work | owner | test | receipt | stop |\n"]) {
+    for (const row of [
+      "",
+      "| A1 | work | owner | test | receipt | stop |\n",
+      "| A3 | work | owner | test | receipt | stop |\n",
+    ]) {
       fs.writeFileSync(file("design.md"), design + row);
       setArtifact(root, SOLUTION_DESIGN_AND_CONVERGENCE, "design.md");
       const before = fs.readFileSync(file("task.json"), "utf8");
       expect(inspect().stderr).toContain("TASK_PHASE_COVERAGE_MISMATCH");
       expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
     }
-    fs.writeFileSync(file("design.md"), design + "| A2 | work | owner | test | receipt | stop |\n");
-    const revision = setArtifact(root, SOLUTION_DESIGN_AND_CONVERGENCE, "design.md");
+    fs.writeFileSync(
+      file("design.md"),
+      design + "| A2 | work | owner | test | receipt | stop |\n",
+    );
+    const revision = setArtifact(
+      root,
+      SOLUTION_DESIGN_AND_CONVERGENCE,
+      "design.md",
+    );
     const before = fs.readFileSync(file("task.json"), "utf8");
-    expect(JSON.parse(inspect().stdout)).toMatchObject({ status: "ready", artifact_revision: revision });
+    expect(JSON.parse(inspect().stdout)).toMatchObject({
+      status: "ready",
+      artifact_revision: revision,
+    });
     expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
-    accept(root, SOLUTION_DESIGN_AND_CONVERGENCE, "implementation_contract", [], "design.md");
+    accept(
+      root,
+      SOLUTION_DESIGN_AND_CONVERGENCE,
+      "implementation_contract",
+      [],
+      "design.md",
+    );
     fs.appendFileSync(file("decision.md"), "\nStale upstream content.\n");
-    expect(runTask(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
-      "--contract-ref", "design.md", "--approval-ref", "fixture:acceptance").stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
+    expect(
+      runTask(
+        root,
+        "phase",
+        "authorize",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--contract-ref",
+        "design.md",
+        "--approval-ref",
+        "fixture:acceptance",
+      ).stderr,
+    ).toContain("TASK_PHASE_STALE_ARTIFACT");
     expect(readState(root).implementation_authorization).toBeNull();
   });
 
   it("requires delivery coverage when a complex analysis omits both middle phases", () => {
     const file = (name: string) => path.join(taskDirectory(root), name);
-    const omissions = [DECISION_SPACE_CONSTRUCTION_AND_MERGING, SOLUTION_DESIGN_AND_CONVERGENCE];
-    fs.writeFileSync(file("prd.md"), "## Acceptance Criteria\n\n- [ ] A1: first\n- [ ] A2: second\n"
-      + "\n## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n"
-      + omissions.map((phase) => `| ${phase} | existing analysis | prd.md | scope change |\n`).join(""));
-    runOk(root, "phase", "init", TASK, "--task-kind", "analysis", "--complexity", "complex",
-      "--project-context", "existing", "--phase-ids", [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--route-reason", "use existing evidence", "--route-evidence-ref", "prd.md");
+    const omissions = [
+      DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+      SOLUTION_DESIGN_AND_CONVERGENCE,
+    ];
+    fs.writeFileSync(
+      file("prd.md"),
+      "## Acceptance Criteria\n\n- [ ] A1: first\n- [ ] A2: second\n" +
+        "\n## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n" +
+        omissions
+          .map(
+            (phase) =>
+              `| ${phase} | existing analysis | prd.md | scope change |\n`,
+          )
+          .join(""),
+    );
+    runOk(
+      root,
+      "phase",
+      "init",
+      TASK,
+      "--task-kind",
+      "analysis",
+      "--complexity",
+      "complex",
+      "--project-context",
+      "existing",
+      "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(
+        ",",
+      ),
+      "--route-reason",
+      "use existing evidence",
+      "--route-evidence-ref",
+      "prd.md",
+    );
     accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
-    fs.writeFileSync(file("review.md"), "## 验收覆盖\n\n| 接受条件 | 结论 | 证据 |\n| --- | --- | --- |\n| A1 | first result | review.md |\n");
-    const revision = setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT, "review.md");
+    fs.writeFileSync(
+      file("review.md"),
+      "## 验收覆盖\n\n| 接受条件 | 结论 | 证据 |\n| --- | --- | --- |\n| A1 | first result | review.md |\n",
+    );
+    const revision = setArtifact(
+      root,
+      DELIVERY_REVIEW_AND_CLOSEOUT,
+      "review.md",
+    );
     const before = fs.readFileSync(file("task.json"), "utf8");
-    const preflight = () => runTask(root, "phase", "preflight", TASK, "--result-ref", "review.md", "--outcome-kind", "delivery_ready");
+    const preflight = () =>
+      runTask(
+        root,
+        "phase",
+        "preflight",
+        TASK,
+        "--result-ref",
+        "review.md",
+        "--outcome-kind",
+        "delivery_ready",
+      );
     expect(preflight().stderr).toContain("TASK_PHASE_COVERAGE_MISMATCH");
-    expect(runTask(root, "phase", "accept", TASK, "--expected-route-revision", "1",
-      "--artifact-revision", revision, "--result-ref", "review.md", "--outcome-kind", "delivery_ready",
-      "--closeout-disposition", "delivery_ready", "--evidence-ref", "review.md").stderr).toContain("TASK_PHASE_COVERAGE_MISMATCH");
+    expect(
+      runTask(
+        root,
+        "phase",
+        "accept",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--artifact-revision",
+        revision,
+        "--result-ref",
+        "review.md",
+        "--outcome-kind",
+        "delivery_ready",
+        "--closeout-disposition",
+        "delivery_ready",
+        "--evidence-ref",
+        "review.md",
+      ).stderr,
+    ).toContain("TASK_PHASE_COVERAGE_MISMATCH");
     expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
-    fs.appendFileSync(file("review.md"), "| A2 | second result | review.md |\n");
+    fs.appendFileSync(
+      file("review.md"),
+      "| A2 | second result | review.md |\n",
+    );
     setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT, "review.md");
     expect(preflight().status).toBe(0);
-    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"], "review.md");
+    accept(
+      root,
+      DELIVERY_REVIEW_AND_CLOSEOUT,
+      "delivery_ready",
+      ["--closeout-disposition", "delivery_ready"],
+      "review.md",
+    );
   });
 
   it("preserves a live wait when only a later part of the route changes", () => {
-    runOk(root, "phase", "init", TASK, "--task-kind", "implementation",
-      "--complexity", "simple", "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
-        SOLUTION_DESIGN_AND_CONVERGENCE, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
+    runOk(
+      root,
+      "phase",
+      "init",
+      TASK,
+      "--task-kind",
+      "implementation",
+      "--complexity",
+      "simple",
+      "--project-context",
+      "existing",
+      "--phase-ids",
+      [
+        GOAL_EXPLORATION_AND_REQUIREMENTS,
+        DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        SOLUTION_DESIGN_AND_CONVERGENCE,
+        TASK_IMPLEMENTATION,
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+      ].join(","),
+    );
     accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
-    runOk(root, "phase", "wait", TASK, "--expected-route-revision", "1", "--reason", "await the actual decision");
-    runOk(root, "phase", "route", TASK, "--expected-route-revision", "1",
-      "--target-phase", SOLUTION_DESIGN_AND_CONVERGENCE, "--reason", "reuse later work",
-      "--evidence-ref", "prd.md", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
-        TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
-    expect(readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING]).toMatchObject({
-      status: "waiting_user", reason: "await the actual decision",
+    runOk(
+      root,
+      "phase",
+      "wait",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--reason",
+      "await the actual decision",
+    );
+    runOk(
+      root,
+      "phase",
+      "route",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--target-phase",
+      SOLUTION_DESIGN_AND_CONVERGENCE,
+      "--reason",
+      "reuse later work",
+      "--evidence-ref",
+      "prd.md",
+      "--phase-ids",
+      [
+        GOAL_EXPLORATION_AND_REQUIREMENTS,
+        DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        TASK_IMPLEMENTATION,
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+      ].join(","),
+    );
+    expect(
+      readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING],
+    ).toMatchObject({
+      status: "waiting_user",
+      reason: "await the actual decision",
     });
   });
 
   it("authorizes an explicitly bound contract when design is skipped in place", () => {
     const file = path.join(taskDirectory(root), "design.md");
-    runOk(root, "phase", "init", TASK, "--task-kind", "implementation",
-      "--complexity", "simple", "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, SOLUTION_DESIGN_AND_CONVERGENCE,
-        TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--route-reason", "no divergent choices", "--route-evidence-ref", "prd.md");
+    runOk(
+      root,
+      "phase",
+      "init",
+      TASK,
+      "--task-kind",
+      "implementation",
+      "--complexity",
+      "simple",
+      "--project-context",
+      "existing",
+      "--phase-ids",
+      [
+        GOAL_EXPLORATION_AND_REQUIREMENTS,
+        SOLUTION_DESIGN_AND_CONVERGENCE,
+        TASK_IMPLEMENTATION,
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+      ].join(","),
+      "--route-reason",
+      "no divergent choices",
+      "--route-evidence-ref",
+      "prd.md",
+    );
     accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
     fs.writeFileSync(file, COVERAGE);
-    runOk(root, "phase", "skip", TASK, "--expected-route-revision", "1",
-      "--reason", "reuse bounded contract", "--contract-ref", "design.md", "--evidence-ref", "design.md");
+    runOk(
+      root,
+      "phase",
+      "skip",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--reason",
+      "reuse bounded contract",
+      "--contract-ref",
+      "design.md",
+      "--evidence-ref",
+      "design.md",
+    );
     fs.appendFileSync(file, "\nChanged after omission.\n");
-    const authorize = () => runTask(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
-      "--contract-ref", "design.md", "--approval-ref", "fixture:approval");
+    const authorize = () =>
+      runTask(
+        root,
+        "phase",
+        "authorize",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--contract-ref",
+        "design.md",
+        "--approval-ref",
+        "fixture:approval",
+      );
     expect(authorize().stderr).toContain("TASK_PHASE_STALE_OMISSION");
     fs.writeFileSync(file, COVERAGE);
     authorizeImplementation(root, "design.md");
-    expect(readState(root).implementation_authorization?.contract_ref).toBe("design.md");
+    expect(readState(root).implementation_authorization?.contract_ref).toBe(
+      "design.md",
+    );
   });
 
   it("holds a short standard route when its separate omission evidence changes", () => {
@@ -849,12 +1446,33 @@ assert _progression_steps(task, "contract.md") == {}
     const reasons = path.join(directory, "reasons.md");
     fs.writeFileSync(path.join(directory, "design.md"), COVERAGE);
     fs.writeFileSync(reasons, "Existing decision and evidence.\n");
-    runOk(root, "phase", "init", TASK, "--task-kind", "implementation",
-      "--complexity", "standard", "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--route-reason", "reuse a bounded contract", "--route-evidence-ref", "design.md", "--route-evidence-ref", "reasons.md");
+    runOk(
+      root,
+      "phase",
+      "init",
+      TASK,
+      "--task-kind",
+      "implementation",
+      "--complexity",
+      "standard",
+      "--project-context",
+      "existing",
+      "--phase-ids",
+      [
+        GOAL_EXPLORATION_AND_REQUIREMENTS,
+        TASK_IMPLEMENTATION,
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+      ].join(","),
+      "--route-reason",
+      "reuse a bounded contract",
+      "--route-evidence-ref",
+      "design.md",
+      "--route-evidence-ref",
+      "reasons.md",
+    );
     accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
-    const preview = () => runTask(root, "phase", "preflight", TASK, "--contract-ref", "design.md");
+    const preview = () =>
+      runTask(root, "phase", "preflight", TASK, "--contract-ref", "design.md");
     expect(preview().status).toBe(0);
     const stateFile = path.join(directory, "task.json");
     const before = fs.readFileSync(stateFile, "utf8");
@@ -864,7 +1482,10 @@ assert _progression_steps(task, "contract.md") == {}
       task_id: JSON.parse(before).id,
     });
     expect(fs.readFileSync(stateFile, "utf8")).toBe(before);
-    fs.appendFileSync(reasons, "Changed after the requirements were accepted.\n");
+    fs.appendFileSync(
+      reasons,
+      "Changed after the requirements were accepted.\n",
+    );
     expect(preview().stderr).toContain("TASK_PHASE_STALE_OMISSION");
     expect(verify().stderr).toContain("TASK_PHASE_STALE_OMISSION");
     expect(fs.readFileSync(stateFile, "utf8")).toBe(before);
@@ -874,30 +1495,110 @@ assert _progression_steps(task, "contract.md") == {}
     const file = (name: string) => path.join(taskDirectory(root), name);
     const p1 = GOAL_EXPLORATION_AND_REQUIREMENTS;
     const p3 = SOLUTION_DESIGN_AND_CONVERGENCE;
-    const route = [p1, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(",");
+    const route = [p1, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(
+      ",",
+    );
     const requirement = "## Acceptance Criteria\n\n- [ ] A1: first\n";
     fs.writeFileSync(file("prd.md"), requirement);
-    fs.writeFileSync(file("design.md"), COVERAGE.replace("scoped behavior", "A1"));
-    fs.writeFileSync(file("reasons.md"), `## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n| ${p3} | reuse | design.md | scope changes |\n`);
-    runOk(root, "phase", "init", TASK, "--task-kind", "implementation", "--complexity", "complex",
-      "--project-context", "existing", "--phase-ids", route, "--route-reason", "reuse local contract",
-      "--route-evidence-ref", "design.md", "--route-evidence-ref", "reasons.md");
+    fs.writeFileSync(
+      file("design.md"),
+      COVERAGE.replace("scoped behavior", "A1"),
+    );
+    fs.writeFileSync(
+      file("reasons.md"),
+      `## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n| ${p3} | reuse | design.md | scope changes |\n`,
+    );
+    runOk(
+      root,
+      "phase",
+      "init",
+      TASK,
+      "--task-kind",
+      "implementation",
+      "--complexity",
+      "complex",
+      "--project-context",
+      "existing",
+      "--phase-ids",
+      route,
+      "--route-reason",
+      "reuse local contract",
+      "--route-evidence-ref",
+      "design.md",
+      "--route-evidence-ref",
+      "reasons.md",
+    );
     const first = setArtifact(root, p1);
-    const apply = ["phase", "accept", TASK, "--expected-route-revision", "1",
-      "--artifact-revision", first, "--result-ref", "prd.md", "--outcome-kind", "accepted", "--evidence-ref", "fixture:approved"];
-    expect(runTask(root, ...apply).stderr).toContain(DECISION_SPACE_CONSTRUCTION_AND_MERGING);
-    fs.appendFileSync(file("reasons.md"), `| ${DECISION_SPACE_CONSTRUCTION_AND_MERGING} | no divergent choice | design.md | new alternative |\n`);
+    const apply = [
+      "phase",
+      "accept",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--artifact-revision",
+      first,
+      "--result-ref",
+      "prd.md",
+      "--outcome-kind",
+      "accepted",
+      "--evidence-ref",
+      "fixture:approved",
+    ];
+    expect(runTask(root, ...apply).stderr).toContain(
+      DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+    );
+    fs.appendFileSync(
+      file("reasons.md"),
+      `| ${DECISION_SPACE_CONSTRUCTION_AND_MERGING} | no divergent choice | design.md | new alternative |\n`,
+    );
     runOk(root, ...apply);
-    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1", "--target-phase", p1,
-      "--reason", "goal changed", "--evidence-ref", "fixture:change");
+    runOk(
+      root,
+      "phase",
+      "return",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--target-phase",
+      p1,
+      "--reason",
+      "goal changed",
+      "--evidence-ref",
+      "fixture:change",
+    );
     fs.writeFileSync(file("prd.md"), requirement.replace("first", "different"));
     accept(root, p1, "accepted");
-    const attempt = runTask(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
-      "--contract-ref", "design.md", "--approval-ref", "fixture:approval");
+    const attempt = runTask(
+      root,
+      "phase",
+      "authorize",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--contract-ref",
+      "design.md",
+      "--approval-ref",
+      "fixture:approval",
+    );
     expect(attempt.stderr).toContain("TASK_PHASE_STALE_OMISSION");
-    runOk(root, "phase", "route", TASK, "--expected-route-revision", "1",
-      "--target-phase", DECISION_SPACE_CONSTRUCTION_AND_MERGING, "--phase-ids", route,
-      "--reason", "revalidated both actual reasons", "--evidence-ref", "design.md", "--evidence-ref", "reasons.md");
+    runOk(
+      root,
+      "phase",
+      "route",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--target-phase",
+      DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+      "--phase-ids",
+      route,
+      "--reason",
+      "revalidated both actual reasons",
+      "--evidence-ref",
+      "design.md",
+      "--evidence-ref",
+      "reasons.md",
+    );
     authorizeImplementation(root, "design.md");
     expect(readState(root).current_phase_id).toBe(TASK_IMPLEMENTATION);
   });
@@ -1080,8 +1781,9 @@ assert _progression_steps(task, "contract.md") == {}
       const key = createHash("sha256").update(oldRef).digest("hex");
       const runtimeFiles = [
         path.join(root, ".trellis/.runtime/sessions/stale.json"),
-        ...["continuity", "task-ownership", "task-ownership-fences"].map((folder) =>
-          path.join(root, ".trellis/.runtime", folder, key + ".json"),
+        ...["continuity", "task-ownership", "task-ownership-fences"].map(
+          (folder) =>
+            path.join(root, ".trellis/.runtime", folder, key + ".json"),
         ),
       ];
       for (const file of runtimeFiles) {
@@ -1203,7 +1905,10 @@ assert _progression_steps(task, "contract.md") == {}
 
     setArtifact(root, TASK_IMPLEMENTATION);
     const admission = readState(root).route_dependency_admission;
-    expect(admission).toMatchObject({ admission_state: "ready", evidence_refs: ["prd.md"] });
+    expect(admission).toMatchObject({
+      admission_state: "ready",
+      evidence_refs: ["prd.md"],
+    });
     accept(root, TASK_IMPLEMENTATION, "verified");
     expect(readState(root).route_dependency_admission).toEqual(admission);
     setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT);
@@ -1215,15 +1920,32 @@ assert _progression_steps(task, "contract.md") == {}
     authorizeImplementation(root, "design.md");
     const evidence = path.join(taskDirectory(root), "dependency.md");
     fs.writeFileSync(evidence, "Probe current.");
-    const admit = (status: string) => runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1",
-      "--admission-state", status, "--dependency", "paseo", "--evidence-ref", "dependency.md");
+    const admit = (status: string) =>
+      runOk(
+        root,
+        "phase",
+        "admission",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--admission-state",
+        status,
+        "--dependency",
+        "paseo",
+        "--evidence-ref",
+        "dependency.md",
+      );
     admit("ready");
     fs.appendFileSync(evidence, "\nProbe topology changed.");
     setArtifact(root, TASK_IMPLEMENTATION);
-    expect(runTask(root, "start", TASK).stderr).toContain("dependency evidence changed");
+    expect(runTask(root, "start", TASK).stderr).toContain(
+      "dependency evidence changed",
+    );
     admit("blocked");
     setArtifact(root, TASK_IMPLEMENTATION);
-    expect(runTask(root, "start", TASK).stderr).toContain("current ready dependency admission is required");
+    expect(runTask(root, "start", TASK).stderr).toContain(
+      "current ready dependency admission is required",
+    );
   });
 
   it("refreshes the same dependency admission in active delivery without reauthorizing implementation", () => {
@@ -1232,73 +1954,221 @@ assert _progression_steps(task, "contract.md") == {}
     const originalAuthorization = readState(root).implementation_authorization;
     const evidence = path.join(taskDirectory(root), "dependency.md");
     fs.writeFileSync(evidence, "Original native probe.");
-    const admit = (dependency: string) => runTask(root, "phase", "admission", TASK, "--expected-route-revision", "1",
-      "--admission-state", "ready", "--dependency", dependency, "--evidence-ref", "dependency.md");
+    const admit = (dependency: string) =>
+      runTask(
+        root,
+        "phase",
+        "admission",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--admission-state",
+        "ready",
+        "--dependency",
+        dependency,
+        "--evidence-ref",
+        "dependency.md",
+      );
     expect(admit("paseo").status).toBe(0);
     accept(root, TASK_IMPLEMENTATION, "verified");
     const revision = setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT);
-    const closeout = () => runTask(root, "phase", "accept", TASK, "--expected-route-revision", "1",
-      "--artifact-revision", revision, "--result-ref", "prd.md", "--outcome-kind", "delivery_ready",
-      "--evidence-ref", "fixture:review", "--closeout-disposition", "delivery_ready");
+    const closeout = () =>
+      runTask(
+        root,
+        "phase",
+        "accept",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--artifact-revision",
+        revision,
+        "--result-ref",
+        "prd.md",
+        "--outcome-kind",
+        "delivery_ready",
+        "--evidence-ref",
+        "fixture:review",
+        "--closeout-disposition",
+        "delivery_ready",
+      );
     fs.appendFileSync(evidence, "\nRefreshed native probe.");
     expect(closeout().stderr).toContain("dependency evidence changed");
     expect(admit("git").stderr).toContain("refresh the same dependencies");
     expect(admit("paseo").status).toBe(0);
     expect(closeout().status).toBe(0);
-    expect(readState(root).implementation_authorization).toEqual(originalAuthorization);
+    expect(readState(root).implementation_authorization).toEqual(
+      originalAuthorization,
+    );
   });
 
-  it.each(["blocked", "stale"])("permits admission-only execution rework but withholds business progress until refresh (%s)", (problem) => {
-    prepareImplementationContract(root);
-    authorizeImplementation(root, "design.md");
-    const authorization = readState(root).implementation_authorization;
-    const file = path.join(taskDirectory(root), "dependency.md");
-    fs.writeFileSync(file, "Original native dependency check.");
-    runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
-      "--admission-state", problem === "blocked" ? "blocked" : "ready", "--evidence-ref", "dependency.md");
-    if (problem === "stale") fs.appendFileSync(file, " Changed native state.");
-    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1", "--return-kind", "execution_rework",
-      "--target-phase", TASK_IMPLEMENTATION, "--reason", "Recheck the same dependency only", "--evidence-ref", "review:dependency");
-    expect(readState(root).implementation_authorization).toEqual(authorization);
-    expect(readState(root)).toHaveProperty("route_dependencies", ["paseo"]);
-    expect(runTask(root, "start", TASK).stderr).toContain("dependency");
-    const revision = setArtifact(root, TASK_IMPLEMENTATION);
-    expect(runTask(root, "phase", "accept", TASK, "--expected-route-revision", "1",
-      "--artifact-revision", revision, "--result-ref", "prd.md", "--outcome-kind", "verified",
-      "--evidence-ref", "fixture:review").status).toBe(1);
-    runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
-      "--admission-state", "ready", "--evidence-ref", "dependency.md");
-    accept(root, TASK_IMPLEMENTATION, "verified");
-    expect(readState(root).implementation_authorization).toEqual(authorization);
-  });
+  it.each(["blocked", "stale"])(
+    "permits admission-only execution rework but withholds business progress until refresh (%s)",
+    (problem) => {
+      prepareImplementationContract(root);
+      authorizeImplementation(root, "design.md");
+      const authorization = readState(root).implementation_authorization;
+      const file = path.join(taskDirectory(root), "dependency.md");
+      fs.writeFileSync(file, "Original native dependency check.");
+      runOk(
+        root,
+        "phase",
+        "admission",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--dependency",
+        "paseo",
+        "--admission-state",
+        problem === "blocked" ? "blocked" : "ready",
+        "--evidence-ref",
+        "dependency.md",
+      );
+      if (problem === "stale")
+        fs.appendFileSync(file, " Changed native state.");
+      runOk(
+        root,
+        "phase",
+        "return",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--return-kind",
+        "execution_rework",
+        "--target-phase",
+        TASK_IMPLEMENTATION,
+        "--reason",
+        "Recheck the same dependency only",
+        "--evidence-ref",
+        "review:dependency",
+      );
+      expect(readState(root).implementation_authorization).toEqual(
+        authorization,
+      );
+      expect(readState(root)).toHaveProperty("route_dependencies", ["paseo"]);
+      expect(runTask(root, "start", TASK).stderr).toContain("dependency");
+      const revision = setArtifact(root, TASK_IMPLEMENTATION);
+      expect(
+        runTask(
+          root,
+          "phase",
+          "accept",
+          TASK,
+          "--expected-route-revision",
+          "1",
+          "--artifact-revision",
+          revision,
+          "--result-ref",
+          "prd.md",
+          "--outcome-kind",
+          "verified",
+          "--evidence-ref",
+          "fixture:review",
+        ).status,
+      ).toBe(1);
+      runOk(
+        root,
+        "phase",
+        "admission",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--dependency",
+        "paseo",
+        "--admission-state",
+        "ready",
+        "--evidence-ref",
+        "dependency.md",
+      );
+      accept(root, TASK_IMPLEMENTATION, "verified");
+      expect(readState(root).implementation_authorization).toEqual(
+        authorization,
+      );
+    },
+  );
 
-  it.each([false, true])("preserves declared dependencies when contract return clears their previous admission (legacy=%s)", (legacy) => {
-    prepareImplementationContract(root);
-    authorizeImplementation(root, "design.md");
-    fs.writeFileSync(path.join(taskDirectory(root), "dependency.md"), "Native dependency check.");
-    runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
-      "--admission-state", "ready", "--evidence-ref", "dependency.md");
-    if (legacy) {
-      const file = path.join(taskDirectory(root), "task.json");
-      const data = JSON.parse(fs.readFileSync(file, "utf8"));
-      delete data.meta.task_workflow.route_dependencies;
-      const original = JSON.stringify(data);
-      fs.writeFileSync(file, original);
-      runOk(root, "phase", "show", TASK);
-      expect(fs.readFileSync(file, "utf8")).toBe(original);
-    }
-    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1",
-      "--target-phase", SOLUTION_DESIGN_AND_CONVERGENCE, "--reason", "Review a changed contract", "--evidence-ref", "fixture:change");
-    expect(readState(root)).toHaveProperty("route_dependencies", ["paseo"]);
-    expect(readState(root)).toHaveProperty("route_dependency_admission", null);
-    accept(root, SOLUTION_DESIGN_AND_CONVERGENCE, "implementation_contract", [], "design.md");
-    authorizeImplementation(root, "design.md");
-    expect(runTask(root, "start", TASK).stderr).toContain("dependency admission");
-    const revision = setArtifact(root, TASK_IMPLEMENTATION);
-    expect(runTask(root, "phase", "accept", TASK, "--expected-route-revision", "1",
-      "--artifact-revision", revision, "--result-ref", "prd.md", "--outcome-kind", "verified",
-      "--evidence-ref", "fixture:review").status).toBe(1);
-  });
+  it.each([false, true])(
+    "preserves declared dependencies when contract return clears their previous admission (legacy=%s)",
+    (legacy) => {
+      prepareImplementationContract(root);
+      authorizeImplementation(root, "design.md");
+      fs.writeFileSync(
+        path.join(taskDirectory(root), "dependency.md"),
+        "Native dependency check.",
+      );
+      runOk(
+        root,
+        "phase",
+        "admission",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--dependency",
+        "paseo",
+        "--admission-state",
+        "ready",
+        "--evidence-ref",
+        "dependency.md",
+      );
+      if (legacy) {
+        const file = path.join(taskDirectory(root), "task.json");
+        const data = JSON.parse(fs.readFileSync(file, "utf8"));
+        delete data.meta.task_workflow.route_dependencies;
+        const original = JSON.stringify(data);
+        fs.writeFileSync(file, original);
+        runOk(root, "phase", "show", TASK);
+        expect(fs.readFileSync(file, "utf8")).toBe(original);
+      }
+      runOk(
+        root,
+        "phase",
+        "return",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--target-phase",
+        SOLUTION_DESIGN_AND_CONVERGENCE,
+        "--reason",
+        "Review a changed contract",
+        "--evidence-ref",
+        "fixture:change",
+      );
+      expect(readState(root)).toHaveProperty("route_dependencies", ["paseo"]);
+      expect(readState(root)).toHaveProperty(
+        "route_dependency_admission",
+        null,
+      );
+      accept(
+        root,
+        SOLUTION_DESIGN_AND_CONVERGENCE,
+        "implementation_contract",
+        [],
+        "design.md",
+      );
+      authorizeImplementation(root, "design.md");
+      expect(runTask(root, "start", TASK).stderr).toContain(
+        "dependency admission",
+      );
+      const revision = setArtifact(root, TASK_IMPLEMENTATION);
+      expect(
+        runTask(
+          root,
+          "phase",
+          "accept",
+          TASK,
+          "--expected-route-revision",
+          "1",
+          "--artifact-revision",
+          revision,
+          "--result-ref",
+          "prd.md",
+          "--outcome-kind",
+          "verified",
+          "--evidence-ref",
+          "fixture:review",
+        ).status,
+      ).toBe(1);
+    },
+  );
 
   it("rechecks dependency evidence at complete and refreshes it in delivery rework", () => {
     prepareImplementationContract(root);
@@ -1306,11 +2176,27 @@ assert _progression_steps(task, "contract.md") == {}
     const authorization = readState(root).implementation_authorization;
     const evidence = path.join(taskDirectory(root), "dependency.md");
     fs.writeFileSync(evidence, "Original native check.");
-    const admit = () => runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1",
-      "--dependency", "paseo", "--admission-state", "ready", "--evidence-ref", "dependency.md");
+    const admit = () =>
+      runOk(
+        root,
+        "phase",
+        "admission",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--dependency",
+        "paseo",
+        "--admission-state",
+        "ready",
+        "--evidence-ref",
+        "dependency.md",
+      );
     admit();
     accept(root, TASK_IMPLEMENTATION, "verified");
-    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"]);
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", [
+      "--closeout-disposition",
+      "delivery_ready",
+    ]);
     fs.appendFileSync(evidence, " External state changed.");
     const file = path.join(taskDirectory(root), "task.json");
     const before = fs.readFileSync(file, "utf8");
@@ -1318,41 +2204,114 @@ assert _progression_steps(task, "contract.md") == {}
     expect(completed.status).toBe(1);
     expect(completed.stderr).toContain("dependency evidence changed");
     expect(fs.readFileSync(file, "utf8")).toBe(before);
-    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1", "--return-kind", "execution_rework",
-      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--reason", "Refresh the same live dependency",
-      "--evidence-ref", "review:dependency");
+    runOk(
+      root,
+      "phase",
+      "return",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--return-kind",
+      "execution_rework",
+      "--target-phase",
+      DELIVERY_REVIEW_AND_CLOSEOUT,
+      "--reason",
+      "Refresh the same live dependency",
+      "--evidence-ref",
+      "review:dependency",
+    );
     admit();
     expect(readState(root).implementation_authorization).toEqual(authorization);
-    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"]);
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", [
+      "--closeout-disposition",
+      "delivery_ready",
+    ]);
     expect(runTask(root, "complete", TASK).status).toBe(0);
   });
 
-  it.each(["missing.md", ".", "../../../../outside.md"])("does not call a missing, non-file or escaping local probe opaque and ready: %s", (ref) => {
-    prepareImplementationContract(root);
-    authorizeImplementation(root, "design.md");
-    fs.writeFileSync(path.join(root, "outside.md"), "outside the task");
-    const file = path.join(taskDirectory(root), "task.json");
-    const before = fs.readFileSync(file, "utf8");
-    const result = runTask(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
-      "--admission-state", "ready", "--evidence-ref", ref);
-    expect(result.status).toBe(1);
-    expect(fs.readFileSync(file, "utf8")).toBe(before);
-  });
+  it.each(["missing.md", ".", "../../../../outside.md"])(
+    "does not call a missing, non-file or escaping local probe opaque and ready: %s",
+    (ref) => {
+      prepareImplementationContract(root);
+      authorizeImplementation(root, "design.md");
+      fs.writeFileSync(path.join(root, "outside.md"), "outside the task");
+      const file = path.join(taskDirectory(root), "task.json");
+      const before = fs.readFileSync(file, "utf8");
+      const result = runTask(
+        root,
+        "phase",
+        "admission",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--dependency",
+        "paseo",
+        "--admission-state",
+        "ready",
+        "--evidence-ref",
+        ref,
+      );
+      expect(result.status).toBe(1);
+      expect(fs.readFileSync(file, "utf8")).toBe(before);
+    },
+  );
 
   it("retains the dependency declaration without requiring a fabricated ready check for cancellation", () => {
     prepareImplementationContract(root);
     authorizeImplementation(root, "design.md");
-    runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
-      "--admission-state", "blocked", "--evidence-ref", "probe:unavailable");
-    runOk(root, "phase", "route", TASK, "--expected-route-revision", "1", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--task-kind", "analysis",
-      "--return-kind", "withdrawal", "--reason", "User withdrew the work", "--evidence-ref", "user-message:withdrawn");
+    runOk(
+      root,
+      "phase",
+      "admission",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--dependency",
+      "paseo",
+      "--admission-state",
+      "blocked",
+      "--evidence-ref",
+      "probe:unavailable",
+    );
+    runOk(
+      root,
+      "phase",
+      "route",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(
+        ",",
+      ),
+      "--target-phase",
+      DELIVERY_REVIEW_AND_CLOSEOUT,
+      "--task-kind",
+      "analysis",
+      "--return-kind",
+      "withdrawal",
+      "--reason",
+      "User withdrew the work",
+      "--evidence-ref",
+      "user-message:withdrawn",
+    );
     expect(readState(root)).toHaveProperty("route_dependencies", ["paseo"]);
     expect(readState(root)).toHaveProperty("route_dependency_admission", null);
-    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "cancelled", ["--closeout-disposition", "cancelled"]);
-    expect(runTask(root, "cancel", TASK, "--reason", "User withdrew the work",
-      "--evidence-ref", "user-message:withdrawn").status).toBe(0);
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "cancelled", [
+      "--closeout-disposition",
+      "cancelled",
+    ]);
+    expect(
+      runTask(
+        root,
+        "cancel",
+        TASK,
+        "--reason",
+        "User withdrew the work",
+        "--evidence-ref",
+        "user-message:withdrawn",
+      ).status,
+    ).toBe(0);
   });
 
   it("refuses a ready dependency replaced with an outside symlink even when bytes still match", () => {
@@ -1360,10 +2319,25 @@ assert _progression_steps(task, "contract.md") == {}
     authorizeImplementation(root, "design.md");
     const evidence = path.join(taskDirectory(root), "dependency.md");
     fs.writeFileSync(evidence, "Same bytes.");
-    runOk(root, "phase", "admission", TASK, "--expected-route-revision", "1", "--dependency", "paseo",
-      "--admission-state", "ready", "--evidence-ref", "dependency.md");
+    runOk(
+      root,
+      "phase",
+      "admission",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--dependency",
+      "paseo",
+      "--admission-state",
+      "ready",
+      "--evidence-ref",
+      "dependency.md",
+    );
     accept(root, TASK_IMPLEMENTATION, "verified");
-    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", ["--closeout-disposition", "delivery_ready"]);
+    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "delivery_ready", [
+      "--closeout-disposition",
+      "delivery_ready",
+    ]);
     const outside = path.join(root, "outside.md");
     fs.writeFileSync(outside, "Same bytes.");
     fs.unlinkSync(evidence);
@@ -1377,40 +2351,88 @@ assert _progression_steps(task, "contract.md") == {}
     expect(fs.readFileSync(outside, "utf8")).toBe("Same bytes.");
   });
 
-  it.each([false, true])("requires the declared final proof and respects final reservations (%s)", (reserved) => {
-    const final = "现场回执.md";
-    prepareImplementationContract(root, "\n## 推进边界\n\n| 步骤 | 业务边界 | 目标与原生前提 | 终点证据 |\n| --- | --- | --- | --- |\n" +
-      `| sync | 范围内 | Existing repository | - |\n| field-check | ${reserved ? "保留" : "范围内"} | Confirm field behavior | ${final} |\n`);
-    authorizeImplementation(root, "design.md");
-    accept(root, TASK_IMPLEMENTATION, "verified");
-    const phaseArgs = ["--result-ref", "prd.md", "--outcome-kind", "delivery_ready"];
-    const preflight = () => runTask(root, "phase", "preflight", TASK, ...phaseArgs);
-    const closeout = (rev: string) => runTask(root, "phase", "accept", TASK, ...phaseArgs,
-      "--expected-route-revision", "1", "--artifact-revision", rev,
-      "--evidence-ref", final, "--closeout-disposition", "delivery_ready");
-    const interim = setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT);
-    expect(preflight().stderr).toContain(reserved ? "remains reserved" : "bind a nonempty final proof");
-    expect(closeout(interim).status).toBe(1);
-    const dir = taskDirectory(root);
-    fs.writeFileSync(path.join(dir, final), " \n");
-    const bindProof = () => JSON.parse(runOk(root, "phase", "artifact", TASK,
-      "--expected-route-revision", "1", "--artifact-ref", "prd.md", "--artifact-ref", final)).artifact_revision;
-    bindProof();
-    expect(preflight().status).toBe(1);
-    fs.writeFileSync(path.join(dir, final), "Actual fixture terminal result.\n");
-    const rev = bindProof();
-    if (reserved) {
-      expect(closeout(rev).stderr).toContain("remains reserved");
-      expect(runTask(root, "complete", TASK).status).toBe(1);
-      return;
-    }
-    expect(preflight().status).toBe(0);
-    expect(closeout(rev).status).toBe(0);
-    fs.appendFileSync(path.join(dir, final), "Unreviewed change.\n");
-    expect(runTask(root, "complete", TASK).stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
-    fs.writeFileSync(path.join(dir, final), "Actual fixture terminal result.\n");
-    expect(runTask(root, "complete", TASK).status).toBe(0);
-  });
+  it.each([false, true])(
+    "requires the declared final proof and respects final reservations (%s)",
+    (reserved) => {
+      const final = "现场回执.md";
+      prepareImplementationContract(
+        root,
+        "\n## 推进边界\n\n| 步骤 | 业务边界 | 目标与原生前提 | 终点证据 |\n| --- | --- | --- | --- |\n" +
+          `| sync | 范围内 | Existing repository | - |\n| field-check | ${reserved ? "保留" : "范围内"} | Confirm field behavior | ${final} |\n`,
+      );
+      authorizeImplementation(root, "design.md");
+      accept(root, TASK_IMPLEMENTATION, "verified");
+      const phaseArgs = [
+        "--result-ref",
+        "prd.md",
+        "--outcome-kind",
+        "delivery_ready",
+      ];
+      const preflight = () =>
+        runTask(root, "phase", "preflight", TASK, ...phaseArgs);
+      const closeout = (rev: string) =>
+        runTask(
+          root,
+          "phase",
+          "accept",
+          TASK,
+          ...phaseArgs,
+          "--expected-route-revision",
+          "1",
+          "--artifact-revision",
+          rev,
+          "--evidence-ref",
+          final,
+          "--closeout-disposition",
+          "delivery_ready",
+        );
+      const interim = setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT);
+      expect(preflight().stderr).toContain(
+        reserved ? "remains reserved" : "bind a nonempty final proof",
+      );
+      expect(closeout(interim).status).toBe(1);
+      const dir = taskDirectory(root);
+      fs.writeFileSync(path.join(dir, final), " \n");
+      const bindProof = () =>
+        JSON.parse(
+          runOk(
+            root,
+            "phase",
+            "artifact",
+            TASK,
+            "--expected-route-revision",
+            "1",
+            "--artifact-ref",
+            "prd.md",
+            "--artifact-ref",
+            final,
+          ),
+        ).artifact_revision;
+      bindProof();
+      expect(preflight().status).toBe(1);
+      fs.writeFileSync(
+        path.join(dir, final),
+        "Actual fixture terminal result.\n",
+      );
+      const rev = bindProof();
+      if (reserved) {
+        expect(closeout(rev).stderr).toContain("remains reserved");
+        expect(runTask(root, "complete", TASK).status).toBe(1);
+        return;
+      }
+      expect(preflight().status).toBe(0);
+      expect(closeout(rev).status).toBe(0);
+      fs.appendFileSync(path.join(dir, final), "Unreviewed change.\n");
+      expect(runTask(root, "complete", TASK).stderr).toContain(
+        "TASK_PHASE_STALE_ARTIFACT",
+      );
+      fs.writeFileSync(
+        path.join(dir, final),
+        "Actual fixture terminal result.\n",
+      );
+      expect(runTask(root, "complete", TASK).status).toBe(0);
+    },
+  );
 
   it("does not invoke Paseo when the selected route dependency admission is blocked", () => {
     const designPath = prepareImplementationContract(root);
@@ -1600,21 +2622,58 @@ assert _progression_steps(task, "contract.md") == {}
         TASK_IMPLEMENTATION,
         DELIVERY_REVIEW_AND_CLOSEOUT,
       ];
-      runOk(root, "phase", "init", TASK, "--task-kind", "combined",
-        "--complexity", "standard", "--project-context", "existing",
-        "--phase-ids", phases.join(","));
+      runOk(
+        root,
+        "phase",
+        "init",
+        TASK,
+        "--task-kind",
+        "combined",
+        "--complexity",
+        "standard",
+        "--project-context",
+        "existing",
+        "--phase-ids",
+        phases.join(","),
+      );
       for (const phase of phases) {
         const revision = setArtifact(root, phase);
-        runOk(root, "phase", action, TASK, "--expected-route-revision", "1",
-          "--reason", "Synthetic input pending", "--evidence-ref", "fixture:pending");
-        const outcome = phase === SOLUTION_DESIGN_AND_CONVERGENCE
-          ? "implementation_contract"
-          : phase === DELIVERY_REVIEW_AND_CLOSEOUT ? "delivery_ready" : "accepted";
-        const args = ["phase", "accept", TASK, "--expected-route-revision", "1",
-          "--artifact-revision", revision, "--result-ref", "prd.md",
-          "--outcome-kind", outcome, "--evidence-ref", "fixture:actual-answer",
+        runOk(
+          root,
+          "phase",
+          action,
+          TASK,
+          "--expected-route-revision",
+          "1",
+          "--reason",
+          "Synthetic input pending",
+          "--evidence-ref",
+          "fixture:pending",
+        );
+        const outcome =
+          phase === SOLUTION_DESIGN_AND_CONVERGENCE
+            ? "implementation_contract"
+            : phase === DELIVERY_REVIEW_AND_CLOSEOUT
+              ? "delivery_ready"
+              : "accepted";
+        const args = [
+          "phase",
+          "accept",
+          TASK,
+          "--expected-route-revision",
+          "1",
+          "--artifact-revision",
+          revision,
+          "--result-ref",
+          "prd.md",
+          "--outcome-kind",
+          outcome,
+          "--evidence-ref",
+          "fixture:actual-answer",
           ...(phase === DELIVERY_REVIEW_AND_CLOSEOUT
-            ? ["--closeout-disposition", "delivery_ready"] : [])];
+            ? ["--closeout-disposition", "delivery_ready"]
+            : []),
+        ];
         const taskPath = path.join(taskDirectory(root), "task.json");
         const before = fs.readFileSync(taskPath, "utf-8");
         const rejected = runTask(root, ...args);
@@ -1624,7 +2683,11 @@ assert _progression_steps(task, "contract.md") == {}
         runOk(root, "phase", "resume", TASK, "--expected-route-revision", "1");
         runOk(root, ...args);
         if (phase === SOLUTION_DESIGN_AND_CONVERGENCE) {
-          authorizeImplementation(root, "prd.md", "fixture:implementation-approved");
+          authorizeImplementation(
+            root,
+            "prd.md",
+            "fixture:implementation-approved",
+          );
         }
       }
       expect(readState(root).current_phase_id).toBeNull();
@@ -1773,7 +2836,8 @@ assert _progression_steps(task, "contract.md") == {}
     const reportDir = path.join(
       record.worktree_path,
       ".trellis-delegation",
-      record.attempt_id, preparationInput,
+      record.attempt_id,
+      preparationInput,
     );
     fs.mkdirSync(reportDir, { recursive: true });
     const base = {
@@ -1795,13 +2859,24 @@ assert _progression_steps(task, "contract.md") == {}
     const unproved = run("delegate-wait", childId, "--timeout-ms", "1000");
     expect(unproved.status).toBe(1);
     expect(unproved.stderr).toContain("preparation Git evidence");
-    expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).inputs).toHaveLength(1);
+    expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).inputs).toHaveLength(
+      1,
+    );
     const ready = {
-      ...base, kind: "ready", missing: [],
+      ...base,
+      kind: "ready",
+      missing: [],
       observations: {
-        git: { checkout: fs.realpathSync(record.worktree_path), head_commit: record.binding.base_commit },
-        settings: Object.fromEntries(["provider", "model", "effort", "mode"].map((key) =>
-          [key, record.settings[key]])),
+        git: {
+          checkout: fs.realpathSync(record.worktree_path),
+          head_commit: record.binding.base_commit,
+        },
+        settings: Object.fromEntries(
+          ["provider", "model", "effort", "mode"].map((key) => [
+            key,
+            record.settings[key],
+          ]),
+        ),
       },
     };
     fs.writeFileSync(path.join(reportDir, "ready.json"), JSON.stringify(ready));
@@ -1809,7 +2884,12 @@ assert _progression_steps(task, "contract.md") == {}
     expect(prepared.status, prepared.stderr).toBe(0);
     record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
     const businessInput = record.inputs.at(-1).id;
-    const resultDir = path.join(record.worktree_path, ".trellis-delegation", record.attempt_id, businessInput);
+    const resultDir = path.join(
+      record.worktree_path,
+      ".trellis-delegation",
+      record.attempt_id,
+      businessInput,
+    );
     fs.mkdirSync(resultDir, { recursive: true });
     fs.writeFileSync(
       path.join(record.worktree_path, "source.txt"),
@@ -1843,13 +2923,24 @@ assert _progression_steps(task, "contract.md") == {}
     const idle = run("delegate-reconcile", childId);
     expect(idle.status).toBe(1);
     expect(idle.stderr).toContain("reconciliation does not stop it");
-    expect(fs.readFileSync(callsFile, "utf8")).not.toContain('"operation": "close-agent"');
+    expect(fs.readFileSync(callsFile, "utf8")).not.toContain(
+      '"operation": "close-agent"',
+    );
     const delivered = run("delegate-observe", childId);
     expect(delivered.status, delivered.stderr).toBe(0);
-    expect(JSON.parse(delivered.stdout).record.inputs.every((input: { delivery: string }) =>
-      input.delivery === "consumed")).toBe(true);
+    expect(
+      JSON.parse(delivered.stdout).record.inputs.every(
+        (input: { delivery: string }) => input.delivery === "consumed",
+      ),
+    ).toBe(true);
     const observedRecord = JSON.parse(delivered.stdout).record;
-    const projectCandidate = () => JSON.parse(execFileSync("python3", ["-c", `
+    const projectCandidate = () =>
+      JSON.parse(
+        execFileSync(
+          "python3",
+          [
+            "-c",
+            `
 import json, sys
 from pathlib import Path
 sys.path.insert(0, '.trellis/scripts')
@@ -1858,23 +2949,42 @@ root, child, record_path = map(Path, sys.argv[1:])
 record = json.loads(record_path.read_text())
 data = json.loads((child / 'task.json').read_text())
 print(json.dumps(capsule._project(root, child, data, record, record['daemon_identity']['server_id'])))
-`, root, childDir, recordPath], { cwd: root, encoding: "utf8", env: { ...process.env, ...env } }));
+`,
+            root,
+            childDir,
+            recordPath,
+          ],
+          { cwd: root, encoding: "utf8", env: { ...process.env, ...env } },
+        ),
+      );
     expect(projectCandidate().stage).toBe("candidate");
     const childPrd = path.join(childDir, "prd.md");
     const originalChildPrd = fs.readFileSync(childPrd);
     fs.appendFileSync(childPrd, "\nChanged after execution\n");
     expect(projectCandidate().stage).toBe("blocked");
     fs.writeFileSync(childPrd, originalChildPrd);
-    const stopTarget = ["--expected-agent", observedRecord.agent_id,
-      "--expected-attempt", observedRecord.attempt_id,
-      "--expected-binding", observedRecord.binding.binding_revision];
-    const rebound = run("delegate-interrupt", childId, ...stopTarget.slice(0, -1), "b".repeat(64));
+    const stopTarget = [
+      "--expected-agent",
+      observedRecord.agent_id,
+      "--expected-attempt",
+      observedRecord.attempt_id,
+      "--expected-binding",
+      observedRecord.binding.binding_revision,
+    ];
+    const rebound = run(
+      "delegate-interrupt",
+      childId,
+      ...stopTarget.slice(0, -1),
+      "b".repeat(64),
+    );
     expect(rebound.status).toBe(1);
     expect(rebound.stderr).toContain("approved stop target changed");
     const stopped = run("delegate-interrupt", childId, ...stopTarget);
     expect(stopped.status).toBe(1);
     expect(stopped.stderr).toContain("confirm runtime closure in Paseo");
-    expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).cancel_requested).toBe(true);
+    expect(
+      JSON.parse(fs.readFileSync(recordPath, "utf8")).cancel_requested,
+    ).toBe(true);
     fs.writeFileSync(`${callsFile}.closed`, "");
     const preview = run("delegate-reconcile", childId);
     expect(preview.status, preview.stderr).toBe(0);
@@ -1882,41 +2992,77 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
       path.join(childDir, "writers.md"),
       "Controller checked native process and resources; no background writer.",
     );
-    fs.writeFileSync(path.join(childDir, "accepted-result.json"),
-      JSON.stringify(JSON.parse(preview.stdout).evidence.acceptance_candidate));
-    const close = () => run(
-      "delegate-reconcile",
-      childId,
-      "--execute",
-      "--reason",
-      "reviewed and integrated",
-      "--approval-ref",
-      "user:existing",
-      "--writer-evidence-ref",
-      "writers.md",
-      "--acceptance-ref",
-      "accepted-result.json",
+    fs.writeFileSync(
+      path.join(childDir, "accepted-result.json"),
+      JSON.stringify(JSON.parse(preview.stdout).evidence.acceptance_candidate),
     );
-    fs.writeFileSync(path.join(root, "source.txt"), "partially reverted integration\n");
+    const close = () =>
+      run(
+        "delegate-reconcile",
+        childId,
+        "--execute",
+        "--reason",
+        "reviewed and integrated",
+        "--approval-ref",
+        "user:existing",
+        "--writer-evidence-ref",
+        "writers.md",
+        "--acceptance-ref",
+        "accepted-result.json",
+      );
+    fs.writeFileSync(
+      path.join(root, "source.txt"),
+      "partially reverted integration\n",
+    );
     execFileSync("git", ["add", "source.txt"], { cwd: root });
-    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "partial integration revert"], { cwd: root });
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "partial integration revert",
+      ],
+      { cwd: root },
+    );
     const revertedPreview = run("delegate-reconcile", childId);
     expect(revertedPreview.status, revertedPreview.stderr).toBe(0);
     expect(JSON.parse(revertedPreview.stdout).status).toBe("review_required");
-    expect(JSON.parse(revertedPreview.stdout).evidence.acceptance_candidate.integration.different_source_paths)
-      .toEqual(["source.txt"]);
+    expect(
+      JSON.parse(revertedPreview.stdout).evidence.acceptance_candidate
+        .integration.different_source_paths,
+    ).toEqual(["source.txt"]);
     const incompleteIntegration = close();
     expect(incompleteIntegration.status).toBe(1);
-    expect(incompleteIntegration.stderr).toContain("integration tree differs from the tested source");
-    expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).status).not.toBe("retired");
+    expect(incompleteIntegration.stderr).toContain(
+      "integration tree differs from the tested source",
+    );
+    expect(JSON.parse(fs.readFileSync(recordPath, "utf8")).status).not.toBe(
+      "retired",
+    );
     fs.writeFileSync(path.join(root, "source.txt"), "real source result\n");
     execFileSync("git", ["add", "source.txt"], { cwd: root });
-    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "restore reviewed integration"], { cwd: root });
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "restore reviewed integration",
+      ],
+      { cwd: root },
+    );
     const restoredPreview = run("delegate-reconcile", childId);
     expect(restoredPreview.status, restoredPreview.stderr).toBe(0);
     expect(JSON.parse(restoredPreview.stdout).status).toBe("ready");
-    fs.writeFileSync(path.join(childDir, "accepted-result.json"),
-      JSON.stringify(JSON.parse(restoredPreview.stdout).evidence.acceptance_candidate));
+    fs.writeFileSync(
+      path.join(childDir, "accepted-result.json"),
+      JSON.stringify(
+        JSON.parse(restoredPreview.stdout).evidence.acceptance_candidate,
+      ),
+    );
     const resultPath = path.join(resultDir, "result.json");
     const originalResult = fs.readFileSync(resultPath, "utf8");
     const changed = JSON.parse(originalResult);
@@ -1926,9 +3072,13 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
     expect(staleAcceptance.status).toBe(1);
     expect(staleAcceptance.stderr).toContain("exact current result candidate");
     fs.writeFileSync(resultPath, originalResult);
-    fs.writeFileSync(path.join(reportDir, "ready.json"), JSON.stringify({
-      ...ready, limitations: ["Preparation evidence changed after owner review"],
-    }));
+    fs.writeFileSync(
+      path.join(reportDir, "ready.json"),
+      JSON.stringify({
+        ...ready,
+        limitations: ["Preparation evidence changed after owner review"],
+      }),
+    );
     const stalePreparation = close();
     expect(stalePreparation.status).toBe(1);
     expect(stalePreparation.stderr).toContain("exact current result candidate");
@@ -1947,7 +3097,11 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
     expect(
       calls.filter((call) => call.operation === "prepare-agent"),
     ).toHaveLength(1);
-    expect(calls.filter((call) => ["interrupt", "close-agent"].includes(call.operation))).toHaveLength(0);
+    expect(
+      calls.filter((call) =>
+        ["interrupt", "close-agent"].includes(call.operation),
+      ),
+    ).toHaveLength(0);
     expect(calls.filter((call) => call.operation === "execute")).toHaveLength(
       2,
     );
@@ -1956,7 +3110,8 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
       JSON.parse(fs.readFileSync(path.join(childDir, "task.json"), "utf8")).meta
         .delegated_worktree_execution_record,
     ).toBeUndefined();
-  });
+    // The complete native CLI/Git lifecycle exceeds the unit-test ceiling on CI.
+  }, 30_000);
 
   it.each(["prd", "role"])(
     "refuses protocol v1 frozen %s drift before calling the adapter",
@@ -2014,7 +3169,9 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
       );
       const result = runTask(root, "delegate-start", child);
       expect(result.status).toBe(1);
-      expect(result.stderr).toContain(kind === "prd" ? "child revisions do not match" : "frozen input");
+      expect(result.stderr).toContain(
+        kind === "prd" ? "child revisions do not match" : "frozen input",
+      );
       expect(fs.existsSync(path.join(root, ".paseo-worktrees"))).toBe(false);
     },
   );
@@ -2223,12 +3380,24 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
     expect(runTask(root, "phase", "show", TASK).status).toBe(0);
     const record = state.phases[SOLUTION_DESIGN_AND_CONVERGENCE];
     expect(record.status).toBe("accepted");
-    for (const acceptance of [null, { ...record.acceptance, artifact_revision: "f".repeat(64) },
-      { ...record.acceptance, result_revision: "99" }, { ...record.acceptance, evidence_refs: [" "] }]) {
-      const variant = { ...state, phases: { ...state.phases,
-        [SOLUTION_DESIGN_AND_CONVERGENCE]: { ...record, acceptance } } };
+    for (const acceptance of [
+      null,
+      { ...record.acceptance, artifact_revision: "f".repeat(64) },
+      { ...record.acceptance, result_revision: "99" },
+      { ...record.acceptance, evidence_refs: [" "] },
+    ]) {
+      const variant = {
+        ...state,
+        phases: {
+          ...state.phases,
+          [SOLUTION_DESIGN_AND_CONVERGENCE]: { ...record, acceptance },
+        },
+      };
       expect(() => parseTaskWorkflowState(variant)).toThrow();
-      const before = JSON.stringify({ ...data, meta: { ...data.meta, task_workflow: variant } });
+      const before = JSON.stringify({
+        ...data,
+        meta: { ...data.meta, task_workflow: variant },
+      });
       fs.writeFileSync(file, before);
       expect(runTask(root, "phase", "show", TASK).status).toBe(1);
       expect(fs.readFileSync(file, "utf8")).toBe(before);
@@ -2236,15 +3405,35 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
   });
 
   it("rejects the same malformed persisted scalar types in Core and the native Python reader", () => {
-    runOk(root, "phase", "init", TASK, "--task-kind", "combined",
-      "--complexity", "standard", "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
-        SOLUTION_DESIGN_AND_CONVERGENCE, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
+    runOk(
+      root,
+      "phase",
+      "init",
+      TASK,
+      "--task-kind",
+      "combined",
+      "--complexity",
+      "standard",
+      "--project-context",
+      "existing",
+      "--phase-ids",
+      [
+        GOAL_EXPLORATION_AND_REQUIREMENTS,
+        DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        SOLUTION_DESIGN_AND_CONVERGENCE,
+        TASK_IMPLEMENTATION,
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+      ].join(","),
+    );
     const file = path.join(taskDirectory(root), "task.json");
     const data = JSON.parse(fs.readFileSync(file, "utf8"));
     const state = data.meta.task_workflow;
-    const admission = { task_route_revision: "1", dependencies: ["fixture"],
-      admission_state: "ready", evidence_refs: ["fixture.json"] };
+    const admission = {
+      task_route_revision: "1",
+      dependencies: ["fixture"],
+      admission_state: "ready",
+      evidence_refs: ["fixture.json"],
+    };
     const variants = [
       { ...state, schema_version: true },
       { ...state, task_route_revision: 1 },
@@ -2252,87 +3441,227 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
       { ...state, task_kind: ["combined"] },
       { ...state, complexity: ["standard"] },
       { ...state, project_context: ["existing"] },
-      { ...state, route_dependency_admission: { ...admission, task_route_revision: 1 } },
-      { ...state, route_dependency_admission: { ...admission, admission_state: ["ready"] } },
-      { ...state, phases: { ...state.phases,
-        [GOAL_EXPLORATION_AND_REQUIREMENTS]: { ...state.phases[GOAL_EXPLORATION_AND_REQUIREMENTS], status: ["active"] } } },
-      { ...state, phases: { ...state.phases,
-        [GOAL_EXPLORATION_AND_REQUIREMENTS]: { ...state.phases[GOAL_EXPLORATION_AND_REQUIREMENTS], input_revision: 1 } } },
+      {
+        ...state,
+        route_dependency_admission: { ...admission, task_route_revision: 1 },
+      },
+      {
+        ...state,
+        route_dependency_admission: {
+          ...admission,
+          admission_state: ["ready"],
+        },
+      },
+      {
+        ...state,
+        phases: {
+          ...state.phases,
+          [GOAL_EXPLORATION_AND_REQUIREMENTS]: {
+            ...state.phases[GOAL_EXPLORATION_AND_REQUIREMENTS],
+            status: ["active"],
+          },
+        },
+      },
+      {
+        ...state,
+        phases: {
+          ...state.phases,
+          [GOAL_EXPLORATION_AND_REQUIREMENTS]: {
+            ...state.phases[GOAL_EXPLORATION_AND_REQUIREMENTS],
+            input_revision: 1,
+          },
+        },
+      },
     ];
     for (const variant of variants) {
       expect(() => parseTaskWorkflowState(variant)).toThrow();
-      const before = JSON.stringify({ ...data, meta: { ...data.meta, task_workflow: variant } });
+      const before = JSON.stringify({
+        ...data,
+        meta: { ...data.meta, task_workflow: variant },
+      });
       fs.writeFileSync(file, before);
       const result = runTask(root, "phase", "show", TASK);
       expect(result.status).toBe(1);
-      expect(result.stderr).toMatch(/TASK_PHASE_(TASK_INVALID|NOT_INITIALIZED)/);
+      expect(result.stderr).toMatch(
+        /TASK_PHASE_(TASK_INVALID|NOT_INITIALIZED)/,
+      );
       expect(result.stderr).not.toContain("Traceback");
       expect(fs.readFileSync(file, "utf8")).toBe(before);
     }
   });
 
-  it.each(["missing", "covered", "stale"])("rechecks retained decisions on a complexity upgrade without reapproving sufficient coverage (%s)", (mode) => {
-    const covered = mode === "covered";
-    const file = (name: string) => path.join(taskDirectory(root), name);
-    fs.writeFileSync(file("prd.md"), "# Requirements\n\n## Acceptance Criteria\n\n- [ ] A1: scoped behavior\n");
-    runOk(root, "phase", "init", TASK, "--task-kind", "combined", "--complexity", "standard",
-      "--project-context", "existing", "--phase-ids", [GOAL_EXPLORATION_AND_REQUIREMENTS,
-        DECISION_SPACE_CONSTRUCTION_AND_MERGING, SOLUTION_DESIGN_AND_CONVERGENCE,
-        TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
-    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
-    fs.writeFileSync(file("decision.md"), covered
-      ? "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | reuse existing owner | prd.md |\n"
-      : "# Decision\n\nReuse the existing owner.\n");
-    accept(root, DECISION_SPACE_CONSTRUCTION_AND_MERGING, "decision_space", [], "decision.md");
-    if (mode === "stale") {
-      fs.writeFileSync(file("decision.md"), "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | newly edited content | prd.md |\n");
-    }
-    const decision = readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING].acceptance;
-    const before = fs.readFileSync(file("task.json"), "utf8");
-    const route = (target: string) => runTask(root, "phase", "route", TASK, "--expected-route-revision", "1",
-      "--phase-ids", readState(root).phase_ids.join(","), "--target-phase", target,
-      "--complexity", "complex", "--reason", "The same scope needs full coverage", "--evidence-ref", "prd.md");
-    const result = route(SOLUTION_DESIGN_AND_CONVERGENCE);
-    if (covered) {
-      expect(result.status).toBe(0);
-      expect(readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING].acceptance).toEqual(decision);
-    } else {
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain(DECISION_SPACE_CONSTRUCTION_AND_MERGING);
-      expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
-      const retry = route(DECISION_SPACE_CONSTRUCTION_AND_MERGING);
-      expect(retry.status).toBe(0);
-      expect(readState(root).current_phase_id).toBe(DECISION_SPACE_CONSTRUCTION_AND_MERGING);
-      expect(readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING].acceptance).toBeNull();
-    }
-  });
+  it.each(["missing", "covered", "stale"])(
+    "rechecks retained decisions on a complexity upgrade without reapproving sufficient coverage (%s)",
+    (mode) => {
+      const covered = mode === "covered";
+      const file = (name: string) => path.join(taskDirectory(root), name);
+      fs.writeFileSync(
+        file("prd.md"),
+        "# Requirements\n\n## Acceptance Criteria\n\n- [ ] A1: scoped behavior\n",
+      );
+      runOk(
+        root,
+        "phase",
+        "init",
+        TASK,
+        "--task-kind",
+        "combined",
+        "--complexity",
+        "standard",
+        "--project-context",
+        "existing",
+        "--phase-ids",
+        [
+          GOAL_EXPLORATION_AND_REQUIREMENTS,
+          DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+          SOLUTION_DESIGN_AND_CONVERGENCE,
+          TASK_IMPLEMENTATION,
+          DELIVERY_REVIEW_AND_CLOSEOUT,
+        ].join(","),
+      );
+      accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+      fs.writeFileSync(
+        file("decision.md"),
+        covered
+          ? "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | reuse existing owner | prd.md |\n"
+          : "# Decision\n\nReuse the existing owner.\n",
+      );
+      accept(
+        root,
+        DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        "decision_space",
+        [],
+        "decision.md",
+      );
+      if (mode === "stale") {
+        fs.writeFileSync(
+          file("decision.md"),
+          "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | newly edited content | prd.md |\n",
+        );
+      }
+      const decision =
+        readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING]
+          .acceptance;
+      const before = fs.readFileSync(file("task.json"), "utf8");
+      const route = (target: string) =>
+        runTask(
+          root,
+          "phase",
+          "route",
+          TASK,
+          "--expected-route-revision",
+          "1",
+          "--phase-ids",
+          readState(root).phase_ids.join(","),
+          "--target-phase",
+          target,
+          "--complexity",
+          "complex",
+          "--reason",
+          "The same scope needs full coverage",
+          "--evidence-ref",
+          "prd.md",
+        );
+      const result = route(SOLUTION_DESIGN_AND_CONVERGENCE);
+      if (covered) {
+        expect(result.status).toBe(0);
+        expect(
+          readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING]
+            .acceptance,
+        ).toEqual(decision);
+      } else {
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(
+          DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        );
+        expect(fs.readFileSync(file("task.json"), "utf8")).toBe(before);
+        const retry = route(DECISION_SPACE_CONSTRUCTION_AND_MERGING);
+        expect(retry.status).toBe(0);
+        expect(readState(root).current_phase_id).toBe(
+          DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        );
+        expect(
+          readState(root).phases[DECISION_SPACE_CONSTRUCTION_AND_MERGING]
+            .acceptance,
+        ).toBeNull();
+      }
+    },
+  );
 
-  it.each([false, true])("revalidates a retained omission under newly enabled complex coverage (%s)", (sufficient) => {
-    const directory = taskDirectory(root);
-    const goal = "# Requirements\n\n## Acceptance Criteria\n\n- [ ] A1: scoped behavior\n";
-    const omission = "\n## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n"
-      + `| ${DECISION_SPACE_CONSTRUCTION_AND_MERGING} | reuse the existing conclusion | prd.md | changed scope |\n`;
-    fs.writeFileSync(path.join(directory, "prd.md"), goal + (sufficient ? omission : ""));
-    const route = [GOAL_EXPLORATION_AND_REQUIREMENTS, SOLUTION_DESIGN_AND_CONVERGENCE,
-      TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(",");
-    runOk(root, "phase", "init", TASK, "--task-kind", "combined", "--complexity", "standard",
-      "--project-context", "existing", "--phase-ids", route, "--route-reason", "No competing choice",
-      "--route-evidence-ref", "prd.md");
-    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
-    const file = path.join(directory, "task.json");
-    const before = fs.readFileSync(file, "utf8");
-    const result = runTask(root, "phase", "route", TASK, "--expected-route-revision", "1",
-      "--phase-ids", route, "--target-phase", SOLUTION_DESIGN_AND_CONVERGENCE,
-      "--complexity", "complex", "--reason", "Review the new coverage requirement", "--evidence-ref", "prd.md");
-    expect(result.status).toBe(sufficient ? 0 : 1);
-    if (sufficient) {
-      expect(readState(root).skip_records[DECISION_SPACE_CONSTRUCTION_AND_MERGING]).toHaveProperty("basis");
-      expect(readState(root).phases[GOAL_EXPLORATION_AND_REQUIREMENTS].status).toBe("accepted");
-    } else {
-      expect(result.stderr).toContain(DECISION_SPACE_CONSTRUCTION_AND_MERGING);
-      expect(fs.readFileSync(file, "utf8")).toBe(before);
-    }
-  });
+  it.each([false, true])(
+    "revalidates a retained omission under newly enabled complex coverage (%s)",
+    (sufficient) => {
+      const directory = taskDirectory(root);
+      const goal =
+        "# Requirements\n\n## Acceptance Criteria\n\n- [ ] A1: scoped behavior\n";
+      const omission =
+        "\n## 省略依据\n\n| 适用对象 | 省略理由 | 依据 | 重入条件 |\n| --- | --- | --- | --- |\n" +
+        `| ${DECISION_SPACE_CONSTRUCTION_AND_MERGING} | reuse the existing conclusion | prd.md | changed scope |\n`;
+      fs.writeFileSync(
+        path.join(directory, "prd.md"),
+        goal + (sufficient ? omission : ""),
+      );
+      const route = [
+        GOAL_EXPLORATION_AND_REQUIREMENTS,
+        SOLUTION_DESIGN_AND_CONVERGENCE,
+        TASK_IMPLEMENTATION,
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+      ].join(",");
+      runOk(
+        root,
+        "phase",
+        "init",
+        TASK,
+        "--task-kind",
+        "combined",
+        "--complexity",
+        "standard",
+        "--project-context",
+        "existing",
+        "--phase-ids",
+        route,
+        "--route-reason",
+        "No competing choice",
+        "--route-evidence-ref",
+        "prd.md",
+      );
+      accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+      const file = path.join(directory, "task.json");
+      const before = fs.readFileSync(file, "utf8");
+      const result = runTask(
+        root,
+        "phase",
+        "route",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--phase-ids",
+        route,
+        "--target-phase",
+        SOLUTION_DESIGN_AND_CONVERGENCE,
+        "--complexity",
+        "complex",
+        "--reason",
+        "Review the new coverage requirement",
+        "--evidence-ref",
+        "prd.md",
+      );
+      expect(result.status).toBe(sufficient ? 0 : 1);
+      if (sufficient) {
+        expect(
+          readState(root).skip_records[DECISION_SPACE_CONSTRUCTION_AND_MERGING],
+        ).toHaveProperty("basis");
+        expect(
+          readState(root).phases[GOAL_EXPLORATION_AND_REQUIREMENTS].status,
+        ).toBe("accepted");
+      } else {
+        expect(result.stderr).toContain(
+          DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+        );
+        expect(fs.readFileSync(file, "utf8")).toBe(before);
+      }
+    },
+  );
 
   it("requires Goal Exploration and Requirements Confirmation Phase, rejects stale routes, and completes an authorized delivery", () => {
     runOk(
@@ -2583,12 +3912,21 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
     fs.writeFileSync(source, "## Phase Index\nCurrent guidance.\n");
     runOkAs(root, "guidance", "start", TASK);
     runOkAs(root, "guidance", "workflow", "live");
-    const phaseContext = () => spawnSync(
-      "python3", [".trellis/scripts/get_context.py", "--mode", "phase"],
-      { cwd: root, encoding: "utf8", env: { ...process.env, TRELLIS_CONTEXT_ID: "guidance" } },
-    );
+    const phaseContext = () =>
+      spawnSync(
+        "python3",
+        [".trellis/scripts/get_context.py", "--mode", "phase"],
+        {
+          cwd: root,
+          encoding: "utf8",
+          env: { ...process.env, TRELLIS_CONTEXT_ID: "guidance" },
+        },
+      );
     const first = phaseContext();
-    fs.writeFileSync(source, "## Phase Index\nNew wording, same authorized contract.\n");
+    fs.writeFileSync(
+      source,
+      "## Phase Index\nNew wording, same authorized contract.\n",
+    );
     const second = phaseContext();
     expect(second.status, second.stderr).toBe(0);
     expect(second.stdout).not.toBe(first.stdout);
@@ -2596,14 +3934,37 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
     expect(readState(root).implementation_authorization).not.toBeNull();
 
     fs.appendFileSync(designPath, "\nDifferent acceptance and scope.\n");
-    const stale = runTask(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
-      "--contract-ref", "design.md", "--approval-ref", "user-message:old-approval");
+    const stale = runTask(
+      root,
+      "phase",
+      "authorize",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--contract-ref",
+      "design.md",
+      "--approval-ref",
+      "user-message:old-approval",
+    );
     expect(stale.status).toBe(1);
     expect(stale.stderr).toContain("TASK_PHASE_STALE_ARTIFACT");
-    runOk(root, "phase", "return", TASK, "--expected-route-revision", "1",
-      "--target-phase", SOLUTION_DESIGN_AND_CONVERGENCE, "--reason", "Contract changed, not merely guidance",
-      "--evidence-ref", "design.md");
-    expect(readState(root).current_phase_id).toBe(SOLUTION_DESIGN_AND_CONVERGENCE);
+    runOk(
+      root,
+      "phase",
+      "return",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--target-phase",
+      SOLUTION_DESIGN_AND_CONVERGENCE,
+      "--reason",
+      "Contract changed, not merely guidance",
+      "--evidence-ref",
+      "design.md",
+    );
+    expect(readState(root).current_phase_id).toBe(
+      SOLUTION_DESIGN_AND_CONVERGENCE,
+    );
     expect(readState(root).implementation_authorization).toBeNull();
   });
 
@@ -3094,33 +4455,119 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
 
   it("keeps withdrawal authority through cancellation-review rework", () => {
     prepareImplementationContract(root);
-    runOk(root, "phase", "route", TASK, "--expected-route-revision", "1", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--reason", "User withdrew the task",
-      "--return-kind", "withdrawal", "--task-kind", "analysis", "--evidence-ref", "user-message:withdrawn");
+    runOk(
+      root,
+      "phase",
+      "route",
+      TASK,
+      "--expected-route-revision",
+      "1",
+      "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(
+        ",",
+      ),
+      "--target-phase",
+      DELIVERY_REVIEW_AND_CLOSEOUT,
+      "--reason",
+      "User withdrew the task",
+      "--return-kind",
+      "withdrawal",
+      "--task-kind",
+      "analysis",
+      "--evidence-ref",
+      "user-message:withdrawn",
+    );
     const review = path.join(taskDirectory(root), "review.md");
     fs.writeFileSync(review, "# Cancellation review\n");
-    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "cancelled", ["--closeout-disposition", "cancelled"], "review.md");
+    accept(
+      root,
+      DELIVERY_REVIEW_AND_CLOSEOUT,
+      "cancelled",
+      ["--closeout-disposition", "cancelled"],
+      "review.md",
+    );
     const withdrawal = readState(root).return_record;
-    const ordinary = runTask(root, "phase", "route", TASK, "--expected-route-revision", readState(root).task_route_revision,
-      "--phase-ids", [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--reason", "Revisit", "--task-kind", "analysis",
-      "--evidence-ref", "review.md");
+    const ordinary = runTask(
+      root,
+      "phase",
+      "route",
+      TASK,
+      "--expected-route-revision",
+      readState(root).task_route_revision,
+      "--phase-ids",
+      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(
+        ",",
+      ),
+      "--target-phase",
+      DELIVERY_REVIEW_AND_CLOSEOUT,
+      "--reason",
+      "Revisit",
+      "--task-kind",
+      "analysis",
+      "--evidence-ref",
+      "review.md",
+    );
     expect(ordinary.status).toBe(1);
     expect(readState(root).return_record).toEqual(withdrawal);
     fs.writeFileSync(review, "# Corrected cancellation review\n");
-    runOk(root, "phase", "return", TASK, "--expected-route-revision", readState(root).task_route_revision,
-      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--reason", "Review the changed cancellation evidence",
-      "--evidence-ref", "review.md");
+    runOk(
+      root,
+      "phase",
+      "return",
+      TASK,
+      "--expected-route-revision",
+      readState(root).task_route_revision,
+      "--target-phase",
+      DELIVERY_REVIEW_AND_CLOSEOUT,
+      "--reason",
+      "Review the changed cancellation evidence",
+      "--evidence-ref",
+      "review.md",
+    );
     expect(readState(root).return_record).toEqual(withdrawal);
-    const revision = setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT, "review.md");
-    const wrongCloseout = runTask(root, "phase", "accept", TASK, "--expected-route-revision", readState(root).task_route_revision,
-      "--artifact-revision", revision, "--result-ref", "review.md", "--outcome-kind", "delivery_ready",
-      "--closeout-disposition", "delivery_ready", "--evidence-ref", "review.md");
+    const revision = setArtifact(
+      root,
+      DELIVERY_REVIEW_AND_CLOSEOUT,
+      "review.md",
+    );
+    const wrongCloseout = runTask(
+      root,
+      "phase",
+      "accept",
+      TASK,
+      "--expected-route-revision",
+      readState(root).task_route_revision,
+      "--artifact-revision",
+      revision,
+      "--result-ref",
+      "review.md",
+      "--outcome-kind",
+      "delivery_ready",
+      "--closeout-disposition",
+      "delivery_ready",
+      "--evidence-ref",
+      "review.md",
+    );
     expect(wrongCloseout.status).toBe(1);
-    expect(wrongCloseout.stderr).toContain("withdrawal route permits only cancellation");
-    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "cancelled", ["--closeout-disposition", "cancelled"], "review.md");
-    const cancelled = runTask(root, "cancel", TASK, "--reason", "User withdrew the task", "--evidence-ref", "user-message:withdrawn");
+    expect(wrongCloseout.stderr).toContain(
+      "withdrawal route permits only cancellation",
+    );
+    accept(
+      root,
+      DELIVERY_REVIEW_AND_CLOSEOUT,
+      "cancelled",
+      ["--closeout-disposition", "cancelled"],
+      "review.md",
+    );
+    const cancelled = runTask(
+      root,
+      "cancel",
+      TASK,
+      "--reason",
+      "User withdrew the task",
+      "--evidence-ref",
+      "user-message:withdrawn",
+    );
     expect(cancelled.status).toBe(0);
   });
 
@@ -3592,45 +5039,138 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
     ).toBe(TASK);
   });
 
-  it.each([false, true])("closes a complex withdrawal without implementation omission approval (implementation=%s)", (implementation) => {
-    const contract = "# Fixture\n\n## Acceptance Criteria\n\n- [ ] A1: Authorized source.\n\n"
-      + "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | Existing path | prd.md |\n\n"
-      + "## 验收覆盖\n\n| 接受条件 | 工作包 | Owner | 验证入口 | 交付证据 | 停止条件 |\n"
-      + "| --- | --- | --- | --- | --- | --- |\n| A1 | Source | Owner | Fixture | result | Missing authority |\n";
-    fs.writeFileSync(path.join(taskDirectory(root), "prd.md"), contract);
-    runOk(root, "phase", "init", TASK, "--task-kind", "combined",
-      "--complexity", "complex", "--project-context", "existing", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DECISION_SPACE_CONSTRUCTION_AND_MERGING,
-        SOLUTION_DESIGN_AND_CONVERGENCE, TASK_IMPLEMENTATION, DELIVERY_REVIEW_AND_CLOSEOUT].join(","));
-    accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
-    if (implementation) {
-      accept(root, DECISION_SPACE_CONSTRUCTION_AND_MERGING, "decision_space");
-      accept(root, SOLUTION_DESIGN_AND_CONVERGENCE, "implementation_contract");
-      runOk(root, "phase", "authorize", TASK, "--expected-route-revision", "1",
-        "--contract-ref", "prd.md", "--approval-ref", "user:fixture-approved");
-      fs.appendFileSync(path.join(taskDirectory(root), "prd.md"), "\nRequirements edited after approval.\n");
-    }
-    fs.writeFileSync(path.join(taskDirectory(root), "withdrawal.md"),
-      "# User withdrew duplicate control\n\n## 验收覆盖\n\n"
-      + "| 接受条件 | 结论 | 证据 |\n| --- | --- | --- |\n| A1 | Withdrawn; source retained, no agent resources | withdrawal.md |\n");
-    runOk(root, "phase", "route", TASK, "--expected-route-revision", "1",
-      "--task-kind", "analysis", "--phase-ids",
-      [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(","),
-      "--target-phase", DELIVERY_REVIEW_AND_CLOSEOUT, "--return-kind", "withdrawal",
-      "--reason", "User withdrew this control task", "--evidence-ref", "withdrawal.md");
-    const revision = setArtifact(root, DELIVERY_REVIEW_AND_CLOSEOUT, "withdrawal.md");
-    expect(runTask(root, "phase", "accept", TASK, "--expected-route-revision", "2", "--artifact-revision", revision,
-      "--result-ref", "withdrawal.md", "--outcome-kind", "delivery_ready", "--closeout-disposition", "delivery_ready",
-      "--evidence-ref", "withdrawal.md").stderr).toContain("withdrawal route permits only cancellation");
-    accept(root, DELIVERY_REVIEW_AND_CLOSEOUT, "cancelled",
-      ["--closeout-disposition", "cancelled"], "withdrawal.md");
-    runOk(root, "cancel", TASK, "--reason", "User withdrew this control task",
-      "--evidence-ref", "withdrawal.md");
-    const data = JSON.parse(fs.readFileSync(path.join(taskDirectory(root), "task.json"), "utf8"));
-    expect(data.status).toBe("cancelled");
-    expect(data.meta.task_workflow.implementation_authorization).toBeNull();
-    expect(data.meta.task_workflow.phases.goal_exploration_and_requirements.status).toBe("accepted");
-  });
+  it.each([false, true])(
+    "closes a complex withdrawal without implementation omission approval (implementation=%s)",
+    (implementation) => {
+      const contract =
+        "# Fixture\n\n## Acceptance Criteria\n\n- [ ] A1: Authorized source.\n\n" +
+        "## 决策覆盖\n\n| 接受条件 | 处置 | 证据 |\n| --- | --- | --- |\n| A1 | Existing path | prd.md |\n\n" +
+        "## 验收覆盖\n\n| 接受条件 | 工作包 | Owner | 验证入口 | 交付证据 | 停止条件 |\n" +
+        "| --- | --- | --- | --- | --- | --- |\n| A1 | Source | Owner | Fixture | result | Missing authority |\n";
+      fs.writeFileSync(path.join(taskDirectory(root), "prd.md"), contract);
+      runOk(
+        root,
+        "phase",
+        "init",
+        TASK,
+        "--task-kind",
+        "combined",
+        "--complexity",
+        "complex",
+        "--project-context",
+        "existing",
+        "--phase-ids",
+        [
+          GOAL_EXPLORATION_AND_REQUIREMENTS,
+          DECISION_SPACE_CONSTRUCTION_AND_MERGING,
+          SOLUTION_DESIGN_AND_CONVERGENCE,
+          TASK_IMPLEMENTATION,
+          DELIVERY_REVIEW_AND_CLOSEOUT,
+        ].join(","),
+      );
+      accept(root, GOAL_EXPLORATION_AND_REQUIREMENTS, "accepted");
+      if (implementation) {
+        accept(root, DECISION_SPACE_CONSTRUCTION_AND_MERGING, "decision_space");
+        accept(
+          root,
+          SOLUTION_DESIGN_AND_CONVERGENCE,
+          "implementation_contract",
+        );
+        runOk(
+          root,
+          "phase",
+          "authorize",
+          TASK,
+          "--expected-route-revision",
+          "1",
+          "--contract-ref",
+          "prd.md",
+          "--approval-ref",
+          "user:fixture-approved",
+        );
+        fs.appendFileSync(
+          path.join(taskDirectory(root), "prd.md"),
+          "\nRequirements edited after approval.\n",
+        );
+      }
+      fs.writeFileSync(
+        path.join(taskDirectory(root), "withdrawal.md"),
+        "# User withdrew duplicate control\n\n## 验收覆盖\n\n" +
+          "| 接受条件 | 结论 | 证据 |\n| --- | --- | --- |\n| A1 | Withdrawn; source retained, no agent resources | withdrawal.md |\n",
+      );
+      runOk(
+        root,
+        "phase",
+        "route",
+        TASK,
+        "--expected-route-revision",
+        "1",
+        "--task-kind",
+        "analysis",
+        "--phase-ids",
+        [GOAL_EXPLORATION_AND_REQUIREMENTS, DELIVERY_REVIEW_AND_CLOSEOUT].join(
+          ",",
+        ),
+        "--target-phase",
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+        "--return-kind",
+        "withdrawal",
+        "--reason",
+        "User withdrew this control task",
+        "--evidence-ref",
+        "withdrawal.md",
+      );
+      const revision = setArtifact(
+        root,
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+        "withdrawal.md",
+      );
+      expect(
+        runTask(
+          root,
+          "phase",
+          "accept",
+          TASK,
+          "--expected-route-revision",
+          "2",
+          "--artifact-revision",
+          revision,
+          "--result-ref",
+          "withdrawal.md",
+          "--outcome-kind",
+          "delivery_ready",
+          "--closeout-disposition",
+          "delivery_ready",
+          "--evidence-ref",
+          "withdrawal.md",
+        ).stderr,
+      ).toContain("withdrawal route permits only cancellation");
+      accept(
+        root,
+        DELIVERY_REVIEW_AND_CLOSEOUT,
+        "cancelled",
+        ["--closeout-disposition", "cancelled"],
+        "withdrawal.md",
+      );
+      runOk(
+        root,
+        "cancel",
+        TASK,
+        "--reason",
+        "User withdrew this control task",
+        "--evidence-ref",
+        "withdrawal.md",
+      );
+      const data = JSON.parse(
+        fs.readFileSync(path.join(taskDirectory(root), "task.json"), "utf8"),
+      );
+      expect(data.status).toBe("cancelled");
+      expect(data.meta.task_workflow.implementation_authorization).toBeNull();
+      expect(
+        data.meta.task_workflow.phases.goal_exploration_and_requirements.status,
+      ).toBe("accepted");
+    },
+  );
 
   it("routes withdrawal from Goal Exploration and Requirements Confirmation Phase through cancellation review", () => {
     runOk(
@@ -3937,20 +5477,46 @@ print(json.dumps(capsule._project(root, child, data, record, record['daemon_iden
   });
 
   it.each([
-    ["quiescing", "new-session"], ["retiring", "new-session"], ["retiring", "source-session"],
-  ])("recovers interrupted %s as %s without inventing an unsealed handoff", (state, caller) => {
-    createGitBaseline(root);
-    runOkAs(root, "source-session", "start", TASK);
-    const taskPath = `.trellis/tasks/in_progress/${TASK}`;
-    const packageArgs = ["--task-id", TASK, "--task-path", taskPath,
-      "--package-id", "interrupted-package", "--package-digest", "a".repeat(64)];
-    const transfer = (session: string, action: string, generation: number, ...extra: string[]) =>
-      runTaskAs(root, session, "transfer", action, ...packageArgs, "--expected-generation",
-        String(generation), "--explicit-user-request", ...extra);
-    expect(transfer("source-session", "quiesce", 0).status).toBe(0);
-    if (state === "retiring") {
-      expect(transfer("source-session", "seal", 1).status).toBe(0);
-      const code = `
+    ["quiescing", "new-session"],
+    ["retiring", "new-session"],
+    ["retiring", "source-session"],
+  ])(
+    "recovers interrupted %s as %s without inventing an unsealed handoff",
+    (state, caller) => {
+      createGitBaseline(root);
+      runOkAs(root, "source-session", "start", TASK);
+      const taskPath = `.trellis/tasks/in_progress/${TASK}`;
+      const packageArgs = [
+        "--task-id",
+        TASK,
+        "--task-path",
+        taskPath,
+        "--package-id",
+        "interrupted-package",
+        "--package-digest",
+        "a".repeat(64),
+      ];
+      const transfer = (
+        session: string,
+        action: string,
+        generation: number,
+        ...extra: string[]
+      ) =>
+        runTaskAs(
+          root,
+          session,
+          "transfer",
+          action,
+          ...packageArgs,
+          "--expected-generation",
+          String(generation),
+          "--explicit-user-request",
+          ...extra,
+        );
+      expect(transfer("source-session", "quiesce", 0).status).toBe(0);
+      if (state === "retiring") {
+        expect(transfer("source-session", "seal", 1).status).toBe(0);
+        const code = `
 import runpy, sys
 sys.path.insert(0, ".trellis/scripts")
 from common import task_continuity
@@ -3962,53 +5528,154 @@ task_continuity._write_owner = fail_after_retiring
 sys.argv = [".trellis/scripts/task.py"] + sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 `;
-      const failed = spawnSync("python3", ["-c", code, "transfer", "retire", ...packageArgs,
-        "--expected-generation", "2", "--explicit-user-request"], {
-        cwd: root, encoding: "utf8", env: { ...process.env, TRELLIS_CONTEXT_ID: "source-session" },
-      });
-      expect(failed.status).toBe(1);
-      expect(failed.stdout).toContain("TASK_TRANSFER_WRITE_FAILED");
-    }
-    const before = JSON.parse(runOkAs(root, caller, "transfer", "status", ...packageArgs, "--include-current"));
-    expect(before.status).toBe(state);
-    const recovery = ["--expected-continuity-digest", before.current_continuity_digest,
-      "--reason", "Recover the interrupted source transition"];
-    expect(transfer(caller, "recover", before.generation + 1, ...recovery).stdout)
-      .toContain("TASK_TRANSFER_STALE_GENERATION");
-    const recovered = transfer(caller, "recover", before.generation, ...recovery);
-    expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0);
-    expect(JSON.parse(recovered.stdout).status).toBe(state === "quiescing" ? "released" : "ready");
-    expect(JSON.parse(runTaskAs(root, "new-session", "current", "--json").stdout).current_task).toBeNull();
-    const source = JSON.parse(runTaskAs(root, "source-session", "current", "--json").stdout).current_task;
-    if (state === "quiescing") {
-      expect(source.dir).toBe(taskPath);
-      expect(runTaskAs(root, "source-session", "set-meta", TASK, "restored", "true").status).toBe(0);
-      expect(transfer("new-session", "claim", before.generation).stdout).toContain("TASK_TRANSFER_ABSENT");
-    } else {
-      expect(source).toBeNull();
-      const after = JSON.parse(runOkAs(root, "new-session", "transfer", "status", ...packageArgs));
-      expect(after.recovery_history.at(-1)).toMatchObject({ status: "retiring", requested_by: caller });
-      expect(transfer("source-session", "retire", before.generation).stdout).toContain("TASK_TRANSFER_STALE_GENERATION");
-    }
-  });
+        const failed = spawnSync(
+          "python3",
+          [
+            "-c",
+            code,
+            "transfer",
+            "retire",
+            ...packageArgs,
+            "--expected-generation",
+            "2",
+            "--explicit-user-request",
+          ],
+          {
+            cwd: root,
+            encoding: "utf8",
+            env: { ...process.env, TRELLIS_CONTEXT_ID: "source-session" },
+          },
+        );
+        expect(failed.status).toBe(1);
+        expect(failed.stdout).toContain("TASK_TRANSFER_WRITE_FAILED");
+      }
+      const before = JSON.parse(
+        runOkAs(
+          root,
+          caller,
+          "transfer",
+          "status",
+          ...packageArgs,
+          "--include-current",
+        ),
+      );
+      expect(before.status).toBe(state);
+      const recovery = [
+        "--expected-continuity-digest",
+        before.current_continuity_digest,
+        "--reason",
+        "Recover the interrupted source transition",
+      ];
+      expect(
+        transfer(caller, "recover", before.generation + 1, ...recovery).stdout,
+      ).toContain("TASK_TRANSFER_STALE_GENERATION");
+      const recovered = transfer(
+        caller,
+        "recover",
+        before.generation,
+        ...recovery,
+      );
+      expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0);
+      expect(JSON.parse(recovered.stdout).status).toBe(
+        state === "quiescing" ? "released" : "ready",
+      );
+      expect(
+        JSON.parse(runTaskAs(root, "new-session", "current", "--json").stdout)
+          .current_task,
+      ).toBeNull();
+      const source = JSON.parse(
+        runTaskAs(root, "source-session", "current", "--json").stdout,
+      ).current_task;
+      if (state === "quiescing") {
+        expect(source.dir).toBe(taskPath);
+        expect(
+          runTaskAs(
+            root,
+            "source-session",
+            "set-meta",
+            TASK,
+            "restored",
+            "true",
+          ).status,
+        ).toBe(0);
+        expect(
+          transfer("new-session", "claim", before.generation).stdout,
+        ).toContain("TASK_TRANSFER_ABSENT");
+      } else {
+        expect(source).toBeNull();
+        const after = JSON.parse(
+          runOkAs(root, "new-session", "transfer", "status", ...packageArgs),
+        );
+        expect(after.recovery_history.at(-1)).toMatchObject({
+          status: "retiring",
+          requested_by: caller,
+        });
+        expect(
+          transfer("source-session", "retire", before.generation).stdout,
+        ).toContain("TASK_TRANSFER_STALE_GENERATION");
+      }
+    },
+  );
 
   it("preserves an unknown source pointer when recovering an unsealed transfer", () => {
     createGitBaseline(root);
     runOkAs(root, "source-session", "start", TASK);
-    const args = ["--task-id", TASK, "--task-path", `.trellis/tasks/in_progress/${TASK}`,
-      "--package-id", "unsealed-package", "--package-digest", "a".repeat(64)];
-    runOkAs(root, "source-session", "transfer", "quiesce", ...args,
-      "--expected-generation", "0", "--explicit-user-request");
-    const before = JSON.parse(runOkAs(root, "new-session", "transfer", "status", ...args, "--include-current"));
-    const source = path.join(root, ".trellis/.runtime/sessions/source-session.json");
+    const args = [
+      "--task-id",
+      TASK,
+      "--task-path",
+      `.trellis/tasks/in_progress/${TASK}`,
+      "--package-id",
+      "unsealed-package",
+      "--package-digest",
+      "a".repeat(64),
+    ];
+    runOkAs(
+      root,
+      "source-session",
+      "transfer",
+      "quiesce",
+      ...args,
+      "--expected-generation",
+      "0",
+      "--explicit-user-request",
+    );
+    const before = JSON.parse(
+      runOkAs(
+        root,
+        "new-session",
+        "transfer",
+        "status",
+        ...args,
+        "--include-current",
+      ),
+    );
+    const source = path.join(
+      root,
+      ".trellis/.runtime/sessions/source-session.json",
+    );
     fs.writeFileSync(source, "{ unknown source");
-    const recovered = runTaskAs(root, "new-session", "transfer", "recover", ...args,
-      "--expected-generation", "1", "--explicit-user-request", "--reason", "Recover source",
-      "--expected-continuity-digest", before.current_continuity_digest);
+    const recovered = runTaskAs(
+      root,
+      "new-session",
+      "transfer",
+      "recover",
+      ...args,
+      "--expected-generation",
+      "1",
+      "--explicit-user-request",
+      "--reason",
+      "Recover source",
+      "--expected-continuity-digest",
+      before.current_continuity_digest,
+    );
     expect(recovered.status).toBe(1);
     expect(recovered.stdout).toContain("TASK_TRANSFER_RECOVERY_REQUIRED");
     expect(fs.readFileSync(source, "utf8")).toBe("{ unknown source");
-    expect(JSON.parse(runOkAs(root, "new-session", "transfer", "status", ...args)).status).toBe("quiescing");
+    expect(
+      JSON.parse(runOkAs(root, "new-session", "transfer", "status", ...args))
+        .status,
+    ).toBe("quiescing");
   });
 
   it.each(["sealed", "ready"])("recovers a %s transfer", (state) => {
@@ -4068,7 +5735,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
       JSON.parse(transfer("source-session", "seal", 1).stdout).status,
     ).toBe("sealed");
     if (state === "ready") {
-      expect(JSON.parse(transfer("source-session", "retire", 2).stdout).status).toBe("ready");
+      expect(
+        JSON.parse(transfer("source-session", "retire", 2).stdout).status,
+      ).toBe("ready");
     }
     const generation = state === "ready" ? 3 : 2;
     fs.writeFileSync(
@@ -4076,23 +5745,28 @@ runpy.run_path(sys.argv[0], run_name="__main__")
       "Explicitly reviewed local repair\n",
     );
     const inspected = JSON.parse(
-      transfer("target-session", "status", generation, "--include-current").stdout,
+      transfer("target-session", "status", generation, "--include-current")
+        .stdout,
     );
     const targetDigest = inspected.current_continuity_digest as string;
     expect(inspected.current_projection.task).toMatchObject({
       id: TASK,
       path: taskPath,
     });
-    expect(inspected).toMatchObject({ status: state, generation, target_session_id: null });
+    expect(inspected).toMatchObject({
+      status: state,
+      generation,
+      target_session_id: null,
+    });
     expect(inspected.continuity_digest).toBe(sourceDigest);
     expect(
       JSON.parse(runTaskAs(root, "target-session", "current", "--json").stdout)
         .current_task,
     ).toBeNull();
     expect(targetDigest).not.toBe(sourceDigest);
-    expect(JSON.parse(transfer("target-session", "claim", generation).stdout).code).toBe(
-      "TASK_TRANSFER_STALE_CONTINUITY",
-    );
+    expect(
+      JSON.parse(transfer("target-session", "claim", generation).stdout).code,
+    ).toBe("TASK_TRANSFER_STALE_CONTINUITY");
     expect(
       JSON.parse(
         transfer(
@@ -4161,9 +5835,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     expect(JSON.parse(interrupted.stdout).code).toBe(
       "TASK_TRANSFER_RECOVERY_REQUIRED",
     );
-    expect(JSON.parse(transfer("other-session", "claim", generation + 1).stdout).code).toBe(
-      "TASK_TRANSFER_WITHHELD",
-    );
+    expect(
+      JSON.parse(transfer("other-session", "claim", generation + 1).stdout)
+        .code,
+    ).toBe("TASK_TRANSFER_WITHHELD");
     const ownershipDir = path.join(
       root,
       ".trellis",
@@ -4181,9 +5856,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
       ownershipPath,
       JSON.stringify({ ...recovering, status: "claiming" }),
     );
-    expect(JSON.parse(transfer("other-session", "claim", generation + 1).stdout).code).toBe(
-      "TASK_TRANSFER_WITHHELD",
-    );
+    expect(
+      JSON.parse(transfer("other-session", "claim", generation + 1).stdout)
+        .code,
+    ).toBe("TASK_TRANSFER_WITHHELD");
     if (pointerBefore === null) {
       fs.unlinkSync(sourcePointer);
     } else {
@@ -4212,17 +5888,20 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         .status,
     ).toBe(1);
     expect(
-      JSON.parse(transfer("other-session", "consume", generation + 1).stdout).code,
+      JSON.parse(transfer("other-session", "consume", generation + 1).stdout)
+        .code,
     ).toBe("TASK_TRANSFER_WITHHELD");
     expect(
-      JSON.parse(transfer("target-session", "consume", generation + 1).stdout).status,
+      JSON.parse(transfer("target-session", "consume", generation + 1).stdout)
+        .status,
     ).toBe("consumed");
     fs.appendFileSync(
       path.join(root, "authorized-repair.md"),
       "A later reviewed repair\n",
     );
     const afterConsume = JSON.parse(
-      transfer("target-session", "status", generation + 2, "--include-current").stdout,
+      transfer("target-session", "status", generation + 2, "--include-current")
+        .stdout,
     );
     expect(afterConsume).toMatchObject({
       status: "consumed",
@@ -4236,11 +5915,21 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     ).toBe(taskBefore);
   });
 
-  function prepareConsumedRecovery(options: { delegation?: boolean; pending?: boolean; approved?: boolean; planning?: boolean } = {}) {
+  function prepareConsumedRecovery(
+    options: {
+      delegation?: boolean;
+      pending?: boolean;
+      approved?: boolean;
+      planning?: boolean;
+    } = {},
+  ) {
     if (options.planning) {
       const file = path.join(taskDirectory(root), "task.json");
       const data = JSON.parse(fs.readFileSync(file, "utf8"));
-      fs.writeFileSync(file, JSON.stringify({ ...data, status: "planning", branch: null }));
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ ...data, status: "planning", branch: null }),
+      );
       runOkAs(root, "source-session", "start", TASK);
     }
     prepareImplementationContract(root);
@@ -4251,34 +5940,61 @@ runpy.run_path(sys.argv[0], run_name="__main__")
       const childDir = taskDirectory(root, delegatedChild);
       const roleDir = path.join(root, ".trellis/agents");
       fs.mkdirSync(roleDir, { recursive: true });
-      for (const name of ["worktree-delegation-node.md", "delegated-worktree-primary-agent.md"]) {
-        fs.copyFileSync(path.resolve(__dirname, "../../src/templates/trellis/agents", name),
-          path.join(roleDir, name));
+      for (const name of [
+        "worktree-delegation-node.md",
+        "delegated-worktree-primary-agent.md",
+      ]) {
+        fs.copyFileSync(
+          path.resolve(__dirname, "../../src/templates/trellis/agents", name),
+          path.join(roleDir, name),
+        );
       }
-      fs.writeFileSync(path.join(childDir, "settings.json"), JSON.stringify({
-        version: 1, provider: "codex", model: "fixture-model", effort: "high", mode: "full-access",
-      }));
-      fs.writeFileSync(path.join(childDir, "requirements.json"), JSON.stringify({
-        version: 1, allowed_paths: ["source.txt"],
-      }));
+      fs.writeFileSync(
+        path.join(childDir, "settings.json"),
+        JSON.stringify({
+          version: 1,
+          provider: "codex",
+          model: "fixture-model",
+          effort: "high",
+          mode: "full-access",
+        }),
+      );
+      fs.writeFileSync(
+        path.join(childDir, "requirements.json"),
+        JSON.stringify({
+          version: 1,
+          allowed_paths: ["source.txt"],
+        }),
+      );
       approveDelegationPackage(root, delegatedChild);
       createGitBaseline(root);
-      runOk(root, "delegate-bind", delegatedChild, "--target-repo", root,
-        "--integration-branch", "main", "--settings-ref", "settings.json",
-        "--requirements-ref", "requirements.json");
+      runOk(
+        root,
+        "delegate-bind",
+        delegatedChild,
+        "--target-repo",
+        root,
+        "--integration-branch",
+        "main",
+        "--settings-ref",
+        "settings.json",
+        "--requirements-ref",
+        "requirements.json",
+      );
     }
-    if (!options.planning) runOk(
-      root,
-      "phase",
-      "block",
-      TASK,
-      "--expected-route-revision",
-      readState(root).task_route_revision,
-      "--reason",
-      "User paused logging",
-      "--evidence-ref",
-      "prd.md",
-    );
+    if (!options.planning)
+      runOk(
+        root,
+        "phase",
+        "block",
+        TASK,
+        "--expected-route-revision",
+        readState(root).task_route_revision,
+        "--reason",
+        "User paused logging",
+        "--evidence-ref",
+        "prd.md",
+      );
     const taskPath = `.trellis/tasks/in_progress/${TASK}`;
     const companion = "10-31-companion-task";
     const companionPath = `.trellis/tasks/in_progress/${companion}`;
@@ -4314,7 +6030,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
       source: string,
       target: string,
     ) => {
-      if (!options.planning || id !== TASK) runOkAs(root, source, "start", directory);
+      if (!options.planning || id !== TASK)
+        runOkAs(root, source, "start", directory);
       for (const [action, generation, session] of [
         ["quiesce", 0, source],
         ["seal", 1, source],
@@ -4363,54 +6080,102 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     return { taskPath, companionPath, inspect, recoverArgs, delegatedChild };
   }
 
-  it.each([false, true])("grants only bounded safety recovery before delegated closure (pending=%s)", (pending) => {
-    const fixture = prepareConsumedRecovery({ delegation: true, pending });
-    const taskBefore = fs.readFileSync(path.join(root, fixture.taskPath, "task.json"), "utf8");
-    const child = fixture.delegatedChild;
-    if (!child) throw new Error("fixture must have a delegated child");
-    const failed = runTaskAs(root, "recovery-target", ...fixture.recoverArgs());
-    expect(failed.status).toBe(1);
-    expect(failed.stdout).toContain("bound safety controls only");
-    const fenced = fixture.inspect();
-    expect(fenced).toMatchObject({
-      status: "recovery_required", generation: pending ? 5 : 6,
-      target_session_id: "recovery-target",
-    });
-    const retry = runTaskAs(root, "recovery-target", ...fixture.recoverArgs(fenced.generation));
-    expect(retry.status).toBe(1);
-    expect(fixture.inspect().generation).toBe(fenced.generation);
-    expect(fixture.inspect().recovery_history).toHaveLength(1);
-    for (const session of ["old-target", "recovery-target"]) {
-      expect(runTaskAs(root, session, "set-meta", TASK, "premature", "true").status).toBe(1);
-    }
-    for (const action of ["claim", "consume"]) {
-      const args = fixture.recoverArgs(fenced.generation);
-      args[1] = action;
-      expect(runTaskAs(root, "recovery-target", ...args).stdout).toContain("TASK_TRANSFER_INVALID_TRANSITION");
-    }
-    const close = ["delegate-reconcile", child, "--disposition", "retained", "--execute",
-      "--reason", "preserve the original unstarted binding", "--approval-ref", "fixture:approved"];
-    for (const session of ["old-target", "foreign-target"]) {
-      expect(runTaskAs(root, session, ...close).status).toBe(1);
-    }
-    runOkAs(root, "recovery-target", ...close);
-    const finished = JSON.parse(runOkAs(root, "recovery-target", ...fixture.recoverArgs(fenced.generation)));
-    expect(finished.status).toBe(pending ? "ready" : "consumed");
-    expect(finished.generation).toBe(fenced.generation + 1);
-    expect(fs.readFileSync(path.join(root, fixture.taskPath, "task.json"), "utf8")).toBe(taskBefore);
-    expect(readState(root).phases[TASK_IMPLEMENTATION].status).toBe("blocked");
-  });
+  it.each([false, true])(
+    "grants only bounded safety recovery before delegated closure (pending=%s)",
+    (pending) => {
+      const fixture = prepareConsumedRecovery({ delegation: true, pending });
+      const taskBefore = fs.readFileSync(
+        path.join(root, fixture.taskPath, "task.json"),
+        "utf8",
+      );
+      const child = fixture.delegatedChild;
+      if (!child) throw new Error("fixture must have a delegated child");
+      const failed = runTaskAs(
+        root,
+        "recovery-target",
+        ...fixture.recoverArgs(),
+      );
+      expect(failed.status).toBe(1);
+      expect(failed.stdout).toContain("bound safety controls only");
+      const fenced = fixture.inspect();
+      expect(fenced).toMatchObject({
+        status: "recovery_required",
+        generation: pending ? 5 : 6,
+        target_session_id: "recovery-target",
+      });
+      const retry = runTaskAs(
+        root,
+        "recovery-target",
+        ...fixture.recoverArgs(fenced.generation),
+      );
+      expect(retry.status).toBe(1);
+      expect(fixture.inspect().generation).toBe(fenced.generation);
+      expect(fixture.inspect().recovery_history).toHaveLength(1);
+      for (const session of ["old-target", "recovery-target"]) {
+        expect(
+          runTaskAs(root, session, "set-meta", TASK, "premature", "true")
+            .status,
+        ).toBe(1);
+      }
+      for (const action of ["claim", "consume"]) {
+        const args = fixture.recoverArgs(fenced.generation);
+        args[1] = action;
+        expect(runTaskAs(root, "recovery-target", ...args).stdout).toContain(
+          "TASK_TRANSFER_INVALID_TRANSITION",
+        );
+      }
+      const close = [
+        "delegate-reconcile",
+        child,
+        "--disposition",
+        "retained",
+        "--execute",
+        "--reason",
+        "preserve the original unstarted binding",
+        "--approval-ref",
+        "fixture:approved",
+      ];
+      for (const session of ["old-target", "foreign-target"]) {
+        expect(runTaskAs(root, session, ...close).status).toBe(1);
+      }
+      runOkAs(root, "recovery-target", ...close);
+      const finished = JSON.parse(
+        runOkAs(
+          root,
+          "recovery-target",
+          ...fixture.recoverArgs(fenced.generation),
+        ),
+      );
+      expect(finished.status).toBe(pending ? "ready" : "consumed");
+      expect(finished.generation).toBe(fenced.generation + 1);
+      expect(
+        fs.readFileSync(path.join(root, fixture.taskPath, "task.json"), "utf8"),
+      ).toBe(taskBefore);
+      expect(readState(root).phases[TASK_IMPLEMENTATION].status).toBe(
+        "blocked",
+      );
+    },
+  );
 
-  it.each([false, true])("enters the lifecycle on the first start after consumed recovery only when approved (%s)", (approved) => {
-    const fixture = prepareConsumedRecovery({ approved, planning: true });
-    runOkAs(root, "new-target", ...fixture.recoverArgs());
-    const started = runTaskAs(root, "new-target", "start", fixture.taskPath);
-    expect(started.status, started.stdout + started.stderr).toBe(0);
-    const current = JSON.parse(runOkAs(root, "new-target", "current", "--json")).current_task;
-    const updated = JSON.parse(fs.readFileSync(path.join(root, current.dir, "task.json"), "utf8"));
-    expect(updated.status).toBe(approved ? "in_progress" : "planning");
-    expect(updated.meta.task_workflow.implementation_authorization === null).toBe(!approved);
-  });
+  it.each([false, true])(
+    "enters the lifecycle on the first start after consumed recovery only when approved (%s)",
+    (approved) => {
+      const fixture = prepareConsumedRecovery({ approved, planning: true });
+      runOkAs(root, "new-target", ...fixture.recoverArgs());
+      const started = runTaskAs(root, "new-target", "start", fixture.taskPath);
+      expect(started.status, started.stdout + started.stderr).toBe(0);
+      const current = JSON.parse(
+        runOkAs(root, "new-target", "current", "--json"),
+      ).current_task;
+      const updated = JSON.parse(
+        fs.readFileSync(path.join(root, current.dir, "task.json"), "utf8"),
+      );
+      expect(updated.status).toBe(approved ? "in_progress" : "planning");
+      expect(
+        updated.meta.task_workflow.implementation_authorization === null,
+      ).toBe(!approved);
+    },
+  );
 
   it("directly recovers consumed ownership without another handoff or changing the current task", () => {
     const fixture = prepareConsumedRecovery();
@@ -5529,15 +7294,43 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     );
     const nextTransfer = (action: string, generation: number) =>
       JSON.parse(
-        runOkAs(root, "replacement-session", "transfer", action, ...nextPackage,
-          "--expected-generation", String(generation), "--explicit-user-request"),
+        runOkAs(
+          root,
+          "replacement-session",
+          "transfer",
+          action,
+          ...nextPackage,
+          "--expected-generation",
+          String(generation),
+          "--explicit-user-request",
+        ),
       );
-    expect(nextTransfer("quiesce", 8)).toMatchObject({ generation: 9, status: "quiescing" });
-    expect(nextTransfer("release", 9)).toMatchObject({ generation: 10, status: "released" });
-    expect(JSON.parse(transfer("replacement-session", "status", 10))).toMatchObject({
-      generation: 10, status: "consumed", target_session_id: "replacement-session",
+    expect(nextTransfer("quiesce", 8)).toMatchObject({
+      generation: 9,
+      status: "quiescing",
     });
-    expect(runTaskAs(root, "source-session", "set-meta", TASK, "owner", "stale").status).toBe(1);
-    runOkAs(root, "replacement-session", "set-meta", TASK, "owner", "released-to-current-owner");
+    expect(nextTransfer("release", 9)).toMatchObject({
+      generation: 10,
+      status: "released",
+    });
+    expect(
+      JSON.parse(transfer("replacement-session", "status", 10)),
+    ).toMatchObject({
+      generation: 10,
+      status: "consumed",
+      target_session_id: "replacement-session",
+    });
+    expect(
+      runTaskAs(root, "source-session", "set-meta", TASK, "owner", "stale")
+        .status,
+    ).toBe(1);
+    runOkAs(
+      root,
+      "replacement-session",
+      "set-meta",
+      TASK,
+      "owner",
+      "released-to-current-owner",
+    );
   });
 });
