@@ -1,0 +1,9 @@
+{
+  "version": "0.7.2-beta.82",
+  "description": "恢复时保持语义相同的模板归属清单，避免键顺序造成无改动冲突",
+  "breaking": false,
+  "recommendMigrate": false,
+  "changelog": "手动快照恢复合并未纳入快照的归属记录后，若清单语义与当前值完全相同，保持当前文件字节，不因JSON键顺序变化要求替换。真实资产修改、排除范围、任务运行时兼容、恢复来源及并发保护不变。",
+  "migrations": [],
+  "notes": "No task-record migration required. Preview and apply the native project update."
+}

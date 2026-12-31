@@ -1003,6 +1003,23 @@ describe("asset snapshots", () => {
     expect(read(config)).toBe(old + external);
   });
 
+  it("keeps an unchanged manual snapshot when merging excluded hashes changes key order", () => {
+    const spec = ".trellis/spec/cli/example.md";
+    write(spec, "live spec");
+    saveHashes(root, {
+      [spec]: computeHash("live spec"),
+      [workflow]: computeHash("original workflow"),
+    });
+    const before = read(".trellis/.template-hashes.json");
+    const backup = createAssetBackup(root);
+    const plan = planAssetRestore(root, backup.id);
+    expect(plan.entries.every((entry) => entry.action === "keep")).toBe(true);
+    restoreAssetBackup(root, backup.id, { yes: true, review: plan.review });
+    expect(read(".trellis/.template-hashes.json")).toBe(before);
+    expect(read(spec)).toBe("live spec");
+    expect(loadAssetBackup(root, backup.id).restore?.status).toBe("complete");
+  });
+
   it("keeps the live ownership baseline of spec files excluded from asset restore", () => {
     const spec = ".trellis/spec/cli/example.md";
     const removed = ".trellis/spec/cli/removed.md";

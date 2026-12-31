@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { assertCurrentExecutionAsset } from "./retired-native-assets.js";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { VERSION } from "../constants/version.js";
 import {
@@ -2077,6 +2078,9 @@ function desiredContent(
     ]);
     if (entry.before.kind === "absent" && Object.keys(hashes).length === 0)
       return undefined;
+    const activePath = safePath(root, relative);
+    if (isDeepStrictEqual(hashes, active) && fs.existsSync(activePath))
+      return fs.readFileSync(activePath);
     return Buffer.from(serializeHashes(hashes));
   }
   if (entry.codexPrefix) {
